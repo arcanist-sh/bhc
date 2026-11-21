@@ -241,9 +241,9 @@ impl LowerWarning {
             LowerWarning::NotImplemented { .. } => "bhc-unimplemented",
             LowerWarning::SpliceSkipped { .. } => "bhc-splices",
             LowerWarning::DerivingUnsupported { .. } => "bhc-deriving",
-            LowerWarning::UnimplementedExtension { .. } | LowerWarning::UnknownExtension { .. } => {
-                "unsupported-extensions"
-            }
+            // An extension GHC has and bhc does not yet is bhc's limitation.
+            LowerWarning::UnimplementedExtension { .. } => "bhc-extensions",
+            LowerWarning::UnknownExtension { .. } => "unsupported-extensions",
             LowerWarning::ModuleNotFound { .. } => "missing-modules",
             LowerWarning::NotExported { .. } => "unexported-imports",
         }

@@ -368,6 +368,24 @@ fn test_json_diagnostics() {
     );
 }
 
+/// A module's `OPTIONS_GHC` warning flags apply after the command line's,
+/// and its `-Werror` fails the build on GHC's warnings (#146).
+#[test]
+fn test_options_ghc_warning_flags() {
+    let (ok, text) = build_warnings_fixture("pragma_flags.hs", &["-w"]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("W0002") && text.contains("`pair :: a -> b -> (a, b)`"),
+        "{text}"
+    );
+    assert!(!text.contains("W0040"), "{text}");
+    let (ok, text) = build_warnings_fixture("pragma_werror.hs", &[]);
+    assert!(
+        !ok && text.contains("1 warning treated as an error (-Werror)"),
+        "{text}"
+    );
+}
+
 /// `-Wall` reports top-level bindings without signatures, with the type
 /// bhc inferred; without it they are not reported.
 #[test]

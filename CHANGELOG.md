@@ -28,8 +28,12 @@ All notable changes to BHC are recorded here. The format follows
   for it (`W0002`). The other warnings, on by default as before, are
   `incomplete-patterns` (`W0040`), `overlapping-patterns` (`W0041`),
   `unsupported-extensions`, `missing-modules`, `unexported-imports` and
-  bhc's own `bhc-stubs`, `bhc-splices`, `bhc-deriving` and
-  `bhc-unimplemented`. `-Werror` fails the build when any is shown. The
+  bhc's own `bhc-stubs`, `bhc-splices`, `bhc-deriving`,
+  `bhc-unimplemented` and `bhc-extensions`. `-Werror` fails the build when
+  any is shown. A module's `{-# OPTIONS_GHC #-}` warning flags (`-W...`,
+  `-w`, `-fwarn-...`, `-fno-warn-...`) apply after the command line's; its
+  `-Werror` leaves the `bhc-*` warnings non-fatal, as GHC never reports
+  them. The
   `--Wall` and `--Werror` flags existed but were never read. Lowering's
   warnings are printed with their location like the others.
 - `--error-format=json` prints each error and warning as one JSON object

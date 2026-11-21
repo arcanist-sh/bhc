@@ -340,6 +340,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The warning flags of the module this thread parsed last, from its
+    /// `OPTIONS_GHC` pragmas, by module name (see [`pragma_warning_flags`]).
+    static MODULE_WARNING_FLAGS: std::cell::RefCell<Option<(String, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Print diagnostics (errors or warnings) for `module`: rendered with its source (location,
 /// snippet, labels and notes) when it is the module this thread parsed
 /// last, else as plain messages. A span is never printed as its `Debug`
@@ -412,6 +419,7 @@ const DEFAULT_WARNINGS: &[&str] = &[
     "bhc-splices",
     "bhc-deriving",
     "bhc-unimplemented",
+    "bhc-extensions",
 ];
 
 /// Warnings `-Wall` adds to the defaults.
@@ -421,14 +429,30 @@ const WALL_WARNINGS: &[&str] = &["missing-signatures"];
 /// flags read in order (#146).
 struct WarningPolicy {
     enabled: rustc_hash::FxHashSet<String>,
+    /// `-Werror` from the command line: every shown warning fails.
     deny: bool,
+    /// `-Werror` from the module's `OPTIONS_GHC`: GHC's warnings fail, but
+    /// bhc's own (`bhc-*`, a stub or skipped splice GHC never reports) do
+    /// not, or a library that builds with GHC would fail with bhc.
+    deny_ghc_warnings: bool,
 }
 
 impl WarningPolicy {
-    fn from_flags(flags: &[String]) -> Self {
-        let mut enabled: rustc_hash::FxHashSet<String> =
-            DEFAULT_WARNINGS.iter().map(|w| (*w).to_string()).collect();
-        let mut deny = false;
+    /// The command line's flags, then the module's `OPTIONS_GHC` ones
+    /// (later flags override earlier ones, as in GHC).
+    fn from_flags(cli: &[String], module: &[String]) -> Self {
+        let mut policy = Self {
+            enabled: DEFAULT_WARNINGS.iter().map(|w| (*w).to_string()).collect(),
+            deny: false,
+            deny_ghc_warnings: false,
+        };
+        policy.apply(cli, false);
+        policy.apply(module, true);
+        policy
+    }
+
+    fn apply(&mut self, flags: &[String], from_source: bool) {
+        let enabled = &mut self.enabled;
         for flag in flags {
             match flag.as_str() {
                 "none" => enabled.clear(),
@@ -439,8 +463,12 @@ impl WarningPolicy {
                         .chain(WALL_WARNINGS)
                         .map(|w| (*w).to_string()),
                 ),
-                "error" => deny = true,
-                "no-error" => deny = false,
+                "error" if from_source => self.deny_ghc_warnings = true,
+                "error" => self.deny = true,
+                "no-error" => {
+                    self.deny = false;
+                    self.deny_ghc_warnings = false;
+                }
                 other => match other.strip_prefix("no-") {
                     Some(name) => {
                         enabled.remove(name);
@@ -453,12 +481,42 @@ impl WarningPolicy {
                 },
             }
         }
-        Self { enabled, deny }
     }
 
     fn shows(&self, flag: &str) -> bool {
         self.enabled.contains(flag)
     }
+
+    /// Whether a shown warning with this flag fails the build.
+    fn fails(&self, flag: &str) -> bool {
+        self.deny || (self.deny_ghc_warnings && !flag.starts_with("bhc-"))
+    }
+}
+
+/// The warning flags of a module's `OPTIONS_GHC` (and `OPTIONS`) pragmas,
+/// as `-W` flags without the `-W`: `-Wall` is `all`, `-w` is `none`, the
+/// old `-fwarn-X` and `-fno-warn-X` are `X` and `no-X`. Other options are
+/// not warning flags and are left alone.
+fn pragma_warning_flags(ast: &AstModule) -> Vec<String> {
+    let mut flags = Vec::new();
+    for pragma in &ast.pragmas {
+        let bhc_ast::PragmaKind::OptionsGhc(options) = &pragma.kind else {
+            continue;
+        };
+        for word in options.split_whitespace() {
+            let flag = match word {
+                "-w" => Some("none".to_string()),
+                "-W" => Some("extra".to_string()),
+                _ => word
+                    .strip_prefix("-fno-warn-")
+                    .map(|w| format!("no-{w}"))
+                    .or_else(|| word.strip_prefix("-fwarn-").map(str::to_string))
+                    .or_else(|| word.strip_prefix("-W").map(str::to_string)),
+            };
+            flags.extend(flag);
+        }
+    }
+    flags
 }
 
 /// The `-W` flag of a warning that carries a code.
@@ -1431,6 +1489,13 @@ impl Compiler {
                         .join(".")
                 },
             );
+        let module_flags = maybe_module
+            .as_ref()
+            .map(pragma_warning_flags)
+            .unwrap_or_default();
+        MODULE_WARNING_FLAGS.with(|flags| {
+            *flags.borrow_mut() = Some((parsed_name.clone(), module_flags));
+        });
         PARSED_SOURCE.with(|parsed| {
             *parsed.borrow_mut() =
                 Some((parsed_name.clone(), unit.path.to_string(), source.clone()));
@@ -1662,29 +1727,35 @@ impl Compiler {
         module: &str,
         warnings: Vec<(&'static str, bhc_diagnostics::Diagnostic)>,
     ) -> CompileResult<()> {
-        let policy = WarningPolicy::from_flags(&self.session.options.warning_flags);
-        let shown: Vec<bhc_diagnostics::Diagnostic> = warnings
+        let module_flags = MODULE_WARNING_FLAGS.with(|flags| {
+            flags
+                .borrow()
+                .as_ref()
+                .filter(|(name, _)| name == module)
+                .map(|(_, flags)| flags.clone())
+                .unwrap_or_default()
+        });
+        let policy = WarningPolicy::from_flags(&self.session.options.warning_flags, &module_flags);
+        let shown: Vec<(&'static str, bhc_diagnostics::Diagnostic)> = warnings
             .into_iter()
             .filter(|(flag, _)| policy.shows(flag))
-            .map(|(_, diag)| diag)
             .collect();
         if shown.is_empty() {
             return Ok(());
         }
-        report_diagnostics(module, &shown, self.session.options.json_diagnostics);
-        if policy.deny {
+        let failing = shown.iter().filter(|(flag, _)| policy.fails(flag)).count();
+        let diagnostics: Vec<bhc_diagnostics::Diagnostic> =
+            shown.into_iter().map(|(_, diag)| diag).collect();
+        report_diagnostics(module, &diagnostics, self.session.options.json_diagnostics);
+        if failing > 0 {
             return Err(CompileError::Other(format!(
                 "{} treated as {} (-Werror)",
-                if shown.len() == 1 {
+                if failing == 1 {
                     "1 warning".to_string()
                 } else {
-                    format!("{} warnings", shown.len())
+                    format!("{failing} warnings")
                 },
-                if shown.len() == 1 {
-                    "an error"
-                } else {
-                    "errors"
-                }
+                if failing == 1 { "an error" } else { "errors" }
             )));
         }
         Ok(())
@@ -8028,15 +8099,23 @@ mod tests {
     #[test]
     fn test_warning_policy_reads_flags_in_order() {
         let flags = |fs: &[&str]| fs.iter().map(|f| (*f).to_string()).collect::<Vec<_>>();
-        let default = WarningPolicy::from_flags(&[]);
+        let default = WarningPolicy::from_flags(&[], &[]);
         assert!(default.shows("incomplete-patterns") && !default.shows("missing-signatures"));
         assert!(!default.deny);
-        let all = WarningPolicy::from_flags(&flags(&["all", "no-incomplete-patterns"]));
+        let all = WarningPolicy::from_flags(&flags(&["all", "no-incomplete-patterns"]), &[]);
         assert!(all.shows("missing-signatures") && !all.shows("incomplete-patterns"));
-        let none = WarningPolicy::from_flags(&flags(&["all", "none", "overlapping-patterns"]));
+        let none = WarningPolicy::from_flags(&flags(&["all", "none", "overlapping-patterns"]), &[]);
         assert!(none.shows("overlapping-patterns") && !none.shows("missing-signatures"));
-        let deny = WarningPolicy::from_flags(&flags(&["error", "no-error", "error"]));
-        assert!(deny.deny);
+        let deny = WarningPolicy::from_flags(&flags(&["error", "no-error", "error"]), &[]);
+        assert!(deny.deny && deny.fails("bhc-stubs"));
+        // A module's own flags come after the command line's, and its
+        // `-Werror` leaves bhc's own warnings alone.
+        let module = WarningPolicy::from_flags(
+            &flags(&["all"]),
+            &flags(&["no-missing-signatures", "error"]),
+        );
+        assert!(!module.shows("missing-signatures"));
+        assert!(module.fails("incomplete-patterns") && !module.fails("bhc-stubs"));
         assert_eq!(warning_flag_of_code(Some("W0002")), "missing-signatures");
     }
 

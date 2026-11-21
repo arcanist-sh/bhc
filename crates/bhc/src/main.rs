@@ -135,7 +135,8 @@ struct Cli {
     /// (names: incomplete-patterns, overlapping-patterns,
     /// missing-signatures, unsupported-extensions, missing-modules,
     /// unexported-imports, bhc-stubs, bhc-splices, bhc-deriving,
-    /// bhc-unimplemented)
+    /// bhc-unimplemented, bhc-extensions). A file's OPTIONS_GHC pragma
+    /// applies after these; its -Werror leaves bhc-* warnings non-fatal
     #[arg(short = 'W', value_name = "FLAG", action = clap::ArgAction::Append, global = true)]
     warning_flags: Vec<String>,
 

@@ -225,7 +225,11 @@ codegen-units = 1
 [profile.dev]
 # Faster builds for development
 opt-level = 0
-debug = true
+# File and line numbers in backtraces, without the full variable-level debug
+# info: with `debug = true`, target/debug grew to 57 GB (37 GB of it the
+# incremental cache). Unpacked debug info skips dsymutil on macOS.
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 # Optimize dependencies even in dev

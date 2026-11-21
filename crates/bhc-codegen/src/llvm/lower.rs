@@ -9151,10 +9151,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 "set_is_proper_subset_of",
             ),
             "Data.Set.findMin" => {
-                self.lower_builtin_set_find_extremum(args[0], 1132, "set_find_min")
+                self.lower_builtin_set_find_extremum(args[0], 1000132, "set_find_min")
             }
             "Data.Set.findMax" => {
-                self.lower_builtin_set_find_extremum(args[0], 1133, "set_find_max")
+                self.lower_builtin_set_find_extremum(args[0], 1000133, "set_find_max")
             }
             "Data.Set.deleteMin" => {
                 self.lower_builtin_set_delete_extremum(args[0], 1000134, "set_delete_min")
@@ -19804,7 +19804,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// How a container key must be read for equality: 0 = machine word (the
     /// default, and what a `Map Int v` wants), 1 = `Text` handle, 2 = `[Char]`
-    /// cons list.
+    /// cons list, 3 = an enumeration (see `enum_key_kind`), 4 = a `Double`
+    /// or `Float`.
     ///
     /// A Map orders its keys as machine words, so a boxed key compares by
     /// ADDRESS and two equal `Text`s never match. `bhc_container_key` fixes
@@ -19816,6 +19817,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             1
         } else if self.is_string_type(ty) {
             2
+        } else if matches!(ty, Ty::Con(_)) && self.is_float_type(ty) {
+            // A `Double` or `Float`: as machine words, negative keys sorted
+            // in reverse (#157).
+            4
         } else {
             self.enum_key_kind(ty).unwrap_or_default()
         }
@@ -19949,7 +19954,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// where every word became a key of its own. 0 when the type names no
     /// container, or containers whose keys differ in kind (`mapKeys`).
     fn builtin_ty_key_kind(&self) -> u64 {
-        let mut t = &self.current_builtin_ty;
+        self.key_kind_of_builtin_ty(&self.current_builtin_ty)
+    }
+
+    /// [`builtin_ty_key_kind`](Self::builtin_ty_key_kind) for the type of any
+    /// occurrence of a container builtin.
+    fn key_kind_of_builtin_ty(&self, ty: &Ty) -> u64 {
+        let mut t = ty;
         while let Ty::Forall(_, body) = t {
             t = body;
         }
@@ -20732,6 +20743,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             }
             _ => false,
         }
+    }
+
+    /// A variable the checker typed `Double` or `Float`. The variables a
+    /// `case` alternative or a lambda pattern binds carry no `ty`, and under
+    /// the eager IO model an infix operator's recorded type is its
+    /// application's result, not its own, so the operand's checked type is
+    /// the one thing that says a comparison is at a floating type.
+    fn operand_checked_floating(expr: &Expr) -> bool {
+        matches!(expr, Expr::Var(v, _)
+            if matches!(v.rep(), bhc_core::Rep::Double | bhc_core::Rep::Float))
     }
 
     /// Check if a fully-applied expression returns Double/Float.
@@ -29576,18 +29597,42 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let b_val = self
             .lower_expr(b_expr)?
             .ok_or_else(|| CodegenError::Internal("compare: no rhs".to_string()))?;
-        let a_int = self.coerce_to_int(a_val)?;
-        let b_int = self.coerce_to_int(b_val)?;
         let i64_type = self.type_mapper().i64_type();
-
-        let is_lt = self
-            .builder()
-            .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "cmp_lt")
-            .map_err(|e| CodegenError::Internal(format!("compare: slt: {:?}", e)))?;
-        let is_gt = self
-            .builder()
-            .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "cmp_gt")
-            .map_err(|e| CodegenError::Internal(format!("compare: sgt: {:?}", e)))?;
+        // Doubles compare as doubles: as words, two negative doubles are in
+        // reverse order (`compare (-2) (-1)` at Double was GT).
+        let floating_ty = |t: &Ty| self.is_double_type(t) || self.is_float_type(t);
+        let at_floating = matches!(&self.current_builtin_ty, Ty::Fun(a, _) if floating_ty(a))
+            || floating_ty(&a_expr.ty())
+            || floating_ty(&b_expr.ty())
+            || Self::operand_checked_floating(a_expr)
+            || Self::operand_checked_floating(b_expr)
+            || a_val.is_float_value()
+            || b_val.is_float_value()
+            || self.expr_returns_double(a_expr)
+            || self.expr_returns_double(b_expr);
+        let (is_lt, is_gt) = if at_floating {
+            let a = self.coerce_to_f64(a_val)?;
+            let b = self.coerce_to_f64(b_val)?;
+            (
+                self.builder()
+                    .build_float_compare(inkwell::FloatPredicate::OLT, a, b, "cmp_lt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: olt: {e:?}")))?,
+                self.builder()
+                    .build_float_compare(inkwell::FloatPredicate::OGT, a, b, "cmp_gt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: ogt: {e:?}")))?,
+            )
+        } else {
+            let a_int = self.coerce_to_int(a_val)?;
+            let b_int = self.coerce_to_int(b_val)?;
+            (
+                self.builder()
+                    .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "cmp_lt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: slt: {:?}", e)))?,
+                self.builder()
+                    .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "cmp_gt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: sgt: {:?}", e)))?,
+            )
+        };
 
         // tag = is_lt ? 0 : (is_gt ? 2 : 1)
         let tag_gt_or_eq = self
@@ -55277,6 +55322,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         .or_else(|| Self::typed_arith_lambda(name, var))
                         .or_else(|| Self::typed_conversion_lambda(name, var))
                         .or_else(|| Self::saturating_eta(name, var, arity))
+                        .or_else(|| self.container_key_eta(name, var, arity))
                     {
                         // `map show xs`: a generic wrapper closure has no
                         // argument type and showed every element as an Int.
@@ -56118,6 +56164,64 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             })
             .collect();
         let call = params.iter().fold(Expr::Var(var.clone(), span), |f, p| {
+            Expr::App(Box::new(f), Box::new(Expr::Var(p.clone(), span)), span)
+        });
+        Some(
+            params
+                .into_iter()
+                .rev()
+                .fold(call, |body, p| Expr::Lam(p, Box::new(body), span)),
+        )
+    }
+
+    /// `\\x.. -> f x..` for a Map or Set builtin whose occurrence type names
+    /// a key that is not a machine word (a `String`, `Text`, enumeration or
+    /// `Double`). Partially applied or passed as a value, the generic
+    /// wrapper closure sees untyped values and no occurrence type, so the
+    /// key kind was 0 and keys compared by address:
+    /// `foldr (\\w -> M.insertWith (+) w 1) M.empty . words` kept every word
+    /// as a key of its own, and `map (M.lookup "a") [m]` found nothing.
+    /// Inside the lambda the call is saturated and typed.
+    fn container_key_eta(&self, name: &str, var: &Var, arity: u32) -> Option<Expr> {
+        if !(name.starts_with("Data.Map.") || name.starts_with("Data.Set.")) {
+            return None;
+        }
+        // The occurrence type, or the checker's own where that is missing.
+        let ty = [&var.ty, &var.checked_ty]
+            .into_iter()
+            .find(|t| self.key_kind_of_builtin_ty(t) != 0)?
+            .clone();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 7_000_000);
+        let span = bhc_span::Span::default();
+        let mut body_ty = &ty;
+        while let Ty::Forall(_, body) = body_ty {
+            body_ty = body;
+        }
+        let mut param_ty = Some(body_ty);
+        let params: Vec<Var> = (0..arity)
+            .map(|_| {
+                let ty = match param_ty {
+                    Some(Ty::Fun(a, r)) => {
+                        param_ty = Some(r.as_ref());
+                        a.as_ref().clone()
+                    }
+                    _ => {
+                        param_ty = None;
+                        Ty::Error
+                    }
+                };
+                Var {
+                    name: Symbol::intern("$key_arg"),
+                    id: VarId::new(NEXT_ID.fetch_sub(1, Ordering::Relaxed)),
+                    ty,
+                    checked_ty: Ty::Error,
+                }
+            })
+            .collect();
+        // The head carries the type the saturated path reads the kind from.
+        let head = Var { ty, ..var.clone() };
+        let call = params.iter().fold(Expr::Var(head, span), |f, p| {
             Expr::App(Box::new(f), Box::new(Expr::Var(p.clone(), span)), span)
         });
         Some(
@@ -60840,7 +60944,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // literals, so a type-driven choice picks `sdiv` and the
                 // program prints 0 — while `1.0 / 3.0` is right, which is what
                 // hid it. `div` and `quot` are the integer operators.
+                // The operator's own type counts too, as for `Integer`
+                // above: the variables of a `case` alternative carry no
+                // type here, so `case s of Rect w h -> w * h` multiplied the
+                // doubles' bits as integers and answered 0.0.
+                let op_at_floating = matches!(op_ty, Ty::Fun(a, _)
+                    if self.is_double_type(a) || self.is_float_type(a));
                 if op == PrimOp::FDiv
+                    || op_at_floating
+                    || Self::operand_checked_floating(args[0])
+                    || Self::operand_checked_floating(args[1])
                     || self.is_double_type(&t0)
                     || self.is_float_type(&t0)
                     || self.is_double_type(&t1)
@@ -61250,6 +61363,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let rhs = self
                     .lower_expr(args[1])?
                     .ok_or_else(|| CodegenError::Internal("primop arg has no value".to_string()))?;
+                // Doubles the operands' own types do not show (the variables
+                // of a `case` alternative) compare as doubles by the
+                // operator's type: as words, two negative doubles compare in
+                // reverse, so `-2 < -1` was False.
+                let at_floating = matches!(op_ty, Ty::Fun(a, _)
+                    if self.is_double_type(a) || self.is_float_type(a))
+                    || Self::operand_checked_floating(args[0])
+                    || Self::operand_checked_floating(args[1]);
+                if at_floating && !lhs.is_float_value() && !rhs.is_float_value() {
+                    let l = self.coerce_to_f64(lhs)?;
+                    let r = self.coerce_to_f64(rhs)?;
+                    return self.lower_comparison(op, l.into(), r.into());
+                }
                 self.lower_comparison(op, lhs, rhs)
             }
 
@@ -62591,7 +62717,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 if let Some(arity) = self.builtin_info(name) {
                     let n_provided = args.len() as u32;
                     if n_provided < arity {
-                        if let Some(lam) = self.typed_functor_eta(var) {
+                        if let Some(lam) = self
+                            .typed_functor_eta(var)
+                            .or_else(|| self.container_key_eta(name, var, arity))
+                        {
                             let span = bhc_span::Span::default();
                             let applied = args.iter().fold(lam, |f, a| {
                                 Expr::App(Box::new(f), Box::new((*a).clone()), span)

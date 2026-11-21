@@ -3412,3 +3412,18 @@ fn test_tier2_printf_basic_native() {
 fn test_tier2_enum_ranges_bounds_round_native() {
     run_native_test("tier2_functions/enum_ranges_bounds_round", Profile::Default);
 }
+
+#[test]
+fn test_tier3_case_bound_doubles_native() {
+    run_native_test("tier3_io/case_bound_doubles", Profile::Default);
+}
+
+#[test]
+fn test_tier3_container_partial_keys_native() {
+    run_native_test("tier3_io/container_partial_keys", Profile::Default);
+}
+
+#[test]
+fn test_tier3_double_container_keys_native() {
+    run_native_test("tier3_io/double_container_keys", Profile::Default);
+}

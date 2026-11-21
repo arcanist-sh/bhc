@@ -85,6 +85,16 @@ All notable changes to BHC are recorded here. The format follows
 - A class operation at a type that reaches it through a chain of type
   variables is checked: `half :: Int -> Int; half n = n / 2` compiled, as
   the check looked only one step down the chain.
+- `Double` keys in `Data.Set` and `Data.Map` order as numbers: they were
+  compared as machine words, so negative keys sorted in reverse and `0.0`
+  and `-0.0` were two keys. `compare` on two `Double`s that reach it boxed
+  had the same fault. `Set.findMin` and `Set.findMax` compile (#157).
+- Arithmetic and comparison on `Double` fields bound by a `case`
+  alternative or a lambda pattern: `\case R w h -> w * h` gave `0.0`, and
+  two negative doubles compared in reverse.
+- `Map` and `Set` functions partially applied or passed as values compare
+  `String` and `Text` keys by content. They compared by address, so every
+  inserted key was distinct and lookups found nothing.
 
 ## [0.2.30] - 2026-11-20
 

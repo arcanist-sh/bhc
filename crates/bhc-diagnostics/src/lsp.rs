@@ -354,10 +354,10 @@ pub fn to_lsp_diagnostic(diagnostic: &Diagnostic, source_map: &SourceMap) -> Opt
         })
         .collect();
 
-    // Build code description for explain link
-    let code_description = diagnostic.code.as_ref().map(|code| LspCodeDescription {
-        href: format!("https://bhc.dev/errors/{code}"),
-    });
+    // No link for the code: the explanations are not published on the web
+    // (they linked to bhc.dev, which does not exist); `bhc explain` and the
+    // hover give them instead.
+    let code_description: Option<LspCodeDescription> = None;
 
     // Detect diagnostic tags
     let tags = detect_diagnostic_tags(diagnostic);
@@ -532,12 +532,16 @@ pub fn to_hover(diagnostic: &Diagnostic, source_map: &SourceMap) -> Option<LspHo
         }
     }
 
-    // Error explanation link
+    // The code's explanation, which `bhc explain` prints in full.
     if let Some(code) = &diagnostic.code {
         content.push_str("\n---\n\n");
-        content.push_str(&format!(
-            "[View explanation for {code}](https://bhc.dev/errors/{code})"
-        ));
+        match crate::explain::get_explanation(code) {
+            Some(entry) => content.push_str(&format!(
+                "**{code}**: {}. Run `bhc explain {code}` for the explanation.",
+                entry.title
+            )),
+            None => content.push_str(&format!("Run `bhc explain {code}`.")),
+        }
     }
 
     Some(LspHover {

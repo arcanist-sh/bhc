@@ -136,19 +136,29 @@ struct Cli {
     /// missing-signatures, unsupported-extensions, missing-modules,
     /// unexported-imports, bhc-stubs, bhc-splices, bhc-deriving,
     /// bhc-unimplemented)
-    #[arg(short = 'W', value_name = "FLAG", action = clap::ArgAction::Append)]
+    #[arg(short = 'W', value_name = "FLAG", action = clap::ArgAction::Append, global = true)]
     warning_flags: Vec<String>,
 
+    /// How errors and warnings are printed: rendered text, or one JSON
+    /// object per line for editors and CI
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value = "human",
+        global = true
+    )]
+    error_format: ErrorFormat,
+
     /// Turn every warning off (GHC's -w)
-    #[arg(short = 'w')]
+    #[arg(short = 'w', global = true)]
     no_warnings: bool,
 
     /// Enable all warnings (same as -Wall)
-    #[arg(long = "Wall", hide = true)]
+    #[arg(long = "Wall", hide = true, global = true)]
     wall: bool,
 
     /// Treat warnings as errors (same as -Werror)
-    #[arg(long = "Werror", hide = true)]
+    #[arg(long = "Werror", hide = true, global = true)]
     werror: bool,
 }
 
@@ -168,6 +178,15 @@ fn warning_flags(cli: &Cli) -> Vec<String> {
         flags.push("error".to_string());
     }
     flags
+}
+
+/// The format of errors and warnings
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ErrorFormat {
+    /// Rendered with the source line, for people
+    Human,
+    /// One JSON object per line on standard error
+    Json,
 }
 
 /// Compilation profile
@@ -558,7 +577,8 @@ fn try_compile_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
         // Whole-program builds compile Data.Monoid/Data.Semigroup from the
         // bundled sources; `-c` keeps them builtin (#52).
         .bundled_library(!cli.compile_only)
-        .warning_flags(warning_flags(cli));
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     // Set target if specified
     if let Some(ref target) = cli.target {
@@ -681,7 +701,8 @@ fn check_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
     let mut builder = CompilerBuilder::new()
         .profile(profile)
         .dump_ir(dump_options(cli)?)
-        .warning_flags(warning_flags(cli));
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     for path in &cli.import_paths {
         builder = builder.import_path(
@@ -870,7 +891,8 @@ fn compile_modules_only(files: &[PathBuf], cli: &Cli) -> Result<()> {
         .output_type(bhc_session::OutputType::Object)
         .emit_kernel_report(cli.kernel_report)
         .tensor_fusion(cli.tensor_fusion)
-        .warning_flags(warning_flags(cli));
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     if let Some(ref target) = cli.target {
         builder = builder.target(target.clone());

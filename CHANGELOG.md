@@ -32,6 +32,12 @@ All notable changes to BHC are recorded here. The format follows
   `bhc-unimplemented`. `-Werror` fails the build when any is shown. The
   `--Wall` and `--Werror` flags existed but were never read. Lowering's
   warnings are printed with their location like the others.
+- `--error-format=json` prints each error and warning as one JSON object
+  per line on standard error, with its code, severity, message, notes and
+  spans (file, line and column), for editors and CI. It and the `-W`
+  flags also work after a subcommand (`bhc check -Wall`).
+- The language server no longer links error codes to `bhc.dev`, which does
+  not exist; its hover names the code's explanation and `bhc explain`.
 - `bhc check` ends with "`<file>` failed to check" instead of "Type checking
   failed", which it also said for a parse error, and error counts read
   "1 error".

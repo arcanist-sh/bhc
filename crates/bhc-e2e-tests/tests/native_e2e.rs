@@ -326,6 +326,48 @@ fn test_warning_flags() {
     assert!(ok, "-Werror with every warning off still builds");
 }
 
+/// `--error-format=json` prints each diagnostic as one JSON object per line,
+/// with its code, severity and located spans; the flag works after a
+/// subcommand (#146).
+#[test]
+fn test_json_diagnostics() {
+    let path = bhc_e2e_tests::fixtures_dir()
+        .join("rejected")
+        .join("semigroup_and_ambiguous.hs");
+    let output = std::process::Command::new("cargo")
+        .args([
+            "run",
+            "--quiet",
+            "-p",
+            "bhc",
+            "--",
+            "check",
+            "--error-format=json",
+        ])
+        .arg(&path)
+        .output()
+        .expect("failed to run the compiler");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+        .collect();
+    assert_eq!(diagnostics.len(), 4, "{stderr}");
+    let semigroup = diagnostics
+        .iter()
+        .find(|d| d["message"] == "No instance for `Semigroup Bool`")
+        .expect("the Semigroup Bool error");
+    assert_eq!(semigroup["code"], "E0040");
+    assert_eq!(semigroup["severity"], "error");
+    assert_eq!(semigroup["spans"][0]["line_start"], 6);
+    assert!(
+        !stderr.contains("-->"),
+        "no rendered text in JSON mode:\n{stderr}"
+    );
+}
+
 /// `-Wall` reports top-level bindings without signatures, with the type
 /// bhc inferred; without it they are not reported.
 #[test]

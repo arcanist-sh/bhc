@@ -162,6 +162,9 @@ pub struct Options {
     /// `error`, `no-incomplete-patterns`, `missing-signatures`), and `-w`
     /// as `none`. Later flags override earlier ones, as in GHC.
     pub warning_flags: Vec<String>,
+    /// Print diagnostics as JSON lines instead of rendered text
+    /// (`--error-format=json`).
+    pub json_diagnostics: bool,
     /// Generate kernel reports (Numeric profile).
     pub emit_kernel_report: bool,
     /// Explicitly enable the tensor fusion pipeline regardless of profile.
@@ -211,6 +214,7 @@ impl Default for Options {
             warn_all: false,
             deny_warnings: false,
             warning_flags: Vec::new(),
+            json_diagnostics: false,
             emit_kernel_report: false,
             tensor_fusion: false,
             dump_ir: IrDumpOptions::default(),

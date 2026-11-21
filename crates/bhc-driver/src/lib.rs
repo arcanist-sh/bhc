@@ -344,8 +344,26 @@ thread_local! {
 /// snippet, labels and notes) when it is the module this thread parsed
 /// last, else as plain messages. A span is never printed as its `Debug`
 /// form (#146).
-fn report_diagnostics(module: &str, diagnostics: &[bhc_diagnostics::Diagnostic]) {
+///
+/// With `json` (`--error-format=json`), each diagnostic is one JSON object
+/// on its own line instead, with its spans as file, line and column (no
+/// spans when the source is not at hand).
+fn report_diagnostics(module: &str, diagnostics: &[bhc_diagnostics::Diagnostic], json: bool) {
     use std::io::IsTerminal;
+    if json {
+        let mut map = bhc_diagnostics::SourceMap::new();
+        PARSED_SOURCE.with(|parsed| {
+            if let Some((_, path, text)) = parsed.borrow().as_ref().filter(|(n, _, _)| n == module)
+            {
+                map.add_file(path.clone(), text.clone());
+            }
+        });
+        match bhc_diagnostics::json::to_json_lines(diagnostics, &map) {
+            Ok(lines) => eprint!("{lines}"),
+            Err(e) => eprintln!("error: could not write diagnostics as JSON: {e}"),
+        }
+        return;
+    }
     let rendered = PARSED_SOURCE.with(|parsed| {
         let parsed = parsed.borrow();
         let Some((name, path, text)) = parsed.as_ref().filter(|(name, _, _)| name == module) else {
@@ -1453,7 +1471,7 @@ impl Compiler {
                 } else {
                     &errors
                 };
-                report_diagnostics(&parsed_name, shown);
+                report_diagnostics(&parsed_name, shown, self.session.options.json_diagnostics);
                 Err(CompileError::ParseError(shown.len()))
             }
         }
@@ -1653,7 +1671,7 @@ impl Compiler {
         if shown.is_empty() {
             return Ok(());
         }
-        report_diagnostics(module, &shown);
+        report_diagnostics(module, &shown, self.session.options.json_diagnostics);
         if policy.deny {
             return Err(CompileError::Other(format!(
                 "{} treated as {} (-Werror)",
@@ -1706,7 +1724,11 @@ impl Compiler {
                 Ok(typed)
             }
             Err(diagnostics) => {
-                report_diagnostics(hir.name.as_str(), &diagnostics);
+                report_diagnostics(
+                    hir.name.as_str(),
+                    &diagnostics,
+                    self.session.options.json_diagnostics,
+                );
                 Err(CompileError::TypeError(diagnostics.len()))
             }
         }
@@ -1722,7 +1744,11 @@ impl Compiler {
     ) -> CompileResult<TypedModule> {
         let typed = self.type_check(hir, file_id, lower_ctx)?;
         if let Some(diag) = bhc_typeck::main_action_error(&typed, file_id) {
-            report_diagnostics(hir.name.as_str(), std::slice::from_ref(&diag));
+            report_diagnostics(
+                hir.name.as_str(),
+                std::slice::from_ref(&diag),
+                self.session.options.json_diagnostics,
+            );
             return Err(CompileError::TypeError(1));
         }
         Ok(typed)
@@ -7551,6 +7577,13 @@ impl CompilerBuilder {
     #[must_use]
     pub fn package_id(mut self, id: impl Into<String>) -> Self {
         self.options.package_ids.push(id.into());
+        self
+    }
+
+    /// Print errors and warnings as JSON lines (`--error-format=json`).
+    #[must_use]
+    pub fn json_diagnostics(mut self, json: bool) -> Self {
+        self.options.json_diagnostics = json;
         self
     }
 

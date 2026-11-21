@@ -386,6 +386,34 @@ fn test_options_ghc_warning_flags() {
     );
 }
 
+/// `-Wall` reports unused pattern variables, local bindings and top-level
+/// bindings, and nothing that is used, starts with `_`, or is a record
+/// field bound by `{..}` (#146).
+#[test]
+fn test_unused_binding_warnings() {
+    let (ok, text) = build_warnings_fixture("unused.hs", &["-Wall"]);
+    assert!(ok, "{text}");
+    for needle in [
+        "warning[W0012]: unused pattern variable `b`",
+        "unused.hs:20:11",
+        "warning[W0011]: unused local binding `extra`",
+        "warning[W0011]: unused local binding `spare`",
+        "warning[W0012]: unused pattern variable `v`",
+        "warning[W0010]: unused top-level binding `unusedTop`",
+    ] {
+        assert!(text.contains(needle), "no `{needle}` in:\n{text}");
+    }
+    let unused = text.matches("]: unused ").count();
+    assert_eq!(unused, 5, "exactly the five unused bindings:\n{text}");
+    let (ok, text) = build_warnings_fixture("unused.hs", &["-Wall", "-Wno-unused-matches"]);
+    assert!(
+        ok && !text.contains("W0012") && text.contains("W0011"),
+        "{text}"
+    );
+    let (ok, text) = build_warnings_fixture("unused.hs", &[]);
+    assert!(ok && !text.contains("unused"), "off without -Wall:\n{text}");
+}
+
 /// `-Wall` reports top-level bindings without signatures, with the type
 /// bhc inferred; without it they are not reported.
 #[test]

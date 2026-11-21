@@ -423,7 +423,12 @@ const DEFAULT_WARNINGS: &[&str] = &[
 ];
 
 /// Warnings `-Wall` adds to the defaults.
-const WALL_WARNINGS: &[&str] = &["missing-signatures"];
+const WALL_WARNINGS: &[&str] = &[
+    "missing-signatures",
+    "unused-top-binds",
+    "unused-local-binds",
+    "unused-matches",
+];
 
 /// Which warnings to show and whether they fail the build, from the `-W`
 /// flags read in order (#146).
@@ -523,6 +528,9 @@ fn pragma_warning_flags(ast: &AstModule) -> Vec<String> {
 fn warning_flag_of_code(code: Option<&str>) -> &'static str {
     match code {
         Some("W0002") => "missing-signatures",
+        Some("W0010") => "unused-top-binds",
+        Some("W0011") => "unused-local-binds",
+        Some("W0012") => "unused-matches",
         Some("W0040") => "incomplete-patterns",
         Some("W0041") => "overlapping-patterns",
         _ => "default",

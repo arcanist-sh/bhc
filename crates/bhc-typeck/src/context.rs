@@ -10743,6 +10743,13 @@ impl TyCtxt {
         }
     }
 
+    /// Whether `def` is a record field selector lowering generated.
+    pub(crate) fn is_field_selector(&self, def: &bhc_hir::ValueDef) -> bool {
+        self.field_name_to_con
+            .get(&def.name)
+            .is_some_and(|fields| fields.iter().any(|(_, acc)| *acc == def.id))
+    }
+
     /// `-Wmissing-signatures` (in `-Wall`): a top-level binding written
     /// without a type signature, with the type inferred for it. Record field
     /// selectors and bindings lowering generates (`$...`) are not written,
@@ -10758,11 +10765,7 @@ impl TyCtxt {
             if def.sig.is_some() || name.starts_with('$') {
                 continue;
             }
-            let is_selector = self
-                .field_name_to_con
-                .get(&def.name)
-                .is_some_and(|fields| fields.iter().any(|(_, acc)| *acc == def.id));
-            if is_selector {
+            if self.is_field_selector(def) {
                 continue;
             }
             let Some(scheme) = self.def_schemes.get(&def.id) else {

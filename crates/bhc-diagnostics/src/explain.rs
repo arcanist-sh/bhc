@@ -1208,6 +1208,102 @@ classify _ = "any"
         },
     );
 
+    map.insert(
+        "W0010",
+        ErrorExplanation {
+            code: "W0010",
+            title: "Unused top-level binding (-Wunused-top-binds)",
+            explanation: r#"
+A top-level binding is not exported and nothing in the module uses it, so it
+is dead code. Only a module with an export list is checked: without one,
+every top-level binding is exported. Record field selectors are not reported.
+
+Part of `-Wall`. Remove the binding, export it, or name it with a leading
+`_` if it is kept on purpose.
+"#,
+            example: Some(
+                r#"
+module Shapes (area) where
+
+area :: Int -> Int
+area r = 3 * r * r
+
+perimeter :: Int -> Int   -- W0010: not exported, never used
+perimeter r = 6 * r
+"#,
+            ),
+            correct_example: Some(
+                r#"
+module Shapes (area, perimeter) where
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["W0010", "W0011", "W0012"],
+            common_mistakes: &[],
+        },
+    );
+
+    map.insert(
+        "W0011",
+        ErrorExplanation {
+            code: "W0011",
+            title: "Unused local binding (-Wunused-local-binds)",
+            explanation: r#"
+A `let` or `where` binding is never used. It is often a leftover from an
+edit, or a sign that the wrong name is used further down.
+
+Part of `-Wall`. Remove the binding, or name it with a leading `_`.
+"#,
+            example: Some(
+                r#"
+total :: [Int] -> Int
+total xs = sum xs
+  where
+    count = length xs     -- W0011: never used
+"#,
+            ),
+            correct_example: Some(
+                r#"
+total :: [Int] -> Int
+total xs = sum xs
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["W0010", "W0011", "W0012"],
+            common_mistakes: &[],
+        },
+    );
+
+    map.insert(
+        "W0012",
+        ErrorExplanation {
+            code: "W0012",
+            title: "Unused pattern variable (-Wunused-matches)",
+            explanation: r#"
+A variable bound by a pattern (a function argument, a lambda's parameter, a
+case alternative or a `<-` in a `do` block) is never used.
+
+Part of `-Wall`. Write `_` for a value that is ignored on purpose, or `_name`
+to keep a name for the reader.
+"#,
+            example: Some(
+                r#"
+firstOf :: Int -> Int -> Int
+firstOf a b = a           -- W0012: `b` is never used
+"#,
+            ),
+            correct_example: Some(
+                r#"
+firstOf :: Int -> Int -> Int
+firstOf a _ = a
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["W0010", "W0011", "W0012"],
+            common_mistakes: &[],
+        },
+    );
+
     map
 });
 

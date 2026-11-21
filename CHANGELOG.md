@@ -36,6 +36,11 @@ All notable changes to BHC are recorded here. The format follows
   them. The
   `--Wall` and `--Werror` flags existed but were never read. Lowering's
   warnings are printed with their location like the others.
+- `-Wunused-matches` (`W0012`), `-Wunused-local-binds` (`W0011`) and
+  `-Wunused-top-binds` (`W0010`), all in `-Wall`: a pattern variable, a
+  `let` or `where` binding, or an unexported top-level binding that nothing
+  uses. Names starting with `_`, record fields bound by a pun or `{..}`,
+  and record field selectors are not reported.
 - `--error-format=json` prints each error and warning as one JSON object
   per line on standard error, with its code, severity, message, notes and
   spans (file, line and column), for editors and CI. It and the `-W`

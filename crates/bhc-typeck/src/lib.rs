@@ -65,6 +65,7 @@ pub mod shape_diagrams;
 pub mod suggest;
 pub mod type_families;
 mod unify;
+mod unused;
 
 pub use context::TyCtxt;
 pub use env::{DataConInfo, TypeEnv};
@@ -904,7 +905,8 @@ pub fn type_check_module_with_imports(
         Err(ctx.take_diagnostics())
     } else {
         let saw_error_expr = ctx.saw_error_expr;
-        let warnings = ctx.missing_signature_warnings(hir);
+        let mut warnings = ctx.missing_signature_warnings(hir);
+        warnings.extend(ctx.unused_binding_warnings(hir));
         let mut typed = ctx.into_typed_module(hir.clone());
         typed.warnings = warnings;
         // `Ty::Error` unifies with anything, so it must only stand for a

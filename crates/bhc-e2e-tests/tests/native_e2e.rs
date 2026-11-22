@@ -3543,3 +3543,8 @@ fn test_tier2_as_pattern_guard_fallthrough_native() {
 fn test_tier3_uncaught_error_in_string_native() {
     run_native_test("tier3_io/uncaught_error_in_string", Profile::Default);
 }
+
+#[test]
+fn test_tier2_rational_in_containers_native() {
+    run_native_test("tier2_functions/rational_in_containers", Profile::Default);
+}

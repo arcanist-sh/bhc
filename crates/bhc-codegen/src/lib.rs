@@ -58,6 +58,7 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "llvm")]
 pub mod llvm;
 
 use bhc_session::{DebugInfo, OptLevel, OutputType};
@@ -66,6 +67,7 @@ use std::path::Path;
 use thiserror::Error;
 
 // Re-export the LLVM backend as the default
+#[cfg(feature = "llvm")]
 pub use llvm::{LlvmBackend, LlvmContext, LlvmModule};
 
 pub use bhc_types::io_closure_mode;

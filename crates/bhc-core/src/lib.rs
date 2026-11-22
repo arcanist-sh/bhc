@@ -64,6 +64,7 @@ pub mod escape;
 pub mod eval;
 pub mod monomorphize;
 pub mod numeric_specialize;
+pub mod pipeline;
 pub mod pretty;
 pub mod rep_coverage;
 pub mod simplify;

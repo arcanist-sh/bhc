@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 # The heap object layout, which generated code and the runtime share.
-bhc-rts-alloc = { workspace = true }
+bhc-rts-alloc = { workspace = true, optional = true }
 # Internal crates
 bhc-span = { workspace = true }
 bhc-data-structures = { workspace = true }
@@ -23,12 +23,18 @@ bhc-loop-ir = { workspace = true }
 bhc-tensor-ir = { workspace = true }
 
 # LLVM bindings
-inkwell = { workspace = true }
+inkwell = { workspace = true, optional = true }
 
 # Utilities
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rustc-hash = { workspace = true }
+
+[features]
+# The LLVM backend. Off, the crate is only the backend-neutral interface, which
+# the WebAssembly backend builds against for the browser playground.
+default = ["llvm"]
+llvm = ["dep:inkwell", "dep:bhc-rts-alloc"]
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

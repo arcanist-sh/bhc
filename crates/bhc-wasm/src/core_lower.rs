@@ -6394,6 +6394,7 @@ const LIST_PRELUDE_NAMES: &[&str] = &[
     "foldr1",
     "flip",
     "const",
+    ".",
     "isDigit",
     "isUpper",
     "isLower",
@@ -9271,6 +9272,19 @@ fn build_list_fn(name: &str, id: &mut usize) -> Option<(Var, Expr)> {
             plam(
                 f.clone(),
                 plam(a.clone(), plam(b.clone(), papp2(pev(&f), pev(&b), pev(&a)))),
+            )
+        }
+        // (f . g) x = f (g x)
+        "." => {
+            let f = pv("f", fresh(id));
+            let g = pv("g", fresh(id));
+            let x = pv("x", fresh(id));
+            plam(
+                f.clone(),
+                plam(
+                    g.clone(),
+                    plam(x.clone(), papp(pev(&f), papp(pev(&g), pev(&x)))),
+                ),
             )
         }
         // const a b = a

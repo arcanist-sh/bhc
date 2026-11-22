@@ -3548,3 +3548,8 @@ fn test_tier3_uncaught_error_in_string_native() {
 fn test_tier2_rational_in_containers_native() {
     run_native_test("tier2_functions/rational_in_containers", Profile::Default);
 }
+
+#[test]
+fn test_tier2_compose_operator_native() {
+    run_native_test("tier2_functions/compose_operator", Profile::Default);
+}

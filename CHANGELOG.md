@@ -6,6 +6,26 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The browser playground compiles with bhc itself: the parser, type checker,
+  Core optimizer and WebAssembly backend, built for the browser, compile a
+  program as `bhc --target=wasi` does, and the page runs the module. Errors
+  are rendered as `bhc` prints them, with their codes and `bhc explain`'s
+  text. The playground was a Core interpreter that could not print from
+  `IO`. Of the 152 programs the WASM test suite runs, 150 give the same
+  output through the playground's compiler.
+- The WebAssembly backend supports function composition (`f . g`).
+
+### Changed
+
+- `bhc-codegen`'s LLVM backend is behind an `llvm` feature (on by default),
+  so the WebAssembly backend builds without LLVM.
+- The Core optimization passes (simplifier, demand analysis and
+  worker/wrapper, dictionary specialization, fold fusion) run from one
+  function, `bhc_core::pipeline::optimize_module`, which the driver and the
+  playground share.
+
 ## [0.2.32] - 2026-11-22
 
 ### Fixed

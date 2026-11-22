@@ -123,7 +123,7 @@ bhc-session = { version = "0.2.3", path = "crates/bhc-session" }
 bhc-query = { version = "0.2.3", path = "crates/bhc-query" }
 bhc-driver = { version = "0.2.3", path = "crates/bhc-driver" }
 bhc-target = { version = "0.2.3", path = "crates/bhc-target" }
-bhc-codegen = { version = "0.2.3", path = "crates/bhc-codegen" }
+bhc-codegen = { version = "0.2.3", path = "crates/bhc-codegen", default-features = false }
 bhc-gpu = { version = "0.2.3", path = "crates/bhc-gpu" }
 bhc-wasm = { version = "0.2.3", path = "crates/bhc-wasm" }
 bhc-linker = { version = "0.2.3", path = "crates/bhc-linker" }

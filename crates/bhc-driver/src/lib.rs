@@ -8168,6 +8168,31 @@ fn supply_io_primitives() {
     }
 }
 
+/// Directories an installed bhc's runtime archives may be in, most specific
+/// first: `$BHC_LIB_DIR`, then `lib/` beside the running binary and `lib/`
+/// beside its directory. Only directories holding `libbhc_rts.a` count.
+fn installed_runtime_dirs() -> Vec<Utf8PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("BHC_LIB_DIR") {
+        candidates.push(dir.into());
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.canonicalize().ok())
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        candidates.push(exe_dir.join("lib"));
+        if let Some(prefix) = exe_dir.parent() {
+            candidates.push(prefix.join("lib"));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|dir| dir.join("libbhc_rts.a").is_file())
+        .filter_map(|dir| Utf8PathBuf::from_path_buf(dir).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8965,29 +8990,4 @@ exposed-modules: Data.Text Data.Text.Internal
         assert_eq!(red.tag, 0);
         assert_eq!(red.type_con_name, Symbol::intern("Color"));
     }
-}
-
-/// Directories an installed bhc's runtime archives may be in, most specific
-/// first: `$BHC_LIB_DIR`, then `lib/` beside the running binary and `lib/`
-/// beside its directory. Only directories holding `libbhc_rts.a` count.
-fn installed_runtime_dirs() -> Vec<Utf8PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("BHC_LIB_DIR") {
-        candidates.push(dir.into());
-    }
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.canonicalize().ok())
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-    {
-        candidates.push(exe_dir.join("lib"));
-        if let Some(prefix) = exe_dir.parent() {
-            candidates.push(prefix.join("lib"));
-        }
-    }
-    candidates
-        .into_iter()
-        .filter(|dir| dir.join("libbhc_rts.a").is_file())
-        .filter_map(|dir| Utf8PathBuf::from_path_buf(dir).ok())
-        .collect()
 }

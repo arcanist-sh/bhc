@@ -994,6 +994,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         let result = type_check_module(&module, FileId::new(0));

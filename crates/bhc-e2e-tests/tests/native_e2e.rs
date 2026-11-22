@@ -3499,3 +3499,50 @@ fn test_tier3_double_container_keys_native() {
 fn test_tier3_real_typed_builtins_native() {
     run_native_test("tier3_io/real_typed_builtins", Profile::Default);
 }
+
+#[test]
+fn test_tier2_record_field_order_native() {
+    run_native_test("tier2_functions/record_field_order", Profile::Default);
+}
+
+#[test]
+fn test_tier2_backtick_con_pattern_native() {
+    run_native_test("tier2_functions/backtick_con_pattern", Profile::Default);
+}
+
+#[test]
+fn test_tier2_multimodule_shadowed_qualified_type_native() {
+    run_native_test(
+        "tier2_functions/multimodule_shadowed_qualified_type",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_multimodule_reexported_builtin_class_native() {
+    run_native_test(
+        "tier2_functions/multimodule_reexported_builtin_class",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_local_operator_shadows_method_native() {
+    run_native_test(
+        "tier2_functions/local_operator_shadows_method",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_as_pattern_guard_fallthrough_native() {
+    run_native_test(
+        "tier2_functions/as_pattern_guard_fallthrough",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier3_uncaught_error_in_string_native() {
+    run_native_test("tier3_io/uncaught_error_in_string", Profile::Default);
+}

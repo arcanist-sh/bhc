@@ -1,0 +1,2 @@
+Cat (Leaf "a") (Leaf "b")
+Cat (Leaf "a") (Leaf "b")

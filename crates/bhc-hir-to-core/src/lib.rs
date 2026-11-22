@@ -352,6 +352,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         let result = lower_module(&module);
@@ -447,6 +448,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         // Set up type schemes
@@ -635,6 +637,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         // Lower the module
@@ -792,6 +795,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         // Set up type schemes
@@ -980,6 +984,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         // Register the myEq method as a variable
@@ -1282,6 +1287,7 @@ mod tests {
             gadts: false,
             strict_data: false,
             overloaded_lists: false,
+            shadowed_type_names: Vec::new(),
         };
 
         // Lower the module

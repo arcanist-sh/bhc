@@ -3369,6 +3369,14 @@ impl LowerContext {
         if self.local_method_defs.contains(&def_id) {
             return Some(class);
         }
+        // A top-level value of this module is never a method, whatever class
+        // shares its name: pretty defines its own `(<>)` (hiding Prelude's)
+        // and `instance Semigroup (Doc a) where (<>) = (HughesPJ.<>)`, and
+        // dispatching the plain function through Semigroup made that
+        // instance call itself forever.
+        if self.local_value_defs.contains(&def_id) {
+            return None;
+        }
         let Some(scheme) = self.lookup_scheme(def_id) else {
             // Typeck gives every method of a user class a scheme; a reference
             // without one is an untyped stub that only shares the name.

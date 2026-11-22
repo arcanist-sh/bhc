@@ -64,6 +64,41 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- The `pretty` package builds and renders correctly. It blocked 130 of the
+  238 packages in the compatibility index (arcanist.sh/bhc/packages); the
+  fixes below came from it.
+- Record construction with the fields written in another order than the
+  declaration's (`Style { lineLength = 100, mode = PageMode }`) stored them
+  in the written order, so selectors read the wrong field and the program
+  crashed or printed garbage. A field left out is now an error only when
+  it is used, as in GHC.
+- `{-# UNPACK #-}` before a positional constructor field
+  (`Nest {-# UNPACK #-} !Int (Doc a)`) and a backticked constructor in a
+  pattern (``p `Union` q``) were parse errors.
+- An as-pattern on an equation with guards (`f p@(Beside ..) g | ... `) made
+  a value of another constructor fail with "Non-exhaustive patterns" instead
+  of trying the next equation.
+- An empty record pattern on a constructor without field names
+  (`aboveNest (Beside {}) ...`) gave the constructor zero fields everywhere
+  in the module, so building it lost its fields and reading them crashed.
+- A module's own top-level function named like a class method (pretty's
+  `(<>)`, with Prelude's hidden) was called through the class, so an
+  instance defined with it (`instance Semigroup Doc where (<>) = (HughesPJ.<>)`)
+  called itself forever.
+- `newtype Doc = Doc (Ann.Doc ())`, a type wrapping an imported type of the
+  same name, was rejected with a kind error: types are identified by name,
+  and the local `Doc` was taken for `Ann.Doc`.
+- A source module that re-exports a builtin class (`Semigroup(..)`, as
+  bhc's own `Data.Semigroup` does) did not export its methods, so
+  `import Data.Semigroup (Semigroup((<>)))` failed; imported, the method
+  had no type, and `(Semi.<>) (Foo 1) (Foo 2)` printed the newtype's `Int`.
+- A source file on the import path is used instead of a builtin stub of
+  the same module name (`Text.PrettyPrint`), so a package that ships that
+  module builds with its own code.
+- An exception that escapes every handler ends the program with its
+  message and exit code 1 as soon as it is thrown. It used to propagate as
+  a null value, and code that read it (`putStrLn (f x)`, `length`, `++`
+  where `f x` calls `error`) crashed with a segmentation fault.
 - A definition that needs a standard class on one of its signature's type
   variables is rejected unless the signature's context gives it:
   `increment :: a -> a; increment x = x + 1` reports "No instance for

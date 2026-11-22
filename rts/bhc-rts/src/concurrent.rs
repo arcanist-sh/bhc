@@ -655,6 +655,9 @@ pub unsafe extern "C" fn bhc_fork_io(action: *mut u8) -> *mut u8 {
             crate::stack::enter_thread(FORKED_THREAD_STACK_BYTES);
             THIS_THREAD.with(|t| t.set(id));
             crate::ffi::init_mask_state(parent_mask);
+            // The whole thread is an exception scope: what it throws (or is
+            // thrown) is reported below and ends the thread, not the program.
+            crate::ffi::enter_thread_handler_scope();
             let mut guard = wait_for_baton(lock(), id);
             // Thrown to before it first ran: unmasked, it ends at once.
             let thrown = raise_interrupt(sched(&mut guard), id, false);

@@ -197,6 +197,7 @@ impl<'src> Parser<'src> {
     /// Check if current token can start an atomic type.
     pub fn is_atype_start(&self) -> bool {
         match self.current_kind() {
+            Some(TokenKind::Pragma(content)) => is_unpack_pragma(content),
             Some(kind) => matches!(
                 kind,
                 TokenKind::Ident(_)
@@ -222,6 +223,13 @@ impl<'src> Parser<'src> {
         })?;
 
         match &tok.node.kind.clone() {
+            // `{-# UNPACK #-} !Int` in a constructor field: the pragma is a
+            // representation hint with no effect on the type, so skip it.
+            TokenKind::Pragma(content) if is_unpack_pragma(content) => {
+                self.advance();
+                self.parse_atype()
+            }
+
             TokenKind::Ident(sym) => {
                 let ident = Ident::new(*sym);
                 let span = tok.span;
@@ -455,4 +463,13 @@ impl<'src> Parser<'src> {
 
         Ok(Type::Forall(vars, Box::new(ty), span))
     }
+}
+
+/// Whether a pragma's content is a field representation hint
+/// (`UNPACK`/`NOUNPACK`), which may precede a constructor field's type.
+fn is_unpack_pragma(content: &str) -> bool {
+    matches!(
+        content.split_whitespace().next(),
+        Some("UNPACK" | "NOUNPACK")
+    )
 }

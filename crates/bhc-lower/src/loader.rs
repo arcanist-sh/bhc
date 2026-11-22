@@ -206,6 +206,59 @@ pub fn find_module_file(name: &str, search_paths: &[Utf8PathBuf]) -> Option<Utf8
         .find(|p| p.exists())
 }
 
+/// The methods of a Prelude class that bhc provides as a builtin, for a source
+/// module re-exporting it as `Class(..)`: bhc's own `Data.Semigroup` exports
+/// `Semigroup(..)`, and `import Data.Semigroup (Semigroup((<>)))` (pretty)
+/// must find `<>` through it. Builtin classes are not definitions in the
+/// lowering context, so there is nothing else to take the methods from.
+#[must_use]
+pub fn builtin_class_methods(class: &str) -> Option<&'static [&'static str]> {
+    Some(match class {
+        "Semigroup" => &["<>", "sconcat", "stimes"],
+        "Monoid" => &["mempty", "mappend", "mconcat"],
+        "Functor" => &["fmap", "<$"],
+        "Applicative" => &["pure", "<*>", "*>", "<*", "liftA2"],
+        "Monad" => &[">>=", ">>", "return"],
+        "MonadFail" => &["fail"],
+        "Alternative" => &["empty", "<|>", "some", "many"],
+        "MonadPlus" => &["mzero", "mplus"],
+        "Foldable" => &[
+            "foldMap", "foldr", "foldl", "foldr'", "foldl'", "foldr1", "foldl1", "toList", "null",
+            "length", "elem", "maximum", "minimum", "sum", "product", "fold",
+        ],
+        "Traversable" => &["traverse", "sequenceA", "mapM", "sequence"],
+        "Eq" => &["==", "/="],
+        "Ord" => &["compare", "<", "<=", ">", ">=", "max", "min"],
+        "Show" => &["showsPrec", "show", "showList"],
+        "Read" => &["readsPrec", "readList"],
+        "Enum" => &[
+            "succ",
+            "pred",
+            "toEnum",
+            "fromEnum",
+            "enumFrom",
+            "enumFromThen",
+            "enumFromTo",
+            "enumFromThenTo",
+        ],
+        "Bounded" => &["minBound", "maxBound"],
+        "Num" => &["+", "-", "*", "negate", "abs", "signum", "fromInteger"],
+        "Real" => &["toRational"],
+        "Integral" => &[
+            "quot",
+            "rem",
+            "div",
+            "mod",
+            "quotRem",
+            "divMod",
+            "toInteger",
+        ],
+        "Fractional" => &["/", "recip", "fromRational"],
+        "IsString" => &["fromString"],
+        _ => return None,
+    })
+}
+
 /// Collect exports from an AST module.
 ///
 /// Examines the module's declarations and export list to determine which names
@@ -303,6 +356,25 @@ pub fn collect_exports(
                             // Type(..) — export all children (constructors + class methods)
                             // Search the module cache for the originating module
                             let type_name = ident.name;
+                            // A builtin class's methods are the builtins
+                            // themselves (bhc's own Data.Semigroup exports
+                            // `Semigroup(..)`); fresh definitions would be
+                            // untyped.
+                            if let Some(methods) = builtin_class_methods(type_name.as_str()) {
+                                let mut names = Vec::new();
+                                for method in methods {
+                                    let method = Symbol::intern(method);
+                                    if let Some(def) = ctx.lookup_value(method).filter(|d| {
+                                        bhc_index::Idx::index(*d)
+                                            < crate::context::BUILTIN_DEF_LIMIT
+                                    }) {
+                                        exports.values.insert(method, def);
+                                        names.push(method);
+                                    }
+                                }
+                                exports.class_methods.insert(type_name, names);
+                                continue;
+                            }
                             for cached_exports in cache.all_exports() {
                                 // Check if this cached module has class methods for this type
                                 if let Some(methods) = cached_exports.class_methods.get(&type_name)

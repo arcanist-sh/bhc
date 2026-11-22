@@ -3030,6 +3030,16 @@ impl Compiler {
                                         }
                                     }
                                 }
+                                // A builtin Prelude class (`Semigroup(..)` in
+                                // bhc's own Data.Semigroup) re-exports its methods.
+                                if let Some(methods) =
+                                    bhc_lower::loader::builtin_class_methods(export.name.as_str())
+                                {
+                                    let methods: Vec<Symbol> =
+                                        methods.iter().map(|m| Symbol::intern(m)).collect();
+                                    names.extend(methods.iter().copied());
+                                    exports.class_methods.insert(export.name, methods);
+                                }
                             }
                         }
                     }
@@ -3403,6 +3413,28 @@ impl Compiler {
                 },
             );
             exports.values.insert(name, def_id);
+        }
+
+        // A re-exported builtin class's methods are the builtins themselves.
+        // The loop above can pick another definition of the same name (an
+        // import binding), which the importer cannot type: `(Semi.<>) (Foo 1)
+        // (Foo 2)` through bhc's Data.Semigroup then lost its result type and
+        // printed the newtype's bare Int.
+        let builtin_classes: Vec<(Symbol, Vec<Symbol>)> = exports
+            .class_methods
+            .iter()
+            .filter(|(class, _)| bhc_lower::loader::builtin_class_methods(class.as_str()).is_some())
+            .map(|(class, methods)| (*class, methods.clone()))
+            .collect();
+        for (_, methods) in builtin_classes {
+            for method in methods {
+                let builtin = lower_ctx.defs.values().find(|d| {
+                    d.name == method && bhc_index::Idx::index(d.id) < bhc_lower::BUILTIN_DEF_LIMIT
+                });
+                if let Some(def) = builtin {
+                    exports.values.insert(method, def.id);
+                }
+            }
         }
 
         exports
@@ -3904,7 +3936,20 @@ impl Compiler {
 
             // Remap value DefIds to fresh IDs that won't collide
             let mut new_values = FxHashMap::default();
-            for (&val_name, &_old_def_id) in &remapped_exports.values {
+            for (&val_name, &old_def_id) in &remapped_exports.values {
+                // A re-exported builtin (`<>` through bhc's Data.Semigroup) is
+                // the importer's own builtin: builtins have the same DefIds in
+                // every context, and a fresh import of it would carry no
+                // scheme, leaving `(Semi.<>) x y` without a result type.
+                if bhc_index::Idx::index(old_def_id) < bhc_lower::BUILTIN_DEF_LIMIT
+                    && ctx
+                        .defs
+                        .get(&old_def_id)
+                        .is_some_and(|d| d.name == val_name)
+                {
+                    new_values.insert(val_name, old_def_id);
+                    continue;
+                }
                 let fresh_id = ctx.fresh_def_id();
                 let ambiguous = def_counts.get(&val_name).copied().unwrap_or(0) > 1
                     && defined_in
@@ -6475,14 +6520,16 @@ impl Compiler {
                     .collect::<Vec<_>>()
                     .join(".");
 
-                // Skip builtins/stdlib
-                if builtin_modules.contains(module_name.as_str()) {
+                // Try to find the module file. A source file on the search path
+                // wins over a builtin of the same name: several builtins are
+                // stubs standing in for Hackage packages (`Text.PrettyPrint`
+                // for pandoc), and building that package itself, or a program
+                // that ships its source, must use the real module.
+                let found = bhc_lower::loader::find_module_file(&module_name, search_paths);
+                if found.is_none() && builtin_modules.contains(module_name.as_str()) {
                     continue;
                 }
-
-                // Try to find the module file
-                if let Some(found) = bhc_lower::loader::find_module_file(&module_name, search_paths)
-                {
+                if let Some(found) = found {
                     if !visited.contains(&found) {
                         visited.insert(found.clone());
                         queue.push_back(found);

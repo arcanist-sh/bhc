@@ -64,6 +64,28 @@ impl<'src> Parser<'src> {
                     let span = pat.span().to(rhs.span());
                     pat = Pat::Infix(Box::new(pat), op, Box::new(rhs), span);
                 }
+                // A backticked constructor: ``p `Union` q`` (pretty's HughesPJ).
+                TokenKind::Backtick => {
+                    let name = match self.peek_nth(1).map(|t| &t.node.kind) {
+                        Some(TokenKind::ConId(sym)) => *sym,
+                        Some(TokenKind::QualConId(qual, sym)) => {
+                            Symbol::intern(&format!("{}.{}", qual.as_str(), sym.as_str()))
+                        }
+                        _ => break,
+                    };
+                    if !matches!(
+                        self.peek_nth(2).map(|t| &t.node.kind),
+                        Some(TokenKind::Backtick)
+                    ) {
+                        break;
+                    }
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_infix_pattern()?;
+                    let span = pat.span().to(rhs.span());
+                    pat = Pat::Infix(Box::new(pat), Ident::new(name), Box::new(rhs), span);
+                }
                 _ => break,
             }
         }

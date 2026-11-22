@@ -18643,6 +18643,52 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(self.type_mapper().ptr_type().const_null().into()))
     }
 
+    /// Return null from the current function when `value` is null, the
+    /// exception sentinel, so the exception propagates instead of `value`'s
+    /// tag or fields being read. Does nothing in a function that does not
+    /// return a pointer, which has no way to pass the sentinel on.
+    fn propagate_null_sentinel(
+        &mut self,
+        value: PointerValue<'ctx>,
+        what: &str,
+    ) -> CodegenResult<()> {
+        let Some(current_fn) = self
+            .builder()
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+        else {
+            return Ok(());
+        };
+        let returns_ptr = current_fn
+            .get_type()
+            .get_return_type()
+            .is_some_and(|t| matches!(t, inkwell::types::BasicTypeEnum::PointerType(_)));
+        if !returns_ptr {
+            return Ok(());
+        }
+        let ptr_type = self.type_mapper().ptr_type();
+        let is_null = self
+            .builder()
+            .build_is_null(value, &format!("{what}_is_null"))
+            .map_err(|e| CodegenError::Internal(format!("null check: {:?}", e)))?;
+        let skip_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, &format!("{what}_null_skip"));
+        let cont_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, &format!("{what}_case_cont"));
+        self.builder()
+            .build_conditional_branch(is_null, skip_block, cont_block)
+            .map_err(|e| CodegenError::Internal(format!("null br: {:?}", e)))?;
+        self.builder().position_at_end(skip_block);
+        let null = ptr_type.const_null();
+        self.builder()
+            .build_return(Some(&null))
+            .map_err(|e| CodegenError::Internal(format!("null ret: {:?}", e)))?;
+        self.builder().position_at_end(cont_block);
+        Ok(())
+    }
+
     /// Emit a loop that walks a [Char] linked list and prints each character.
     fn lower_print_char_list(&mut self, str_expr: &Expr) -> CodegenResult<()> {
         let str_val = self
@@ -18657,15 +18703,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 ))
             }
         };
+        let list_ptr = self.build_force(list_ptr.into())?.into_pointer_value();
 
-        let tm = self.type_mapper();
         let current_fn = self
             .builder()
             .get_insert_block()
             .and_then(|b| b.get_parent())
             .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
 
-        let print_char_fn = self
+        let print_char_fn = *self
             .functions
             .get(&VarId::new(1000009))
             .ok_or_else(|| CodegenError::Internal("bhc_print_char not declared".to_string()))?;
@@ -18691,18 +18737,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_header);
         let current_node = self
             .builder()
-            .build_phi(tm.ptr_type(), "cur_node")
+            .build_phi(self.type_mapper().ptr_type(), "cur_node")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
         current_node.add_incoming(&[(&list_ptr, pre_loop_block)]);
 
+        // A string (or a tail of it) that raised is the null sentinel:
+        // `putStrLn (f x)` where `f x` hits `error` must propagate it, not
+        // read a tag through null (it segfaulted, and LLVM then assumed the
+        // callee's null result away).
+        let node_ptr = current_node.as_basic_value().into_pointer_value();
+        self.propagate_null_sentinel(node_ptr, "print_node")?;
+
         // Load tag from current node
-        let tag = self.extract_adt_tag(current_node.as_basic_value().into_pointer_value())?;
+        let tag = self.extract_adt_tag(node_ptr)?;
         let is_nil = self
             .builder()
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                self.type_mapper().i64_type().const_zero(),
                 "is_nil",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -18712,7 +18765,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract char, print it, advance to tail
         self.builder().position_at_end(loop_body);
-        let node_ptr = current_node.as_basic_value().into_pointer_value();
 
         // Extract head (char) at field 0
         let head_ptr = self.extract_adt_field(node_ptr, 2, 0)?;
@@ -18721,10 +18773,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Truncate to i32 for bhc_print_char
         let char_i32 = self
             .builder()
-            .build_int_truncate(char_val, tm.i32_type(), "char_i32")
+            .build_int_truncate(char_val, self.type_mapper().i32_type(), "char_i32")
             .map_err(|e| CodegenError::Internal(format!("failed to truncate: {:?}", e)))?;
         self.builder()
-            .build_call(*print_char_fn, &[char_i32.into()], "")
+            .build_call(print_char_fn, &[char_i32.into()], "")
             .map_err(|e| CodegenError::Internal(format!("failed to call print_char: {:?}", e)))?;
 
         // Extract tail at field 1
@@ -65420,38 +65472,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // tag/fields dereferenced — a lazy projection thunk in pandoc's
         // Parsing.General forced a null capture and segfaulted on the field
         // read. Mirrors lower_closure_call's closure_null_skip.
-        if let Some(current_fn) = self
-            .builder()
-            .get_insert_block()
-            .and_then(|b| b.get_parent())
-        {
-            let returns_ptr = current_fn
-                .get_type()
-                .get_return_type()
-                .is_some_and(|t| matches!(t, inkwell::types::BasicTypeEnum::PointerType(_)));
-            if returns_ptr {
-                let ptr_type = self.type_mapper().ptr_type();
-                let is_null = self
-                    .builder()
-                    .build_is_null(scrut_ptr, "scrut_is_null")
-                    .map_err(|e| CodegenError::Internal(format!("null check: {:?}", e)))?;
-                let skip_block = self
-                    .llvm_context()
-                    .append_basic_block(current_fn, "scrut_null_skip");
-                let cont_block = self
-                    .llvm_context()
-                    .append_basic_block(current_fn, "scrut_case_cont");
-                self.builder()
-                    .build_conditional_branch(is_null, skip_block, cont_block)
-                    .map_err(|e| CodegenError::Internal(format!("null br: {:?}", e)))?;
-                self.builder().position_at_end(skip_block);
-                let null = ptr_type.const_null();
-                self.builder()
-                    .build_return(Some(&null))
-                    .map_err(|e| CodegenError::Internal(format!("null ret: {:?}", e)))?;
-                self.builder().position_at_end(cont_block);
-            }
-        }
+        self.propagate_null_sentinel(scrut_ptr, "scrut")?;
 
         // Extract the tag from the ADT value
         let tag = self.extract_adt_tag(scrut_ptr)?;

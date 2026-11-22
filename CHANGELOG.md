@@ -6,6 +6,8 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.31] - 2026-11-22
+
 ### Changed
 
 - A hundred small programs that GHC rejects, in the style of its
@@ -1023,7 +1025,8 @@ extension can be enabled without crashing.
 Earlier releases are recorded as git tags; see the
 [releases page](https://github.com/arcanist-sh/bhc/releases).
 
-[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.30...HEAD
+[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.31...HEAD
+[0.2.31]: https://github.com/arcanist-sh/bhc/compare/v0.2.30...v0.2.31
 [0.2.30]: https://github.com/arcanist-sh/bhc/compare/v0.2.29...v0.2.30
 [0.2.29]: https://github.com/arcanist-sh/bhc/compare/v0.2.28...v0.2.29
 [0.2.28]: https://github.com/arcanist-sh/bhc/compare/v0.2.27...v0.2.28

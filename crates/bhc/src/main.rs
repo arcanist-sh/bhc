@@ -131,13 +131,63 @@ struct Cli {
     #[arg(short = 'D', value_name = "MACRO[=VALUE]")]
     defines: Vec<String>,
 
-    /// Enable all warnings
-    #[arg(long = "Wall", hide = true)]
+    /// Warning flags, as in GHC: -Wall, -Werror, -WNAME, -Wno-NAME
+    /// (names: incomplete-patterns, overlapping-patterns,
+    /// missing-signatures, unsupported-extensions, missing-modules,
+    /// unexported-imports, bhc-stubs, bhc-splices, bhc-deriving,
+    /// bhc-unimplemented, bhc-extensions). A file's OPTIONS_GHC pragma
+    /// applies after these; its -Werror leaves bhc-* warnings non-fatal
+    #[arg(short = 'W', value_name = "FLAG", action = clap::ArgAction::Append, global = true)]
+    warning_flags: Vec<String>,
+
+    /// How errors and warnings are printed: rendered text, or one JSON
+    /// object per line for editors and CI
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value = "human",
+        global = true
+    )]
+    error_format: ErrorFormat,
+
+    /// Turn every warning off (GHC's -w)
+    #[arg(short = 'w', global = true)]
+    no_warnings: bool,
+
+    /// Enable all warnings (same as -Wall)
+    #[arg(long = "Wall", hide = true, global = true)]
     wall: bool,
 
-    /// Treat warnings as errors
-    #[arg(long = "Werror", hide = true)]
+    /// Treat warnings as errors (same as -Werror)
+    #[arg(long = "Werror", hide = true, global = true)]
     werror: bool,
+}
+
+/// The CLI's warning flags in the order GHC reads them: `-w` first, then the
+/// `-W` flags as given (the `--Wall`/`--Werror` spellings count as `-Wall`
+/// and `-Werror`).
+fn warning_flags(cli: &Cli) -> Vec<String> {
+    let mut flags = Vec::new();
+    if cli.no_warnings {
+        flags.push("none".to_string());
+    }
+    if cli.wall {
+        flags.push("all".to_string());
+    }
+    flags.extend(cli.warning_flags.iter().cloned());
+    if cli.werror {
+        flags.push("error".to_string());
+    }
+    flags
+}
+
+/// The format of errors and warnings
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ErrorFormat {
+    /// Rendered with the source line, for people
+    Human,
+    /// One JSON object per line on standard error
+    Json,
 }
 
 /// Compilation profile
@@ -202,6 +252,12 @@ enum Commands {
     /// Start the interactive REPL
     Repl,
 
+    /// Explain an error code (`bhc explain E0040`), or list the codes
+    Explain {
+        /// The code, as printed in an error (`E0040`); omit it to list all
+        code: Option<String>,
+    },
+
     /// Show version information
     Version,
 
@@ -211,6 +267,28 @@ enum Commands {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+/// `bhc explain [CODE]`: print the explanation of an error code, or list
+/// the codes with their titles. An unknown code is an error.
+fn explain_code(code: Option<&str>) -> Result<()> {
+    use bhc_diagnostics::explain;
+    let Some(code) = code else {
+        for code in explain::all_error_codes() {
+            if let Some(entry) = explain::get_explanation(code) {
+                println!("{code}  {}", entry.title);
+            }
+        }
+        return Ok(());
+    };
+    let code = code.trim().to_ascii_uppercase();
+    match explain::get_explanation(&code) {
+        Some(entry) => {
+            println!("{}", explain::format_explanation(entry).trim_end());
+            Ok(())
+        }
+        None => anyhow::bail!("no explanation for `{code}`; `bhc explain` lists the codes"),
+    }
 }
 
 /// Install a panic hook that reports internal compiler errors with a
@@ -337,6 +415,9 @@ fn real_main() -> Result<()> {
         }
         Some(Commands::Repl) => {
             start_repl(&cli)?;
+        }
+        Some(Commands::Explain { ref code }) => {
+            explain_code(code.as_deref())?;
         }
         Some(Commands::Version) => {
             print_version();
@@ -496,7 +577,9 @@ fn try_compile_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
         .tensor_fusion(cli.tensor_fusion)
         // Whole-program builds compile Data.Monoid/Data.Semigroup from the
         // bundled sources; `-c` keeps them builtin (#52).
-        .bundled_library(!cli.compile_only);
+        .bundled_library(!cli.compile_only)
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     // Set target if specified
     if let Some(ref target) = cli.target {
@@ -618,7 +701,9 @@ fn check_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
     // Build compiler with import paths and CPP defines
     let mut builder = CompilerBuilder::new()
         .profile(profile)
-        .dump_ir(dump_options(cli)?);
+        .dump_ir(dump_options(cli)?)
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     for path in &cli.import_paths {
         builder = builder.import_path(
@@ -718,7 +803,7 @@ fn check_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
         );
 
         if failed > 0 {
-            anyhow::bail!("Type checking failed");
+            anyhow::bail!("{failed} of {total} modules failed to check");
         }
     } else if utf8_paths.len() == 1 {
         // Single file — use existing check_file
@@ -726,7 +811,9 @@ fn check_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
             Ok(()) => println!("  {} OK", utf8_paths[0]),
             Err(e) => {
                 eprintln!("  {} FAILED: {}", utf8_paths[0], e);
-                anyhow::bail!("Type checking failed");
+                // The reason (a parse, lowering or type error) is on the line
+                // above; "Type checking failed" said type errors for all.
+                anyhow::bail!("{} failed to check", utf8_paths[0]);
             }
         }
     }
@@ -804,7 +891,9 @@ fn compile_modules_only(files: &[PathBuf], cli: &Cli) -> Result<()> {
         .compile_only(true)
         .output_type(bhc_session::OutputType::Object)
         .emit_kernel_report(cli.kernel_report)
-        .tensor_fusion(cli.tensor_fusion);
+        .tensor_fusion(cli.tensor_fusion)
+        .warning_flags(warning_flags(cli))
+        .json_diagnostics(cli.error_format == ErrorFormat::Json);
 
     if let Some(ref target) = cli.target {
         builder = builder.target(target.clone());

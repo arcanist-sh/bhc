@@ -35,17 +35,33 @@ use crate::suggest::{find_similar_names, format_suggestions};
 /// - Aligned type comparison for easy visual diff
 /// - Suggestions for common fixes
 pub fn emit_type_mismatch(ctx: &mut TyCtxt, expected: &Ty, found: &Ty, span: Span) {
-    let expected_str = pretty_ty(expected);
-    let found_str = pretty_ty(found);
+    let (expected_str, found_str) = readable_pair(expected, found);
 
     let diag = Diagnostic::error(format!(
         "type mismatch: expected `{expected_str}`, found `{found_str}`"
     ))
     .with_code("E0001")
-    .with_label(ctx.full_span(span), format!("expected `{expected_str}`"))
-    .with_note(format_type_comparison(expected, found));
+    .with_label(ctx.full_span(span), format!("expected `{expected_str}`"));
 
     ctx.emit_error(diag);
+}
+
+/// Two types printed for one message, their type variables named `a`, `b`,
+/// ... in order of appearance across both: inference variables carry only
+/// ids, and printed `t1073742361` (#146). They are written as Haskell
+/// writes them, `Map a b` and `a -> Maybe a`, not `((Map a) b)`.
+fn readable_pair(expected: &Ty, found: &Ty) -> (String, String) {
+    let mut vars: Vec<TyVar> = Vec::new();
+    for v in expected.free_vars().into_iter().chain(found.free_vars()) {
+        if !vars.iter().any(|w| w.id == v.id) {
+            vars.push(v);
+        }
+    }
+    let names = crate::context::signature_variable_names(&vars);
+    (
+        signature_ty(&crate::context::rename_vars(expected, &names), SigPrec::Top),
+        signature_ty(&crate::context::rename_vars(found, &names), SigPrec::Top),
+    )
 }
 
 /// Emit a type mismatch error with additional context about where the expectation came from.
@@ -57,8 +73,7 @@ pub fn emit_type_mismatch_with_context(
     span: Span,
     context: &str,
 ) {
-    let expected_str = pretty_ty(expected);
-    let found_str = pretty_ty(found);
+    let (expected_str, found_str) = readable_pair(expected, found);
 
     let diag = Diagnostic::error(format!(
         "type mismatch: expected `{expected_str}`, found `{found_str}`"
@@ -67,31 +82,18 @@ pub fn emit_type_mismatch_with_context(
     .with_label(
         ctx.full_span(span),
         format!("expected `{expected_str}` because {context}"),
-    )
-    .with_note(format_type_comparison(expected, found));
+    );
 
     ctx.emit_error(diag);
 }
 
-/// Format a visual comparison of two types for error messages.
-fn format_type_comparison(expected: &Ty, found: &Ty) -> String {
-    let expected_str = pretty_ty(expected);
-    let found_str = pretty_ty(found);
-
-    // Calculate padding for alignment
-    let max_len = expected_str.len().max(found_str.len());
-    let expected_padded = format!("{expected_str:>width$}", width = max_len);
-    let found_padded = format!("{found_str:>width$}", width = max_len);
-
-    format!("expected: {expected_padded}\n   found: {found_padded}")
-}
-
 /// Emit an occurs check error (infinite type).
 pub fn emit_occurs_check_error(ctx: &mut TyCtxt, var: &TyVar, ty: &Ty, span: Span) {
+    // The variable is named with the type's: `a` occurs in `[a]`, not
+    // `t1073742357` in `[a]`.
+    let (var_str, ty_str) = readable_pair(&Ty::Var(var.clone()), ty);
     let diag = Diagnostic::error(format!(
-        "infinite type: type variable `{}` occurs in `{}`",
-        pretty_tyvar(var),
-        pretty_ty(ty)
+        "infinite type: type variable `{var_str}` occurs in `{ty_str}`"
     ))
     .with_code("E0002")
     .with_label(ctx.full_span(span), "infinite type detected")
@@ -102,7 +104,11 @@ pub fn emit_occurs_check_error(ctx: &mut TyCtxt, var: &TyVar, ty: &Ty, span: Spa
 
 /// Emit an unbound variable error.
 pub fn emit_unbound_var(ctx: &mut TyCtxt, def_id: DefId, span: Span) {
-    let diag = Diagnostic::error(format!("cannot find value `{def_id:?}` in this scope"))
+    let name = ctx
+        .def_names
+        .get(&def_id)
+        .map_or_else(|| "a value".to_string(), |n| format!("`{}`", n.as_str()));
+    let diag = Diagnostic::error(format!("cannot find {name} in this scope"))
         .with_code("E0003")
         .with_label(ctx.full_span(span), "not found in this scope")
         .with_note("variables must be defined before use");
@@ -149,12 +155,14 @@ pub fn emit_unbound_var_named(
 
 /// Emit an unbound constructor error.
 pub fn emit_unbound_constructor(ctx: &mut TyCtxt, def_id: DefId, span: Span) {
-    let diag = Diagnostic::error(format!(
-        "cannot find data constructor `{def_id:?}` in this scope"
-    ))
-    .with_code("E0004")
-    .with_label(ctx.full_span(span), "constructor not found")
-    .with_note("data constructors must be imported or defined before use");
+    let name = ctx.def_names.get(&def_id).map_or_else(
+        || "a data constructor".to_string(),
+        |n| format!("data constructor `{}`", n.as_str()),
+    );
+    let diag = Diagnostic::error(format!("cannot find {name} in this scope"))
+        .with_code("E0004")
+        .with_label(ctx.full_span(span), "constructor not found")
+        .with_note("data constructors must be imported or defined before use");
 
     ctx.emit_error(diag);
 }
@@ -1019,14 +1027,113 @@ pub fn emit_matmul_swap_suggestion(
     emit_shape_mismatch(ctx, left_shape, right_shape, span);
 }
 
-/// Pretty-print a type.
+/// Pretty-print a type for a message, its type variables named `a`, `b`,
+/// ... in order of appearance: inference variables carry only ids, and
+/// printed as `t1073742366` (#146).
 pub(crate) fn pretty_ty(ty: &Ty) -> String {
+    let vars = ty.free_vars();
+    if vars.is_empty() {
+        return pretty_ty_named(ty);
+    }
+    let names = crate::context::signature_variable_names(&vars);
+    pretty_ty_named(&crate::context::rename_vars(ty, &names))
+}
+
+/// A scheme as a signature reads: `(Num a, Show b) => a -> b -> String`,
+/// with its type variables named `a`, `b`, ... and no parentheses around
+/// the whole type.
+pub(crate) fn pretty_signature(scheme: &bhc_types::Scheme) -> String {
+    let vars = scheme.ty.free_vars();
+    let names = crate::context::signature_variable_names(&vars);
+    let ty = crate::context::rename_vars(&scheme.ty, &names);
+    let shown = signature_ty(&ty, SigPrec::Top);
+    let constraints: Vec<String> = scheme
+        .constraints
+        .iter()
+        .map(|c| {
+            let args: Vec<String> = c
+                .args
+                .iter()
+                .map(|a| signature_ty(&crate::context::rename_vars(a, &names), SigPrec::Arg))
+                .collect();
+            format!("{} {}", c.class.as_str(), args.join(" "))
+        })
+        .collect();
+    match constraints.len() {
+        0 => shown,
+        1 => format!("{} => {shown}", constraints[0]),
+        _ => format!("({}) => {shown}", constraints.join(", ")),
+    }
+}
+
+/// Where a type appears in a signature, for its parentheses.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SigPrec {
+    /// The whole type: nothing needs parentheses.
+    Top,
+    /// Left of `->`: a function needs them.
+    FunArg,
+    /// An argument of a type application: any application or function does.
+    Arg,
+}
+
+/// A type in Haskell's own notation, with only the parentheses it needs:
+/// `Map k v -> IO ()`, where [`pretty_ty`] writes `((Map k) v) -> (IO ())`.
+fn signature_ty(ty: &Ty, prec: SigPrec) -> String {
+    let wrap = |s: String, needed: bool| if needed { format!("({s})") } else { s };
+    match ty {
+        Ty::Fun(from, to) => wrap(
+            format!(
+                "{} -> {}",
+                signature_ty(from, SigPrec::FunArg),
+                signature_ty(to, SigPrec::Top)
+            ),
+            prec != SigPrec::Top,
+        ),
+        Ty::App(..) => {
+            let mut args = Vec::new();
+            let mut head = ty;
+            while let Ty::App(f, a) = head {
+                args.push(a.as_ref());
+                head = f;
+            }
+            args.reverse();
+            let mut parts = vec![signature_ty(head, SigPrec::Arg)];
+            parts.extend(args.iter().map(|a| signature_ty(a, SigPrec::Arg)));
+            wrap(parts.join(" "), prec == SigPrec::Arg)
+        }
+        Ty::List(elem) => format!("[{}]", signature_ty(elem, SigPrec::Top)),
+        Ty::Tuple(elems) if elems.is_empty() => "()".to_string(),
+        Ty::Tuple(elems) => format!(
+            "({})",
+            elems
+                .iter()
+                .map(|e| signature_ty(e, SigPrec::Top))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => pretty_ty_named(other),
+    }
+}
+
+/// Pretty-print a type as it is, a type variable by its id.
+fn pretty_ty_named(ty: &Ty) -> String {
     match ty {
         Ty::Var(v) => pretty_tyvar(v),
         Ty::Con(c) => c.name.as_str().to_string(),
         Ty::Prim(p) => p.name().to_string(),
         Ty::App(f, a) => format!("({} {})", pretty_ty(f), pretty_ty(a)),
-        Ty::Fun(from, to) => format!("({} -> {})", pretty_ty(from), pretty_ty(to)),
+        // `(a -> b -> c)`, not `(a -> (b -> c))`: `->` associates right.
+        Ty::Fun(from, to) => {
+            let mut parts = vec![pretty_ty(from)];
+            let mut rest = to.as_ref();
+            while let Ty::Fun(next, after) = rest {
+                parts.push(pretty_ty(next));
+                rest = after;
+            }
+            parts.push(pretty_ty(rest));
+            format!("({})", parts.join(" -> "))
+        }
         Ty::Tuple(tys) if tys.is_empty() => "()".to_string(),
         Ty::Tuple(tys) => {
             let inner: Vec<_> = tys.iter().map(pretty_ty).collect();
@@ -1094,6 +1201,33 @@ fn pretty_tyvar(var: &TyVar) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every code the checker attaches to a diagnostic has an explanation
+    /// for `bhc explain` (#146).
+    #[test]
+    fn every_error_code_is_explained() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut codes = Vec::new();
+        for entry in std::fs::read_dir(&src).expect("source directory") {
+            let path = entry.expect("source file").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source text");
+            for piece in text.split("with_code(\"").skip(1) {
+                if let Some(code) = piece.split('"').next() {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+        assert!(codes.len() > 20, "found only {} codes", codes.len());
+        for code in codes {
+            assert!(
+                bhc_diagnostics::explain::get_explanation(&code).is_some(),
+                "`{code}` has no explanation in bhc-diagnostics/src/explain.rs"
+            );
+        }
+    }
     use bhc_intern::Symbol;
     use bhc_types::{Kind, TyCon};
 

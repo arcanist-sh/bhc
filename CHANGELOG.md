@@ -6,6 +6,154 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A hundred small programs that GHC rejects, in the style of its
+  `should_fail` tests, are in the test suite (`fixtures/rejected/corpus`),
+  each with the error it must give. bhc rejects all 100; it rejected 77 at
+  0.2.30 (#97).
+- Lowering's errors (an unbound name, conflicting definitions) are shown
+  like type errors, with an error code, file, line, column and the source
+  line; they were a bare numbered list. E0011, E0012 and E0013 have
+  explanations (#146).
+- Type mismatch and infinite-type messages write types as Haskell does
+  (`Map a b`, `a -> Maybe a`) instead of `((Map a) b)`, and an infinite
+  type names its variable `a` rather than `t1073742357` (#146).
+- Type and parse errors are printed with the file, line and column, the
+  source line with the offending part underlined, the label and any notes,
+  in the style of rustc (in colour on a terminal). They were printed as
+  `1: message [span FullSpan { file: FileId(0), span: Span { lo: BytePos(99),
+  ... } }]`. Type variables in messages are named `a`, `b`, ... instead of
+  `t1073742361`, function types read `(a -> b -> c)`, and an unbound name is
+  named instead of printed as `DefId(1234)` (#146).
+- The non-exhaustive and redundant pattern warnings are printed the same
+  way, pointing at the definition or at the equation that is never reached.
+  They were plain text with no location.
+- Errors carry a stable code (`error[E0040]: No instance for ...`), and
+  `bhc explain E0040` explains it with an example and its fix; `bhc explain`
+  lists the codes. Every code the type checker uses is explained, and a
+  test keeps it so.
+- Warnings have GHC's flags: `-Wall`, `-Werror`, `-W<name>`, `-Wno-<name>`
+  and `-w`, read in order. `-Wall` adds `-Wmissing-signatures`, which
+  reports a top-level binding with no signature and the type bhc inferred
+  for it (`W0002`). The other warnings, on by default as before, are
+  `incomplete-patterns` (`W0040`), `overlapping-patterns` (`W0041`),
+  `unsupported-extensions`, `missing-modules`, `unexported-imports` and
+  bhc's own `bhc-stubs`, `bhc-splices`, `bhc-deriving`,
+  `bhc-unimplemented` and `bhc-extensions`. `-Werror` fails the build when
+  any is shown. A module's `{-# OPTIONS_GHC #-}` warning flags (`-W...`,
+  `-w`, `-fwarn-...`, `-fno-warn-...`) apply after the command line's; its
+  `-Werror` leaves the `bhc-*` warnings non-fatal, as GHC never reports
+  them. The
+  `--Wall` and `--Werror` flags existed but were never read. Lowering's
+  warnings are printed with their location like the others.
+- `-Wunused-matches` (`W0012`), `-Wunused-local-binds` (`W0011`) and
+  `-Wunused-top-binds` (`W0010`), all in `-Wall`: a pattern variable, a
+  `let` or `where` binding, or an unexported top-level binding that nothing
+  uses. Names starting with `_`, record fields bound by a pun or `{..}`,
+  and record field selectors are not reported.
+- `--error-format=json` prints each error and warning as one JSON object
+  per line on standard error, with its code, severity, message, notes and
+  spans (file, line and column), for editors and CI. It and the `-W`
+  flags also work after a subcommand (`bhc check -Wall`).
+- The language server no longer links error codes to `bhc.dev`, which does
+  not exist; its hover names the code's explanation and `bhc explain`.
+- `bhc check` ends with "`<file>` failed to check" instead of "Type checking
+  failed", which it also said for a parse error, and error counts read
+  "1 error".
+
+### Fixed
+
+- The `pretty` package builds and renders correctly. It blocked 130 of the
+  238 packages in the compatibility index (arcanist.sh/bhc/packages); the
+  fixes below came from it.
+- Record construction with the fields written in another order than the
+  declaration's (`Style { lineLength = 100, mode = PageMode }`) stored them
+  in the written order, so selectors read the wrong field and the program
+  crashed or printed garbage. A field left out is now an error only when
+  it is used, as in GHC.
+- `{-# UNPACK #-}` before a positional constructor field
+  (`Nest {-# UNPACK #-} !Int (Doc a)`) and a backticked constructor in a
+  pattern (``p `Union` q``) were parse errors.
+- An as-pattern on an equation with guards (`f p@(Beside ..) g | ... `) made
+  a value of another constructor fail with "Non-exhaustive patterns" instead
+  of trying the next equation.
+- An empty record pattern on a constructor without field names
+  (`aboveNest (Beside {}) ...`) gave the constructor zero fields everywhere
+  in the module, so building it lost its fields and reading them crashed.
+- A module's own top-level function named like a class method (pretty's
+  `(<>)`, with Prelude's hidden) was called through the class, so an
+  instance defined with it (`instance Semigroup Doc where (<>) = (HughesPJ.<>)`)
+  called itself forever.
+- `newtype Doc = Doc (Ann.Doc ())`, a type wrapping an imported type of the
+  same name, was rejected with a kind error: types are identified by name,
+  and the local `Doc` was taken for `Ann.Doc`.
+- A source module that re-exports a builtin class (`Semigroup(..)`, as
+  bhc's own `Data.Semigroup` does) did not export its methods, so
+  `import Data.Semigroup (Semigroup((<>)))` failed; imported, the method
+  had no type, and `(Semi.<>) (Foo 1) (Foo 2)` printed the newtype's `Int`.
+- A source file on the import path is used instead of a builtin stub of
+  the same module name (`Text.PrettyPrint`), so a package that ships that
+  module builds with its own code.
+- An exception that escapes every handler ends the program with its
+  message and exit code 1 as soon as it is thrown. It used to propagate as
+  a null value, and code that read it (`putStrLn (f x)`, `length`, `++`
+  where `f x` calls `error`) crashed with a segmentation fault.
+- A definition that needs a standard class on one of its signature's type
+  variables is rejected unless the signature's context gives it:
+  `increment :: a -> a; increment x = x + 1` reports "No instance for
+  `Num a` in `increment`". The constraint used to be defaulted, so the
+  function silently worked only at `Int` or `Double` (#97).
+- `succ`, `pred`, `toEnum` and `fromEnum`, `even`, `odd`, `div`, `mod` and the
+  other `Integral` operations, and `round`, `truncate`, `floor` and `ceiling`
+  are checked against their class: `succ "x"`, `even 'c'`, `(2 :: Int) / 3`
+  and `div 2.5 2` are `No instance` errors instead of running on the wrong
+  representation (#97).
+- `fromEnum`, `succ`, `pred`, `minBound`, `maxBound` and ranges such as
+  `[LT ..]` at `Bool`, `Ordering` and `()`: `fromEnum True` and
+  `map fromEnum [LT, GT]` gave addresses, `pred GT` was `GT`, `[LT ..]` and
+  `[minBound .. maxBound :: Bool]` printed nothing, and `minBound :: Bool`
+  was `Int`'s bound. `minBound` and `maxBound` also pick the right type when
+  a program derives `Bounded` for more than one type.
+- `succ` and `pred` at `Integer`, and `recip` at `Double`, crashed.
+- A fractional operation's operand defaults to `Double`: `(2 ** 3, n)` and
+  `(fromIntegral n / 4, n)` showed the Double's bits as an `Int`.
+- `sqrt`, `exp`, `log`, the trigonometric and hyperbolic functions,
+  `atan2`, `logBase`, `isNaN` and `isInfinite` work at `Float`: they were
+  typed at `Double` only, so `sqrt (2 :: Float)` was a type error. At `Float`
+  the result has `Float` precision and prints as one, and at `Int` the call
+  is a `No instance for Floating Int` error.
+- `<>`, `mappend` and `mconcat` at a number, `Bool` or `Char`, and a number
+  used as a container (`length 1` asks for `Num (t a)` at a container type
+  nothing determines) are type errors. They type-checked and then failed
+  in code generation with "`<>` is not implemented by bhc" or "length
+  expects a list".
+- A class operation at a type that reaches it through a chain of type
+  variables is checked: `half :: Int -> Int; half n = n / 2` compiled, as
+  the check looked only one step down the chain.
+- `Map` and `Set` arguments are checked: `M.lookup 1 [1]` and a
+  `Map Int Int` parameter given `True` type-checked, because a mismatch
+  against a type the checker had not registered was taken for a stubbed
+  library type (#97).
+- `Data.IORef`'s operations have their real types (`readIORef :: IORef a ->
+  IO a`); imported, they were untyped, so `writeIORef r "x"` on an
+  `IORef Int` compiled (#97).
+- `mempty` is checked against `Monoid`, and `realToFrac` and `toRational`
+  against `Real`: `mempty :: Int` and `realToFrac True` compiled (#97).
+- Two equations of a name without arguments (`f = 1; f = 2`) are a
+  "conflicting definitions" error (E0012), and equations with different
+  numbers of arguments are an error (E0013), as in GHC (#97).
+- `Double` keys in `Data.Set` and `Data.Map` order as numbers: they were
+  compared as machine words, so negative keys sorted in reverse and `0.0`
+  and `-0.0` were two keys. `compare` on two `Double`s that reach it boxed
+  had the same fault. `Set.findMin` and `Set.findMax` compile (#157).
+- Arithmetic and comparison on `Double` fields bound by a `case`
+  alternative or a lambda pattern: `\case R w h -> w * h` gave `0.0`, and
+  two negative doubles compared in reverse.
+- `Map` and `Set` functions partially applied or passed as values compare
+  `String` and `Text` keys by content. They compared by address, so every
+  inserted key was distinct and lookups found nothing.
+
 ## [0.2.30] - 2026-11-20
 
 A program bhc cannot run correctly no longer compiles: a function bhc does

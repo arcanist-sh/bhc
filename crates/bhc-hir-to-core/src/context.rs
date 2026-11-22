@@ -182,8 +182,9 @@ pub struct LowerContext {
     /// Accumulated errors.
     errors: Vec<LowerError>,
 
-    /// Accumulated warnings (non-fatal diagnostics).
-    warnings: Vec<String>,
+    /// Accumulated warnings (non-fatal diagnostics), located in the module
+    /// being lowered (`FileId(0)`).
+    warnings: Vec<bhc_diagnostics::Diagnostic>,
 
     /// Whether `GeneralizedNewtypeDeriving` is enabled for the current module.
     pub generalized_newtype_deriving: bool,
@@ -1901,13 +1902,22 @@ impl LowerContext {
         std::mem::take(&mut self.errors)
     }
 
-    /// Record a warning (non-fatal diagnostic).
-    pub fn warn(&mut self, message: String) {
-        self.warnings.push(message);
+    /// Record a warning about the source at `span`, with `label` under it
+    /// and `note` after it.
+    /// The `code` names the warning's `-W` flag (`W0040`,
+    /// `-Wincomplete-patterns`).
+    pub fn warn_at(&mut self, code: &str, span: Span, message: String, label: &str, note: String) {
+        let full = bhc_span::FullSpan::new(bhc_span::FileId::new(0), span);
+        self.warnings.push(
+            bhc_diagnostics::Diagnostic::warning(message)
+                .with_code(code)
+                .with_label(full, label)
+                .with_note(note),
+        );
     }
 
     /// Take all recorded warnings.
-    pub fn take_warnings(&mut self) -> Vec<String> {
+    pub fn take_warnings(&mut self) -> Vec<bhc_diagnostics::Diagnostic> {
         std::mem::take(&mut self.warnings)
     }
 
@@ -3358,6 +3368,14 @@ impl LowerContext {
         let class = self.is_class_method(method_name)?;
         if self.local_method_defs.contains(&def_id) {
             return Some(class);
+        }
+        // A top-level value of this module is never a method, whatever class
+        // shares its name: pretty defines its own `(<>)` (hiding Prelude's)
+        // and `instance Semigroup (Doc a) where (<>) = (HughesPJ.<>)`, and
+        // dispatching the plain function through Semigroup made that
+        // instance call itself forever.
+        if self.local_value_defs.contains(&def_id) {
+            return None;
         }
         let Some(scheme) = self.lookup_scheme(def_id) else {
             // Typeck gives every method of a user class a scheme; a reference
@@ -5895,11 +5913,10 @@ impl LowerContext {
             return Err(LowerError::Multiple(self.take_errors()));
         }
 
-        // Print any warnings (non-fatal diagnostics)
+        // Hand the warnings to the driver, which prints them with their
+        // source (`take_lowering_warnings`).
         let warnings = self.take_warnings();
-        for warning in &warnings {
-            eprintln!("{warning}");
-        }
+        crate::record_lowering_warnings(warnings);
 
         // Collect constructor metadata for codegen
         let constructors: Vec<CoreConstructor> = self

@@ -65,6 +65,10 @@ struct KindChecker {
     /// (type and data families): these must not fall back to a standard
     /// type of the same name.
     opaque: FxHashSet<Symbol>,
+    /// Type names the module declares and also uses qualified for an
+    /// imported type of the same name (`hir::Module::shadowed_type_names`).
+    /// A use cannot be attributed to either type, so each gets a fresh kind.
+    shadowed: FxHashSet<Symbol>,
     /// Parameter kinds of the classes this module declares.
     classes: FxHashMap<Symbol, Vec<KindScheme>>,
     /// The first error in the declaration being checked.
@@ -74,7 +78,10 @@ struct KindChecker {
 /// Check the kinds of the types in `module`'s declarations and signatures,
 /// reporting each ill-kinded declaration once.
 pub(crate) fn check_module_kinds(ctx: &mut TyCtxt, module: &Module) {
-    let mut checker = KindChecker::default();
+    let mut checker = KindChecker {
+        shadowed: module.shadowed_type_names.iter().copied().collect(),
+        ..KindChecker::default()
+    };
     let mut errors = Vec::new();
     checker.infer_type_declarations(module, &mut errors);
     checker.infer_classes(module, &mut errors);
@@ -198,6 +205,9 @@ impl KindChecker {
     /// The kind of the type constructor `name`, or a fresh variable when
     /// the checker does not know it.
     fn constructor_kind(&mut self, name: Symbol) -> Kind {
+        if self.shadowed.contains(&name) {
+            return self.fresh();
+        }
         if let Some(kind) = self.group.get(&name) {
             return kind.clone();
         }

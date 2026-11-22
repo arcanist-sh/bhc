@@ -127,9 +127,119 @@ pub enum LowerError {
         span: Span,
     },
 
+    /// Two equations of one name without arguments: `f = 1; f = 2`.
+    #[error("conflicting definitions for `{name}`")]
+    ConflictingDefinitions {
+        /// The defined name.
+        name: String,
+        /// The second definition.
+        span: Span,
+        /// The first definition.
+        first_span: Span,
+    },
+
+    /// Equations of one function with different numbers of arguments.
+    #[error("equations for `{name}` have different numbers of arguments")]
+    ClauseArity {
+        /// The function's name.
+        name: String,
+        /// The equation whose argument count differs from the first's.
+        span: Span,
+        /// The first equation.
+        first_span: Span,
+    },
+
     /// Multiple errors collected during lowering.
     #[error("{}", display_multiple(.0))]
     Multiple(Vec<LowerError>),
+}
+
+impl LowerError {
+    /// The errors as diagnostics with a code and the source location, to be
+    /// rendered with a snippet like the type checker's (#146): they printed
+    /// as `1: unbound variable: b` with no location.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<bhc_diagnostics::Diagnostic> {
+        use bhc_diagnostics::Diagnostic;
+        let at = |span: Span| bhc_span::FullSpan::new(bhc_span::FileId::new(0), span);
+        let labelled = |diag: Diagnostic, span: Span, label: &str| {
+            if span.is_dummy() {
+                diag
+            } else {
+                diag.with_label(at(span), label)
+            }
+        };
+        let diag = match self {
+            Self::Multiple(errors) => return errors.iter().flat_map(Self::diagnostics).collect(),
+            Self::UnboundVar { name, span } => labelled(
+                Diagnostic::error(format!("cannot find `{name}` in this scope")).with_code("E0003"),
+                *span,
+                "not in scope",
+            ),
+            Self::UnboundCon { name, span } => labelled(
+                Diagnostic::error(format!("cannot find constructor `{name}` in this scope"))
+                    .with_code("E0004"),
+                *span,
+                "not in scope",
+            ),
+            Self::UnboundType { name, span } => labelled(
+                Diagnostic::error(format!("cannot find type `{name}` in this scope"))
+                    .with_code("E0011"),
+                *span,
+                "not in scope",
+            ),
+            Self::DuplicateDefinition { name, new_span, .. } => labelled(
+                Diagnostic::error(format!("`{name}` is bound more than once in one pattern"))
+                    .with_code("E0012"),
+                *new_span,
+                "bound again here",
+            ),
+            Self::ConflictingDefinitions {
+                name,
+                span,
+                first_span,
+            } => {
+                let diag = labelled(
+                    Diagnostic::error(format!("conflicting definitions for `{name}`"))
+                        .with_code("E0012"),
+                    *span,
+                    "defined again here",
+                );
+                labelled(diag, *first_span, "first defined here")
+            }
+            Self::ClauseArity {
+                name,
+                span,
+                first_span,
+            } => {
+                let diag = labelled(
+                    Diagnostic::error(format!(
+                        "equations for `{name}` have different numbers of arguments"
+                    ))
+                    .with_code("E0013"),
+                    *span,
+                    "this equation",
+                );
+                labelled(diag, *first_span, "differs from this one")
+            }
+            Self::InvalidPattern { reason, span } => labelled(
+                Diagnostic::error(format!("invalid pattern in binding: {reason}")),
+                *span,
+                "",
+            ),
+            Self::Unsupported { feature, span } => labelled(
+                Diagnostic::error(format!("unsupported syntax: {feature}")),
+                *span,
+                "not supported by bhc",
+            ),
+            Self::DoWithoutResult { span } => labelled(
+                Diagnostic::error("the last statement in a `do` block must be an expression"),
+                *span,
+                "",
+            ),
+        };
+        vec![diag]
+    }
 }
 
 fn display_multiple(errors: &[LowerError]) -> String {
@@ -214,6 +324,40 @@ pub enum LowerWarning {
         /// Source location of the import.
         span: Span,
     },
+}
+
+impl LowerWarning {
+    /// Where the warning applies.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            LowerWarning::StubUsed { span, .. }
+            | LowerWarning::NotImplemented { span, .. }
+            | LowerWarning::SpliceSkipped { span, .. }
+            | LowerWarning::DerivingUnsupported { span, .. }
+            | LowerWarning::UnimplementedExtension { span, .. }
+            | LowerWarning::UnknownExtension { span, .. }
+            | LowerWarning::ModuleNotFound { span, .. }
+            | LowerWarning::NotExported { span, .. } => *span,
+        }
+    }
+
+    /// The warning's flag name, as `-W<name>` / `-Wno-<name>` turn it on
+    /// and off.
+    #[must_use]
+    pub fn flag(&self) -> &'static str {
+        match self {
+            LowerWarning::StubUsed { .. } => "bhc-stubs",
+            LowerWarning::NotImplemented { .. } => "bhc-unimplemented",
+            LowerWarning::SpliceSkipped { .. } => "bhc-splices",
+            LowerWarning::DerivingUnsupported { .. } => "bhc-deriving",
+            // An extension GHC has and bhc does not yet is bhc's limitation.
+            LowerWarning::UnimplementedExtension { .. } => "bhc-extensions",
+            LowerWarning::UnknownExtension { .. } => "unsupported-extensions",
+            LowerWarning::ModuleNotFound { .. } => "missing-modules",
+            LowerWarning::NotExported { .. } => "unexported-imports",
+        }
+    }
 }
 
 impl std::fmt::Display for LowerWarning {

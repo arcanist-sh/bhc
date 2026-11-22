@@ -11132,9 +11132,26 @@ fn lower_record(
     fields: &[hir::FieldExpr],
     span: Span,
 ) -> LowerResult<core::Expr> {
-    // Record construction becomes constructor application
-    // The fields must be in the correct order for the constructor
+    // Record construction becomes constructor application, with the values in
+    // the constructor's declared field order: `Style { lineLength = 100,
+    // mode = PageMode }` for `data Style = Style { mode, lineLength }` must
+    // apply `PageMode` first. A field left out is a runtime error when forced,
+    // as in GHC (`Missing field in record construction`).
     let con_core = lower_con(ctx, con_ref)?;
+
+    let canonical: Vec<Symbol> = ctx
+        .lookup_constructor(con_ref.def_id)
+        .map(|c| c.field_names.clone())
+        .unwrap_or_default();
+    let ordered: Vec<(Symbol, Option<&hir::FieldExpr>)> = if canonical.is_empty() {
+        // No field names known for this constructor: keep the written order.
+        fields.iter().map(|f| (f.name, Some(f))).collect()
+    } else {
+        canonical
+            .iter()
+            .map(|name| (*name, fields.iter().find(|f| f.name == *name)))
+            .collect()
+    };
 
     // A `Text` field's declared type is its value's expected type, exactly as
     // for positional construction (`propagate_constructor_field_tys`), so an
@@ -11144,15 +11161,23 @@ fn lower_record(
         .map(|c| c.name)
         .and_then(|n| ctx.constructor_field_types(n).cloned())
         .unwrap_or_default();
-    for (fty, field) in field_tys.iter().zip(fields) {
-        if ty_head_is_text(fty) {
-            propagate_expected_ty(ctx, &field.value, fty, 0);
+    for (fty, (_, field)) in field_tys.iter().zip(&ordered) {
+        if let Some(field) = field {
+            if ty_head_is_text(fty) {
+                propagate_expected_ty(ctx, &field.value, fty, 0);
+            }
         }
     }
 
     let mut result = con_core;
-    for field in fields {
-        let value_core = lower_expr(ctx, &field.value)?;
+    for (name, field) in ordered {
+        let value_core = match field {
+            Some(field) => lower_expr(ctx, &field.value)?,
+            None => make_error_expr(
+                &format!("Missing field in record construction {}", name.as_str()),
+                span,
+            ),
+        };
         result = core::Expr::App(Box::new(result), Box::new(value_core), span);
     }
 

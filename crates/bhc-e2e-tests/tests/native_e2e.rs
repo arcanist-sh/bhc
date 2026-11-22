@@ -50,6 +50,70 @@ fn expect_rejected(file: &str, needle: &str) {
     );
 }
 
+/// Equations with different numbers of arguments are an error (#97).
+#[test]
+fn test_rejected_equation_arity() {
+    expect_rejected(
+        "equation_arity.hs",
+        "error[E0013]: equations for `f` have different numbers of arguments",
+    );
+}
+
+/// A hundred small programs GHC rejects, in the style of GHC's own
+/// `should_fail` tests (#97): each must be rejected by `bhc check` with the
+/// error its first line pins (`-- expect: error[E0040]: No instance for …`),
+/// and without crashing. When a change makes an error better, update the
+/// pinned line; when it makes a program compile, that is a regression.
+#[test]
+fn test_rejected_corpus() {
+    let dir = bhc_e2e_tests::fixtures_dir()
+        .join("rejected")
+        .join("corpus");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the corpus directory")
+        .map(|e| e.expect("a corpus entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "hs"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 100, "the corpus has a hundred programs");
+    let mut failures = Vec::new();
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(path).expect("a corpus program");
+        let expected = source
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("-- expect: "))
+            .unwrap_or_else(|| panic!("{name} has no `-- expect:` line"));
+        // Through `cargo run`, like the other tests: running
+        // target/debug/bhc directly raced their rebuilds of it, and the
+        // binary was briefly missing ("No such file or directory").
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "-p", "bhc", "--", "check"])
+            .arg(path)
+            .output()
+            .expect("failed to run the compiler");
+        let text = String::from_utf8_lossy(&output.stderr);
+        let first = text.lines().find(|l| l.starts_with("error"));
+        match output.status.code() {
+            Some(0) => failures.push(format!("{name}: accepted")),
+            Some(1) if first == Some(expected) => {}
+            Some(1) => failures.push(format!(
+                "{name}: expected `{expected}`, got `{}`",
+                first.unwrap_or("no error line")
+            )),
+            code => failures.push(format!("{name}: exit status {code:?}\n{text}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} corpus programs:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
+    );
+}
+
 /// Compile `rejected/<file>` to an executable (so code generation runs) with
 /// runtime stubs not allowed, and expect it to fail with `needle`.
 fn expect_build_rejected(file: &str, needle: &str) {
@@ -241,6 +305,302 @@ fn test_rejected_instance_errors() {
     expect_rejected(file, "`weight` is not a method of class `Size`");
     expect_rejected(file, "No instance for `Size Char`");
     expect_rejected(file, "No instance for `Box []`");
+}
+
+#[test]
+fn test_rejected_signature_missing_constraint() {
+    let file = "signature_missing_constraint.hs";
+    expect_rejected(file, "No instance for `Num a` in `increment`");
+    expect_rejected(file, "No instance for `Fractional a` in `half`");
+}
+
+/// Pattern warnings name the definition's or equation's file, line and
+/// column, and the program still builds (#146).
+#[test]
+fn test_pattern_warnings_are_located() {
+    let path = bhc_e2e_tests::fixtures_dir()
+        .join("warnings")
+        .join("patterns.hs");
+    let out = tempfile::tempdir().expect("temporary directory");
+    let output = std::process::Command::new("cargo")
+        .args(["run", "--quiet", "-p", "bhc", "--"])
+        .arg(&path)
+        .arg("-o")
+        .arg(out.path().join("program"))
+        .output()
+        .expect("failed to run the compiler");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "patterns.hs did not build:\n{text}"
+    );
+    for needle in [
+        "warning[W0040]: pattern match(es) are non-exhaustive in `isTrue`",
+        "patterns.hs:4:1",
+        "patterns not matched: False",
+        "warning[W0041]: pattern match is redundant in `classify`",
+        "patterns.hs:8:1",
+    ] {
+        assert!(text.contains(needle), "no `{needle}` in:\n{text}");
+    }
+}
+
+/// Build `warnings/<file>` with `flags`, returning whether it built and its
+/// standard error.
+fn build_warnings_fixture(file: &str, flags: &[&str]) -> (bool, String) {
+    let path = bhc_e2e_tests::fixtures_dir().join("warnings").join(file);
+    let out = tempfile::tempdir().expect("temporary directory");
+    let output = std::process::Command::new("cargo")
+        .args(["run", "--quiet", "-p", "bhc", "--"])
+        .args(flags)
+        .arg(&path)
+        .arg("-o")
+        .arg(out.path().join("program"))
+        .output()
+        .expect("failed to run the compiler");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The `-W` flags, read as GHC reads them: `-Wno-<name>` turns a warning
+/// off, `-w` turns them all off, a later flag overrides an earlier one, and
+/// `-Werror` fails the build when a warning is shown (#146).
+#[test]
+fn test_warning_flags() {
+    let (ok, text) = build_warnings_fixture("patterns.hs", &["-Wno-incomplete-patterns"]);
+    assert!(
+        ok && !text.contains("W0040") && text.contains("W0041"),
+        "{text}"
+    );
+    let (ok, text) = build_warnings_fixture("patterns.hs", &["-w"]);
+    assert!(ok && !text.contains("warning"), "{text}");
+    let (ok, text) = build_warnings_fixture("patterns.hs", &["-w", "-Wincomplete-patterns"]);
+    assert!(
+        ok && text.contains("W0040") && !text.contains("W0041"),
+        "{text}"
+    );
+    let (ok, text) = build_warnings_fixture("patterns.hs", &["-Werror"]);
+    assert!(
+        !ok && text.contains("2 warnings treated as errors (-Werror)"),
+        "{text}"
+    );
+    let (ok, _) = build_warnings_fixture("patterns.hs", &["-w", "-Werror"]);
+    assert!(ok, "-Werror with every warning off still builds");
+}
+
+/// `--error-format=json` prints each diagnostic as one JSON object per line,
+/// with its code, severity and located spans; the flag works after a
+/// subcommand (#146).
+#[test]
+fn test_json_diagnostics() {
+    let path = bhc_e2e_tests::fixtures_dir()
+        .join("rejected")
+        .join("semigroup_and_ambiguous.hs");
+    let output = std::process::Command::new("cargo")
+        .args([
+            "run",
+            "--quiet",
+            "-p",
+            "bhc",
+            "--",
+            "check",
+            "--error-format=json",
+        ])
+        .arg(&path)
+        .output()
+        .expect("failed to run the compiler");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+        .collect();
+    assert_eq!(diagnostics.len(), 4, "{stderr}");
+    let semigroup = diagnostics
+        .iter()
+        .find(|d| d["message"] == "No instance for `Semigroup Bool`")
+        .expect("the Semigroup Bool error");
+    assert_eq!(semigroup["code"], "E0040");
+    assert_eq!(semigroup["severity"], "error");
+    assert_eq!(semigroup["spans"][0]["line_start"], 6);
+    assert!(
+        !stderr.contains("-->"),
+        "no rendered text in JSON mode:\n{stderr}"
+    );
+}
+
+/// A module's `OPTIONS_GHC` warning flags apply after the command line's,
+/// and its `-Werror` fails the build on GHC's warnings (#146).
+#[test]
+fn test_options_ghc_warning_flags() {
+    let (ok, text) = build_warnings_fixture("pragma_flags.hs", &["-w"]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("W0002") && text.contains("`pair :: a -> b -> (a, b)`"),
+        "{text}"
+    );
+    assert!(!text.contains("W0040"), "{text}");
+    let (ok, text) = build_warnings_fixture("pragma_werror.hs", &[]);
+    assert!(
+        !ok && text.contains("1 warning treated as an error (-Werror)"),
+        "{text}"
+    );
+}
+
+/// `-Wall` reports unused pattern variables, local bindings and top-level
+/// bindings, and nothing that is used, starts with `_`, or is a record
+/// field bound by `{..}` (#146).
+#[test]
+fn test_unused_binding_warnings() {
+    let (ok, text) = build_warnings_fixture("unused.hs", &["-Wall"]);
+    assert!(ok, "{text}");
+    for needle in [
+        "warning[W0012]: unused pattern variable `b`",
+        "unused.hs:20:11",
+        "warning[W0011]: unused local binding `extra`",
+        "warning[W0011]: unused local binding `spare`",
+        "warning[W0012]: unused pattern variable `v`",
+        "warning[W0010]: unused top-level binding `unusedTop`",
+    ] {
+        assert!(text.contains(needle), "no `{needle}` in:\n{text}");
+    }
+    let unused = text.matches("]: unused ").count();
+    assert_eq!(unused, 5, "exactly the five unused bindings:\n{text}");
+    let (ok, text) = build_warnings_fixture("unused.hs", &["-Wall", "-Wno-unused-matches"]);
+    assert!(
+        ok && !text.contains("W0012") && text.contains("W0011"),
+        "{text}"
+    );
+    let (ok, text) = build_warnings_fixture("unused.hs", &[]);
+    assert!(ok && !text.contains("unused"), "off without -Wall:\n{text}");
+}
+
+/// `-Wall` reports top-level bindings without signatures, with the type
+/// bhc inferred; without it they are not reported.
+#[test]
+fn test_missing_signatures_warning() {
+    let (ok, text) = build_warnings_fixture("signatures.hs", &["-Wall"]);
+    assert!(ok, "{text}");
+    for needle in [
+        "warning[W0002]: top-level binding with no type signature: `pair :: a -> b -> (a, b)`",
+        "signatures.hs:5:1",
+        "`lookupOr :: a -> b -> Map b a -> a`",
+    ] {
+        assert!(text.contains(needle), "no `{needle}` in:\n{text}");
+    }
+    assert!(!text.contains("`main ::"), "main has a signature:\n{text}");
+    let (ok, text) = build_warnings_fixture("signatures.hs", &[]);
+    assert!(ok && !text.contains("W0002"), "{text}");
+}
+
+/// Every rejected program's errors name a file, line and column, and no
+/// internal `Debug` form of a span, type or type variable reaches the user
+/// (#146).
+#[test]
+fn test_rejected_messages_are_readable() {
+    let dir = bhc_e2e_tests::fixtures_dir().join("rejected");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).expect("rejected fixtures") {
+        let path = entry.expect("fixture").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("hs") {
+            continue;
+        }
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "-p", "bhc", "--", "check"])
+            .arg(&path)
+            .output()
+            .expect("failed to run the compiler");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for internal in ["FullSpan", "BytePos", "TyCon {", "Symbol(", "t10737"] {
+            assert!(
+                !text.contains(internal),
+                "{} printed `{internal}`:\n{text}",
+                path.display()
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 10, "only {checked} rejected fixtures found");
+    expect_rejected(
+        "semigroup_and_ambiguous.hs",
+        "semigroup_and_ambiguous.hs:11:20",
+    );
+}
+
+/// Programs under `fixtures/accepted/` type-check: guards against a class
+/// check rejecting correct code.
+#[test]
+fn test_accepted_programs_check() {
+    let dir = bhc_e2e_tests::fixtures_dir().join("accepted");
+    for entry in std::fs::read_dir(&dir).expect("accepted fixtures") {
+        let path = entry.expect("fixture").path();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "-p", "bhc", "--", "check"])
+            .arg(&path)
+            .output()
+            .expect("failed to run the compiler");
+        assert!(
+            output.status.success(),
+            "{} was rejected:\n{}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn test_rejected_class_op_in_signature() {
+    expect_rejected(
+        "class_op_in_signature.hs",
+        "error[E0040]: No instance for `Fractional Int`",
+    );
+}
+
+/// `bhc explain` prints a code's explanation, lists the codes without one,
+/// and fails for an unknown code (#146).
+#[test]
+fn test_explain_error_codes() {
+    let explain = |args: &[&str]| {
+        std::process::Command::new("cargo")
+            .args(["run", "--quiet", "-p", "bhc", "--", "explain"])
+            .args(args)
+            .output()
+            .expect("failed to run the compiler")
+    };
+    let one = explain(&["E0040"]);
+    let text = String::from_utf8_lossy(&one.stdout);
+    assert!(one.status.success() && text.contains("# E0040 - No instance for a class"));
+    let all = explain(&[]);
+    let text = String::from_utf8_lossy(&all.stdout);
+    assert!(all.status.success() && text.contains("E0010  Definition less polymorphic"));
+    assert!(!explain(&["E9999"]).status.success());
+}
+
+#[test]
+fn test_rejected_semigroup_and_ambiguous() {
+    let file = "semigroup_and_ambiguous.hs";
+    expect_rejected(file, "No instance for `Semigroup Bool`");
+    expect_rejected(file, "No instance for `Semigroup Int`");
+    expect_rejected(file, "No instance for `Monoid Char`");
+    expect_rejected(file, "No instance for `Num (t a)` in `container`");
+}
+
+#[test]
+fn test_rejected_standard_class_operations() {
+    let file = "standard_class_operations.hs";
+    expect_rejected(file, "No instance for `Enum [Char]`");
+    expect_rejected(file, "No instance for `Integral Char`");
+    expect_rejected(file, "No instance for `Fractional Int`");
+    expect_rejected(file, "No instance for `Integral Double`");
+    expect_rejected(file, "No instance for `RealFrac Int`");
+    expect_rejected(file, "No instance for `RealFloat Integer`");
 }
 
 // =============================================================================
@@ -1104,6 +1464,19 @@ fn test_tier3_mask_restore_polymorphic_native() {
 #[test]
 fn test_tier3_higher_kinds_native() {
     run_native_test("tier3_io/higher_kinds", Profile::Default);
+}
+
+// Enum and Bounded at Bool, Ordering, (), Char and Integer, and defaulted
+// fractional values inside tuples, lists and Maybe
+#[test]
+fn test_tier3_standard_enum_numeric_native() {
+    run_native_test("tier3_io/standard_enum_numeric", Profile::Default);
+}
+
+// sqrt, exp and the other Floating functions at Float
+#[test]
+fn test_tier3_floating_at_float_native() {
+    run_native_test("tier3_io/floating_at_float", Profile::Default);
 }
 
 // Hand-written Show, Eq and Ord instances for a type with parameters
@@ -3102,4 +3475,71 @@ fn test_tier2_printf_basic_native() {
 #[test]
 fn test_tier2_enum_ranges_bounds_round_native() {
     run_native_test("tier2_functions/enum_ranges_bounds_round", Profile::Default);
+}
+
+#[test]
+fn test_tier3_case_bound_doubles_native() {
+    run_native_test("tier3_io/case_bound_doubles", Profile::Default);
+}
+
+#[test]
+fn test_tier3_container_partial_keys_native() {
+    run_native_test("tier3_io/container_partial_keys", Profile::Default);
+}
+
+#[test]
+fn test_tier3_double_container_keys_native() {
+    run_native_test("tier3_io/double_container_keys", Profile::Default);
+}
+
+#[test]
+fn test_tier3_real_typed_builtins_native() {
+    run_native_test("tier3_io/real_typed_builtins", Profile::Default);
+}
+
+#[test]
+fn test_tier2_record_field_order_native() {
+    run_native_test("tier2_functions/record_field_order", Profile::Default);
+}
+
+#[test]
+fn test_tier2_backtick_con_pattern_native() {
+    run_native_test("tier2_functions/backtick_con_pattern", Profile::Default);
+}
+
+#[test]
+fn test_tier2_multimodule_shadowed_qualified_type_native() {
+    run_native_test(
+        "tier2_functions/multimodule_shadowed_qualified_type",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_multimodule_reexported_builtin_class_native() {
+    run_native_test(
+        "tier2_functions/multimodule_reexported_builtin_class",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_local_operator_shadows_method_native() {
+    run_native_test(
+        "tier2_functions/local_operator_shadows_method",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_as_pattern_guard_fallthrough_native() {
+    run_native_test(
+        "tier2_functions/as_pattern_guard_fallthrough",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier3_uncaught_error_in_string_native() {
+    run_native_test("tier3_io/uncaught_error_in_string", Profile::Default);
 }

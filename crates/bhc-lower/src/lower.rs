@@ -247,6 +247,22 @@ pub fn lower_module_with_cache(
         return Err(LowerError::Multiple(errors));
     }
 
+    // Types this module declares and also names qualified, meaning an
+    // imported type of the same name: pretty's `newtype Doc = Doc (Ann.Doc ())`.
+    let mut shadowed_type_names: Vec<Symbol> = items
+        .iter()
+        .filter_map(|item| match item {
+            hir::Item::Data(d) => Some(d.name),
+            hir::Item::Newtype(n) => Some(n.name),
+            hir::Item::TypeAlias(a) => Some(a.name),
+            _ => None,
+        })
+        .filter(|name| ctx.qualified_type_names.contains(name))
+        .collect();
+    shadowed_type_names.sort_unstable_by_key(|s| s.as_str());
+    shadowed_type_names.dedup();
+    ctx.qualified_type_names.clear();
+
     Ok(hir::Module {
         name: module.name.as_ref().map_or_else(
             || Symbol::intern("Main"),
@@ -273,6 +289,7 @@ pub fn lower_module_with_cache(
         gadts: has_gadts,
         strict_data: has_strict_data,
         overloaded_lists: has_overloaded_lists,
+        shadowed_type_names,
     })
 }
 
@@ -6158,13 +6175,24 @@ fn register_standard_module_exports(
         // time, on lists too.
         if matches!(
             module_name,
-            "Data.Traversable" | "Data.Containers.ListUtils" | "Data.Foldable"
+            "Data.Traversable"
+                | "Data.Containers.ListUtils"
+                | "Data.Foldable"
+                | "Data.Semigroup"
+                | "Data.Monoid"
         ) {
             let target = match (module_name, export) {
                 (_, "fmapDefault") => Some("fmap"),
                 (_, "foldMapDefault") => Some("foldMap"),
                 (_, "nubOrd" | "nubInt") => Some("nub"),
                 ("Data.Foldable", "for_" | "traverse_" | "foldl'" | "foldMap") => Some(export),
+                // The class methods these modules re-export are Prelude's;
+                // a stub `Semi.<>` had no type, and `(Semi.<>) (Foo 3)
+                // (Foo 4)` printed the newtype's bare `7`.
+                (
+                    "Data.Semigroup" | "Data.Monoid",
+                    "<>" | "sconcat" | "stimes" | "mempty" | "mappend" | "mconcat",
+                ) => Some(export),
                 _ => None,
             };
             if let Some(def) = target.and_then(|t| ctx.lookup_value(Symbol::intern(t))) {
@@ -6990,6 +7018,31 @@ fn collect_pattern_vars_impl(pat: &ast::Pat, vars: &mut Vec<(Symbol, Span)>) {
     }
 }
 
+/// Report a function's equations that GHC rejects: two definitions of a
+/// name without arguments (`f = 1; f = 2`, where the second was dead code)
+/// and equations with different numbers of arguments (`f 0 = 1; f = id`).
+/// Consecutive equations of one name are merged into one binding by the
+/// parser, so both arrive here as clauses.
+fn check_equation_arities(ctx: &mut LowerContext, fun_bind: &ast::FunBind) {
+    let Some((first, rest)) = fun_bind.clauses.split_first() else {
+        return;
+    };
+    let name = fun_bind.name.name.as_str().to_string();
+    if let Some(second) = rest.first().filter(|_| first.pats.is_empty()) {
+        ctx.error(LowerError::ConflictingDefinitions {
+            name,
+            span: second.span,
+            first_span: first.span,
+        });
+    } else if let Some(other) = rest.iter().find(|c| c.pats.len() != first.pats.len()) {
+        ctx.error(LowerError::ClauseArity {
+            name,
+            span: other.span,
+            first_span: first.span,
+        });
+    }
+}
+
 /// Lower a function binding.
 fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResult<hir::ValueDef> {
     let name = fun_bind.name.name;
@@ -6997,6 +7050,7 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
         .lookup_value(name)
         .expect("function should be pre-bound");
 
+    check_equation_arities(ctx, fun_bind);
     let mut equations = Vec::new();
     let sole = fun_bind.clauses.len() == 1;
     for clause in &fun_bind.clauses {
@@ -7575,6 +7629,7 @@ fn lower_local_fun_bind(ctx: &mut LowerContext, fb: &ast::FunBind) -> Option<hir
     let def_id = ctx
         .lookup_value(fb.name.name)
         .expect("let binding should be bound");
+    check_equation_arities(ctx, fb);
 
     // Simple binding (no parameters): let x = expr
     if fb.clauses.len() == 1 && fb.clauses[0].pats.is_empty() {
@@ -9244,6 +9299,7 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
             // as strict Text, and `toStrict (renderANSI …)` in pandoc's ANSI
             // writer failed to check (`expected LazyText, found Text`).
             let qualifier = Symbol::intern(&module_name.to_string());
+            ctx.qualified_type_names.insert(ident.name);
             let symbol =
                 if ident.name.as_str() == "Text" && ctx.qualifier_names_lazy_text(qualifier) {
                     Symbol::intern("LazyText")

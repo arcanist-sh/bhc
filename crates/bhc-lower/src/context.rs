@@ -254,6 +254,11 @@ pub struct LowerContext {
     next_hir_id: u32,
     /// Next scope ID to allocate.
     next_scope_id: u32,
+    /// Bare names of the type constructors this module wrote qualified
+    /// (`Ann.Doc`). Type identity is by bare name, so a qualified use of a
+    /// name the module also declares cannot be told apart from the local
+    /// type after lowering; see `hir::Module::shadowed_type_names`.
+    pub qualified_type_names: rustc_hash::FxHashSet<Symbol>,
     /// All scopes.
     scopes: Vec<Scope>,
     /// Current scope.
@@ -364,6 +369,7 @@ impl LowerContext {
             next_def_id: 0,
             next_hir_id: 0,
             next_scope_id: 1, // 0 is the root scope
+            qualified_type_names: rustc_hash::FxHashSet::default(),
             scopes: vec![root_scope],
             current_scope: ScopeId::new(0),
             defs: IndexMap::default(),

@@ -104,20 +104,25 @@ pub enum CompileError {
     },
 
     /// Parse error.
-    #[error("parse error: {0} errors")]
+    #[error("parse error: {}", error_count(*.0))]
     ParseError(usize),
 
     /// AST to HIR lowering failed.
     #[error("lowering failed: {0}")]
     LowerError(#[from] bhc_lower::LowerError),
 
+    /// AST to HIR lowering failed, and its errors have been shown with
+    /// their source location.
+    #[error("lowering failed: {}", error_count(*.0))]
+    LowerErrorsReported(usize),
+
     /// Type checking failed.
-    #[error("type checking failed: {0} errors")]
+    #[error("type checking failed: {}", error_count(*.0))]
     TypeError(usize),
 
     /// Type checking failed but module exports are still available.
     /// This allows downstream modules to continue checking.
-    #[error("type checking failed: {count} errors")]
+    #[error("type checking failed: {}", error_count(*count))]
     TypeErrorWithInfo {
         /// Number of type errors.
         count: usize,
@@ -320,6 +325,253 @@ pub struct CompiledModuleInfo {
 pub struct ModuleRegistry {
     /// Compiled modules indexed by module name.
     pub modules: FxHashMap<String, CompiledModuleInfo>,
+}
+
+/// `1 error`, `2 errors`.
+fn error_count(n: usize) -> String {
+    if n == 1 {
+        "1 error".to_string()
+    } else {
+        format!("{n} errors")
+    }
+}
+
+thread_local! {
+    /// The module this thread parsed last: its name, its path, and the text
+    /// the lexer read (after CPP), so its type errors can be rendered with a
+    /// file, line, column and source snippet. Every module is compiled with
+    /// `FileId(0)`, and spans are byte offsets into that text.
+    static PARSED_SOURCE: std::cell::RefCell<Option<(String, String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// The warning flags of the module this thread parsed last, from its
+    /// `OPTIONS_GHC` pragmas, by module name (see [`pragma_warning_flags`]).
+    static MODULE_WARNING_FLAGS: std::cell::RefCell<Option<(String, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Print diagnostics (errors or warnings) for `module`: rendered with its source (location,
+/// snippet, labels and notes) when it is the module this thread parsed
+/// last, else as plain messages. A span is never printed as its `Debug`
+/// form (#146).
+///
+/// With `json` (`--error-format=json`), each diagnostic is one JSON object
+/// on its own line instead, with its spans as file, line and column (no
+/// spans when the source is not at hand).
+fn report_diagnostics(module: &str, diagnostics: &[bhc_diagnostics::Diagnostic], json: bool) {
+    use std::io::IsTerminal;
+    if json {
+        let mut map = bhc_diagnostics::SourceMap::new();
+        PARSED_SOURCE.with(|parsed| {
+            if let Some((_, path, text)) = parsed.borrow().as_ref().filter(|(n, _, _)| n == module)
+            {
+                map.add_file(path.clone(), text.clone());
+            }
+        });
+        match bhc_diagnostics::json::to_json_lines(diagnostics, &map) {
+            Ok(lines) => eprint!("{lines}"),
+            Err(e) => eprintln!("error: could not write diagnostics as JSON: {e}"),
+        }
+        return;
+    }
+    let rendered = PARSED_SOURCE.with(|parsed| {
+        let parsed = parsed.borrow();
+        let Some((name, path, text)) = parsed.as_ref().filter(|(name, _, _)| name == module) else {
+            return false;
+        };
+        let _ = name;
+        let mut map = bhc_diagnostics::SourceMap::new();
+        map.add_file(path.clone(), text.clone());
+        let config = if std::io::stderr().is_terminal() {
+            bhc_diagnostics::render::RenderConfig::colored()
+        } else {
+            bhc_diagnostics::render::RenderConfig::plain()
+        };
+        bhc_diagnostics::render::CargoRenderer::with_config(&map, config).render_all(diagnostics);
+        true
+    });
+    // As rustc does: point at `bhc explain` for the codes just shown.
+    let mut codes: Vec<&str> = diagnostics
+        .iter()
+        .filter_map(|d| d.code.as_deref())
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    if let (Some(first), true) = (codes.first(), rendered) {
+        eprintln!("For more information about an error, try `bhc explain {first}`.");
+    }
+    if !rendered {
+        for diag in diagnostics {
+            eprintln!("{}: {}", diag.severity.label(), diag.message);
+            for note in &diag.notes {
+                eprintln!("  = note: {note}");
+            }
+        }
+    }
+}
+
+/// Warnings shown unless a flag turns them off: what bhc printed before
+/// warnings had flags.
+const DEFAULT_WARNINGS: &[&str] = &[
+    "incomplete-patterns",
+    "overlapping-patterns",
+    "unsupported-extensions",
+    "missing-modules",
+    "unexported-imports",
+    "bhc-stubs",
+    "bhc-splices",
+    "bhc-deriving",
+    "bhc-unimplemented",
+    "bhc-extensions",
+];
+
+/// Warnings `-Wall` adds to the defaults.
+const WALL_WARNINGS: &[&str] = &[
+    "missing-signatures",
+    "unused-top-binds",
+    "unused-local-binds",
+    "unused-matches",
+];
+
+/// Which warnings to show and whether they fail the build, from the `-W`
+/// flags read in order (#146).
+struct WarningPolicy {
+    enabled: rustc_hash::FxHashSet<String>,
+    /// `-Werror` from the command line: every shown warning fails.
+    deny: bool,
+    /// `-Werror` from the module's `OPTIONS_GHC`: GHC's warnings fail, but
+    /// bhc's own (`bhc-*`, a stub or skipped splice GHC never reports) do
+    /// not, or a library that builds with GHC would fail with bhc.
+    deny_ghc_warnings: bool,
+}
+
+impl WarningPolicy {
+    /// The command line's flags, then the module's `OPTIONS_GHC` ones
+    /// (later flags override earlier ones, as in GHC).
+    fn from_flags(cli: &[String], module: &[String]) -> Self {
+        let mut policy = Self {
+            enabled: DEFAULT_WARNINGS.iter().map(|w| (*w).to_string()).collect(),
+            deny: false,
+            deny_ghc_warnings: false,
+        };
+        policy.apply(cli, false);
+        policy.apply(module, true);
+        policy
+    }
+
+    fn apply(&mut self, flags: &[String], from_source: bool) {
+        let enabled = &mut self.enabled;
+        for flag in flags {
+            match flag.as_str() {
+                "none" => enabled.clear(),
+                "default" => enabled.extend(DEFAULT_WARNINGS.iter().map(|w| (*w).to_string())),
+                "all" | "extra" | "everything" => enabled.extend(
+                    DEFAULT_WARNINGS
+                        .iter()
+                        .chain(WALL_WARNINGS)
+                        .map(|w| (*w).to_string()),
+                ),
+                "error" if from_source => self.deny_ghc_warnings = true,
+                "error" => self.deny = true,
+                "no-error" => {
+                    self.deny = false;
+                    self.deny_ghc_warnings = false;
+                }
+                other => match other.strip_prefix("no-") {
+                    Some(name) => {
+                        enabled.remove(name);
+                    }
+                    // A GHC warning bhc does not have yet is accepted and
+                    // does nothing, as GHC flags are passed through builds.
+                    None => {
+                        enabled.insert(other.to_string());
+                    }
+                },
+            }
+        }
+    }
+
+    fn shows(&self, flag: &str) -> bool {
+        self.enabled.contains(flag)
+    }
+
+    /// Whether a shown warning with this flag fails the build.
+    fn fails(&self, flag: &str) -> bool {
+        self.deny || (self.deny_ghc_warnings && !flag.starts_with("bhc-"))
+    }
+}
+
+/// The warning flags of a module's `OPTIONS_GHC` (and `OPTIONS`) pragmas,
+/// as `-W` flags without the `-W`: `-Wall` is `all`, `-w` is `none`, the
+/// old `-fwarn-X` and `-fno-warn-X` are `X` and `no-X`. Other options are
+/// not warning flags and are left alone.
+fn pragma_warning_flags(ast: &AstModule) -> Vec<String> {
+    let mut flags = Vec::new();
+    for pragma in &ast.pragmas {
+        let bhc_ast::PragmaKind::OptionsGhc(options) = &pragma.kind else {
+            continue;
+        };
+        for word in options.split_whitespace() {
+            let flag = match word {
+                "-w" => Some("none".to_string()),
+                "-W" => Some("extra".to_string()),
+                _ => word
+                    .strip_prefix("-fno-warn-")
+                    .map(|w| format!("no-{w}"))
+                    .or_else(|| word.strip_prefix("-fwarn-").map(str::to_string))
+                    .or_else(|| word.strip_prefix("-W").map(str::to_string)),
+            };
+            flags.extend(flag);
+        }
+    }
+    flags
+}
+
+/// The `-W` flag of a warning that carries a code.
+fn warning_flag_of_code(code: Option<&str>) -> &'static str {
+    match code {
+        Some("W0002") => "missing-signatures",
+        Some("W0010") => "unused-top-binds",
+        Some("W0011") => "unused-local-binds",
+        Some("W0012") => "unused-matches",
+        Some("W0040") => "incomplete-patterns",
+        Some("W0041") => "overlapping-patterns",
+        _ => "default",
+    }
+}
+
+/// Lowering's warnings as located diagnostics, each with its `-W` flag.
+fn lower_warning_diagnostics(
+    warnings: &[bhc_lower::LowerWarning],
+) -> Vec<(&'static str, bhc_diagnostics::Diagnostic)> {
+    warnings
+        .iter()
+        .map(|w| {
+            let mut diag = bhc_diagnostics::Diagnostic::warning(w.to_string());
+            let span = w.span();
+            if !span.is_dummy() {
+                diag = diag.with_label(bhc_span::FullSpan::new(FileId::new(0), span), "");
+            }
+            (w.flag(), diag)
+        })
+        .collect()
+}
+
+/// A module's name as lowering gives it to the HIR (`Main` without a
+/// header), to match [`PARSED_SOURCE`].
+fn ast_module_name(ast: &AstModule) -> String {
+    ast.name.as_ref().map_or_else(
+        || "Main".to_string(),
+        |n| {
+            n.parts
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(".")
+        },
+    )
 }
 
 /// The main compiler driver.
@@ -1236,6 +1488,31 @@ impl Compiler {
         };
 
         let (maybe_module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+        // Named as lowering names the HIR module (`Main` without a header).
+        let parsed_name = maybe_module
+            .as_ref()
+            .and_then(|m| m.name.as_ref())
+            .map_or_else(
+                || "Main".to_string(),
+                |n| {
+                    n.parts
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                },
+            );
+        let module_flags = maybe_module
+            .as_ref()
+            .map(pragma_warning_flags)
+            .unwrap_or_default();
+        MODULE_WARNING_FLAGS.with(|flags| {
+            *flags.borrow_mut() = Some((parsed_name.clone(), module_flags));
+        });
+        PARSED_SOURCE.with(|parsed| {
+            *parsed.borrow_mut() =
+                Some((parsed_name.clone(), unit.path.to_string(), source.clone()));
+        });
 
         // Report any diagnostics
         for diag in &diagnostics {
@@ -1259,22 +1536,21 @@ impl Compiler {
                 Ok(module)
             }
             None => {
-                // Surface each parse error's message and location — otherwise
-                // callers only see "parse error: N errors" with no clue what or
-                // where the offending syntax is.
-                for diag in &diagnostics {
-                    let loc = diag
-                        .labels
-                        .first()
-                        .map(|l| {
-                            let (line, col) =
-                                Self::byte_to_line_col(&source, l.span.span.lo.0 as usize);
-                            format!(" at {line}:{col}")
-                        })
-                        .unwrap_or_default();
-                    eprintln!("  parse error{loc}: {}", diag.message);
-                }
-                Err(CompileError::ParseError(diagnostics.len()))
+                // Surface each parse error's message, location and snippet —
+                // otherwise callers only see "parse error: N errors" with no
+                // clue what or where the offending syntax is.
+                let errors: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|d| d.is_error())
+                    .cloned()
+                    .collect();
+                let shown = if errors.is_empty() {
+                    &diagnostics
+                } else {
+                    &errors
+                };
+                report_diagnostics(&parsed_name, shown, self.session.options.json_diagnostics);
+                Err(CompileError::ParseError(shown.len()))
             }
         }
     }
@@ -1349,24 +1625,6 @@ impl Compiler {
         }
     }
 
-    /// Map a byte offset in `src` to a 1-based (line, column).
-    fn byte_to_line_col(src: &str, off: usize) -> (usize, usize) {
-        let mut line = 1usize;
-        let mut col = 1usize;
-        for (i, ch) in src.char_indices() {
-            if i >= off {
-                break;
-            }
-            if ch == '\n' {
-                line += 1;
-                col = 1;
-            } else {
-                col += 1;
-            }
-        }
-        (line, col)
-    }
-
     /// Lower an AST module to HIR, returning both the HIR and the lowering context.
     fn lower(&self, ast: &AstModule) -> CompileResult<(HirModule, LowerContext)> {
         let mut ctx = LowerContext::with_builtins();
@@ -1402,23 +1660,26 @@ impl Compiler {
         let hir = match bhc_lower::lower_module(&mut ctx, ast, &config) {
             Ok(hir) => hir,
             Err(e) => {
-                for warning in &ctx.warnings {
-                    eprintln!("warning: {warning}");
-                }
-                return Err(e.into());
+                // Failing anyway: shown, but `-Werror` adds nothing.
+                let _ = self.report_warnings(
+                    &ast_module_name(ast),
+                    lower_warning_diagnostics(&ctx.warnings),
+                );
+                return Err(self.report_lower_errors(&ast_module_name(ast), &e));
             }
         };
 
         // Display lowering warnings first: a missing module explains the
         // unbound-name errors that follow it.
-        for warning in &ctx.warnings {
-            eprintln!("warning: {warning}");
-        }
+        self.report_warnings(
+            &ast_module_name(ast),
+            lower_warning_diagnostics(&ctx.warnings),
+        )?;
 
         // Check for lowering errors
         if ctx.has_errors() {
-            let errors = ctx.take_errors();
-            return Err(bhc_lower::LowerError::Multiple(errors).into());
+            let errors = bhc_lower::LowerError::Multiple(ctx.take_errors());
+            return Err(self.report_lower_errors(&ast_module_name(ast), &errors));
         }
 
         self.maybe_dump_hir(&hir);
@@ -1472,6 +1733,55 @@ impl Compiler {
         Ok(source_dirs)
     }
 
+    /// Show the warnings the `-W` flags turn on, located in `module`; with
+    /// `-Werror`, fail if any was shown.
+    /// Show lowering's errors with their source location and code, and
+    /// return the failure to propagate (#146).
+    fn report_lower_errors(&self, module: &str, errors: &bhc_lower::LowerError) -> CompileError {
+        let diagnostics = errors.diagnostics();
+        report_diagnostics(module, &diagnostics, self.session.options.json_diagnostics);
+        CompileError::LowerErrorsReported(diagnostics.len())
+    }
+
+    fn report_warnings(
+        &self,
+        module: &str,
+        warnings: Vec<(&'static str, bhc_diagnostics::Diagnostic)>,
+    ) -> CompileResult<()> {
+        let module_flags = MODULE_WARNING_FLAGS.with(|flags| {
+            flags
+                .borrow()
+                .as_ref()
+                .filter(|(name, _)| name == module)
+                .map(|(_, flags)| flags.clone())
+                .unwrap_or_default()
+        });
+        let policy = WarningPolicy::from_flags(&self.session.options.warning_flags, &module_flags);
+        let shown: Vec<(&'static str, bhc_diagnostics::Diagnostic)> = warnings
+            .into_iter()
+            .filter(|(flag, _)| policy.shows(flag))
+            .collect();
+        if shown.is_empty() {
+            return Ok(());
+        }
+        let failing = shown.iter().filter(|(flag, _)| policy.fails(flag)).count();
+        let diagnostics: Vec<bhc_diagnostics::Diagnostic> =
+            shown.into_iter().map(|(_, diag)| diag).collect();
+        report_diagnostics(module, &diagnostics, self.session.options.json_diagnostics);
+        if failing > 0 {
+            return Err(CompileError::Other(format!(
+                "{} treated as {} (-Werror)",
+                if failing == 1 {
+                    "1 warning".to_string()
+                } else {
+                    format!("{failing} warnings")
+                },
+                if failing == 1 { "an error" } else { "errors" }
+            )));
+        }
+        Ok(())
+    }
+
     /// Type check a HIR module.
     fn type_check(
         &self,
@@ -1496,17 +1806,21 @@ impl Compiler {
                 record_field_types: Some(&lower_ctx.interface_record_field_types),
             },
         ) {
-            Ok(typed) => Ok(typed),
+            Ok(typed) => {
+                let warnings = typed
+                    .warnings
+                    .iter()
+                    .map(|w| (warning_flag_of_code(w.code.as_deref()), w.clone()))
+                    .collect();
+                self.report_warnings(hir.name.as_str(), warnings)?;
+                Ok(typed)
+            }
             Err(diagnostics) => {
-                eprintln!("Type errors:");
-                for (i, diag) in diagnostics.iter().enumerate() {
-                    let span_info = diag
-                        .labels
-                        .first()
-                        .map(|l| format!(" [span {:?}]", l.span))
-                        .unwrap_or_default();
-                    eprintln!("  {}: {}{}", i + 1, diag.message, span_info);
-                }
+                report_diagnostics(
+                    hir.name.as_str(),
+                    &diagnostics,
+                    self.session.options.json_diagnostics,
+                );
                 Err(CompileError::TypeError(diagnostics.len()))
             }
         }
@@ -1522,8 +1836,11 @@ impl Compiler {
     ) -> CompileResult<TypedModule> {
         let typed = self.type_check(hir, file_id, lower_ctx)?;
         if let Some(diag) = bhc_typeck::main_action_error(&typed, file_id) {
-            eprintln!("Type errors:");
-            eprintln!("  1: {}", diag.message);
+            report_diagnostics(
+                hir.name.as_str(),
+                std::slice::from_ref(&diag),
+                self.session.options.json_diagnostics,
+            );
             return Err(CompileError::TypeError(1));
         }
         Ok(typed)
@@ -1640,6 +1957,11 @@ impl Compiler {
             Some(&typed.binder_types),
         )
         .map_err(CompileError::from)?;
+        let warnings = bhc_hir_to_core::take_lowering_warnings()
+            .into_iter()
+            .map(|w| (warning_flag_of_code(w.code.as_deref()), w))
+            .collect();
+        self.report_warnings(hir.name.as_str(), warnings)?;
 
         // Type expansions (name -> (params, underlying type)) so a concrete monad
         // written over a transformer stack via a newtype (pandoc's PandocIO, the
@@ -2708,6 +3030,16 @@ impl Compiler {
                                         }
                                     }
                                 }
+                                // A builtin Prelude class (`Semigroup(..)` in
+                                // bhc's own Data.Semigroup) re-exports its methods.
+                                if let Some(methods) =
+                                    bhc_lower::loader::builtin_class_methods(export.name.as_str())
+                                {
+                                    let methods: Vec<Symbol> =
+                                        methods.iter().map(|m| Symbol::intern(m)).collect();
+                                    names.extend(methods.iter().copied());
+                                    exports.class_methods.insert(export.name, methods);
+                                }
                             }
                         }
                     }
@@ -3081,6 +3413,28 @@ impl Compiler {
                 },
             );
             exports.values.insert(name, def_id);
+        }
+
+        // A re-exported builtin class's methods are the builtins themselves.
+        // The loop above can pick another definition of the same name (an
+        // import binding), which the importer cannot type: `(Semi.<>) (Foo 1)
+        // (Foo 2)` through bhc's Data.Semigroup then lost its result type and
+        // printed the newtype's bare Int.
+        let builtin_classes: Vec<(Symbol, Vec<Symbol>)> = exports
+            .class_methods
+            .iter()
+            .filter(|(class, _)| bhc_lower::loader::builtin_class_methods(class.as_str()).is_some())
+            .map(|(class, methods)| (*class, methods.clone()))
+            .collect();
+        for (_, methods) in builtin_classes {
+            for method in methods {
+                let builtin = lower_ctx.defs.values().find(|d| {
+                    d.name == method && bhc_index::Idx::index(d.id) < bhc_lower::BUILTIN_DEF_LIMIT
+                });
+                if let Some(def) = builtin {
+                    exports.values.insert(method, def.id);
+                }
+            }
         }
 
         exports
@@ -3582,7 +3936,20 @@ impl Compiler {
 
             // Remap value DefIds to fresh IDs that won't collide
             let mut new_values = FxHashMap::default();
-            for (&val_name, &_old_def_id) in &remapped_exports.values {
+            for (&val_name, &old_def_id) in &remapped_exports.values {
+                // A re-exported builtin (`<>` through bhc's Data.Semigroup) is
+                // the importer's own builtin: builtins have the same DefIds in
+                // every context, and a fresh import of it would carry no
+                // scheme, leaving `(Semi.<>) x y` without a result type.
+                if bhc_index::Idx::index(old_def_id) < bhc_lower::BUILTIN_DEF_LIMIT
+                    && ctx
+                        .defs
+                        .get(&old_def_id)
+                        .is_some_and(|d| d.name == val_name)
+                {
+                    new_values.insert(val_name, old_def_id);
+                    continue;
+                }
                 let fresh_id = ctx.fresh_def_id();
                 let ambiguous = def_counts.get(&val_name).copied().unwrap_or(0) > 1
                     && defined_in
@@ -3735,22 +4102,25 @@ impl Compiler {
         let hir = match bhc_lower::lower_module_with_cache(&mut ctx, ast, &config, cache) {
             Ok(hir) => hir,
             Err(e) => {
-                for warning in &ctx.warnings {
-                    eprintln!("warning: {warning}");
-                }
-                return Err(e.into());
+                // Failing anyway: shown, but `-Werror` adds nothing.
+                let _ = self.report_warnings(
+                    &ast_module_name(ast),
+                    lower_warning_diagnostics(&ctx.warnings),
+                );
+                return Err(self.report_lower_errors(&ast_module_name(ast), &e));
             }
         };
 
         // Display lowering warnings first: a missing module explains the
         // unbound-name errors that follow it.
-        for warning in &ctx.warnings {
-            eprintln!("warning: {warning}");
-        }
+        self.report_warnings(
+            &ast_module_name(ast),
+            lower_warning_diagnostics(&ctx.warnings),
+        )?;
 
         if ctx.has_errors() {
-            let errors = ctx.take_errors();
-            return Err(bhc_lower::LowerError::Multiple(errors).into());
+            let errors = bhc_lower::LowerError::Multiple(ctx.take_errors());
+            return Err(self.report_lower_errors(&ast_module_name(ast), &errors));
         }
 
         self.maybe_dump_hir(&hir);
@@ -6150,14 +6520,16 @@ impl Compiler {
                     .collect::<Vec<_>>()
                     .join(".");
 
-                // Skip builtins/stdlib
-                if builtin_modules.contains(module_name.as_str()) {
+                // Try to find the module file. A source file on the search path
+                // wins over a builtin of the same name: several builtins are
+                // stubs standing in for Hackage packages (`Text.PrettyPrint`
+                // for pandoc), and building that package itself, or a program
+                // that ships its source, must use the real module.
+                let found = bhc_lower::loader::find_module_file(&module_name, search_paths);
+                if found.is_none() && builtin_modules.contains(module_name.as_str()) {
                     continue;
                 }
-
-                // Try to find the module file
-                if let Some(found) = bhc_lower::loader::find_module_file(&module_name, search_paths)
-                {
+                if let Some(found) = found {
                     if !visited.contains(&found) {
                         visited.insert(found.clone());
                         queue.push_back(found);
@@ -7347,6 +7719,27 @@ impl CompilerBuilder {
         self
     }
 
+    /// Print errors and warnings as JSON lines (`--error-format=json`).
+    #[must_use]
+    pub fn json_diagnostics(mut self, json: bool) -> Self {
+        self.options.json_diagnostics = json;
+        self
+    }
+
+    /// Set the warning flags (`-W` flags without the `-W`, in order; see
+    /// [`bhc_session::Options::warning_flags`]).
+    #[must_use]
+    pub fn warning_flags(mut self, flags: Vec<String>) -> Self {
+        self.options.warn_all = flags.iter().any(|f| f == "all");
+        self.options.deny_warnings = flags.iter().rev().find_map(|f| match f.as_str() {
+            "error" => Some(true),
+            "no-error" => Some(false),
+            _ => None,
+        }) == Some(true);
+        self.options.warning_flags = flags;
+        self
+    }
+
     /// Add a CPP preprocessor define (e.g., "FOO" or "BAR=1").
     #[must_use]
     pub fn define(mut self, def: impl Into<String>) -> Self {
@@ -7769,6 +8162,30 @@ fn supply_io_primitives() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `-W` flags in order: defaults, `-Wall`, `-Wno-`, `-w`, `-Werror`.
+    #[test]
+    fn test_warning_policy_reads_flags_in_order() {
+        let flags = |fs: &[&str]| fs.iter().map(|f| (*f).to_string()).collect::<Vec<_>>();
+        let default = WarningPolicy::from_flags(&[], &[]);
+        assert!(default.shows("incomplete-patterns") && !default.shows("missing-signatures"));
+        assert!(!default.deny);
+        let all = WarningPolicy::from_flags(&flags(&["all", "no-incomplete-patterns"]), &[]);
+        assert!(all.shows("missing-signatures") && !all.shows("incomplete-patterns"));
+        let none = WarningPolicy::from_flags(&flags(&["all", "none", "overlapping-patterns"]), &[]);
+        assert!(none.shows("overlapping-patterns") && !none.shows("missing-signatures"));
+        let deny = WarningPolicy::from_flags(&flags(&["error", "no-error", "error"]), &[]);
+        assert!(deny.deny && deny.fails("bhc-stubs"));
+        // A module's own flags come after the command line's, and its
+        // `-Werror` leaves bhc's own warnings alone.
+        let module = WarningPolicy::from_flags(
+            &flags(&["all"]),
+            &flags(&["no-missing-signatures", "error"]),
+        );
+        assert!(!module.shows("missing-signatures"));
+        assert!(module.fails("incomplete-patterns") && !module.fails("bhc-stubs"));
+        assert_eq!(warning_flag_of_code(Some("W0002")), "missing-signatures");
+    }
 
     #[test]
     fn test_parse_conf_package() {

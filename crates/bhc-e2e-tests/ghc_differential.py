@@ -72,6 +72,9 @@ KNOWN_FAILURES = {
     "tier3_io/with_file": "GHC 9.8's withFile prefixes an exception raised in "
     "its body with the file name and `withFile:`; bhc reports the exception "
     "itself, as base did before",
+    "tier3_io/double_container_keys": "a Set built from [.., 0, -0.0, ..] holds "
+    "-0.0 in GHC (insert keeps the newer of two equal keys) and 0.0 in bhc, "
+    "whose container keys fold -0.0 into 0.0 before inserting (#162)",
 }
 
 

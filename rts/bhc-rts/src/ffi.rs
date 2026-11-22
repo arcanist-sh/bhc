@@ -3732,6 +3732,13 @@ thread_local! {
     /// `Some(ptr)` means bhc_throw was called with the given exception pointer.
     static BHC_EXCEPTION: Cell<Option<*mut u8>> = const { Cell::new(None) };
 
+    /// How many exception scopes (`catch`, `try`, `finally`, `bracket`'s use,
+    /// `onException`, a forked thread's body) this thread is inside. At 0 a
+    /// thrown exception can only end the program, so `bhc_throw` reports it
+    /// at once instead of returning the sentinel into code that may read
+    /// through it.
+    static BHC_HANDLER_DEPTH: Cell<usize> = const { Cell::new(0) };
+
     /// Thread-local async exception masking state.
     /// 0 = Unmasked, 1 = MaskedInterruptible, 2 = MaskedUninterruptible.
     static BHC_MASK_STATE: Cell<i64> = const { Cell::new(0) };
@@ -3753,6 +3760,20 @@ const BHC_EXCEPTION_SENTINEL: *mut u8 = ptr::null_mut();
 #[inline]
 fn bhc_exception_pending() -> bool {
     BHC_EXCEPTION.with(|cell| cell.get().is_some())
+}
+
+/// Run `f` as an exception scope: an exception thrown inside it returns the
+/// sentinel to the scope's owner instead of ending the program.
+pub(crate) fn with_handler_scope<R>(f: impl FnOnce() -> R) -> R {
+    BHC_HANDLER_DEPTH.with(|d| d.set(d.get() + 1));
+    let result = f();
+    BHC_HANDLER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    result
+}
+
+/// Make the rest of this (forked) thread an exception scope.
+pub(crate) fn enter_thread_handler_scope() {
+    BHC_HANDLER_DEPTH.with(|d| d.set(d.get() + 1));
 }
 
 /// Whether a Haskell exception is pending on this thread, for the concurrency
@@ -4079,7 +4100,7 @@ pub extern "C" fn bhc_catch_typed(
     let saved = BHC_EXCEPTION.with(|cell| cell.replace(None));
 
     // Run the action
-    let result = action_fn(action_env);
+    let result = with_handler_scope(|| action_fn(action_env));
 
     // Check if an exception was thrown during the action
     let thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
@@ -4091,8 +4112,7 @@ pub extern "C" fn bhc_catch_typed(
                 handler_fn(handler_env, exception_value(exc_ptr, type_tag))
             } else {
                 // Tag doesn't match — re-throw the exception
-                BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-                BHC_EXCEPTION_SENTINEL
+                rethrow(exc_ptr)
             }
         }
         None => {
@@ -4126,15 +4146,14 @@ pub extern "C" fn bhc_try_typed(
     type_tag: i64,
 ) -> *mut u8 {
     let saved = BHC_EXCEPTION.with(|cell| cell.replace(None));
-    let result = action_fn(action_env);
+    let result = with_handler_scope(|| action_fn(action_env));
     let thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
     match thrown {
         Some(exc_ptr) => {
             if exception_matches(exc_ptr, type_tag) {
                 unsafe { alloc_con1(0, exception_value(exc_ptr, type_tag)) }
             } else {
-                BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-                BHC_EXCEPTION_SENTINEL
+                rethrow(exc_ptr)
             }
         }
         None => {
@@ -4163,9 +4182,19 @@ pub extern "C" fn bhc_try_typed(
 /// longjmp-style control flow via the RTS.
 #[no_mangle]
 pub extern "C" fn bhc_throw(exception_ptr: *mut u8) -> *mut u8 {
-    BHC_EXCEPTION.with(|cell| {
-        cell.set(Some(exception_ptr));
-    });
+    rethrow(exception_ptr)
+}
+
+/// Make `exception` the pending one and return the sentinel, or, outside
+/// every exception scope, report it and end the program as GHC does for an
+/// uncaught exception. Returning the sentinel there left it to flow into
+/// code that reads through it: `putStrLn (f x)` with `f x` hitting `error`
+/// segfaulted in the print loop instead of printing the message.
+fn rethrow(exception: *mut u8) -> *mut u8 {
+    BHC_EXCEPTION.with(|cell| cell.set(Some(exception)));
+    if BHC_HANDLER_DEPTH.with(Cell::get) == 0 && !cfg!(test) {
+        bhc_handle_uncaught_exception();
+    }
     BHC_EXCEPTION_SENTINEL
 }
 
@@ -4250,7 +4279,7 @@ pub extern "C" fn bhc_finally(
     let saved = BHC_EXCEPTION.with(|cell| cell.replace(None));
 
     // Run the action
-    let result = action_fn(action_env);
+    let result = with_handler_scope(|| action_fn(action_env));
 
     // Check if an exception was thrown
     let thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
@@ -4261,8 +4290,7 @@ pub extern "C" fn bhc_finally(
     match thrown {
         Some(exc_ptr) => {
             // Exception was thrown — re-throw after cleanup
-            BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-            BHC_EXCEPTION_SENTINEL
+            rethrow(exc_ptr)
         }
         None => {
             // No exception — restore saved state and return result
@@ -4303,7 +4331,7 @@ pub extern "C" fn bhc_on_exception(
     let saved = BHC_EXCEPTION.with(|cell| cell.replace(None));
 
     // Run the action
-    let result = action_fn(action_env);
+    let result = with_handler_scope(|| action_fn(action_env));
 
     // Check if an exception was thrown
     let thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
@@ -4312,8 +4340,7 @@ pub extern "C" fn bhc_on_exception(
         Some(exc_ptr) => {
             // Exception was thrown — run handler, then re-throw
             let _ = handler_fn(handler_env);
-            BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-            BHC_EXCEPTION_SENTINEL
+            rethrow(exc_ptr)
         }
         None => {
             // No exception — restore saved state and return result
@@ -4360,12 +4387,11 @@ pub extern "C" fn bhc_bracket(
     // Check if acquire threw
     let acquire_thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
     if let Some(exc_ptr) = acquire_thrown {
-        BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-        return BHC_EXCEPTION_SENTINEL;
+        return rethrow(exc_ptr);
     }
 
     // Use the resource
-    let result = use_fn(use_env, resource);
+    let result = with_handler_scope(|| use_fn(use_env, resource));
 
     // Check if use threw
     let use_thrown = BHC_EXCEPTION.with(|cell| cell.replace(None));
@@ -4376,8 +4402,7 @@ pub extern "C" fn bhc_bracket(
     match use_thrown {
         Some(exc_ptr) => {
             // Use threw — re-throw after release
-            BHC_EXCEPTION.with(|cell| cell.set(Some(exc_ptr)));
-            BHC_EXCEPTION_SENTINEL
+            rethrow(exc_ptr)
         }
         None => result,
     }

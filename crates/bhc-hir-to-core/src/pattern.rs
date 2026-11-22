@@ -247,17 +247,18 @@ pub fn lower_pat_to_alt_with_fallthrough(
             // Look up the constructor's canonical field order and reorder binders accordingly
 
             // Get constructor metadata
-            let (con_name, type_name, tag, canonical_fields) =
+            let (con_name, type_name, tag, canonical_fields, known_arity) =
                 if let Some(info) = ctx.lookup_constructor_or_by_name(def_ref.def_id) {
                     (
                         info.name,
                         info.type_name,
                         info.tag,
                         info.field_names.clone(),
+                        Some(info.arity as usize),
                     )
                 } else if let Some(var) = ctx.lookup_var(def_ref.def_id) {
                     let tag = get_constructor_tag(var.name.as_str(), def_ref.def_id.index() as u32);
-                    (var.name, Symbol::intern("DataType"), tag, vec![])
+                    (var.name, Symbol::intern("DataType"), tag, vec![], None)
                 } else {
                     let name = Symbol::intern("Con");
                     (
@@ -265,6 +266,7 @@ pub fn lower_pat_to_alt_with_fallthrough(
                         Symbol::intern("DataType"),
                         def_ref.def_id.index() as u32,
                         vec![],
+                        None,
                     )
                 };
 
@@ -284,12 +286,21 @@ pub fn lower_pat_to_alt_with_fallthrough(
             let mut inner_rhs = rhs;
 
             // Process fields in canonical order (or pattern order if no canonical info)
-            let field_order: Vec<Symbol> = if canonical_fields.is_empty() {
+            let field_order: Vec<Symbol> = if !canonical_fields.is_empty() {
+                canonical_fields
+            } else if field_pats.is_empty() && known_arity.is_some_and(|n| n > 0) {
+                // `Beside {}` on a positional constructor matches any value
+                // built with it: one wildcard per field. An alternative of
+                // arity 0 taught codegen that `Beside` has no fields, and
+                // pretty's `Beside p g q` was then built as a bare tag.
+                (0..known_arity.unwrap_or(0))
+                    .map(|i| Symbol::intern(&format!("$positional_{i}")))
+                    .collect()
+            } else {
                 // No canonical order known, use pattern order
                 field_pats.iter().map(|fp| fp.name).collect()
-            } else {
-                canonical_fields
             };
+            let arity = field_order.len().max(arity);
 
             // Process fields from right to left to build nested cases correctly
             for (i, field_name) in field_order.iter().enumerate().rev() {
@@ -431,7 +442,7 @@ pub fn lower_pat_to_alt_with_fallthrough(
 
         Pat::Ann(inner, _ty, _) => {
             // Type-annotated pattern: just use the inner pattern
-            lower_pat_to_alt(ctx, inner, rhs, span)
+            lower_pat_to_alt_with_fallthrough(ctx, inner, rhs, span, fallthrough)
         }
 
         Pat::View(view_expr, result_pat, view_span) => {
@@ -717,7 +728,7 @@ pub fn compile_match_to_expr(
     let tree = build_decision_tree(ctx, matrix, value_def.span);
 
     // Check exhaustiveness
-    check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str());
+    check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str(), value_def.span);
 
     // Check for redundant equations. The tree is built from PATTERNS alone, so
     // an equation reached only when an earlier guard fails looks unreachable
@@ -725,7 +736,14 @@ pub fn compile_match_to_expr(
     let total_equations = value_def.equations.len();
     let any_guards = value_def.equations.iter().any(|eq| !eq.guards.is_empty());
     if !any_guards {
-        check_overlap(ctx, &tree, total_equations, value_def.name.as_str());
+        let equation_spans: Vec<Span> = value_def.equations.iter().map(|eq| eq.span).collect();
+        check_overlap(
+            ctx,
+            &tree,
+            total_equations,
+            value_def.name.as_str(),
+            &equation_spans,
+        );
     }
 
     // Convert decision tree to Core expression
@@ -1484,13 +1502,23 @@ pub(crate) fn alts_leave_values_uncovered(ctx: &LowerContext, alts: &[Alt]) -> b
 }
 
 /// Check the decision tree for non-exhaustive patterns and emit warnings.
-fn check_exhaustiveness_tree(ctx: &mut LowerContext, tree: &DecisionTree, func_name: &str) {
+///
+/// The warning points at the definition, `def_span`.
+fn check_exhaustiveness_tree(
+    ctx: &mut LowerContext,
+    tree: &DecisionTree,
+    func_name: &str,
+    def_span: Span,
+) {
     match tree {
         DecisionTree::Fail(_span) => {
-            ctx.warn(format!(
-                "warning: Pattern match(es) are non-exhaustive in '{func_name}'\n\
-                 Patterns not matched: (could not determine missing patterns)"
-            ));
+            ctx.warn_at(
+                "W0040",
+                def_span,
+                format!("pattern match(es) are non-exhaustive in `{func_name}`"),
+                "some values match no equation",
+                "patterns not matched: (could not determine missing patterns)".to_string(),
+            );
         }
         DecisionTree::Switch {
             scrutinee: _,
@@ -1521,22 +1549,23 @@ fn check_exhaustiveness_tree(ctx: &mut LowerContext, tree: &DecisionTree, func_n
 
                     if !missing.is_empty() {
                         let missing_names: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
-                        ctx.warn(format!(
-                            "warning: Pattern match(es) are non-exhaustive in '{}'\n\
-                             Patterns not matched: {}",
-                            func_name,
-                            missing_names.join(", ")
-                        ));
+                        ctx.warn_at(
+                            "W0040",
+                            def_span,
+                            format!("pattern match(es) are non-exhaustive in `{func_name}`"),
+                            "some values match no equation",
+                            format!("patterns not matched: {}", missing_names.join(", ")),
+                        );
                     }
                 }
             }
 
             // Recurse into sub-trees
             for (_, _, sub_tree) in branches {
-                check_exhaustiveness_tree(ctx, sub_tree, func_name);
+                check_exhaustiveness_tree(ctx, sub_tree, func_name, def_span);
             }
             if let Some(def) = default {
-                check_exhaustiveness_tree(ctx, def, func_name);
+                check_exhaustiveness_tree(ctx, def, func_name, def_span);
             }
         }
         DecisionTree::Leaf { .. } => {
@@ -1545,24 +1574,30 @@ fn check_exhaustiveness_tree(ctx: &mut LowerContext, tree: &DecisionTree, func_n
     }
 }
 
-/// Check for redundant/unreachable equations.
+/// Check for redundant/unreachable equations. A warning points at the
+/// equation, by `equation_spans` when given, or else at nothing.
 fn check_overlap(
     ctx: &mut LowerContext,
     tree: &DecisionTree,
     total_equations: usize,
     func_name: &str,
+    equation_spans: &[Span],
 ) {
     let mut reached = std::collections::HashSet::new();
     collect_reached_rows(tree, &mut reached);
 
     for i in 0..total_equations {
         if !reached.contains(&i) {
-            ctx.warn(format!(
-                "warning: Pattern match is redundant in '{}'\n\
-                 Equation {} is never reached",
-                func_name,
-                i + 1
-            ));
+            ctx.warn_at(
+                "W0041",
+                equation_spans.get(i).copied().unwrap_or_default(),
+                format!("pattern match is redundant in `{func_name}`"),
+                "this equation is never reached",
+                format!(
+                    "every value equation {} of `{func_name}` matches is matched by an earlier one",
+                    i + 1
+                ),
+            );
         }
     }
 }
@@ -2043,8 +2078,19 @@ fn compile_tuple_pattern(
                 binders.push(binder);
             }
             _ => {
-                // Complex sub-pattern: need nested case
-                let sub_alt = lower_pat_to_alt(ctx, pat, inner_rhs.clone(), span)?;
+                // Complex sub-pattern: need nested case. The fallthrough goes
+                // into the sub-pattern too: an as-pattern `p@(Beside ..)` is a
+                // catch-all alternative around its own inner case, so the
+                // default below never runs for it, and without the fallthrough
+                // a value that is not a `Beside` hit "Non-exhaustive patterns"
+                // instead of the next equation (pretty's `beside`).
+                let sub_alt = lower_pat_to_alt_with_fallthrough(
+                    ctx,
+                    pat,
+                    inner_rhs.clone(),
+                    span,
+                    fallthrough.clone(),
+                )?;
                 let default_rhs = fallthrough
                     .clone()
                     .unwrap_or_else(|| make_pattern_error(span));
@@ -2730,7 +2776,7 @@ mod tests {
             ],
         };
         let tree = build_decision_tree(&mut ctx, matrix, Span::default());
-        check_exhaustiveness_tree(&mut ctx, &tree, "f");
+        check_exhaustiveness_tree(&mut ctx, &tree, "f", Span::default());
         let warnings = ctx.take_warnings();
         assert!(
             warnings.is_empty(),
@@ -2793,11 +2839,11 @@ mod tests {
             )],
         };
         let tree = build_decision_tree(&mut ctx, matrix, Span::default());
-        check_exhaustiveness_tree(&mut ctx, &tree, "f");
+        check_exhaustiveness_tree(&mut ctx, &tree, "f", Span::default());
         let warnings = ctx.take_warnings();
         assert!(!warnings.is_empty(), "Should warn about missing False");
         assert!(
-            warnings[0].contains("False"),
+            warnings[0].notes.iter().any(|n| n.contains("False")),
             "Warning should mention False"
         );
     }
@@ -2815,11 +2861,11 @@ mod tests {
             ],
         };
         let tree = build_decision_tree(&mut ctx, matrix, Span::default());
-        check_overlap(&mut ctx, &tree, 2, "f");
+        check_overlap(&mut ctx, &tree, 2, "f", &[]);
         let warnings = ctx.take_warnings();
         assert!(!warnings.is_empty(), "Should warn about redundant equation");
         assert!(
-            warnings[0].contains("redundant"),
+            warnings[0].message.contains("redundant"),
             "Warning should say redundant"
         );
     }
@@ -2886,7 +2932,7 @@ mod tests {
             ],
         };
         let tree = build_decision_tree(&mut ctx, matrix, Span::default());
-        check_overlap(&mut ctx, &tree, 2, "f");
+        check_overlap(&mut ctx, &tree, 2, "f", &[]);
         let warnings = ctx.take_warnings();
         assert!(warnings.is_empty(), "No equations should be redundant");
     }

@@ -1,0 +1,8 @@
+100
+1.5
+PageMode
+S {a = 7, b = "hi", c = True}
+c 7
+upd
+partial
+1

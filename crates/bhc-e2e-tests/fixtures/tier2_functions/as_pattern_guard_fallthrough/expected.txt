@@ -1,0 +1,7 @@
+T 1
+B diff
+B same
+A
+N
+B
+(5,1)

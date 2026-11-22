@@ -24,6 +24,53 @@ use crate::diagnostics;
 use crate::env::{ClassInfo, InstanceInfo, TypeEnv};
 use crate::TypedModule;
 
+/// Whether `name` is one of the standard integral types.
+fn is_integral_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int"
+            | "Integer"
+            | "Word"
+            | "Natural"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "Word8"
+            | "Word16"
+            | "Word32"
+            | "Word64"
+    )
+}
+
+/// A standard class and its superclasses, or `None` for any other class.
+fn standard_class_closure(class: &str) -> Option<&'static [&'static str]> {
+    Some(match class {
+        "Eq" => &["Eq"],
+        "Ord" => &["Ord", "Eq"],
+        "Show" => &["Show"],
+        "Enum" => &["Enum"],
+        "Bounded" => &["Bounded"],
+        "Num" => &["Num"],
+        "Real" => &["Real", "Num", "Ord", "Eq"],
+        "Integral" => &["Integral", "Real", "Enum", "Num", "Ord", "Eq"],
+        "Fractional" => &["Fractional", "Num"],
+        "Floating" => &["Floating", "Fractional", "Num"],
+        "RealFrac" => &["RealFrac", "Real", "Fractional", "Num", "Ord", "Eq"],
+        "RealFloat" => &[
+            "RealFloat",
+            "RealFrac",
+            "Floating",
+            "Real",
+            "Fractional",
+            "Num",
+            "Ord",
+            "Eq",
+        ],
+        _ => return None,
+    })
+}
+
 /// The type of `mask`'s `restore` argument, `forall a. IO a -> IO a`.
 pub(crate) fn rank2_restore(io_con: TyCon) -> Ty {
     let a = TyVar::new_star(0xFFFF_0010);
@@ -33,7 +80,7 @@ pub(crate) fn rank2_restore(io_con: TyCon) -> Ty {
 
 /// Names for a signature's type variables in an error message, `a`, `b`, …
 /// in order of appearance: the variables themselves carry only ids.
-fn signature_variable_names(vars: &[TyVar]) -> FxHashMap<u32, String> {
+pub(crate) fn signature_variable_names(vars: &[TyVar]) -> FxHashMap<u32, String> {
     vars.iter()
         .enumerate()
         .map(|(i, v)| {
@@ -47,7 +94,7 @@ fn signature_variable_names(vars: &[TyVar]) -> FxHashMap<u32, String> {
 }
 
 /// `ty` with the named type variables written as their names, for printing.
-fn rename_vars(ty: &Ty, names: &FxHashMap<u32, String>) -> Ty {
+pub(crate) fn rename_vars(ty: &Ty, names: &FxHashMap<u32, String>) -> Ty {
     match ty {
         Ty::Var(v) => names.get(&v.id).map_or_else(
             || ty.clone(),
@@ -161,6 +208,11 @@ pub struct TyCtxt {
     /// defaulted: `let h x = x + 1` defaulted to `Int` there left `h`'s Core
     /// binder at `Int -> Int` though it is used at `Integer` (#57).
     pub(crate) local_generalized_vars: rustc_hash::FxHashSet<TyVar>,
+    /// The type variables of the signature being checked (their ids under
+    /// the current substitution). A constraint on one is not defaulted: it
+    /// must come from the signature's context
+    /// ([`TyCtxt::check_signature_context`]).
+    rigid_vars: rustc_hash::FxHashSet<u32>,
 
     /// Diagnostic handler for error collection.
     diag: DiagnosticHandler,
@@ -194,6 +246,14 @@ pub struct TyCtxt {
     /// checked once the module is solved
     /// ([`Self::check_class_ops_not_at_functions`]).
     pub(crate) class_op_uses: Vec<(&'static str, Ty, bhc_span::Span)>,
+    /// The source names of the module's definitions, for messages about a
+    /// `DefId` (an unbound variable printed as `DefId(1234)`, #146).
+    pub(crate) def_names: FxHashMap<DefId, Symbol>,
+    /// The operands of the fractional operations among `class_op_uses`
+    /// (`/`, `**`, `sqrt`, `round`, ...). A `Num` variable that is one of
+    /// them defaults to `Double`: the builtin types carry no `Fractional`
+    /// constraint, so `(2 ** 3, n)` defaulted `2 ** 3` to `Int`.
+    pub(crate) fractional_operands: Vec<Ty>,
     /// The data types and newtypes this module declares, each with the
     /// classes a standalone `deriving instance` gives it. Their instances
     /// are all visible here, so a `Show`, `Eq` or `Ord` operation at one of
@@ -344,6 +404,7 @@ impl TyCtxt {
             env: TypeEnv::new(),
             generalizing: Vec::new(),
             local_generalized_vars: rustc_hash::FxHashSet::default(),
+            rigid_vars: rustc_hash::FxHashSet::default(),
             diag: DiagnosticHandler::new(),
             builtins: Builtins::default(),
             file_id,
@@ -353,6 +414,8 @@ impl TyCtxt {
             numeric_conversion_defs: rustc_hash::FxHashSet::default(),
             class_op_defs: FxHashMap::default(),
             class_op_uses: Vec::new(),
+            def_names: FxHashMap::default(),
+            fractional_operands: Vec::new(),
             local_types: FxHashMap::default(),
             local_class_methods: FxHashMap::default(),
             local_classes: rustc_hash::FxHashSet::default(),
@@ -611,6 +674,7 @@ impl TyCtxt {
                 shown
             };
             let diag = Diagnostic::error(format!("No instance for `{} {shown}`", class.as_str()))
+                .with_code("E0040")
                 .with_label(self.full_span(span), format!("used here at `{shown}`"))
                 .with_note(format!(
                     "the class `{}` has no instance for `{shown}`",
@@ -637,10 +701,17 @@ impl TyCtxt {
     /// no numeric instance unless the program declares one.
     pub fn check_class_ops_not_at_functions(&mut self) {
         for (class, operand, span) in std::mem::take(&mut self.class_op_uses) {
-            let operand = self.subst.apply(&operand);
-            let is_function = matches!(operand, Ty::Fun(..));
+            // Through chains of variables: `apply` resolves one step, and
+            // `half n = n / 2` at `n :: Int` was checked at a variable.
+            let operand = self.subst.apply_resolved(&operand);
+            // A function is a `Semigroup` and a `Monoid` when its result is
+            // (`comparing fst <> compare`, as pandoc's Ipynb writer does), so
+            // only the other classes have no instance at a function.
+            let is_function =
+                matches!(operand, Ty::Fun(..)) && !matches!(class, "Semigroup" | "Monoid");
             if let Some(name) = self.local_type_without_instance(class, &operand) {
                 let diag = Diagnostic::error(format!("No instance for `{class} {name}`"))
+                    .with_code("E0040")
                     .with_label(
                         self.full_span(span),
                         format!("used here at the type `{name}`"),
@@ -670,14 +741,31 @@ impl TyCtxt {
             } else {
                 (
                     format!("used here at the type `{shown}`"),
-                    if matches!(shown.as_str(), "Float" | "Double") {
+                    if matches!(class, "Semigroup" | "Monoid") {
+                        if matches!(shown.as_str(), "Bool" | "Char") {
+                            format!("`{shown}` has no `{class}` instance")
+                        } else {
+                            format!(
+                                "a number has no `{class}` instance; wrap it in `Sum` or \
+                                 `Product` to choose one"
+                            )
+                        }
+                    } else if class == "Enum" {
+                        format!("`{shown}` is not an enumeration: it has no `Enum` instance")
+                    } else if matches!(shown.as_str(), "Float" | "Double") {
                         format!("`{shown}` is not an integral type: it has no `{class}` instance")
+                    } else if is_integral_type_name(&shown) {
+                        format!(
+                            "`{shown}` is an integral type: it has no `{class}` instance; \
+                             convert it with `fromIntegral` first"
+                        )
                     } else {
                         format!("`{shown}` is not a number: it has no `{class}` instance")
                     },
                 )
             };
             let diag = Diagnostic::error(format!("No instance for `{class} {shown}`"))
+                .with_code("E0040")
                 .with_label(self.full_span(span), label)
                 .with_note(note);
             self.emit_error(diag);
@@ -744,10 +832,46 @@ impl TyCtxt {
         !declared
     }
 
-    /// Whether `ty` is a builtin type with no instance of the numeric class
-    /// `class`, and the program declares none for it.
+    /// Whether `ty` is a builtin type with no instance of the standard class
+    /// `class` (a numeric class or `Enum`), and the program declares none
+    /// for it.
     fn is_plainly_not_numeric(&self, class: &str, ty: &Ty) -> bool {
-        if !matches!(class, "Num" | "Fractional" | "Integral") {
+        const NUMERIC: [&str; 7] = [
+            "Num",
+            "Real",
+            "Fractional",
+            "Integral",
+            "Floating",
+            "RealFrac",
+            "RealFloat",
+        ];
+        let declared = |classes: &[&str]| {
+            classes
+                .iter()
+                .any(|c| self.env.resolve_instance(Symbol::intern(c), ty).is_some())
+        };
+        if matches!(class, "Semigroup" | "Monoid") {
+            // A number, `Bool` or `Char` has no instance: `True <> False`
+            // and `(1 :: Int) <> 2` type-checked and then failed in code
+            // generation with "`<>` is not implemented by bhc".
+            let Ty::Con(con) = ty else {
+                return false;
+            };
+            let name = con.name.as_str();
+            let no_instance =
+                matches!(name, "Bool" | "Char" | "Float" | "Double") || is_integral_type_name(name);
+            return no_instance && !declared(&[class]);
+        }
+        if class == "Enum" {
+            // `()` is the empty tuple, and it is an enumeration.
+            let not_enum = match ty {
+                Ty::Tuple(elems) => !elems.is_empty(),
+                Ty::List(_) => true,
+                _ => false,
+            };
+            return not_enum && !declared(&["Enum"]);
+        }
+        if !NUMERIC.contains(&class) {
             return false;
         }
         let not_a_number = match ty {
@@ -755,19 +879,25 @@ impl TyCtxt {
             Ty::Con(con) => matches!(con.name.as_str(), "Char" | "Bool" | "()"),
             _ => false,
         };
-        // `Integral` and `Fractional` operations are also `Num` ones; an
+        // The other numeric classes' operations are also `Num` ones; an
         // instance of any of them is the program saying the type is a number.
-        if not_a_number
-            && !["Num", "Fractional", "Integral"]
-                .iter()
-                .any(|c| self.env.resolve_instance(Symbol::intern(c), ty).is_some())
-        {
+        if not_a_number && !declared(&NUMERIC) {
             return true;
         }
-        // A floating-point type is a number but not an integral one:
-        // `fromIntegral (1.5 :: Double)` printed 1.5.
-        class == "Integral"
-            && matches!(ty, Ty::Con(con) if matches!(con.name.as_str(), "Float" | "Double"))
+        let Ty::Con(con) = ty else {
+            return false;
+        };
+        match class {
+            // A floating-point type is a number but not an integral one:
+            // `fromIntegral (1.5 :: Double)` printed 1.5.
+            "Integral" => matches!(con.name.as_str(), "Float" | "Double"),
+            // An integral type is not a fractional one: `(2 :: Int) / 3`
+            // compiled and divided as integers (#97).
+            "Fractional" | "Floating" | "RealFrac" | "RealFloat" => {
+                is_integral_type_name(con.name.as_str()) && !declared(&[class])
+            }
+            _ => false,
+        }
     }
 
     /// A string literal under OverloadedStrings that is used as a list is a
@@ -951,6 +1081,16 @@ impl TyCtxt {
 
             // If all args are type variables, try defaulting (single-arg only)
             if args.len() == 1 {
+                if let Ty::Var(v) = self.subst.apply_resolved(&args[0]) {
+                    if self.rigid_vars.contains(&v.id) {
+                        unsolved.push(Constraint::new_multi(
+                            constraint.class,
+                            args,
+                            constraint.span,
+                        ));
+                        continue;
+                    }
+                }
                 if let Ty::Var(ref v) = args[0] {
                     if self.local_generalized_vars.contains(v) {
                         continue;
@@ -975,6 +1115,7 @@ impl TyCtxt {
                     };
                     let class = constraint.class.as_str();
                     let diag = Diagnostic::error(format!("No instance for `{class} {shown}`"))
+                        .with_code("E0040")
                         .with_label(
                             self.full_span(constraint.span),
                             format!("this needs `{shown}` to be a number"),
@@ -1023,11 +1164,17 @@ impl TyCtxt {
                         })
                         .collect::<Vec<_>>()
                         .join(" ");
-                    self.diag.emit(Diagnostic::error(format!(
+                    let diag = Diagnostic::error(format!(
                         "No instance for `{} {}`",
                         constraint.class.as_str(),
                         args_str
-                    )));
+                    ))
+                    .with_code("E0040")
+                    .with_label(
+                        self.full_span(constraint.span),
+                        "no instance matches these types",
+                    );
+                    self.diag.emit(diag);
                     continue;
                 }
                 // Untracked (imported) class: fall through and defer to
@@ -1423,6 +1570,14 @@ impl TyCtxt {
         }
     }
 
+    /// Whether `var` is the operand of a fractional operation
+    /// ([`TyCtxt::fractional_operands`]).
+    fn is_fractional_operand(&self, var: &TyVar) -> bool {
+        self.fractional_operands
+            .iter()
+            .any(|t| matches!(self.subst.apply_resolved(t), Ty::Var(ref v) if v == var))
+    }
+
     /// Try to default a type variable to satisfy a constraint.
     ///
     /// Following Haskell's defaulting rules:
@@ -1441,6 +1596,7 @@ impl TyCtxt {
         let class_name = class.as_str();
 
         let default_ty = match class_name {
+            "Num" if self.is_fractional_operand(var) => Some(self.builtins.double_ty.clone()),
             "Num" | "Integral" | "Enum" | "Bounded" => {
                 // Default to Int
                 Some(self.builtins.int_ty.clone())
@@ -1800,6 +1956,8 @@ impl TyCtxt {
         local_value_ids: &rustc_hash::FxHashSet<DefId>,
     ) {
         use bhc_lower::DefKind;
+        self.def_names
+            .extend(defs.iter().map(|(id, info)| (*id, info.name)));
         use bhc_types::TyVar;
 
         // Type variables for polymorphic types
@@ -2879,30 +3037,41 @@ impl TyCtxt {
         if let Some((id, _)) = defs.iter().find(|(_, d)| d.name.as_str() == "$") {
             self.dollar_def = Some(*id);
         }
-        self.class_op_defs = defs
-            .iter()
-            // The Prelude's own: not a name this module defines, a pattern
-            // variable, or a value another module's interface gave a type.
-            .filter(|(id, d)| {
-                !local_value_ids.contains(id)
-                    && !matches!(d.kind, DefKind::PatVar | DefKind::ImportedValue)
-                    && d.type_scheme.is_none()
-            })
-            .filter_map(|(id, d)| {
-                let class = match d.name.as_str() {
-                    "show" | "print" => ("Show", false),
-                    "==" | "/=" => ("Eq", false),
-                    "<" | "<=" | ">" | ">=" | "compare" | "max" | "min" => ("Ord", false),
-                    "maximum" | "minimum" => ("Ord", true),
-                    "+" | "-" | "*" | "negate" | "abs" | "signum" => ("Num", false),
-                    "sum" | "product" => ("Num", true),
-                    "/" | "recip" => ("Fractional", false),
-                    "fromIntegral" | "toInteger" => ("Integral", false),
-                    _ => return None,
-                };
-                Some((*id, class))
-            })
-            .collect();
+        self.class_op_defs =
+            defs.iter()
+                // The Prelude's own: not a name this module defines, a pattern
+                // variable, or a value another module's interface gave a type.
+                .filter(|(id, d)| {
+                    !local_value_ids.contains(id)
+                        && !matches!(d.kind, DefKind::PatVar | DefKind::ImportedValue)
+                        && d.type_scheme.is_none()
+                })
+                .filter_map(|(id, d)| {
+                    let class = match d.name.as_str() {
+                        "show" | "print" => ("Show", false),
+                        "==" | "/=" => ("Eq", false),
+                        "<" | "<=" | ">" | ">=" | "compare" | "max" | "min" => ("Ord", false),
+                        "maximum" | "minimum" => ("Ord", true),
+                        "+" | "-" | "*" | "negate" | "abs" | "signum" => ("Num", false),
+                        "sum" | "product" => ("Num", true),
+                        "/" | "recip" => ("Fractional", false),
+                        "fromIntegral" | "toInteger" | "even" | "odd" | "div" | "mod" | "quot"
+                        | "rem" | "divMod" | "quotRem" | "gcd" | "lcm" => ("Integral", false),
+                        "sqrt" | "exp" | "log" | "sin" | "cos" | "tan" | "asin" | "acos"
+                        | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
+                        | "logBase" | "**" => ("Floating", false),
+                        "atan2" | "isNaN" | "isInfinite" => ("RealFloat", false),
+                        "truncate" | "round" | "floor" | "ceiling" => ("RealFrac", false),
+                        "succ" | "pred" | "fromEnum" => ("Enum", false),
+                        "toEnum" => ("Enum", true),
+                        "<>" | "mappend" => ("Semigroup", false),
+                        "mconcat" | "mempty" => ("Monoid", true),
+                        "realToFrac" | "toRational" => ("Real", false),
+                        _ => return None,
+                    };
+                    Some((*id, class))
+                })
+                .collect();
         self.numeric_conversion_defs = defs
             .iter()
             .filter(|(_, d)| {
@@ -3384,23 +3553,26 @@ impl TyCtxt {
                 )),
                 // otherwise :: Bool
                 "otherwise" => Scheme::mono(self.builtins.bool_ty.clone()),
-                // The `Floating`/`RealFloat` functions at `Double`.
-                "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh"
-                | "atanh" => Scheme::mono(Ty::fun(
-                    self.builtins.double_ty.clone(),
-                    self.builtins.double_ty.clone(),
-                )),
-                "atan2" | "logBase" => Scheme::mono(Ty::fun(
-                    self.builtins.double_ty.clone(),
+                // The `Floating`/`RealFloat` functions, at any type: their
+                // class is checked after solving (`class_op_defs`), and an
+                // operand nothing fixes defaults to `Double`. At `Double`
+                // only, `sqrt (2 :: Float)` was a type error.
+                "sqrt" | "exp" | "log" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+                | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
+                "atan2" | "logBase" => Scheme::poly(
+                    vec![a.clone()],
                     Ty::fun(
-                        self.builtins.double_ty.clone(),
-                        self.builtins.double_ty.clone(),
+                        Ty::Var(a.clone()),
+                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                     ),
-                )),
-                "isNaN" | "isInfinite" => Scheme::mono(Ty::fun(
-                    self.builtins.double_ty.clone(),
-                    self.builtins.bool_ty.clone(),
-                )),
+                ),
+                "isNaN" | "isInfinite" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                ),
                 // show :: a -> String
                 "show" => Scheme::poly(
                     vec![a.clone()],
@@ -3556,6 +3728,17 @@ impl TyCtxt {
                 "succ" | "pred" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
+                // `fromEnum :: a -> Int`: without it `fromEnum` took a bare
+                // fresh variable, so as a value it had no argument type and
+                // `map fromEnum [LT, GT]` returned the constructors' addresses.
+                "fromEnum" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.int_ty.clone()),
+                ),
+                "toEnum" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.builtins.int_ty.clone(), Ty::Var(a.clone())),
                 ),
                 // (&) :: a -> (a -> b) -> b
                 "&" => Scheme::poly(
@@ -8648,6 +8831,15 @@ impl TyCtxt {
                     // `fmap sequence` was expanded at the enclosing monad.
                     "when"
                         | "unless"
+                        // `import Data.IORef`: typed fresh, `writeIORef r "x"`
+                        // on an `IORef Int` compiled (#97).
+                        | "newIORef"
+                        | "readIORef"
+                        | "writeIORef"
+                        | "modifyIORef"
+                        | "modifyIORef'"
+                        | "atomicModifyIORef"
+                        | "atomicModifyIORef'"
                         | "intersperse"
                         | "intercalate"
                         | "mapM"
@@ -9223,6 +9415,7 @@ impl TyCtxt {
                         method.name.as_str(),
                         instance.class.as_str()
                     ))
+                    .with_code("E0045")
                     .with_label(self.full_span(method.span), "defined in this instance")
                     .with_note("an instance can only define the methods its class declares");
                     self.emit_error(diag);
@@ -9534,6 +9727,7 @@ impl TyCtxt {
                 instance.class.as_str(),
                 first.message
             ))
+            .with_code("E0045")
             .with_label(self.full_span(method.span), "in this method")
             .with_note(format!(
                 "the class declares `{}`; at this instance its class variable is `{head}`",
@@ -9905,17 +10099,21 @@ impl TyCtxt {
     fn check_value_def(&mut self, value_def: &ValueDef) {
         // Save constraint count for per-binding scoping
         let constraint_start = self.constraints.len();
+        let errors_at_start = self.diag.error_count();
 
         // If ScopedTypeVariables is enabled and the sig has forall-bound vars,
         // instantiate the scheme and register scoped type variables so that
         // body annotations can reference the same type variables.
         let scoped_var_ids: Vec<u32>;
+        // The signature's variables, by id, as the copy checked here has them.
+        let mut sig_instance: FxHashMap<u32, Ty> = FxHashMap::default();
         let declared_ty = if self.scoped_type_variables {
             if let Some(sig) = &value_def.sig {
                 if !sig.vars.is_empty() {
                     let (instantiated, subst) = crate::instantiate::instantiate_scoped(self, sig);
                     scoped_var_ids = sig.vars.iter().map(|v| v.id).collect();
                     self.push_scoped_type_vars(&subst);
+                    sig_instance = subst;
                     Some(instantiated)
                 } else {
                     scoped_var_ids = Vec::new();
@@ -9938,7 +10136,9 @@ impl TyCtxt {
                     sig.vars.clone()
                 };
                 let scheme = Scheme::poly(vars, sig.ty.clone());
-                crate::instantiate::instantiate_scoped(self, &scheme).0
+                let (instantiated, subst) = crate::instantiate::instantiate_scoped(self, &scheme);
+                sig_instance = subst;
+                instantiated
             })
         };
 
@@ -9984,10 +10184,32 @@ impl TyCtxt {
 
         // Solve constraints accumulated during this binding's inference.
         // Unsolved constraints (involving type variables) become part of the scheme.
+        // A signature's own variables are not defaulted: their constraints
+        // must come from the signature (#97).
+        let check_context = value_def.sig.is_some()
+            && !self.checking_instance_methods
+            && self.diag.error_count() == errors_at_start;
+        let outer_rigid = std::mem::take(&mut self.rigid_vars);
+        if check_context {
+            for ty in sig_instance.values() {
+                if let Ty::Var(v) = self.subst.apply_resolved(ty) {
+                    self.rigid_vars.insert(v.id);
+                }
+            }
+        }
         let unsolved = self.solve_constraints_partition(constraint_start);
+        self.rigid_vars = outer_rigid;
+        if check_context {
+            if let Some(sig) = &value_def.sig {
+                self.check_signature_context(value_def, sig, &sig_instance, &unsolved);
+            }
+        }
 
         // Generalize and store the scheme
         let final_ty = self.apply_subst(&inferred_ty);
+        if !self.checking_instance_methods && self.diag.error_count() == errors_at_start {
+            self.check_ambiguous_container_number(value_def, &final_ty, &unsolved);
+        }
         // A record field accessor generated by lowering has no signature, but
         // its scheme (`T a -> FieldType`) was registered with the data type.
         // Re-inference can lose the field type (`rd :: R -> Integer` came out
@@ -10020,6 +10242,172 @@ impl TyCtxt {
 
         self.def_schemes.insert(value_def.id, scheme.clone());
         self.env.insert_global(value_def.id, scheme);
+    }
+
+    /// Report a numeric constraint on a container whose type nothing
+    /// determines: `length 1` asks for `Num (t a)`, with `t` in neither the
+    /// definition's type nor anything else, so no instance can ever be
+    /// chosen. GHC rejects it as ambiguous; bhc made it part of the scheme
+    /// and failed later in code generation (#97).
+    fn check_ambiguous_container_number(
+        &mut self,
+        value_def: &ValueDef,
+        final_ty: &Ty,
+        unsolved: &[Constraint],
+    ) {
+        let in_type: rustc_hash::FxHashSet<u32> =
+            final_ty.free_vars().iter().map(|v| v.id).collect();
+        for constraint in unsolved {
+            if !matches!(
+                constraint.class.as_str(),
+                "Num" | "Fractional" | "Integral" | "Floating" | "RealFrac" | "RealFloat"
+            ) {
+                continue;
+            }
+            let [arg] = constraint.args.as_slice() else {
+                continue;
+            };
+            let arg = self.subst.apply_resolved(arg);
+            let Ty::App(head, _) = &arg else {
+                continue;
+            };
+            let Ty::Var(head) = self.subst.apply_resolved(head) else {
+                continue;
+            };
+            if in_type.contains(&head.id) {
+                continue;
+            }
+            // The container is `t`, its other variables `a`, `b`, ...
+            let others: Vec<TyVar> = arg
+                .free_vars()
+                .into_iter()
+                .filter(|v| v.id != head.id)
+                .collect();
+            let mut names = signature_variable_names(&others);
+            names.insert(head.id, "t".to_string());
+            let shown = crate::diagnostics::pretty_ty(&rename_vars(&arg, &names));
+            let class = constraint.class.as_str();
+            let diag = Diagnostic::error(format!(
+                "No instance for `{class} {shown}` in `{}`",
+                value_def.name.as_str()
+            ))
+            .with_code("E0006")
+            .with_label(
+                self.full_span(constraint.span),
+                "a number is used here where a container is expected",
+            )
+            .with_note(
+                "nothing determines the container type `t`, and no container is a number"
+                    .to_string(),
+            );
+            self.emit_error(diag);
+            return;
+        }
+    }
+
+    /// Report a constraint the definition needs on one of its signature's
+    /// type variables that the signature's context does not provide:
+    /// `g :: a -> a; g x = x + 1` compiled, and its `Num a` was defaulted to
+    /// `Int` (#97).
+    ///
+    /// Only the standard classes, whose superclasses are known here, are
+    /// checked; a variable the context gives any other class is skipped,
+    /// since that class may have the needed one as a superclass.
+    fn check_signature_context(
+        &mut self,
+        value_def: &ValueDef,
+        sig: &Scheme,
+        sig_instance: &FxHashMap<u32, Ty>,
+        needed: &[Constraint],
+    ) {
+        // What the context gives each signature variable.
+        let mut given: FxHashMap<u32, Vec<&'static str>> = FxHashMap::default();
+        let mut opaque: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        for constraint in &sig.constraints {
+            let [Ty::Var(v)] = constraint.args.as_slice() else {
+                // A context on a compound type (`Show (f a)`) may provide
+                // anything for its variables.
+                for arg in &constraint.args {
+                    for v in arg.free_vars() {
+                        if let Some(Ty::Var(w)) = sig_instance
+                            .get(&v.id)
+                            .map(|t| self.subst.apply_resolved(t))
+                        {
+                            opaque.insert(w.id);
+                        }
+                    }
+                }
+                continue;
+            };
+            let Some(Ty::Var(w)) = sig_instance
+                .get(&v.id)
+                .map(|t| self.subst.apply_resolved(t))
+            else {
+                continue;
+            };
+            match standard_class_closure(constraint.class.as_str()) {
+                Some(classes) => given.entry(w.id).or_default().extend(classes),
+                None => {
+                    opaque.insert(w.id);
+                }
+            }
+        }
+        let names: FxHashMap<u32, String> = {
+            let declared: Vec<TyVar> = sig_instance
+                .values()
+                .filter_map(|t| match self.subst.apply_resolved(t) {
+                    Ty::Var(v) => Some(v),
+                    _ => None,
+                })
+                .collect();
+            signature_variable_names(&declared)
+        };
+        for constraint in needed {
+            let class = constraint.class.as_str();
+            if standard_class_closure(class).is_none() {
+                continue;
+            }
+            let [arg] = constraint.args.as_slice() else {
+                continue;
+            };
+            let Ty::Var(v) = self.subst.apply_resolved(arg) else {
+                continue;
+            };
+            if !self.rigid_vars_of(sig_instance).contains(&v.id) || opaque.contains(&v.id) {
+                continue;
+            }
+            if given.get(&v.id).is_some_and(|g| g.contains(&class)) {
+                continue;
+            }
+            let var = names.get(&v.id).map_or("a", String::as_str);
+            let diag = Diagnostic::error(format!(
+                "No instance for `{class} {var}` in `{}`",
+                value_def.name.as_str()
+            ))
+            .with_code("E0040")
+            .with_label(
+                self.full_span(value_def.span),
+                format!("the definition needs `{class} {var}`"),
+            )
+            .with_note(format!(
+                "add `{class} {var}` to the context of `{}`'s signature",
+                value_def.name.as_str()
+            ));
+            self.emit_error(diag);
+            return;
+        }
+    }
+
+    /// The ids the signature's variables have under the current
+    /// substitution.
+    fn rigid_vars_of(&self, sig_instance: &FxHashMap<u32, Ty>) -> rustc_hash::FxHashSet<u32> {
+        sig_instance
+            .values()
+            .filter_map(|t| match self.subst.apply_resolved(t) {
+                Ty::Var(v) => Some(v.id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// A signature's type variables are rigid: the definition must work for
@@ -10074,6 +10462,7 @@ impl TyCtxt {
                     ),
                 };
                 let diag = Diagnostic::error(message)
+                    .with_code("E0010")
                     .with_label(self.full_span(value_def.span), label)
                     .with_note(format!(
                         "a type variable in a signature stands for every type: \
@@ -10361,7 +10750,78 @@ impl TyCtxt {
             def_schemes,
             binder_types,
             type_aliases: self.type_aliases.clone(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Whether `def` is a record field selector lowering generated.
+    pub(crate) fn is_field_selector(&self, def: &bhc_hir::ValueDef) -> bool {
+        self.field_name_to_con
+            .get(&def.name)
+            .is_some_and(|fields| fields.iter().any(|(_, acc)| *acc == def.id))
+    }
+
+    /// `-Wmissing-signatures` (in `-Wall`): a top-level binding written
+    /// without a type signature, with the type inferred for it. Record field
+    /// selectors and bindings lowering generates (`$...`) are not written,
+    /// so they are skipped. The driver shows these only when the flag is on.
+    #[must_use]
+    pub fn missing_signature_warnings(&self, hir: &Module) -> Vec<Diagnostic> {
+        let mut warnings = Vec::new();
+        for item in &hir.items {
+            let bhc_hir::Item::Value(def) = item else {
+                continue;
+            };
+            let name = def.name.as_str();
+            if def.sig.is_some() || name.starts_with('$') {
+                continue;
+            }
+            if self.is_field_selector(def) {
+                continue;
+            }
+            let Some(scheme) = self.def_schemes.get(&def.id) else {
+                continue;
+            };
+            // Through the substitution's chains, as the binding was
+            // compiled: printed as stored, `double x = x * 2` read
+            // `a -> Int`.
+            let resolved = Scheme {
+                vars: scheme.vars.clone(),
+                constraints: scheme
+                    .constraints
+                    .iter()
+                    .map(|c| {
+                        Constraint::new_multi(
+                            c.class,
+                            c.args
+                                .iter()
+                                .map(|a| self.subst.apply_resolved(a))
+                                .collect(),
+                            c.span,
+                        )
+                    })
+                    .collect(),
+                ty: self.subst.apply_resolved(&scheme.ty),
+            };
+            let signature = crate::diagnostics::pretty_signature(&resolved);
+            // The name at the start of the definition, not every equation.
+            let lo = def.span.lo.0;
+            let len = u32::try_from(name.len()).unwrap_or(0);
+            let at_name = if def.span.is_dummy() || def.span.len() < len {
+                def.span
+            } else {
+                Span::from_raw(lo, lo + len)
+            };
+            warnings.push(
+                Diagnostic::warning(format!(
+                    "top-level binding with no type signature: `{name} :: {signature}`"
+                ))
+                .with_code("W0002")
+                .with_label(self.full_span(at_name), "add a type signature")
+                .with_note(format!("inferred: {name} :: {signature}")),
+            );
+        }
+        warnings
     }
 }
 

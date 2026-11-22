@@ -49,8 +49,23 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     record_class_method_use(ctx, class, def_ref, &result);
                 }
                 if let Some((class, of_result)) = ctx.class_op_defs.get(&def_ref.def_id).copied() {
-                    if let Ty::Fun(argument, returned) = &result {
-                        let operand = if of_result { returned } else { argument };
+                    // `mempty` is not a function: the class applies to its
+                    // whole type, so `mempty :: Int` is checked at `Int`.
+                    let whole;
+                    let operand = match &result {
+                        Ty::Fun(argument, returned) => {
+                            Some(if of_result { returned } else { argument })
+                        }
+                        other if of_result => {
+                            whole = Box::new(other.clone());
+                            Some(&whole)
+                        }
+                        _ => None,
+                    };
+                    if let Some(operand) = operand {
+                        if matches!(class, "Fractional" | "Floating" | "RealFrac" | "RealFloat") {
+                            ctx.fractional_operands.push(operand.as_ref().clone());
+                        }
                         ctx.class_op_uses
                             .push((class, operand.as_ref().clone(), def_ref.span));
                     }

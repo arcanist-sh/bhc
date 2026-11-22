@@ -479,6 +479,7 @@ dependencies = [
  "bhc-target",
  "pretty_assertions",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "toml",
@@ -548,6 +549,7 @@ name = "bhc-hir-to-core"
 version = "0.2.30"
 dependencies = [
  "bhc-core",
+ "bhc-diagnostics",
  "bhc-hir",
  "bhc-index",
  "bhc-intern",

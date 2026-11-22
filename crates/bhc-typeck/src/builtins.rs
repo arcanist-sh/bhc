@@ -2651,27 +2651,45 @@ impl Builtins {
             ),
             (
                 "sqrt",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             (
                 "exp",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             (
                 "log",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             (
                 "sin",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             (
                 "cos",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             (
                 "tan",
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone())),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
             ),
             // Comparison
             ("compare", {
@@ -6419,90 +6437,82 @@ impl Builtins {
             Scheme::mono(self.double_ty.clone()),
         );
 
-        // IORef operations at fixed DefIds 10400-10404
+        // IORef operations at fixed DefIds 10400-10406, at their real types.
+        // They used to take the reference as its own contents
+        // (`readIORef :: a -> IO a`), which held only while every name had
+        // that typing; `writeIORef r "x"` on an `IORef Int` compiled (#97).
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let a_ty = Ty::Var(a.clone());
-            let io_a = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(a_ty.clone()),
-            );
-            let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
-
-            // newIORef :: a -> IO a
-            env.register_value(
-                DefId::new(10400),
-                Symbol::intern("newIORef"),
-                Scheme::poly(vec![a.clone()], Ty::fun(a_ty.clone(), io_a.clone())),
-            );
-            // readIORef :: a -> IO a (IORef is opaque ptr, treated as `a`)
-            env.register_value(
-                DefId::new(10401),
-                Symbol::intern("readIORef"),
-                Scheme::poly(vec![a.clone()], Ty::fun(a_ty.clone(), io_a.clone())),
-            );
-            // writeIORef :: a -> a -> IO ()
-            env.register_value(
-                DefId::new(10402),
-                Symbol::intern("writeIORef"),
-                Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(a_ty.clone(), Ty::fun(a_ty.clone(), io_unit.clone())),
-                ),
-            );
-            // modifyIORef :: a -> (a -> a) -> IO ()
-            env.register_value(
-                DefId::new(10403),
-                Symbol::intern("modifyIORef"),
-                Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(
-                        a_ty.clone(),
-                        Ty::fun(Ty::fun(a_ty.clone(), a_ty.clone()), io_unit.clone()),
-                    ),
-                ),
-            );
-            // modifyIORef' :: a -> (a -> a) -> IO ()
-            env.register_value(
-                DefId::new(10404),
-                Symbol::intern("modifyIORef'"),
-                Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(
-                        a_ty.clone(),
-                        Ty::fun(Ty::fun(a_ty.clone(), a_ty.clone()), io_unit),
-                    ),
-                ),
-            );
-
-            // atomicModifyIORef :: IORef a -> (a -> (a, b)) -> IO b
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
             let b_ty = Ty::Var(b.clone());
-            let io_b = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(b_ty.clone()),
+            let io = |t: Ty| Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(t));
+            let ref_a = Ty::App(
+                Box::new(Ty::Con(TyCon::new(
+                    Symbol::intern("IORef"),
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                ))),
+                Box::new(a_ty.clone()),
             );
+            let io_unit = io(Ty::unit());
+            let endo = Ty::fun(a_ty.clone(), a_ty.clone());
             let pair_ab = Ty::Tuple(vec![a_ty.clone(), b_ty.clone()]);
-            env.register_value(
-                DefId::new(10405),
-                Symbol::intern("atomicModifyIORef"),
-                Scheme::poly(
+            let schemes = [
+                // newIORef :: a -> IO (IORef a)
+                (
+                    10400,
+                    "newIORef",
+                    vec![a.clone()],
+                    Ty::fun(a_ty.clone(), io(ref_a.clone())),
+                ),
+                // readIORef :: IORef a -> IO a
+                (
+                    10401,
+                    "readIORef",
+                    vec![a.clone()],
+                    Ty::fun(ref_a.clone(), io(a_ty.clone())),
+                ),
+                // writeIORef :: IORef a -> a -> IO ()
+                (
+                    10402,
+                    "writeIORef",
+                    vec![a.clone()],
+                    Ty::fun(ref_a.clone(), Ty::fun(a_ty.clone(), io_unit.clone())),
+                ),
+                // modifyIORef, modifyIORef' :: IORef a -> (a -> a) -> IO ()
+                (
+                    10403,
+                    "modifyIORef",
+                    vec![a.clone()],
+                    Ty::fun(ref_a.clone(), Ty::fun(endo.clone(), io_unit.clone())),
+                ),
+                (
+                    10404,
+                    "modifyIORef'",
+                    vec![a.clone()],
+                    Ty::fun(ref_a.clone(), Ty::fun(endo, io_unit)),
+                ),
+                // atomicModifyIORef, atomicModifyIORef' ::
+                //     IORef a -> (a -> (a, b)) -> IO b
+                (
+                    10405,
+                    "atomicModifyIORef",
                     vec![a.clone(), b.clone()],
                     Ty::fun(
-                        a_ty.clone(),
-                        Ty::fun(Ty::fun(a_ty.clone(), pair_ab.clone()), io_b.clone()),
+                        ref_a.clone(),
+                        Ty::fun(Ty::fun(a_ty.clone(), pair_ab.clone()), io(b_ty.clone())),
                     ),
                 ),
-            );
-            // atomicModifyIORef' :: IORef a -> (a -> (a, b)) -> IO b
-            env.register_value(
-                DefId::new(10406),
-                Symbol::intern("atomicModifyIORef'"),
-                Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(a_ty.clone(), Ty::fun(Ty::fun(a_ty.clone(), pair_ab), io_b)),
+                (
+                    10406,
+                    "atomicModifyIORef'",
+                    vec![a, b],
+                    Ty::fun(ref_a, Ty::fun(Ty::fun(a_ty, pair_ab), io(b_ty))),
                 ),
-            );
+            ];
+            for (id, name, vars, ty) in schemes {
+                env.register_value(DefId::new(id), Symbol::intern(name), Scheme::poly(vars, ty));
+            }
         }
 
         // Data.Either extra operations at fixed DefIds 10600-10601

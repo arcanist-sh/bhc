@@ -122,8 +122,10 @@ impl Ord for Key {
                 bhc_rts_alloc::object::order_key(self.raw as *const u8)
                     .cmp(&bhc_rts_alloc::object::order_key(other.raw as *const u8))
             },
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
+            (None, Some(b)) => word_vs_double_content(self.raw, b).unwrap_or(Ordering::Less),
+            (Some(a), None) => {
+                word_vs_double_content(other.raw, a).map_or(Ordering::Greater, Ordering::reverse)
+            }
         }
     }
 }
@@ -210,6 +212,47 @@ unsafe fn char_list_key_bytes(mut p: *const u8) -> Vec<u8> {
 const ENUM_KIND_MASK: i64 = 0xFFFF;
 const ENUM_KIND_SHIFT: i64 = 16;
 
+/// The first byte of a `Double` key's content. No other content starts with
+/// it: text and string contents are UTF-8, where `0xFF` never occurs, and an
+/// enumeration's is eight bytes, not nine.
+const DOUBLE_KEY_MARKER: u8 = 0xFF;
+
+/// A `Double`'s bits as eight bytes whose byte order is the numbers' order:
+/// the sign bit flipped for a positive number, every bit for a negative one.
+fn double_order_bytes(bits: i64) -> [u8; 8] {
+    let bits = bits as u64;
+    let ordered = if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    };
+    ordered.to_be_bytes()
+}
+
+/// Kind 4: the content of a `Double` (or `Float`) key, [`DOUBLE_KEY_MARKER`]
+/// then [`double_order_bytes`]. As machine words, the bit patterns of
+/// negative doubles sort in reverse (#157).
+fn double_key_bytes(bits: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(DOUBLE_KEY_MARKER);
+    out.extend_from_slice(&double_order_bytes(bits));
+    out
+}
+
+/// How a key with no content compares with a `Double` key's content: as the
+/// double its word holds. `0.0` is that key (its bits are the word 0, which
+/// is never interned, or `Int` key 0 would get a content too).
+fn word_vs_double_content(raw: i64, content: &[u8]) -> Option<Ordering> {
+    match content {
+        [DOUBLE_KEY_MARKER, rest @ ..] if rest.len() == 8 => {
+            // SAFETY: a key is a value word codegen passed.
+            let bits = unsafe { bhc_rts_alloc::object::order_key(raw as *const u8) };
+            Some(double_order_bytes(bits).as_slice().cmp(rest))
+        }
+        _ => None,
+    }
+}
+
 /// The constructor tag of a nullary-constructor value (`[tag]`).
 unsafe fn enum_key_bytes(p: *const u8) -> Vec<u8> {
     let tag = unsafe { bhc_rts_alloc::object::tag(p) };
@@ -236,14 +279,21 @@ unsafe fn enum_key_bytes(p: *const u8) -> Vec<u8> {
 /// For `kind` 1 the key must be a live `BhcText`; for `kind` 2 a `[Char]`
 /// cons list; for `kind` 3 a constructor of a type whose field-less
 /// constructors all have tags below the threshold in the kind's upper bits
-/// (pandoc's `Set Extension`). Kind 0 does not dereference.
+/// (pandoc's `Set Extension`). Kinds 0 and 4 (a `Double`, the word being
+/// its bits) do not dereference.
 #[no_mangle]
 pub unsafe extern "C" fn bhc_container_key(kind: i64, raw: i64) -> i64 {
-    if kind == 0 || raw == 0 {
+    if kind & ENUM_KIND_MASK == 4 {
+        // `0.0` and `-0.0` are equal, and `0.0` (the word 0) stays as it is.
+        if raw == 0 || raw == i64::MIN {
+            return 0;
+        }
+    } else if kind == 0 || raw == 0 {
         return raw;
     }
     let ptr = raw as *const u8;
     let bytes = match kind & ENUM_KIND_MASK {
+        4 => double_key_bytes(raw),
         1 => unsafe { text_key_bytes(ptr) },
         2 => unsafe { char_list_key_bytes(ptr) },
         3 => {

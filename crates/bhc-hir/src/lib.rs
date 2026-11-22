@@ -873,6 +873,11 @@ pub struct Module {
     pub strict_data: bool,
     /// Whether {-# LANGUAGE `OverloadedLists` #-} is enabled.
     pub overloaded_lists: bool,
+    /// Type names this module declares and also writes qualified to mean an
+    /// imported type of the same name (`newtype Doc = Doc (Ann.Doc ())`).
+    /// Type constructors are identified by bare name, so for these names the
+    /// local declaration's kind does not describe every use.
+    pub shadowed_type_names: Vec<Symbol>,
 }
 
 /// An export specification.

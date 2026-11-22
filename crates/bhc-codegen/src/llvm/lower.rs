@@ -8287,7 +8287,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => {
                 let x = self.lower_f64_operand(args[0], name)?;
                 let r = self.call_double_rts(&format!("bhc_{name}_double"), &[x])?;
-                Ok(Some(self.f64_to_ptr(r)?.into()))
+                Ok(Some(self.floating_result(args[0], r)?.into()))
             }
             // `x ** y`, and `x ^^ n` as the same power with the exponent
             // converted: both were stubs that aborted.
@@ -8305,7 +8305,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     self.lower_f64_operand(args[1], name)?
                 };
                 let r = self.call_double_rts("bhc_pow_double", &[x, y])?;
-                Ok(Some(self.f64_to_ptr(r)?.into()))
+                Ok(Some(self.floating_result(args[0], r)?.into()))
             }
             // logBase b x = log x / log b
             "logBase" => {
@@ -8317,7 +8317,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .builder()
                     .build_float_div(log_x, log_b, "log_base")
                     .map_err(|e| CodegenError::Internal(format!("logBase: {e:?}")))?;
-                Ok(Some(self.f64_to_ptr(r)?.into()))
+                Ok(Some(self.floating_result(args[0], r)?.into()))
             }
             "isNaN" | "isInfinite" => {
                 let x = self.lower_f64_operand(args[0], name)?;
@@ -8407,6 +8407,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "denominator" => self.lower_builtin_rational_unary(args[0], 1000902, "denominator"),
             "toRational" => self.lower_builtin_to_rational(args[0]),
             "fromRational" => self.lower_builtin_from_rational(args[0]),
+            // `recip` at a floating type is `1 / x`; it called the Rational
+            // runtime function on the Double and crashed.
+            "recip" if self.is_floating_operand(args[0]) => {
+                let val = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("recip: no value".to_string()))?;
+                let x = self.coerce_to_f64(val)?;
+                let one = self.type_mapper().f64_type().const_float(1.0);
+                let quotient = self
+                    .builder()
+                    .build_float_div(one, x, "recip")
+                    .map_err(|e| CodegenError::Internal(format!("recip: {e:?}")))?;
+                Ok(Some(quotient.into()))
+            }
             "recip" => self.lower_builtin_rational_unary(args[0], 1000914, "recip"),
 
             // Numeric conversions (identity for BHC's single Int type)
@@ -9137,10 +9151,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 "set_is_proper_subset_of",
             ),
             "Data.Set.findMin" => {
-                self.lower_builtin_set_find_extremum(args[0], 1132, "set_find_min")
+                self.lower_builtin_set_find_extremum(args[0], 1000132, "set_find_min")
             }
             "Data.Set.findMax" => {
-                self.lower_builtin_set_find_extremum(args[0], 1133, "set_find_max")
+                self.lower_builtin_set_find_extremum(args[0], 1000133, "set_find_max")
             }
             "Data.Set.deleteMin" => {
                 self.lower_builtin_set_delete_extremum(args[0], 1000134, "set_delete_min")
@@ -11301,6 +11315,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 && self.derived_to_enum_fns.contains_key(&type_name)
             {
                 return self.lower_enum_from_to_user_enum(from_expr, to_expr, &type_name);
+            }
+        }
+        // `[False .. True]`: by constructor tag, as `[False ..]` is.
+        if self.standard_enum_last_tag(from_expr).is_some() {
+            if let Some(list) = self.lower_user_enum_range(from_expr, None, Some(to_expr))? {
+                return Ok(Some(list));
             }
         }
         if self.builtin_at_integer(from_expr) {
@@ -18623,6 +18643,52 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(self.type_mapper().ptr_type().const_null().into()))
     }
 
+    /// Return null from the current function when `value` is null, the
+    /// exception sentinel, so the exception propagates instead of `value`'s
+    /// tag or fields being read. Does nothing in a function that does not
+    /// return a pointer, which has no way to pass the sentinel on.
+    fn propagate_null_sentinel(
+        &mut self,
+        value: PointerValue<'ctx>,
+        what: &str,
+    ) -> CodegenResult<()> {
+        let Some(current_fn) = self
+            .builder()
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+        else {
+            return Ok(());
+        };
+        let returns_ptr = current_fn
+            .get_type()
+            .get_return_type()
+            .is_some_and(|t| matches!(t, inkwell::types::BasicTypeEnum::PointerType(_)));
+        if !returns_ptr {
+            return Ok(());
+        }
+        let ptr_type = self.type_mapper().ptr_type();
+        let is_null = self
+            .builder()
+            .build_is_null(value, &format!("{what}_is_null"))
+            .map_err(|e| CodegenError::Internal(format!("null check: {:?}", e)))?;
+        let skip_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, &format!("{what}_null_skip"));
+        let cont_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, &format!("{what}_case_cont"));
+        self.builder()
+            .build_conditional_branch(is_null, skip_block, cont_block)
+            .map_err(|e| CodegenError::Internal(format!("null br: {:?}", e)))?;
+        self.builder().position_at_end(skip_block);
+        let null = ptr_type.const_null();
+        self.builder()
+            .build_return(Some(&null))
+            .map_err(|e| CodegenError::Internal(format!("null ret: {:?}", e)))?;
+        self.builder().position_at_end(cont_block);
+        Ok(())
+    }
+
     /// Emit a loop that walks a [Char] linked list and prints each character.
     fn lower_print_char_list(&mut self, str_expr: &Expr) -> CodegenResult<()> {
         let str_val = self
@@ -18637,15 +18703,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 ))
             }
         };
+        let list_ptr = self.build_force(list_ptr.into())?.into_pointer_value();
 
-        let tm = self.type_mapper();
         let current_fn = self
             .builder()
             .get_insert_block()
             .and_then(|b| b.get_parent())
             .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
 
-        let print_char_fn = self
+        let print_char_fn = *self
             .functions
             .get(&VarId::new(1000009))
             .ok_or_else(|| CodegenError::Internal("bhc_print_char not declared".to_string()))?;
@@ -18671,18 +18737,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_header);
         let current_node = self
             .builder()
-            .build_phi(tm.ptr_type(), "cur_node")
+            .build_phi(self.type_mapper().ptr_type(), "cur_node")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
         current_node.add_incoming(&[(&list_ptr, pre_loop_block)]);
 
+        // A string (or a tail of it) that raised is the null sentinel:
+        // `putStrLn (f x)` where `f x` hits `error` must propagate it, not
+        // read a tag through null (it segfaulted, and LLVM then assumed the
+        // callee's null result away).
+        let node_ptr = current_node.as_basic_value().into_pointer_value();
+        self.propagate_null_sentinel(node_ptr, "print_node")?;
+
         // Load tag from current node
-        let tag = self.extract_adt_tag(current_node.as_basic_value().into_pointer_value())?;
+        let tag = self.extract_adt_tag(node_ptr)?;
         let is_nil = self
             .builder()
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                self.type_mapper().i64_type().const_zero(),
                 "is_nil",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -18692,7 +18765,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract char, print it, advance to tail
         self.builder().position_at_end(loop_body);
-        let node_ptr = current_node.as_basic_value().into_pointer_value();
 
         // Extract head (char) at field 0
         let head_ptr = self.extract_adt_field(node_ptr, 2, 0)?;
@@ -18701,10 +18773,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Truncate to i32 for bhc_print_char
         let char_i32 = self
             .builder()
-            .build_int_truncate(char_val, tm.i32_type(), "char_i32")
+            .build_int_truncate(char_val, self.type_mapper().i32_type(), "char_i32")
             .map_err(|e| CodegenError::Internal(format!("failed to truncate: {:?}", e)))?;
         self.builder()
-            .build_call(*print_char_fn, &[char_i32.into()], "")
+            .build_call(print_char_fn, &[char_i32.into()], "")
             .map_err(|e| CodegenError::Internal(format!("failed to call print_char: {:?}", e)))?;
 
         // Extract tail at field 1
@@ -18883,8 +18955,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // A Char prints as its `show` (`'B'`), not as its code point:
-        // `putStrLn (show x)` with `show` typed at Char.
-        if self.is_char_type(&expr_ty) {
+        // `putStrLn (show x)` with `show` typed at Char. A `Float` likewise,
+        // or it printed as a Double (`print (sqrt (2 :: Float))` was
+        // `1.4142135381698608`).
+        let single_float = self.is_single_float_type(&expr_ty)
+            || matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_single_float_type(a));
+        if self.is_char_type(&expr_ty) || single_float {
+            let expr_ty = if single_float {
+                Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("Float"),
+                    bhc_types::Kind::Star,
+                ))
+            } else {
+                expr_ty.clone()
+            };
             let span = bhc_span::Span::default();
             let string_ty = Ty::List(Box::new(expr_ty.clone()));
             let show_var = Var {
@@ -19772,7 +19856,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// How a container key must be read for equality: 0 = machine word (the
     /// default, and what a `Map Int v` wants), 1 = `Text` handle, 2 = `[Char]`
-    /// cons list.
+    /// cons list, 3 = an enumeration (see `enum_key_kind`), 4 = a `Double`
+    /// or `Float`.
     ///
     /// A Map orders its keys as machine words, so a boxed key compares by
     /// ADDRESS and two equal `Text`s never match. `bhc_container_key` fixes
@@ -19784,6 +19869,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             1
         } else if self.is_string_type(ty) {
             2
+        } else if matches!(ty, Ty::Con(_)) && self.is_float_type(ty) {
+            // A `Double` or `Float`: as machine words, negative keys sorted
+            // in reverse (#157).
+            4
         } else {
             self.enum_key_kind(ty).unwrap_or_default()
         }
@@ -19917,7 +20006,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// where every word became a key of its own. 0 when the type names no
     /// container, or containers whose keys differ in kind (`mapKeys`).
     fn builtin_ty_key_kind(&self) -> u64 {
-        let mut t = &self.current_builtin_ty;
+        self.key_kind_of_builtin_ty(&self.current_builtin_ty)
+    }
+
+    /// [`builtin_ty_key_kind`](Self::builtin_ty_key_kind) for the type of any
+    /// occurrence of a container builtin.
+    fn key_kind_of_builtin_ty(&self, ty: &Ty) -> u64 {
+        let mut t = ty;
         while let Ty::Forall(_, body) = t {
             t = body;
         }
@@ -20702,6 +20797,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// A variable the checker typed `Double` or `Float`. The variables a
+    /// `case` alternative or a lambda pattern binds carry no `ty`, and under
+    /// the eager IO model an infix operator's recorded type is its
+    /// application's result, not its own, so the operand's checked type is
+    /// the one thing that says a comparison is at a floating type.
+    fn operand_checked_floating(expr: &Expr) -> bool {
+        matches!(expr, Expr::Var(v, _)
+            if matches!(v.rep(), bhc_core::Rep::Double | bhc_core::Rep::Float))
+    }
+
     /// Check if a fully-applied expression returns Double/Float.
     fn expr_returns_double(&self, expr: &Expr) -> bool {
         match expr {
@@ -20728,7 +20833,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                                 | "tanh"
                                 | "recip"
                         ) {
-                            return true;
+                            // At `Float` they return a `Float`.
+                            return !self.is_single_float_type(&arg.ty())
+                                && !matches!(&var.ty, Ty::Fun(a, _)
+                                    if self.is_single_float_type(a));
                         }
                         // Type-preserving `Num` ops: the result type equals the
                         // argument's, so a `Double` argument means a `Double`
@@ -20745,7 +20853,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                             Expr::Var(var, _) => {
                                 let n = var.name.as_str();
                                 if matches!(n, "/" | "**") {
-                                    return true;
+                                    return !matches!(&var.ty, Ty::Fun(a, _)
+                                        if self.is_single_float_type(a));
                                 }
                                 // Type-based: check if the partially-applied function returns Double
                                 // For a binary function A -> B -> C, after one application we have B -> C
@@ -28549,6 +28658,43 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Call a runtime function of doubles to a double (`bhc_sinh_double`,
     /// `bhc_pow_double`), declaring it on first use.
+    /// Whether `ty` is `Float` (not `Double`).
+    fn is_single_float_type(&self, ty: &Ty) -> bool {
+        self.is_float_type(ty) && !self.is_double_type(ty)
+    }
+
+    /// Whether the floating builtin being lowered is used at `Float`: by its
+    /// resolved occurrence type, or by its first argument's type.
+    fn builtin_at_single_float(&self, first_arg: &Expr) -> bool {
+        matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_single_float_type(a))
+            || self.is_single_float_type(&first_arg.ty())
+    }
+
+    /// Box the `f64` result of a floating builtin. At `Float` it is rounded
+    /// to `Float` precision first: computed in `f64`, `sqrt x * sqrt x` at
+    /// `x = 2 :: Float` was `2.0`, where GHC's `Float` gives `1.9999999`.
+    fn floating_result(
+        &mut self,
+        first_arg: &Expr,
+        r: FloatValue<'ctx>,
+    ) -> CodegenResult<PointerValue<'ctx>> {
+        let r = if self.builtin_at_single_float(first_arg) {
+            let err = |e: inkwell::builder::BuilderError| {
+                CodegenError::Internal(format!("Float rounding: {e:?}"))
+            };
+            let single = self
+                .builder()
+                .build_float_trunc(r, self.type_mapper().f32_type(), "to_float")
+                .map_err(err)?;
+            self.builder()
+                .build_float_ext(single, self.type_mapper().f64_type(), "from_float")
+                .map_err(err)?
+        } else {
+            r
+        };
+        self.f64_to_ptr(r)
+    }
+
     fn call_double_rts(
         &mut self,
         symbol: &str,
@@ -28597,7 +28743,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CodegenError::Internal(format!("{}: returned void", name)))?;
-        Ok(Some(self.f64_to_ptr(result.into_float_value())?.into()))
+        Ok(Some(
+            self.floating_result(expr, result.into_float_value())?
+                .into(),
+        ))
     }
 
     /// Lower a binary math function (atan2).
@@ -28627,7 +28776,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CodegenError::Internal(format!("{}: returned void", name)))?;
-        Ok(Some(self.f64_to_ptr(result.into_float_value())?.into()))
+        Ok(Some(
+            self.floating_result(expr1, result.into_float_value())?
+                .into(),
+        ))
     }
 
     /// Lower float-to-int conversion (ceiling, floor, round, truncate).
@@ -28946,6 +29098,51 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         matches!(&self.current_builtin_ty, Ty::Fun(a, _)
             if self.is_double_type(a) || self.is_float_type(a))
             || self.expr_returns_double(first_arg)
+    }
+
+    /// Whether the argument of `recip` is a `Double` or `Float`, not a
+    /// `Rational`.
+    fn is_floating_operand(&self, arg: &Expr) -> bool {
+        let ty = arg.ty();
+        !self.is_rational_expr(arg)
+            && (self.builtin_at_floating(arg)
+                || self.is_double_type(&ty)
+                || self.is_float_type(&ty))
+    }
+
+    /// `succ` (`step` 1) or `pred` (`step` -1) at `Integer`, with the
+    /// runtime's arbitrary-precision addition: the `Int` path added to the
+    /// number's pointer, and showing the result crashed.
+    fn integer_step(
+        &mut self,
+        expr: &Expr,
+        step: i64,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let val = self
+            .lower_expr(expr)?
+            .ok_or_else(|| CodegenError::Internal("succ/pred: no value".to_string()))?;
+        let n = self.value_to_ptr(val)?;
+        let function = |this: &Self, id: usize| {
+            this.functions.get(&VarId::new(id)).copied().ok_or_else(|| {
+                CodegenError::Internal(format!("Integer RTS function {id} not declared"))
+            })
+        };
+        let from_i64 = function(self, 1000600)?;
+        let add = function(self, 1000603)?;
+        let delta = self.type_mapper().i64_type().const_int(step as u64, true);
+        let delta = self
+            .builder()
+            .build_call(from_i64, &[delta.into()], "step")
+            .map_err(|e| CodegenError::Internal(format!("succ/pred: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("succ/pred: no step".to_string()))?;
+        Ok(self
+            .builder()
+            .build_call(add, &[n.into(), delta.into()], "integer_step")
+            .map_err(|e| CodegenError::Internal(format!("succ/pred: {e:?}")))?
+            .try_as_basic_value()
+            .basic())
     }
 
     fn builtin_at_integer(&self, first_arg: &Expr) -> bool {
@@ -29452,18 +29649,42 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let b_val = self
             .lower_expr(b_expr)?
             .ok_or_else(|| CodegenError::Internal("compare: no rhs".to_string()))?;
-        let a_int = self.coerce_to_int(a_val)?;
-        let b_int = self.coerce_to_int(b_val)?;
         let i64_type = self.type_mapper().i64_type();
-
-        let is_lt = self
-            .builder()
-            .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "cmp_lt")
-            .map_err(|e| CodegenError::Internal(format!("compare: slt: {:?}", e)))?;
-        let is_gt = self
-            .builder()
-            .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "cmp_gt")
-            .map_err(|e| CodegenError::Internal(format!("compare: sgt: {:?}", e)))?;
+        // Doubles compare as doubles: as words, two negative doubles are in
+        // reverse order (`compare (-2) (-1)` at Double was GT).
+        let floating_ty = |t: &Ty| self.is_double_type(t) || self.is_float_type(t);
+        let at_floating = matches!(&self.current_builtin_ty, Ty::Fun(a, _) if floating_ty(a))
+            || floating_ty(&a_expr.ty())
+            || floating_ty(&b_expr.ty())
+            || Self::operand_checked_floating(a_expr)
+            || Self::operand_checked_floating(b_expr)
+            || a_val.is_float_value()
+            || b_val.is_float_value()
+            || self.expr_returns_double(a_expr)
+            || self.expr_returns_double(b_expr);
+        let (is_lt, is_gt) = if at_floating {
+            let a = self.coerce_to_f64(a_val)?;
+            let b = self.coerce_to_f64(b_val)?;
+            (
+                self.builder()
+                    .build_float_compare(inkwell::FloatPredicate::OLT, a, b, "cmp_lt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: olt: {e:?}")))?,
+                self.builder()
+                    .build_float_compare(inkwell::FloatPredicate::OGT, a, b, "cmp_gt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: ogt: {e:?}")))?,
+            )
+        } else {
+            let a_int = self.coerce_to_int(a_val)?;
+            let b_int = self.coerce_to_int(b_val)?;
+            (
+                self.builder()
+                    .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "cmp_lt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: slt: {:?}", e)))?,
+                self.builder()
+                    .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "cmp_gt")
+                    .map_err(|e| CodegenError::Internal(format!("compare: sgt: {:?}", e)))?,
+            )
+        };
 
         // tag = is_lt ? 0 : (is_gt ? 2 : 1)
         let tag_gt_or_eq = self
@@ -32194,6 +32415,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // as its address.
         if Self::is_exception_object_ty(&expr.ty()) {
             return self.create_show_desc_global(20, None, None);
+        }
+        // A defaulted fractional component with no type here
+        // (`(2 ** 3, 1 :: Int)`, `(fromIntegral n / 4, n)`) showed its
+        // Double's bits as an Int.
+        if matches!(expr.ty(), Ty::Var(_) | Ty::Error) && self.expr_returns_double(expr) {
+            return self.get_primitive_show_desc(1);
         }
         // First determine the coerce type
         let coerce = if let Some((c, _, _)) = self.infer_show_from_expr(expr) {
@@ -35320,6 +35547,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower `succ` - successor function (n + 1), or user enum succ via fromEnum/toEnum.
     fn lower_builtin_succ(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if self.standard_enum_last_tag(expr).is_some() {
+            return self.standard_enum_step(expr, 1);
+        }
+        if self.builtin_at_integer(expr) {
+            return self.integer_step(expr, 1);
+        }
         // Check if argument is a user enum type
         if let Some(type_name) = self.infer_adt_type_from_expr(expr) {
             if self.derived_from_enum_fns.contains_key(&type_name)
@@ -35354,6 +35587,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower `pred` - predecessor function (n - 1), or user enum pred via fromEnum/toEnum.
     fn lower_builtin_pred(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if self.standard_enum_last_tag(expr).is_some() {
+            return self.standard_enum_step(expr, -1);
+        }
+        if self.builtin_at_integer(expr) {
+            return self.integer_step(expr, -1);
+        }
         // Check if argument is a user enum type
         if let Some(type_name) = self.infer_adt_type_from_expr(expr) {
             if self.derived_from_enum_fns.contains_key(&type_name)
@@ -35421,8 +35660,144 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
             }
         }
+        // A standard enumeration is its constructor's tag: `fromEnum True`
+        // returned the constructor's address.
+        if self.standard_enum_last_tag(expr).is_some() {
+            let val = self
+                .lower_expr(expr)?
+                .ok_or_else(|| CodegenError::Internal("fromEnum: no value".to_string()))?;
+            return Ok(Some(self.standard_enum_tag(val)?.into()));
+        }
         // Fallback: identity (fromEnum on Int = identity)
         self.lower_expr(expr)
+    }
+
+    /// The last constructor tag of `Bool` (1), `Ordering` (2) or `()` (0)
+    /// when `expr` is one of them, by its type or, when that is not known,
+    /// by the constructor it names.
+    fn standard_enum_last_tag(&self, expr: &Expr) -> Option<u32> {
+        // A builtin's Core type can be missing (`minBound` in
+        // `[minBound .. maxBound :: Bool]`); the type checker's is not.
+        let ty = match (expr.ty(), expr) {
+            (Ty::Error, Expr::Var(var, _)) => var.checked_ty.clone(),
+            (ty, _) => ty,
+        };
+        if self.is_bool_type(&ty) {
+            return Some(1);
+        }
+        if Self::is_ordering_type(&ty) {
+            return Some(2);
+        }
+        if self.is_unit_type(&ty) {
+            return Some(0);
+        }
+        match expr {
+            Expr::Var(var, _) => match var.name.as_str() {
+                "True" | "False" => Some(1),
+                "LT" | "EQ" | "GT" => Some(2),
+                "()" => Some(0),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `succ` (`step` 1) or `pred` (`step` -1) at `Bool`, `Ordering` or
+    /// `()`: the constructor whose tag is `step` from the argument's. They
+    /// took the `Int` path, adding to the constructor's address, so
+    /// `pred GT` printed `GT`. Stepping past the last or first constructor
+    /// is not checked.
+    fn standard_enum_step(
+        &mut self,
+        expr: &Expr,
+        step: i64,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let val = self
+            .lower_expr(expr)?
+            .ok_or_else(|| CodegenError::Internal("succ/pred: no value".to_string()))?;
+        let tag = self.standard_enum_tag(val)?;
+        let delta = self.type_mapper().i64_type().const_int(step as u64, true);
+        let stepped = self
+            .builder()
+            .build_int_add(tag, delta, "enum_step")
+            .map_err(|e| CodegenError::Internal(format!("succ/pred: {e:?}")))?;
+        Ok(Some(self.alloc_nullary_con(stepped)?.into()))
+    }
+
+    /// A nullary constructor whose tag is computed at run time.
+    fn alloc_nullary_con(&self, tag: IntValue<'ctx>) -> CodegenResult<PointerValue<'ctx>> {
+        let ptr = self.alloc_adt(0, 0)?;
+        let tag_ptr = self
+            .builder()
+            .build_struct_gep(self.adt_type(0), ptr, 0, "tag_ptr")
+            .map_err(|e| CodegenError::Internal(format!("nullary tag ptr: {e:?}")))?;
+        self.builder()
+            .build_store(tag_ptr, tag)
+            .map_err(|e| CodegenError::Internal(format!("nullary tag store: {e:?}")))?;
+        Ok(ptr)
+    }
+
+    /// `minBound` (`max` false) or `maxBound` (`max` true) at the type the
+    /// use was stamped with: a standard enumeration, `Char`, or a type with
+    /// a derived `Bounded`. `None` when the type is none of these.
+    fn typed_bound(&mut self, max: bool) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let ty = self.current_builtin_ty.clone();
+        let i64_ty = self.type_mapper().i64_type();
+        let last = if self.is_bool_type(&ty) {
+            Some(1)
+        } else if Self::is_ordering_type(&ty) {
+            Some(2)
+        } else if self.is_unit_type(&ty) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(last) = last {
+            let tag = i64_ty.const_int(if max { last } else { 0 }, false);
+            return Ok(Some(self.alloc_nullary_con(tag)?.into()));
+        }
+        if self.is_char_type(&ty) {
+            let code = i64_ty.const_int(if max { 0x10FFFF } else { 0 }, false);
+            return Ok(Some(self.int_to_ptr(code)?.into()));
+        }
+        let Ty::Con(con) = &ty else {
+            return Ok(None);
+        };
+        let fns = if max {
+            &self.derived_max_bound_fns
+        } else {
+            &self.derived_min_bound_fns
+        };
+        let Some(&var_id) = fns.get(con.name.as_str()) else {
+            return Ok(None);
+        };
+        let Some(fn_val) = self.functions.get(&var_id).copied() else {
+            return Ok(None);
+        };
+        let ptr_type = self.type_mapper().ptr_type();
+        let result = self
+            .builder()
+            .build_indirect_call(
+                ptr_type.fn_type(&[ptr_type.into()], false),
+                fn_val.as_global_value().as_pointer_value(),
+                &[ptr_type.const_null().into()],
+                "derived_bound",
+            )
+            .map_err(|e| CodegenError::Internal(format!("bound call: {e:?}")))?;
+        Ok(result.try_as_basic_value().basic())
+    }
+
+    /// The tag of a value of a standard enumeration, as an `i64`.
+    fn standard_enum_tag(&mut self, val: BasicValueEnum<'ctx>) -> CodegenResult<IntValue<'ctx>> {
+        let i64_ty = self.type_mapper().i64_type();
+        match val {
+            BasicValueEnum::PointerValue(ptr) => self.extract_adt_tag(ptr),
+            BasicValueEnum::IntValue(i) if i.get_type().get_bit_width() < 64 => self
+                .builder()
+                .build_int_z_extend(i, i64_ty, "enum_tag")
+                .map_err(|e| CodegenError::Internal(format!("enum tag: {e:?}"))),
+            other => self.to_int_value(other),
+        }
     }
 
     /// Lower `toEnum` - convert Int to enum value.
@@ -35469,6 +35844,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower `minBound` - return the minimum value of a Bounded type.
     fn lower_builtin_min_bound(&mut self) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if let Some(bound) = self.typed_bound(false)? {
+            return Ok(Some(bound));
+        }
         // If there's exactly one user enum with derived Bounded, use it
         if self.derived_min_bound_fns.len() == 1 {
             let (type_name, &var_id) = self.derived_min_bound_fns.iter().next().unwrap();
@@ -35499,6 +35877,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower `maxBound` - return the maximum value of a Bounded type.
     fn lower_builtin_max_bound(&mut self) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if let Some(bound) = self.typed_bound(true)? {
+            return Ok(Some(bound));
+        }
         // If there's exactly one user enum with derived Bounded, use it
         if self.derived_max_bound_fns.len() == 1 {
             let (type_name, &var_id) = self.derived_max_bound_fns.iter().next().unwrap();
@@ -35813,33 +36194,45 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// no end is given. The integer paths these took otherwise produced an
     /// empty list, `[x]`, or a crash. `None` when the type is not such an
     /// enumeration.
+    ///
+    /// The standard enumerations `Bool`, `Ordering` and `()` are handled the
+    /// same way, reading the tag directly: `[LT ..]` and `[False ..]` took the
+    /// `Int` path, which counted up from the constructor's address.
     fn lower_user_enum_range(
         &mut self,
         from_expr: &Expr,
         then_expr: Option<&Expr>,
         to_expr: Option<&Expr>,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let Some(type_name) = self.infer_adt_type_from_expr(from_expr) else {
-            return Ok(None);
+        let (type_name, last_tag) = if let Some(last) = self.standard_enum_last_tag(from_expr) {
+            (None, last)
+        } else {
+            let Some(type_name) = self.infer_adt_type_from_expr(from_expr) else {
+                return Ok(None);
+            };
+            if !self.derived_from_enum_fns.contains_key(&type_name) {
+                return Ok(None);
+            }
+            let metas: Vec<&ConstructorMeta> = self
+                .constructor_metadata
+                .values()
+                .filter(|m| m.type_name.as_deref() == Some(type_name.as_str()))
+                .collect();
+            if metas.is_empty() || metas.iter().any(|m| m.arity != 0) {
+                return Ok(None);
+            }
+            let last_tag = metas.iter().map(|m| m.tag).max().unwrap_or(0);
+            (Some(type_name), last_tag)
         };
-        if !self.derived_from_enum_fns.contains_key(&type_name) {
-            return Ok(None);
-        }
-        let metas: Vec<&ConstructorMeta> = self
-            .constructor_metadata
-            .values()
-            .filter(|m| m.type_name.as_deref() == Some(type_name.as_str()))
-            .collect();
-        if metas.is_empty() || metas.iter().any(|m| m.arity != 0) {
-            return Ok(None);
-        }
-        let last_tag = metas.iter().map(|m| m.tag).max().unwrap_or(0);
         let i64_ty = self.type_mapper().i64_type();
         let tag_of = |this: &mut Self, e: &Expr| -> CodegenResult<IntValue<'ctx>> {
             let v = this
                 .lower_expr(e)?
                 .ok_or_else(|| CodegenError::Internal("enum range: no value".to_string()))?;
-            this.call_derived_from_enum(&type_name, v)
+            match &type_name {
+                Some(name) => this.call_derived_from_enum(name, v),
+                None => this.standard_enum_tag(v),
+            }
         };
         let from = tag_of(self, from_expr)?;
         let (then, has_then) = match then_expr {
@@ -54963,10 +55356,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         {
                             return Ok(Some(self.build_io_action(expr)?.into()));
                         }
-                        if name == "readLn" {
-                            // `readLn` parses at the type it is used at.
-                            let saved =
-                                std::mem::replace(&mut self.current_builtin_ty, var.ty.clone());
+                        if matches!(name, "readLn" | "minBound" | "maxBound") {
+                            // `readLn` parses at the type it is used at, and
+                            // a bound is the bound of that type.
+                            let stamp = if matches!(var.ty, Ty::Error) {
+                                var.checked_ty.clone()
+                            } else {
+                                var.ty.clone()
+                            };
+                            let saved = std::mem::replace(&mut self.current_builtin_ty, stamp);
                             let result = self.lower_builtin(name, &[]);
                             self.current_builtin_ty = saved;
                             return result;
@@ -54976,6 +55374,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         .or_else(|| Self::typed_arith_lambda(name, var))
                         .or_else(|| Self::typed_conversion_lambda(name, var))
                         .or_else(|| Self::saturating_eta(name, var, arity))
+                        .or_else(|| self.container_key_eta(name, var, arity))
                     {
                         // `map show xs`: a generic wrapper closure has no
                         // argument type and showed every element as an Int.
@@ -55782,7 +56181,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 | "isInfinite"
                 | "realToFrac"
         ) || (matches!(name, "floor" | "ceiling" | "round" | "truncate")
-            && matches!(var.ty, Ty::Fun(..)));
+            && matches!(var.ty, Ty::Fun(..)))
+            // `map fromEnum [LT, GT]`, `map succ [1 :: Integer ..]` and
+            // `map recip xs`: the generic wrapper sees an untyped value, and
+            // returned a constructor's address or crashed.
+            || (matches!(name, "fromEnum" | "succ" | "pred" | "recip")
+                && matches!(&var.ty, Ty::Fun(a, _)
+                    if !matches!(a.as_ref(), Ty::Var(_) | Ty::Error | Ty::Forall(..))));
         if !applies {
             return None;
         }
@@ -55811,6 +56216,64 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             })
             .collect();
         let call = params.iter().fold(Expr::Var(var.clone(), span), |f, p| {
+            Expr::App(Box::new(f), Box::new(Expr::Var(p.clone(), span)), span)
+        });
+        Some(
+            params
+                .into_iter()
+                .rev()
+                .fold(call, |body, p| Expr::Lam(p, Box::new(body), span)),
+        )
+    }
+
+    /// `\\x.. -> f x..` for a Map or Set builtin whose occurrence type names
+    /// a key that is not a machine word (a `String`, `Text`, enumeration or
+    /// `Double`). Partially applied or passed as a value, the generic
+    /// wrapper closure sees untyped values and no occurrence type, so the
+    /// key kind was 0 and keys compared by address:
+    /// `foldr (\\w -> M.insertWith (+) w 1) M.empty . words` kept every word
+    /// as a key of its own, and `map (M.lookup "a") [m]` found nothing.
+    /// Inside the lambda the call is saturated and typed.
+    fn container_key_eta(&self, name: &str, var: &Var, arity: u32) -> Option<Expr> {
+        if !(name.starts_with("Data.Map.") || name.starts_with("Data.Set.")) {
+            return None;
+        }
+        // The occurrence type, or the checker's own where that is missing.
+        let ty = [&var.ty, &var.checked_ty]
+            .into_iter()
+            .find(|t| self.key_kind_of_builtin_ty(t) != 0)?
+            .clone();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 7_000_000);
+        let span = bhc_span::Span::default();
+        let mut body_ty = &ty;
+        while let Ty::Forall(_, body) = body_ty {
+            body_ty = body;
+        }
+        let mut param_ty = Some(body_ty);
+        let params: Vec<Var> = (0..arity)
+            .map(|_| {
+                let ty = match param_ty {
+                    Some(Ty::Fun(a, r)) => {
+                        param_ty = Some(r.as_ref());
+                        a.as_ref().clone()
+                    }
+                    _ => {
+                        param_ty = None;
+                        Ty::Error
+                    }
+                };
+                Var {
+                    name: Symbol::intern("$key_arg"),
+                    id: VarId::new(NEXT_ID.fetch_sub(1, Ordering::Relaxed)),
+                    ty,
+                    checked_ty: Ty::Error,
+                }
+            })
+            .collect();
+        // The head carries the type the saturated path reads the kind from.
+        let head = Var { ty, ..var.clone() };
+        let call = params.iter().fold(Expr::Var(head, span), |f, p| {
             Expr::App(Box::new(f), Box::new(Expr::Var(p.clone(), span)), span)
         });
         Some(
@@ -60533,7 +60996,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // literals, so a type-driven choice picks `sdiv` and the
                 // program prints 0 — while `1.0 / 3.0` is right, which is what
                 // hid it. `div` and `quot` are the integer operators.
+                // The operator's own type counts too, as for `Integer`
+                // above: the variables of a `case` alternative carry no
+                // type here, so `case s of Rect w h -> w * h` multiplied the
+                // doubles' bits as integers and answered 0.0.
+                let op_at_floating = matches!(op_ty, Ty::Fun(a, _)
+                    if self.is_double_type(a) || self.is_float_type(a));
                 if op == PrimOp::FDiv
+                    || op_at_floating
+                    || Self::operand_checked_floating(args[0])
+                    || Self::operand_checked_floating(args[1])
                     || self.is_double_type(&t0)
                     || self.is_float_type(&t0)
                     || self.is_double_type(&t1)
@@ -60943,6 +61415,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let rhs = self
                     .lower_expr(args[1])?
                     .ok_or_else(|| CodegenError::Internal("primop arg has no value".to_string()))?;
+                // Doubles the operands' own types do not show (the variables
+                // of a `case` alternative) compare as doubles by the
+                // operator's type: as words, two negative doubles compare in
+                // reverse, so `-2 < -1` was False.
+                let at_floating = matches!(op_ty, Ty::Fun(a, _)
+                    if self.is_double_type(a) || self.is_float_type(a))
+                    || Self::operand_checked_floating(args[0])
+                    || Self::operand_checked_floating(args[1]);
+                if at_floating && !lhs.is_float_value() && !rhs.is_float_value() {
+                    let l = self.coerce_to_f64(lhs)?;
+                    let r = self.coerce_to_f64(rhs)?;
+                    return self.lower_comparison(op, l.into(), r.into());
+                }
                 self.lower_comparison(op, lhs, rhs)
             }
 
@@ -62284,7 +62769,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 if let Some(arity) = self.builtin_info(name) {
                     let n_provided = args.len() as u32;
                     if n_provided < arity {
-                        if let Some(lam) = self.typed_functor_eta(var) {
+                        if let Some(lam) = self
+                            .typed_functor_eta(var)
+                            .or_else(|| self.container_key_eta(name, var, arity))
+                        {
                             let span = bhc_span::Span::default();
                             let applied = args.iter().fold(lam, |f, a| {
                                 Expr::App(Box::new(f), Box::new((*a).clone()), span)
@@ -64984,38 +65472,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // tag/fields dereferenced — a lazy projection thunk in pandoc's
         // Parsing.General forced a null capture and segfaulted on the field
         // read. Mirrors lower_closure_call's closure_null_skip.
-        if let Some(current_fn) = self
-            .builder()
-            .get_insert_block()
-            .and_then(|b| b.get_parent())
-        {
-            let returns_ptr = current_fn
-                .get_type()
-                .get_return_type()
-                .is_some_and(|t| matches!(t, inkwell::types::BasicTypeEnum::PointerType(_)));
-            if returns_ptr {
-                let ptr_type = self.type_mapper().ptr_type();
-                let is_null = self
-                    .builder()
-                    .build_is_null(scrut_ptr, "scrut_is_null")
-                    .map_err(|e| CodegenError::Internal(format!("null check: {:?}", e)))?;
-                let skip_block = self
-                    .llvm_context()
-                    .append_basic_block(current_fn, "scrut_null_skip");
-                let cont_block = self
-                    .llvm_context()
-                    .append_basic_block(current_fn, "scrut_case_cont");
-                self.builder()
-                    .build_conditional_branch(is_null, skip_block, cont_block)
-                    .map_err(|e| CodegenError::Internal(format!("null br: {:?}", e)))?;
-                self.builder().position_at_end(skip_block);
-                let null = ptr_type.const_null();
-                self.builder()
-                    .build_return(Some(&null))
-                    .map_err(|e| CodegenError::Internal(format!("null ret: {:?}", e)))?;
-                self.builder().position_at_end(cont_block);
-            }
-        }
+        self.propagate_null_sentinel(scrut_ptr, "scrut")?;
 
         // Extract the tag from the ADT value
         let tag = self.extract_adt_tag(scrut_ptr)?;

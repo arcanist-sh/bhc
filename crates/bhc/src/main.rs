@@ -131,7 +131,7 @@ struct Cli {
     #[arg(short = 'D', value_name = "MACRO[=VALUE]")]
     defines: Vec<String>,
 
-    /// Warning flags, as in GHC: -Wall, -Werror, -W<name>, -Wno-<name>
+    /// Warning flags, as in GHC: -Wall, -Werror, -WNAME, -Wno-NAME
     /// (names: incomplete-patterns, overlapping-patterns,
     /// missing-signatures, unsupported-extensions, missing-modules,
     /// unexported-imports, bhc-stubs, bhc-splices, bhc-deriving,

@@ -76,12 +76,6 @@ fn test_rejected_corpus() {
         .collect();
     files.sort();
     assert_eq!(files.len(), 100, "the corpus has a hundred programs");
-    let build = std::process::Command::new("cargo")
-        .args(["build", "--quiet", "-p", "bhc"])
-        .status()
-        .expect("failed to build the compiler");
-    assert!(build.success(), "building bhc failed");
-    let bhc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/bhc");
     let mut failures = Vec::new();
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -91,8 +85,11 @@ fn test_rejected_corpus() {
             .next()
             .and_then(|l| l.strip_prefix("-- expect: "))
             .unwrap_or_else(|| panic!("{name} has no `-- expect:` line"));
-        let output = std::process::Command::new(&bhc)
-            .arg("check")
+        // Through `cargo run`, like the other tests: running
+        // target/debug/bhc directly raced their rebuilds of it, and the
+        // binary was briefly missing ("No such file or directory").
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "-p", "bhc", "--", "check"])
             .arg(path)
             .output()
             .expect("failed to run the compiler");

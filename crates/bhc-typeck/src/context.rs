@@ -836,8 +836,9 @@ impl TyCtxt {
     /// `class` (a numeric class or `Enum`), and the program declares none
     /// for it.
     fn is_plainly_not_numeric(&self, class: &str, ty: &Ty) -> bool {
-        const NUMERIC: [&str; 6] = [
+        const NUMERIC: [&str; 7] = [
             "Num",
+            "Real",
             "Fractional",
             "Integral",
             "Floating",
@@ -3064,7 +3065,8 @@ impl TyCtxt {
                         "succ" | "pred" | "fromEnum" => ("Enum", false),
                         "toEnum" => ("Enum", true),
                         "<>" | "mappend" => ("Semigroup", false),
-                        "mconcat" => ("Monoid", true),
+                        "mconcat" | "mempty" => ("Monoid", true),
+                        "realToFrac" | "toRational" => ("Real", false),
                         _ => return None,
                     };
                     Some((*id, class))
@@ -8829,6 +8831,15 @@ impl TyCtxt {
                     // `fmap sequence` was expanded at the enclosing monad.
                     "when"
                         | "unless"
+                        // `import Data.IORef`: typed fresh, `writeIORef r "x"`
+                        // on an `IORef Int` compiled (#97).
+                        | "newIORef"
+                        | "readIORef"
+                        | "writeIORef"
+                        | "modifyIORef"
+                        | "modifyIORef'"
+                        | "atomicModifyIORef"
+                        | "atomicModifyIORef'"
                         | "intersperse"
                         | "intercalate"
                         | "mapM"

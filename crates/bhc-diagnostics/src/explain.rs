@@ -1113,6 +1113,103 @@ foo x y = x + y
     );
 
     map.insert(
+        "E0011",
+        ErrorExplanation {
+            code: "E0011",
+            title: "Unbound type",
+            explanation: r#"
+A type name is used that is neither defined in the module nor imported.
+
+Common causes:
+- A typo in the type's name
+- A missing import (`import Data.Map (Map)`)
+- A qualified type whose module is imported under another alias
+"#,
+            example: Some(
+                r#"
+f :: Strng -> Int   -- E0011: no type `Strng`
+f = length
+"#,
+            ),
+            correct_example: Some(
+                r#"
+f :: String -> Int
+f = length
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["E0003", "E0004"],
+            common_mistakes: &[],
+        },
+    );
+
+    map.insert(
+        "E0012",
+        ErrorExplanation {
+            code: "E0012",
+            title: "Conflicting definitions",
+            explanation: r#"
+A name is defined twice where only one definition is allowed: two equations
+of a binding without arguments, or one variable bound twice in a pattern.
+In `f = 1; f = 2` the second equation could never be used, and in
+`g x x = x` it is unclear which argument `x` means; GHC rejects both.
+"#,
+            example: Some(
+                r#"
+limit :: Int
+limit = 10
+limit = 20         -- E0012: `limit` is already defined
+
+same :: Int -> Int -> Bool
+same x x = True    -- E0012: `x` is bound twice
+"#,
+            ),
+            correct_example: Some(
+                r#"
+limit :: Int
+limit = 20
+
+same :: Int -> Int -> Bool
+same x y = x == y
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["E0013"],
+            common_mistakes: &[],
+        },
+    );
+
+    map.insert(
+        "E0013",
+        ErrorExplanation {
+            code: "E0013",
+            title: "Equations with different numbers of arguments",
+            explanation: r#"
+All equations of a function must take the same number of arguments. Write
+the missing arguments out, or define the function with one equation and a
+`case` expression.
+"#,
+            example: Some(
+                r#"
+f :: Int -> Int
+f 0 = 1
+f = id        -- E0013: one argument above, none here
+"#,
+            ),
+            correct_example: Some(
+                r#"
+f :: Int -> Int
+f 0 = 1
+f n = n
+"#,
+            ),
+            doc_link: None,
+            related_codes: &["E0012"],
+            common_mistakes: &[],
+        },
+    );
+
+    map.insert(
         "W0002",
         ErrorExplanation {
             code: "W0002",

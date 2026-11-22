@@ -50,6 +50,73 @@ fn expect_rejected(file: &str, needle: &str) {
     );
 }
 
+/// Equations with different numbers of arguments are an error (#97).
+#[test]
+fn test_rejected_equation_arity() {
+    expect_rejected(
+        "equation_arity.hs",
+        "error[E0013]: equations for `f` have different numbers of arguments",
+    );
+}
+
+/// A hundred small programs GHC rejects, in the style of GHC's own
+/// `should_fail` tests (#97): each must be rejected by `bhc check` with the
+/// error its first line pins (`-- expect: error[E0040]: No instance for …`),
+/// and without crashing. When a change makes an error better, update the
+/// pinned line; when it makes a program compile, that is a regression.
+#[test]
+fn test_rejected_corpus() {
+    let dir = bhc_e2e_tests::fixtures_dir()
+        .join("rejected")
+        .join("corpus");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the corpus directory")
+        .map(|e| e.expect("a corpus entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "hs"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 100, "the corpus has a hundred programs");
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--quiet", "-p", "bhc"])
+        .status()
+        .expect("failed to build the compiler");
+    assert!(build.success(), "building bhc failed");
+    let bhc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/bhc");
+    let mut failures = Vec::new();
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(path).expect("a corpus program");
+        let expected = source
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("-- expect: "))
+            .unwrap_or_else(|| panic!("{name} has no `-- expect:` line"));
+        let output = std::process::Command::new(&bhc)
+            .arg("check")
+            .arg(path)
+            .output()
+            .expect("failed to run the compiler");
+        let text = String::from_utf8_lossy(&output.stderr);
+        let first = text.lines().find(|l| l.starts_with("error"));
+        match output.status.code() {
+            Some(0) => failures.push(format!("{name}: accepted")),
+            Some(1) if first == Some(expected) => {}
+            Some(1) => failures.push(format!(
+                "{name}: expected `{expected}`, got `{}`",
+                first.unwrap_or("no error line")
+            )),
+            code => failures.push(format!("{name}: exit status {code:?}\n{text}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} corpus programs:\n{}",
+        failures.len(),
+        files.len(),
+        failures.join("\n")
+    );
+}
+
 /// Compile `rejected/<file>` to an executable (so code generation runs) with
 /// runtime stubs not allowed, and expect it to fail with `needle`.
 fn expect_build_rejected(file: &str, needle: &str) {
@@ -3426,4 +3493,9 @@ fn test_tier3_container_partial_keys_native() {
 #[test]
 fn test_tier3_double_container_keys_native() {
     run_native_test("tier3_io/double_container_keys", Profile::Default);
+}
+
+#[test]
+fn test_tier3_real_typed_builtins_native() {
+    run_native_test("tier3_io/real_typed_builtins", Profile::Default);
 }

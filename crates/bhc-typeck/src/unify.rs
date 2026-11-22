@@ -319,6 +319,13 @@ pub(crate) fn try_reduce_type_family(ctx: &TyCtxt, ty: &Ty) -> Ty {
     }
 }
 
+/// Type constructors bhc implements itself, which are not registered in the
+/// type environment but are no stubs: `M.lookup 1 [1]` and a `Map Int Int`
+/// argument given `True` type-checked (#97).
+const BUILTIN_CONTAINER_HEADS: &[&str] = &[
+    "Map", "Set", "IntMap", "IntSet", "Seq", "IORef", "MVar", "TVar", "NonEmpty",
+];
+
 /// A Con-vs-App mismatch where the APP side's head constructor is not
 /// registered in the type environment. Real data types register their type
 /// constructors (`register_data_type`), so an unknown head is a stub-world
@@ -331,7 +338,9 @@ fn is_stub_headed_mismatch(ctx: &TyCtxt, a: &Ty, b: &Ty) -> bool {
         _ => return false,
     };
     if let Some((name, _)) = extract_type_family_app(app_side) {
-        ctx.env.lookup_type_con(name).is_none() && !ctx.type_aliases.contains_key(&name)
+        ctx.env.lookup_type_con(name).is_none()
+            && !ctx.type_aliases.contains_key(&name)
+            && !BUILTIN_CONTAINER_HEADS.contains(&name.as_str())
     } else {
         false
     }

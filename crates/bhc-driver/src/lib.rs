@@ -111,6 +111,11 @@ pub enum CompileError {
     #[error("lowering failed: {0}")]
     LowerError(#[from] bhc_lower::LowerError),
 
+    /// AST to HIR lowering failed, and its errors have been shown with
+    /// their source location.
+    #[error("lowering failed: {}", error_count(*.0))]
+    LowerErrorsReported(usize),
+
     /// Type checking failed.
     #[error("type checking failed: {}", error_count(*.0))]
     TypeError(usize),
@@ -1660,7 +1665,7 @@ impl Compiler {
                     &ast_module_name(ast),
                     lower_warning_diagnostics(&ctx.warnings),
                 );
-                return Err(e.into());
+                return Err(self.report_lower_errors(&ast_module_name(ast), &e));
             }
         };
 
@@ -1673,8 +1678,8 @@ impl Compiler {
 
         // Check for lowering errors
         if ctx.has_errors() {
-            let errors = ctx.take_errors();
-            return Err(bhc_lower::LowerError::Multiple(errors).into());
+            let errors = bhc_lower::LowerError::Multiple(ctx.take_errors());
+            return Err(self.report_lower_errors(&ast_module_name(ast), &errors));
         }
 
         self.maybe_dump_hir(&hir);
@@ -1730,6 +1735,14 @@ impl Compiler {
 
     /// Show the warnings the `-W` flags turn on, located in `module`; with
     /// `-Werror`, fail if any was shown.
+    /// Show lowering's errors with their source location and code, and
+    /// return the failure to propagate (#146).
+    fn report_lower_errors(&self, module: &str, errors: &bhc_lower::LowerError) -> CompileError {
+        let diagnostics = errors.diagnostics();
+        report_diagnostics(module, &diagnostics, self.session.options.json_diagnostics);
+        CompileError::LowerErrorsReported(diagnostics.len())
+    }
+
     fn report_warnings(
         &self,
         module: &str,
@@ -4049,7 +4062,7 @@ impl Compiler {
                     &ast_module_name(ast),
                     lower_warning_diagnostics(&ctx.warnings),
                 );
-                return Err(e.into());
+                return Err(self.report_lower_errors(&ast_module_name(ast), &e));
             }
         };
 
@@ -4061,8 +4074,8 @@ impl Compiler {
         )?;
 
         if ctx.has_errors() {
-            let errors = ctx.take_errors();
-            return Err(bhc_lower::LowerError::Multiple(errors).into());
+            let errors = bhc_lower::LowerError::Multiple(ctx.take_errors());
+            return Err(self.report_lower_errors(&ast_module_name(ast), &errors));
         }
 
         self.maybe_dump_hir(&hir);

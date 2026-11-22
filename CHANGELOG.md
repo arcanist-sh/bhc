@@ -8,6 +8,17 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Changed
 
+- A hundred small programs that GHC rejects, in the style of its
+  `should_fail` tests, are in the test suite (`fixtures/rejected/corpus`),
+  each with the error it must give. bhc rejects all 100; it rejected 77 at
+  0.2.30 (#97).
+- Lowering's errors (an unbound name, conflicting definitions) are shown
+  like type errors, with an error code, file, line, column and the source
+  line; they were a bare numbered list. E0011, E0012 and E0013 have
+  explanations (#146).
+- Type mismatch and infinite-type messages write types as Haskell does
+  (`Map a b`, `a -> Maybe a`) instead of `((Map a) b)`, and an infinite
+  type names its variable `a` rather than `t1073742357` (#146).
 - Type and parse errors are printed with the file, line and column, the
   source line with the offending part underlined, the label and any notes,
   in the style of rustc (in colour on a terminal). They were printed as
@@ -85,6 +96,18 @@ All notable changes to BHC are recorded here. The format follows
 - A class operation at a type that reaches it through a chain of type
   variables is checked: `half :: Int -> Int; half n = n / 2` compiled, as
   the check looked only one step down the chain.
+- `Map` and `Set` arguments are checked: `M.lookup 1 [1]` and a
+  `Map Int Int` parameter given `True` type-checked, because a mismatch
+  against a type the checker had not registered was taken for a stubbed
+  library type (#97).
+- `Data.IORef`'s operations have their real types (`readIORef :: IORef a ->
+  IO a`); imported, they were untyped, so `writeIORef r "x"` on an
+  `IORef Int` compiled (#97).
+- `mempty` is checked against `Monoid`, and `realToFrac` and `toRational`
+  against `Real`: `mempty :: Int` and `realToFrac True` compiled (#97).
+- Two equations of a name without arguments (`f = 1; f = 2`) are a
+  "conflicting definitions" error (E0012), and equations with different
+  numbers of arguments are an error (E0013), as in GHC (#97).
 - `Double` keys in `Data.Set` and `Data.Map` order as numbers: they were
   compared as machine words, so negative keys sorted in reverse and `0.0`
   and `-0.0` were two keys. `compare` on two `Double`s that reach it boxed

@@ -6990,6 +6990,31 @@ fn collect_pattern_vars_impl(pat: &ast::Pat, vars: &mut Vec<(Symbol, Span)>) {
     }
 }
 
+/// Report a function's equations that GHC rejects: two definitions of a
+/// name without arguments (`f = 1; f = 2`, where the second was dead code)
+/// and equations with different numbers of arguments (`f 0 = 1; f = id`).
+/// Consecutive equations of one name are merged into one binding by the
+/// parser, so both arrive here as clauses.
+fn check_equation_arities(ctx: &mut LowerContext, fun_bind: &ast::FunBind) {
+    let Some((first, rest)) = fun_bind.clauses.split_first() else {
+        return;
+    };
+    let name = fun_bind.name.name.as_str().to_string();
+    if let Some(second) = rest.first().filter(|_| first.pats.is_empty()) {
+        ctx.error(LowerError::ConflictingDefinitions {
+            name,
+            span: second.span,
+            first_span: first.span,
+        });
+    } else if let Some(other) = rest.iter().find(|c| c.pats.len() != first.pats.len()) {
+        ctx.error(LowerError::ClauseArity {
+            name,
+            span: other.span,
+            first_span: first.span,
+        });
+    }
+}
+
 /// Lower a function binding.
 fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResult<hir::ValueDef> {
     let name = fun_bind.name.name;
@@ -6997,6 +7022,7 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
         .lookup_value(name)
         .expect("function should be pre-bound");
 
+    check_equation_arities(ctx, fun_bind);
     let mut equations = Vec::new();
     let sole = fun_bind.clauses.len() == 1;
     for clause in &fun_bind.clauses {
@@ -7575,6 +7601,7 @@ fn lower_local_fun_bind(ctx: &mut LowerContext, fb: &ast::FunBind) -> Option<hir
     let def_id = ctx
         .lookup_value(fb.name.name)
         .expect("let binding should be bound");
+    check_equation_arities(ctx, fb);
 
     // Simple binding (no parameters): let x = expr
     if fb.clauses.len() == 1 && fb.clauses[0].pats.is_empty() {

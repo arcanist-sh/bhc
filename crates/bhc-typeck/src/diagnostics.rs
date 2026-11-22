@@ -48,7 +48,8 @@ pub fn emit_type_mismatch(ctx: &mut TyCtxt, expected: &Ty, found: &Ty, span: Spa
 
 /// Two types printed for one message, their type variables named `a`, `b`,
 /// ... in order of appearance across both: inference variables carry only
-/// ids, and printed `t1073742361` (#146).
+/// ids, and printed `t1073742361` (#146). They are written as Haskell
+/// writes them, `Map a b` and `a -> Maybe a`, not `((Map a) b)`.
 fn readable_pair(expected: &Ty, found: &Ty) -> (String, String) {
     let mut vars: Vec<TyVar> = Vec::new();
     for v in expected.free_vars().into_iter().chain(found.free_vars()) {
@@ -58,8 +59,8 @@ fn readable_pair(expected: &Ty, found: &Ty) -> (String, String) {
     }
     let names = crate::context::signature_variable_names(&vars);
     (
-        pretty_ty(&crate::context::rename_vars(expected, &names)),
-        pretty_ty(&crate::context::rename_vars(found, &names)),
+        signature_ty(&crate::context::rename_vars(expected, &names), SigPrec::Top),
+        signature_ty(&crate::context::rename_vars(found, &names), SigPrec::Top),
     )
 }
 
@@ -88,10 +89,11 @@ pub fn emit_type_mismatch_with_context(
 
 /// Emit an occurs check error (infinite type).
 pub fn emit_occurs_check_error(ctx: &mut TyCtxt, var: &TyVar, ty: &Ty, span: Span) {
+    // The variable is named with the type's: `a` occurs in `[a]`, not
+    // `t1073742357` in `[a]`.
+    let (var_str, ty_str) = readable_pair(&Ty::Var(var.clone()), ty);
     let diag = Diagnostic::error(format!(
-        "infinite type: type variable `{}` occurs in `{}`",
-        pretty_tyvar(var),
-        pretty_ty(ty)
+        "infinite type: type variable `{var_str}` occurs in `{ty_str}`"
     ))
     .with_code("E0002")
     .with_label(ctx.full_span(span), "infinite type detected")

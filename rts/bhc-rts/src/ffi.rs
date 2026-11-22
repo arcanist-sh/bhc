@@ -1869,7 +1869,13 @@ pub extern "C" fn bhc_rational_recip(r: *mut u8) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn bhc_rational_show(r: *mut u8) -> *mut c_char {
     let (n, d) = rational_parts(r);
-    let s = format!("{} % {}", n, d);
+    // GHC shows the numerator at precedence 8, so a negative one is
+    // parenthesized: `(-1) % 2`.
+    let s = if n < 0 {
+        format!("({}) % {}", n, d)
+    } else {
+        format!("{} % {}", n, d)
+    };
     let c_string = std::ffi::CString::new(s).unwrap();
     c_string.into_raw()
 }
@@ -3028,6 +3034,15 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                 read_char_list(result)
             }
             18 => format!("{}", object::order_key(ptr)),
+            21 => {
+                // Rational: `n % d`, as `bhc_rational_show` renders it.
+                let c = bhc_rational_show(ptr.cast_mut());
+                if c.is_null() {
+                    "<rational>".to_string()
+                } else {
+                    CStr::from_ptr(c).to_string_lossy().into_owned()
+                }
+            }
             20 => {
                 let text = bhc_show_exception(bhc_force(ptr as *mut u8));
                 if text.is_null() {
@@ -3074,6 +3089,10 @@ unsafe fn show_any_prec(ptr: *const u8, desc: &ShowTypeDesc, prec: i32) -> Strin
         // A negative number is shown in parentheses above precedence 6, as
         // GHC's `showsPrec` does (`Just (-3)`, not `Just -3`).
         if prec > 6 && matches!(desc.tag, 0..=2 | 9) && s.starts_with('-') {
+            return format!("({})", s);
+        }
+        // A Ratio shows in parentheses above precedence 7 (`Just (3 % 4)`).
+        if prec > 7 && desc.tag == 21 {
             return format!("({})", s);
         }
         if prec > 10 && (is_constructor_app(ptr, desc) || adt_needs_parens) {

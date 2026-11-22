@@ -3514,10 +3514,27 @@ impl<'a> WasmLowering<'a> {
         *local_count += 1;
         self.lower_expr(a, instrs, locals, local_count, false)?;
         instrs.push(WasmInstr::LocalSet(p));
-        // int_to_str(num)
+        // int_to_str(num), in parentheses when negative, as GHC shows the
+        // numerator at precedence 8: `(-1) % 3`.
+        let num_str = *local_count;
+        *local_count += 1;
         instrs.push(WasmInstr::LocalGet(p));
         instrs.push(WasmInstr::I32Load(2, 0));
         instrs.push(WasmInstr::Call(self.runtime.int_to_str_idx));
+        instrs.push(WasmInstr::LocalSet(num_str));
+        instrs.push(WasmInstr::LocalGet(p));
+        instrs.push(WasmInstr::I32Load(2, 0));
+        instrs.push(WasmInstr::I32Const(0));
+        instrs.push(WasmInstr::I32LtS);
+        instrs.push(WasmInstr::If(Some(WasmType::I32)));
+        self.emit_pstr_lit("(", instrs);
+        instrs.push(WasmInstr::LocalGet(num_str));
+        instrs.push(WasmInstr::Call(self.runtime.concat_str_idx));
+        self.emit_pstr_lit(")", instrs);
+        instrs.push(WasmInstr::Call(self.runtime.concat_str_idx));
+        instrs.push(WasmInstr::Else);
+        instrs.push(WasmInstr::LocalGet(num_str));
+        instrs.push(WasmInstr::End);
         // ++ " % "
         self.emit_pstr_lit(" % ", instrs);
         instrs.push(WasmInstr::Call(self.runtime.concat_str_idx));

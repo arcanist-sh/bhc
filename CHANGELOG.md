@@ -6,6 +6,22 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- An installed bhc links programs. It looked for its runtime libraries only
+  in the `target/` directories of the source tree it was built from, so a
+  release unpacked anywhere else failed with "library 'bhc_rts' not found".
+  It now also searches `lib/` beside the binary (the release archive),
+  `../lib` (`~/.bhc/bin` and `~/.bhc/lib`, the install script's layout) and
+  `$BHC_LIB_DIR`.
+- `pretty` builds through hx: comparing two `Rational`s (`<`, `>`, `compare`)
+  failed LLVM verification ("Both operands to ICmp instruction are not of the
+  same type"), which stopped `Text.PrettyPrint.Annotated.HughesPJClass` and
+  with it 154 packages in the compatibility index.
+- A `Rational` inside a list, tuple or `Maybe` is shown as `3 % 4` rather
+  than its address, `Just (3 % 4)` in parentheses, and a negative one as
+  GHC writes it: `(-1) % 2`.
+
 ## [0.2.31] - 2026-11-22
 
 ### Changed

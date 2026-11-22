@@ -20452,7 +20452,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Check if a type is the Rational type.
     fn is_rational_type(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Con(con) => con.name.as_str() == "Rational",
+            Ty::Con(con) => matches!(con.name.as_str(), "Rational" | "Ratio"),
             Ty::App(f, _) => self.is_rational_type(f),
             Ty::Forall(_, body) => self.is_rational_type(body),
             _ => false,
@@ -29521,7 +29521,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.ptr_to_int(cmp_val.into_pointer_value())?
             };
             let i64_type = self.type_mapper().i64_type();
-            let zero = i64_type.const_zero();
+            // Zero of the i32 result's width, not i64 (LLVM verification).
+            let zero = cmp_int.get_type().const_zero();
             let is_lt = self
                 .builder()
                 .build_int_compare(inkwell::IntPredicate::SLT, cmp_int, zero, "rat_cmp_lt")
@@ -32421,6 +32422,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Double's bits as an Int.
         if matches!(expr.ty(), Ty::Var(_) | Ty::Error) && self.expr_returns_double(expr) {
             return self.get_primitive_show_desc(1);
+        }
+        // A Rational (runtime tag 21): otherwise it fell to the Int default
+        // and showed its address inside a list, tuple or `Just`.
+        if self.is_rational_type(&expr.ty()) || self.is_rational_expr(expr) {
+            return self.get_primitive_show_desc(21);
         }
         // First determine the coerce type
         let coerce = if let Some((c, _, _)) = self.infer_show_from_expr(expr) {
@@ -52679,7 +52685,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.ptr_to_int(val.into_pointer_value())?
             };
             let i64_ty = self.type_mapper().i64_type();
-            let zero = i64_ty.const_zero();
+            // Zero of the result's own width: comparing the i32 with an i64
+            // zero failed LLVM verification (pretty's HughesPJClass, whose
+            // `Pretty (Ratio a)` instance tests `x < 0`).
+            let zero = cmp_result.get_type().const_zero();
             let bool_result = match op {
                 PrimOp::Lt => self
                     .builder()

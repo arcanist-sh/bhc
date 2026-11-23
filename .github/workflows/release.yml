@@ -210,6 +210,32 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  verify-release:
+    # Install the archives just published, the way users' workflows do, and
+    # link a program with them outside the source tree. Catches a release
+    # whose archive does not work on its own (0.2.31 could not link outside
+    # its source tree). Runs after the release; nothing else waits on it.
+    name: Verify release (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Install the released bhc
+        uses: arcanist-sh/setup-bhc@5b37d2a144564a152c256660f22cf38bc63bd5d1 # main, switch to v1 once tagged
+        with:
+          version: ${{ inputs.version || github.ref_name }}
+
+      - name: Compile and run a program
+        working-directory: ${{ runner.temp }}
+        run: |
+          bhc --version
+          printf 'main :: IO ()\nmain = putStrLn "hello from bhc"\n' > Main.hs
+          bhc Main.hs -o hello
+          ./hello | grep -Fx "hello from bhc"
+
   homebrew-tap:
     name: Update Homebrew tap
     needs: release

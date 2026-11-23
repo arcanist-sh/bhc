@@ -32,7 +32,7 @@ bhc-loop-ir = { workspace = true }
 
 # Internal crates - backend
 bhc-target = { workspace = true }
-bhc-codegen = { workspace = true }
+bhc-codegen = { workspace = true, features = ["llvm"] }
 bhc-linker = { workspace = true }
 bhc-wasm = { workspace = true }
 bhc-gpu = { workspace = true }

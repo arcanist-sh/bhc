@@ -29,6 +29,10 @@ bhc-typeck = { workspace = true }
 bhc-core = { workspace = true }
 bhc-hir-to-core = { workspace = true }
 bhc-session = { workspace = true }
+bhc-target = { workspace = true }
+# The WebAssembly backend, for compiling programs in the browser. It builds
+# without LLVM (bhc-codegen's `llvm` feature stays off).
+bhc-wasm = { workspace = true }
 
 # External dependencies
 thiserror = { workspace = true }

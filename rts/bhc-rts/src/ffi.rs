@@ -4518,8 +4518,13 @@ fn restore_fn(
 ///
 /// # Safety
 ///
-/// `action` must be an evaluated IO action closure.
+/// `action` must be an evaluated IO action closure, or null: an action that
+/// threw while it was evaluated (`restore (error "…")`) is the exception
+/// sentinel, which is passed on.
 unsafe fn run_action_closure(action: *mut u8) -> *mut u8 {
+    if action.is_null() {
+        return ptr::null_mut();
+    }
     // SAFETY: an action's code takes the closure alone.
     unsafe {
         let code: unsafe extern "C" fn(*mut u8) -> *mut u8 =

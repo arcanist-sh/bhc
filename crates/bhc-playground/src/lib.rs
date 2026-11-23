@@ -57,6 +57,9 @@
 #![warn(missing_docs)]
 
 use bhc_ast::Module as AstModule;
+
+pub mod compile;
+
 use bhc_core::eval::{Env, Evaluator, Value};
 use bhc_core::{Bind, CoreModule, Expr, VarId};
 use bhc_hir::Module as HirModule;
@@ -926,4 +929,79 @@ mod tests {
             "IO action should return unit"
         );
     }
+}
+
+/// A compilation for the page: the WASI module on success, else the
+/// diagnostics as `bhc` renders them and their error codes.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub struct Compilation {
+    wasm: Vec<u8>,
+    rendered: String,
+    codes: Vec<String>,
+    phase: String,
+    ok: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Compilation {
+    /// Whether the program compiled.
+    #[wasm_bindgen(getter)]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+
+    /// The WASI module (empty when compilation failed).
+    #[wasm_bindgen(getter)]
+    pub fn wasm(&self) -> Vec<u8> {
+        self.wasm.clone()
+    }
+
+    /// Errors, or warnings when it compiled, as `bhc` prints them.
+    #[wasm_bindgen(getter)]
+    pub fn rendered(&self) -> String {
+        self.rendered.clone()
+    }
+
+    /// The error codes among the diagnostics, as a JSON array.
+    #[wasm_bindgen(getter)]
+    pub fn codes(&self) -> String {
+        serde_json::to_string(&self.codes).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// The phase that failed (`parse`, `rename`, `type`, `core`, `codegen`).
+    #[wasm_bindgen(getter)]
+    pub fn phase(&self) -> String {
+        self.phase.clone()
+    }
+}
+
+/// Compile a `Main` module to a WASI module, as `bhc --target=wasi` does.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn compile_haskell(source: &str) -> Compilation {
+    match compile::compile_to_wasm(source) {
+        Ok(compiled) => Compilation {
+            wasm: compiled.wasm,
+            rendered: compiled.warnings,
+            codes: Vec::new(),
+            phase: String::new(),
+            ok: true,
+        },
+        Err(failure) => Compilation {
+            wasm: Vec::new(),
+            rendered: failure.rendered,
+            codes: failure.codes,
+            phase: failure.phase.to_string(),
+            ok: false,
+        },
+    }
+}
+
+/// The explanation of an error code, as `bhc explain` prints it.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn explain_code(code: &str) -> Option<String> {
+    bhc_diagnostics::get_explanation(code).map(bhc_diagnostics::format_explanation)
 }

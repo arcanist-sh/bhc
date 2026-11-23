@@ -3548,3 +3548,38 @@ fn test_tier3_uncaught_error_in_string_native() {
 fn test_tier2_rational_in_containers_native() {
     run_native_test("tier2_functions/rational_in_containers", Profile::Default);
 }
+
+#[test]
+fn test_tier2_compose_operator_native() {
+    run_native_test("tier2_functions/compose_operator", Profile::Default);
+}
+
+/// Closure IO model only: the stm library is bundled as Haskell source under
+/// the closure model; eager mode keeps the old builtin stubs.
+#[test]
+fn test_tier3_stm_basics_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stm_basics", Profile::Default);
+}
+
+/// Closure IO model only: see `test_tier3_stm_basics_native`.
+#[test]
+fn test_tier3_stm_concurrent_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stm_concurrent", Profile::Default);
+}
+
+/// Closure IO model only: eager mode runs `restore (error "…")`'s argument
+/// while building it, so the error escapes before `restore` and the
+/// enclosing `try` see an action.
+#[test]
+fn test_tier3_bottom_action_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bottom_action", Profile::Default);
+}

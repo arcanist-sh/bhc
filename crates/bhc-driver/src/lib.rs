@@ -2092,101 +2092,34 @@ impl Compiler {
             debug!(specialized = numspec, "numeric specialization complete");
         }
 
-        // Core IR optimization (simplifier)
-        if self.session.options.opt_level != bhc_session::OptLevel::None {
-            let exported_names = hir.exports.as_ref().map(|exports| {
-                exports
-                    .iter()
-                    .map(|e| e.name)
-                    .collect::<rustc_hash::FxHashSet<_>>()
-            });
-            let config = bhc_core::simplify::SimplifyConfig {
-                exported_names,
-                // Enable the guaranteed list-fusion patterns only in the Numeric
-                // profile (its performance contract).
-                fuse_lists: self.session.profile() == Profile::Numeric,
-                ..bhc_core::simplify::SimplifyConfig::from_opt_level(self.session.options.opt_level)
-            };
-            let stats = bhc_core::simplify::simplify_module(&mut core, &config);
-            debug!(
-                iterations = stats.iterations,
-                beta = stats.beta_reductions,
-                case_known = stats.case_of_known,
-                case_case = stats.case_of_case,
-                dead = stats.dead_bindings,
-                folds = stats.constant_folds,
-                inlines = stats.inlines,
-                "Core simplifier complete"
-            );
-
-            // Demand analysis + worker/wrapper (lazy profiles only)
-            if matches!(
-                self.session.options.profile,
-                bhc_session::Profile::Default
-                    | bhc_session::Profile::Server
-                    | bhc_session::Profile::Realtime
-            ) {
-                let demands = bhc_core::demand::analyze_module(&core.bindings);
-                let ww_count = bhc_core::worker_wrapper::apply_worker_wrapper(&mut core, &demands);
-
-                if ww_count > 0 {
-                    debug!(
-                        transformed = ww_count,
-                        "Worker/wrapper transformation complete"
-                    );
-
-                    // Second simplifier pass to clean up after worker/wrapper
-                    let config2 = bhc_core::simplify::SimplifyConfig {
-                        max_iterations: 4,
-                        ..config.clone()
-                    };
-                    let stats2 = bhc_core::simplify::simplify_module(&mut core, &config2);
-                    debug!(
-                        iterations = stats2.iterations,
-                        beta = stats2.beta_reductions,
-                        case_known = stats2.case_of_known,
-                        dead = stats2.dead_bindings,
-                        folds = stats2.constant_folds,
-                        inlines = stats2.inlines,
-                        "Post-W/W simplifier complete"
-                    );
-                }
-            }
-
-            // Dictionary specialization (all profiles)
-            let spec_count = bhc_core::specialize::specialize_dictionaries(&mut core);
-            if spec_count > 0 {
-                debug!(
-                    specialized = spec_count,
-                    "Dictionary specialization complete"
-                );
-
-                // Cleanup simplifier pass after specialization
-                let config3 = bhc_core::simplify::SimplifyConfig {
-                    max_iterations: 4,
-                    ..config.clone()
-                };
-                let stats3 = bhc_core::simplify::simplify_module(&mut core, &config3);
-                debug!(
-                    iterations = stats3.iterations,
-                    beta = stats3.beta_reductions,
-                    dead = stats3.dead_bindings,
-                    inlines = stats3.inlines,
-                    "Post-specialization simplifier complete"
-                );
-            }
-
-            // Numeric list fusion: rewrite `sum`/`product`/`foldl'` over
-            // `enumFromTo` (optionally through a manifestly Int->Int `map f`) into
-            // a hoisted top-level counting loop, eliminating the intermediate cons
-            // list. Runs last so no later simplifier pass inlines the recursive loop.
-            if self.session.profile() == Profile::Numeric {
-                let fused = bhc_core::simplify::fuse::fuse_fold_enum_module(&mut core);
-                if fused > 0 {
-                    debug!(fused, "fold/enumFromTo fusion complete");
-                }
-            }
-        }
+        // Core IR optimization: the shared pipeline (bhc_core::pipeline), which
+        // the browser playground runs too.
+        let exported_names = hir.exports.as_ref().map(|exports| {
+            exports
+                .iter()
+                .map(|e| e.name)
+                .collect::<rustc_hash::FxHashSet<_>>()
+        });
+        let report = bhc_core::pipeline::optimize_module(
+            &mut core,
+            self.session.options.opt_level,
+            self.session.profile(),
+            exported_names,
+        );
+        let stats = &report.simplify;
+        debug!(
+            iterations = stats.iterations,
+            beta = stats.beta_reductions,
+            case_known = stats.case_of_known,
+            case_case = stats.case_of_case,
+            dead = stats.dead_bindings,
+            folds = stats.constant_folds,
+            inlines = stats.inlines,
+            worker_wrapper = report.worker_wrapper,
+            specialized = report.specialized,
+            fused = report.fused,
+            "Core optimization complete"
+        );
 
         if self.session.options.dump_ir.dump_core {
             Self::print_dump("Core", core.name.as_str(), &core.to_string());
@@ -5965,14 +5898,15 @@ impl Compiler {
         if self.session.options.compile_only {
             return Ok(found);
         }
-        let Some(lib_dir) = transformer_library_dir() else {
+        let lib_dirs = source_library_dirs();
+        if lib_dirs.is_empty() {
             return Ok(found);
-        };
+        }
         for path in paths {
-            if path.starts_with(&lib_dir) {
+            if lib_dirs.iter().any(|dir| path.starts_with(dir)) {
                 continue;
             }
-            for module in self.discover_modules(path, std::slice::from_ref(&lib_dir))? {
+            for module in self.discover_modules(path, &lib_dirs)? {
                 if !paths.contains(&module) && !found.contains(&module) {
                     found.push(module);
                 }
@@ -7041,7 +6975,10 @@ impl Compiler {
             "Options.Applicative.Types",
         ]
         .into_iter()
-        .filter(|m| !(bhc_types::io_closure_mode() && TRANSFORMER_LIBRARY_MODULES.contains(m)))
+        .filter(|m| {
+            !(bhc_types::io_closure_mode()
+                && (TRANSFORMER_LIBRARY_MODULES.contains(m) || STM_LIBRARY_MODULES.contains(m)))
+        })
         .collect()
     }
 
@@ -8086,6 +8023,62 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
     ),
 ];
 
+/// Modules that `stdlib/bhc-concurrent/hs` provides as ordinary Haskell
+/// source (the stm package's API). Under the closure IO model they are
+/// compiled like a user library instead of being treated as builtins.
+const STM_LIBRARY_MODULES: &[&str] = &[
+    "Control.Monad.STM.Internal",
+    "Control.Monad.STM",
+    "Control.Concurrent.STM",
+    "Control.Concurrent.STM.TVar",
+    "Control.Concurrent.STM.TMVar",
+    "Control.Concurrent.STM.TChan",
+    "Control.Concurrent.STM.TQueue",
+    "Control.Concurrent.STM.TBQueue",
+    "Control.Concurrent.STM.TSem",
+];
+
+/// The stm library, bundled into the compiler as Haskell source:
+/// `(relative path, source)`.
+const STM_LIBRARY: &[(&str, &str)] = &[
+    (
+        "Control/Monad/STM/Internal.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Monad/STM/Internal.hs"),
+    ),
+    (
+        "Control/Monad/STM.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Monad/STM.hs"),
+    ),
+    (
+        "Control/Concurrent/STM.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TVar.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TVar.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TMVar.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TMVar.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TChan.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TChan.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TQueue.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TQueue.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TBQueue.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TBQueue.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TSem.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
+    ),
+];
+
 /// Write `sources` (`(relative path, contents)`) under a temp directory named
 /// `prefix` plus a hash of them, and return that directory. A compiler with
 /// different sources never reads stale files, and an existing identical file
@@ -8145,10 +8138,36 @@ fn transformer_library_dir() -> Option<Utf8PathBuf> {
     }
 }
 
+/// The directory holding the stm library sources (closure IO model): the
+/// copy bundled into the compiler. Like the transformers library it is
+/// ordinary Haskell compiled with the program, and imported from source by
+/// `-c` builds.
+fn stm_library_dir() -> Option<Utf8PathBuf> {
+    if !bhc_types::io_closure_mode() {
+        return None;
+    }
+    match materialize_sources("bhc-stm", STM_LIBRARY) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not write the bundled stm library");
+            None
+        }
+    }
+}
+
+/// The directories of the libraries bundled as Haskell source under the
+/// closure IO model: transformers and stm.
+fn source_library_dirs() -> Vec<Utf8PathBuf> {
+    transformer_library_dir()
+        .into_iter()
+        .chain(stm_library_dir())
+        .collect()
+}
+
 /// Append the transformers library directory (closure IO model only) after
 /// the user's search paths, so a user module of the same name still wins.
 fn push_transformer_library(search_paths: &mut Vec<Utf8PathBuf>) {
-    if let Some(dir) = transformer_library_dir() {
+    for dir in source_library_dirs() {
         if !search_paths.contains(&dir) {
             search_paths.push(dir);
         }

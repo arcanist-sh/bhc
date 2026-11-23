@@ -1110,3 +1110,8 @@ fn test_rejected_unimplemented_function_wasm() {
         "the program was rejected, but not for doesFileExist:\n{text}"
     );
 }
+
+#[test]
+fn test_tier2_compose_operator_wasm() {
+    run_wasm_test("tier2_functions/compose_operator", Profile::Default);
+}

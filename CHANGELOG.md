@@ -15,6 +15,19 @@ All notable changes to BHC are recorded here. The format follows
 - `fail` in `IO` throws `userError` (and in Template Haskell's `Q`); it
   failed code generation. At `Maybe` and lists it was already `Nothing` and
   `[]`.
+- Separate compilation (`-c`, what hx uses) can call the libraries bhc
+  bundles as Haskell source: transformers/mtl, stm and ST. On first use bhc
+  compiles them into a cached package (interfaces and objects, in the temp
+  directory, keyed by their sources and the compiler version) and resolves
+  imports from it; before, a `-c` build loaded their source only for names,
+  and every call failed with "is not implemented by bhc" (#179). With it,
+  `unliftio-core` and `mtl-compat` build through hx.
+- `Control.Monad.Trans.Cont` (`ContT`, `callCC`, `evalContT`, `reset`,
+  `shift`) and `Control.Monad.Fix` (`MonadFix` with instances for `Maybe`,
+  lists and `IO`; knots through a constructor still fail, #182).
+- `GHC.Stack`'s operations compile: bhc keeps no call stacks, so a stack is
+  empty, `withFrozenCallStack` is the identity, and `emptyCallStack` is
+  exported.
 - The transformers library has `Control.Monad.Trans.Identity`,
   `Control.Monad.Trans.Accum`, `liftCatch` for `StateT`, and the module
   names `Control.Monad.Trans.State.Lazy`, `Control.Monad.Trans.Writer.Lazy`

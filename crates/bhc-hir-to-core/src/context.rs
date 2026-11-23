@@ -5371,6 +5371,11 @@ impl LowerContext {
         );
     }
 
+    /// Whether `def_id` is a top-level value the module being lowered defines.
+    pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
+        self.local_value_defs.contains(&def_id)
+    }
+
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
         // Propagate extension flags

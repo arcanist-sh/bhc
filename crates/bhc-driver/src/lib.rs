@@ -1648,7 +1648,7 @@ impl Compiler {
         // Resolve Hackage package dependencies and add their source directories
         let package_paths = self.resolve_hackage_packages()?;
         search_paths.extend(package_paths);
-        push_transformer_library(&mut search_paths);
+        self.push_source_libraries(&mut search_paths);
         self.push_bundled_library(&mut search_paths)?;
 
         let config = bhc_lower::LowerConfig {
@@ -3835,7 +3835,7 @@ impl Compiler {
         // Parity with `lower`: include Hackage `--package` source dirs so the
         // registry path resolves the same imports the single-module path does.
         search_paths.extend(self.resolve_hackage_packages()?);
-        push_transformer_library(&mut search_paths);
+        self.push_source_libraries(&mut search_paths);
         self.push_bundled_library(&mut search_paths)?;
 
         // Pre-seed module cache with already-compiled modules.
@@ -4061,6 +4061,44 @@ impl Compiler {
         Ok((hir, ctx))
     }
 
+    /// Put the libraries bhc bundles as Haskell source (transformers, stm,
+    /// ST) where imports find them: their source directories, so a
+    /// whole-program build compiles them with the program; under `-c`,
+    /// nothing here, because [`Self::library_package`] provides them
+    /// compiled (#179).
+    fn push_source_libraries(&self, search_paths: &mut Vec<Utf8PathBuf>) {
+        if self.library_package().is_some() {
+            return;
+        }
+        push_transformer_library(search_paths);
+    }
+
+    /// The bundled libraries compiled for separate compilation: under `-c`
+    /// (closure IO model), a directory of their interfaces and objects,
+    /// built on first use and reused while the sources and compiler version
+    /// stay the same. A `-c` build that imports one of them compiles against
+    /// its interface and calls its code, where loading the source only for
+    /// its names left every call unimplemented (#179). `None` outside `-c`,
+    /// while that directory is itself being built, or if it cannot be.
+    fn library_package(&self) -> Option<Utf8PathBuf> {
+        if !self.session.options.compile_only
+            || !bhc_types::io_closure_mode()
+            || std::env::var_os(LIBRARY_PACKAGE_BUILDING).is_some()
+        {
+            return None;
+        }
+        static PACKAGE: std::sync::OnceLock<Option<Utf8PathBuf>> = std::sync::OnceLock::new();
+        PACKAGE
+            .get_or_init(|| match build_library_package() {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not build the bundled library package");
+                    None
+                }
+            })
+            .clone()
+    }
+
     /// Collect the interface sources available for import resolution from the
     /// configured `--hidir` and `--package-db` directories.
     ///
@@ -4080,6 +4118,10 @@ impl Compiler {
         let mut flat_dirs: Vec<Utf8PathBuf> = Vec::new();
         if let Some(ref hidir) = self.session.options.output_interface_dir {
             flat_dirs.push(hidir.clone());
+        }
+        // The bundled libraries, compiled, after the user's interfaces.
+        if let Some(dir) = self.library_package() {
+            flat_dirs.push(dir);
         }
 
         // Parse every registered package across the DBs (preserving discovery
@@ -6404,7 +6446,7 @@ impl Compiler {
             }
         }
 
-        push_transformer_library(&mut search_paths);
+        self.push_source_libraries(&mut search_paths);
         self.push_bundled_library(&mut search_paths)?;
 
         // Discover all modules recursively
@@ -7858,6 +7900,7 @@ const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.Trans.RWS.Strict",
     "Control.Monad.RWS",
     "Control.Monad.RWS.Strict",
+    "Control.Monad.Trans.Cont",
     "Control.Monad.Trans.Identity",
     "Control.Monad.Trans.Accum",
     "Control.Monad.Trans.State.Lazy",
@@ -8028,6 +8071,10 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Identity.hs"),
     ),
     (
+        "Control/Monad/Trans/Cont.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Cont.hs"),
+    ),
+    (
         "Control/Monad/Trans/Identity.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Identity.hs"),
     ),
@@ -8063,6 +8110,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TQueue",
     "Control.Concurrent.STM.TBQueue",
     "Control.Concurrent.STM.TSem",
+    "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
     "Control.Monad.ST.Strict",
@@ -8108,6 +8156,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Concurrent/STM/TSem.hs",
         include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
+    ),
+    (
+        "Control/Monad/Fix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Fix.hs"),
     ),
     (
         "Control/Monad/ST/Internal.hs",
@@ -8203,6 +8255,168 @@ fn source_library_dir() -> Option<Utf8PathBuf> {
         Err(e) => {
             tracing::warn!(error = %e, "could not write the bundled stm and ST library");
             None
+        }
+    }
+}
+
+/// Set while bhc compiles the bundled library package, so that build uses
+/// the library sources rather than looking for the package it is building.
+const LIBRARY_PACKAGE_BUILDING: &str = "BHC_BUILDING_LIBRARY_PACKAGE";
+
+/// Compile the bundled libraries with `-c` into a directory keyed by their
+/// sources and the compiler's version (`<temp>/bhc-libpkg-<hash>`), and
+/// return it. The compiler runs itself on the sources, in a fresh process,
+/// into a private directory that is renamed into place when complete, so
+/// concurrent builds (hx compiles modules in parallel) each finish with a
+/// whole package and never read a partial one. The legacy `BHC/` modules are
+/// not part of it.
+fn build_library_package() -> Result<Utf8PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    TRANSFORMER_LIBRARY.hash(&mut hasher);
+    SOURCE_LIBRARY.hash(&mut hasher);
+    let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .map_err(|p| format!("non-UTF-8 temp dir {}", p.display()))?;
+    let dir = temp.join(format!("bhc-libpkg-{:016x}", hasher.finish()));
+    if dir.join(".complete").is_file() {
+        return Ok(dir);
+    }
+
+    let mut sources: Vec<Utf8PathBuf> = Vec::new();
+    for lib in source_library_dirs() {
+        collect_haskell_sources(&lib, &lib, &mut sources);
+    }
+    if sources.is_empty() {
+        return Err("no bundled library sources".to_string());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the compiler: {e}"))?;
+    let staging = temp.join(format!(
+        "bhc-libpkg-{:016x}.{}.tmp",
+        hasher.finish(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    // One `-c` per module, dependencies first, as hx builds a package: each
+    // module's interface (with definition arities and instance methods,
+    // which dependents need to call it) is written before its dependents
+    // compile against it.
+    for source in library_build_order(&sources) {
+        let output = std::process::Command::new(&exe)
+            .env(LIBRARY_PACKAGE_BUILDING, "1")
+            .arg("-c")
+            .arg("--odir")
+            .arg(staging.as_str())
+            .arg("--hidir")
+            .arg(staging.as_str())
+            .arg(source.as_str())
+            .output()
+            .map_err(|e| format!("cannot run the compiler: {e}"))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!(
+                "compiling {source} for the library package failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .find(|l| l.starts_with("error"))
+                    .unwrap_or("unknown error")
+            ));
+        }
+    }
+    std::fs::write(staging.join(".complete"), "")
+        .map_err(|e| format!("cannot finish the library package: {e}"))?;
+    if std::fs::rename(&staging, &dir).is_err() {
+        // Another build finished first; use its package.
+        let _ = std::fs::remove_dir_all(&staging);
+        if !dir.join(".complete").is_file() {
+            return Err("the library package directory is incomplete".to_string());
+        }
+    }
+    Ok(dir)
+}
+
+/// `sources` ordered so each module comes after the library modules it
+/// imports (read from its `import` lines). A cycle, which the library does
+/// not have, would leave the remaining modules in their given order.
+fn library_build_order(sources: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    let module_of = |path: &Utf8PathBuf| -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("module ")?;
+            Some(
+                rest.split(|c: char| c.is_whitespace() || c == '(')
+                    .next()?
+                    .to_string(),
+            )
+        })
+    };
+    let imports_of = |path: &Utf8PathBuf| -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|l| {
+                let rest = l.trim_start().strip_prefix("import ")?;
+                let rest = rest.trim_start();
+                let rest = rest.strip_prefix("qualified ").unwrap_or(rest).trim_start();
+                Some(
+                    rest.split(|c: char| c.is_whitespace() || c == '(')
+                        .next()?
+                        .to_string(),
+                )
+            })
+            .collect()
+    };
+    let names: Vec<Option<String>> = sources.iter().map(module_of).collect();
+    let deps: Vec<Vec<usize>> = sources
+        .iter()
+        .map(|p| {
+            imports_of(p)
+                .iter()
+                .filter_map(|m| names.iter().position(|n| n.as_deref() == Some(m.as_str())))
+                .collect()
+        })
+        .collect();
+    let mut done = vec![false; sources.len()];
+    let mut order = Vec::with_capacity(sources.len());
+    loop {
+        let ready: Vec<usize> = (0..sources.len())
+            .filter(|&i| !done[i] && deps[i].iter().all(|&d| done[d] || d == i))
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for i in ready {
+            done[i] = true;
+            order.push(sources[i].clone());
+        }
+    }
+    order.extend(
+        (0..sources.len())
+            .filter(|&i| !done[i])
+            .map(|i| sources[i].clone()),
+    );
+    order
+}
+
+/// The `.hs` files under `dir`, skipping the legacy `BHC/` tree.
+fn collect_haskell_sources(root: &Utf8Path, dir: &Utf8Path, out: &mut Vec<Utf8PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir.as_std_path()) else {
+        return;
+    };
+    let mut paths: Vec<Utf8PathBuf> = entries
+        .flatten()
+        .filter_map(|e| Utf8PathBuf::from_path_buf(e.path()).ok())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if dir == root && path.file_name() == Some("BHC") {
+                continue;
+            }
+            collect_haskell_sources(root, &path, out);
+        } else if path.extension() == Some("hs") {
+            out.push(path);
         }
     }
 }

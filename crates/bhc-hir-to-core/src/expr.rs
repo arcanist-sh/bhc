@@ -1797,6 +1797,11 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         if let Some(e) = lower_monad_plus_builtin(ctx, name, def_ref.span) {
             return Ok(e);
         }
+        if !ctx.is_local_value_def(def_ref.def_id) {
+            if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
+                return Ok(e);
+            }
+        }
         // `guard :: Alternative f => Bool -> f ()` — an external constrained
         // FUNCTION (not a class method), unimplemented as a builtin, so it
         // stubs at runtime (pandoc's `guardEnabled` = `getOption
@@ -8104,6 +8109,42 @@ enum PlusMonad {
 }
 
 /// Which of `Maybe`/list a value type `m a` is in.
+/// `GHC.Stack`'s operations, which bhc does not track: a call stack is
+/// always empty, so `withFrozenCallStack` is the identity, `getCallStack`
+/// gives `[]` and `prettyCallStack` gives `""`. They failed code generation,
+/// and `exceptions` uses `withFrozenCallStack` in `throwM`'s callers. A
+/// `CallStack` is represented as the empty list.
+fn lower_call_stack_builtin(name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    let lam = |body: core::Expr| {
+        let v = Var {
+            name: Symbol::intern("$cs"),
+            id: VarId::new(0xFFE0_0100),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        };
+        core::Expr::Lam(v, Box::new(body), span)
+    };
+    match bare {
+        "withFrozenCallStack" => {
+            let v = Var {
+                name: Symbol::intern("$frozen"),
+                id: VarId::new(0xFFE0_0101),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            Some(core::Expr::Lam(
+                v.clone(),
+                Box::new(core::Expr::Var(v, span)),
+                span,
+            ))
+        }
+        "callStack" | "emptyCallStack" => Some(nullary_var("[]", span)),
+        "getCallStack" | "prettyCallStack" | "prettySrcLoc" => Some(lam(nullary_var("[]", span))),
+        _ => None,
+    }
+}
+
 /// Whether `ty` is an action in `IO` (or Template Haskell's `Q`, which runs
 /// as IO).
 fn is_io_like(ty: &Ty) -> bool {

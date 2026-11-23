@@ -3613,3 +3613,8 @@ fn test_tier3_transformers_extra_native() {
     }
     run_native_test("tier3_io/transformers_extra", Profile::Default);
 }
+
+#[test]
+fn test_tier3_call_stack_native() {
+    run_native_test("tier3_io/call_stack", Profile::Default);
+}

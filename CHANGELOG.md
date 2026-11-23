@@ -6,6 +6,8 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.33] - 2026-11-23
+
 ### Added
 
 - The browser playground compiles with bhc itself: the parser, type checker,
@@ -1081,7 +1083,8 @@ extension can be enabled without crashing.
 Earlier releases are recorded as git tags; see the
 [releases page](https://github.com/arcanist-sh/bhc/releases).
 
-[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.32...HEAD
+[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.33...HEAD
+[0.2.33]: https://github.com/arcanist-sh/bhc/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/arcanist-sh/bhc/compare/v0.2.31...v0.2.32
 [0.2.31]: https://github.com/arcanist-sh/bhc/compare/v0.2.30...v0.2.31
 [0.2.30]: https://github.com/arcanist-sh/bhc/compare/v0.2.29...v0.2.30

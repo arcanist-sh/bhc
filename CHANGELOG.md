@@ -6,6 +6,8 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.34] - 2026-11-23
+
 ### Added
 
 - The `ST` monad works in compiled programs: `Control.Monad.ST`,
@@ -1136,7 +1138,8 @@ extension can be enabled without crashing.
 Earlier releases are recorded as git tags; see the
 [releases page](https://github.com/arcanist-sh/bhc/releases).
 
-[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.33...HEAD
+[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.34...HEAD
+[0.2.34]: https://github.com/arcanist-sh/bhc/compare/v0.2.33...v0.2.34
 [0.2.33]: https://github.com/arcanist-sh/bhc/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/arcanist-sh/bhc/compare/v0.2.31...v0.2.32
 [0.2.31]: https://github.com/arcanist-sh/bhc/compare/v0.2.30...v0.2.31

@@ -224,7 +224,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - name: Install the released bhc
-        uses: arcanist-sh/setup-bhc@5b37d2a144564a152c256660f22cf38bc63bd5d1 # main, switch to v1 once tagged
+        uses: arcanist-sh/setup-bhc@v1
         with:
           version: ${{ inputs.version || github.ref_name }}
 

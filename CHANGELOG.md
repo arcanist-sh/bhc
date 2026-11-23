@@ -6,6 +6,37 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The `ST` monad works in compiled programs: `Control.Monad.ST`,
+  `Control.Monad.ST.Strict`, `Control.Monad.ST.Unsafe` and `Data.STRef` are
+  a bundled Haskell library, as stm is. `runST`, `newSTRef` and the rest
+  were stubs.
+- `fail` in `IO` throws `userError` (and in Template Haskell's `Q`); it
+  failed code generation. At `Maybe` and lists it was already `Nothing` and
+  `[]`.
+- The transformers library has `Control.Monad.Trans.Identity`,
+  `Control.Monad.Trans.Accum`, `liftCatch` for `StateT`, and the module
+  names `Control.Monad.Trans.State.Lazy`, `Control.Monad.Trans.Writer.Lazy`
+  and `Control.Monad.Trans.RWS.Lazy` (the same types as the strict ones, as
+  `Control.Monad.Trans.State` already was).
+
+### Fixed
+
+- Type equality constraints parse, with or without parentheses, in
+  instance heads (`instance e ~ SomeException => MonadThrow (Either e)`)
+  and in signatures (`f :: a ~ Int => a -> a`). An equality with a type
+  variable on one side fixes that variable. This was the first error of the
+  `exceptions` package (#176).
+- A library module made of re-exports
+  (`module Control.Monad.Trans.State (module Control.Monad.Trans.State.Strict)`)
+  exported nothing under `-c`, so `import Control.Monad.Trans.State` in a
+  package built through hx brought in no names.
+- `#if MIN_VERSION_transformers(…)` and the other version macros are defined
+  for every package bhc provides (transformers, mtl, stm, array, deepseq,
+  directory, filepath, ghc-prim), at the versions hx reports for them. An
+  undefined one read as 0 and selected code for old releases.
+
 ## [0.2.33] - 2026-11-23
 
 ### Added

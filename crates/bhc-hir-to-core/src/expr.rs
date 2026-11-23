@@ -8104,6 +8104,12 @@ enum PlusMonad {
 }
 
 /// Which of `Maybe`/list a value type `m a` is in.
+/// Whether `ty` is an action in `IO` (or Template Haskell's `Q`, which runs
+/// as IO).
+fn is_io_like(ty: &Ty) -> bool {
+    matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "IO" | "Q")))
+}
+
 fn plus_monad_of(ty: &Ty) -> Option<PlusMonad> {
     match ty {
         Ty::List(_) => Some(PlusMonad::List),
@@ -8166,6 +8172,21 @@ fn lower_monad_plus_builtin(
         (_, t) if !matches!(t, Ty::Fun(..)) => t.clone(),
         _ => return None,
     };
+    if bare == "fail" && is_io_like(&value_ty) {
+        // `fail s` in IO throws `userError s`, as `MonadFail IO` does.
+        // Template Haskell's `Q` runs as IO here.
+        let msg = ctx.fresh_var("fail_msg", Ty::Error, span);
+        let body = core::Expr::App(
+            Box::new(nullary_var("ioError", span)),
+            Box::new(core::Expr::App(
+                Box::new(nullary_var("userError", span)),
+                Box::new(core::Expr::Var(msg.clone(), span)),
+                span,
+            )),
+            span,
+        );
+        return Some(core::Expr::Lam(msg, Box::new(body), span));
+    }
     let monad = plus_monad_of(&value_ty)?;
     Some(monad_plus_expr(ctx, bare, monad, span))
 }

@@ -6757,6 +6757,7 @@ impl Compiler {
             "Data.Set.Internal",
             // Additional Control.*
             "Control.Monad.ST",
+            "Control.Monad.ST.Unsafe",
             "Control.Monad.STM",
             // Network.*
             "Network.URI",
@@ -6977,7 +6978,7 @@ impl Compiler {
         .into_iter()
         .filter(|m| {
             !(bhc_types::io_closure_mode()
-                && (TRANSFORMER_LIBRARY_MODULES.contains(m) || STM_LIBRARY_MODULES.contains(m)))
+                && (TRANSFORMER_LIBRARY_MODULES.contains(m) || SOURCE_LIBRARY_MODULES.contains(m)))
         })
         .collect()
     }
@@ -7857,6 +7858,11 @@ const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.Trans.RWS.Strict",
     "Control.Monad.RWS",
     "Control.Monad.RWS.Strict",
+    "Control.Monad.Trans.Identity",
+    "Control.Monad.Trans.Accum",
+    "Control.Monad.Trans.State.Lazy",
+    "Control.Monad.Trans.RWS.Lazy",
+    "Control.Monad.Trans.Writer.Lazy",
 ];
 
 /// Library modules bundled into the compiler as Haskell source:
@@ -8021,12 +8027,33 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         "Data/Functor/Identity.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Identity.hs"),
     ),
+    (
+        "Control/Monad/Trans/Identity.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Identity.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Accum.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Accum.hs"),
+    ),
+    (
+        "Control/Monad/Trans/State/Lazy.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/State/Lazy.hs"),
+    ),
+    (
+        "Control/Monad/Trans/RWS/Lazy.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS/Lazy.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Writer/Lazy.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Writer/Lazy.hs"),
+    ),
 ];
 
-/// Modules that `stdlib/bhc-concurrent/hs` provides as ordinary Haskell
-/// source (the stm package's API). Under the closure IO model they are
-/// compiled like a user library instead of being treated as builtins.
-const STM_LIBRARY_MODULES: &[&str] = &[
+/// Modules bhc provides as ordinary Haskell source besides transformers:
+/// the stm package's API (`stdlib/bhc-concurrent/hs`) and the `ST` monad
+/// (`stdlib/bhc-base/hs`). Under the closure IO model they are compiled like
+/// a user library instead of being treated as builtins.
+const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.STM.Internal",
     "Control.Monad.STM",
     "Control.Concurrent.STM",
@@ -8036,11 +8063,16 @@ const STM_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TQueue",
     "Control.Concurrent.STM.TBQueue",
     "Control.Concurrent.STM.TSem",
+    "Control.Monad.ST.Internal",
+    "Control.Monad.ST",
+    "Control.Monad.ST.Strict",
+    "Control.Monad.ST.Unsafe",
+    "Data.STRef",
 ];
 
-/// The stm library, bundled into the compiler as Haskell source:
+/// The stm and ST libraries, bundled into the compiler as Haskell source:
 /// `(relative path, source)`.
-const STM_LIBRARY: &[(&str, &str)] = &[
+const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Monad/STM/Internal.hs",
         include_str!("../../../stdlib/bhc-concurrent/hs/Control/Monad/STM/Internal.hs"),
@@ -8076,6 +8108,26 @@ const STM_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Concurrent/STM/TSem.hs",
         include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
+    ),
+    (
+        "Control/Monad/ST/Internal.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Internal.hs"),
+    ),
+    (
+        "Control/Monad/ST.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST.hs"),
+    ),
+    (
+        "Control/Monad/ST/Strict.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Strict.hs"),
+    ),
+    (
+        "Control/Monad/ST/Unsafe.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Unsafe.hs"),
+    ),
+    (
+        "Data/STRef.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/STRef.hs"),
     ),
 ];
 
@@ -8138,29 +8190,29 @@ fn transformer_library_dir() -> Option<Utf8PathBuf> {
     }
 }
 
-/// The directory holding the stm library sources (closure IO model): the
-/// copy bundled into the compiler. Like the transformers library it is
+/// The directory holding the stm and ST library sources (closure IO model):
+/// the copy bundled into the compiler. Like the transformers library it is
 /// ordinary Haskell compiled with the program, and imported from source by
 /// `-c` builds.
-fn stm_library_dir() -> Option<Utf8PathBuf> {
+fn source_library_dir() -> Option<Utf8PathBuf> {
     if !bhc_types::io_closure_mode() {
         return None;
     }
-    match materialize_sources("bhc-stm", STM_LIBRARY) {
+    match materialize_sources("bhc-src", SOURCE_LIBRARY) {
         Ok(dir) => Some(dir),
         Err(e) => {
-            tracing::warn!(error = %e, "could not write the bundled stm library");
+            tracing::warn!(error = %e, "could not write the bundled stm and ST library");
             None
         }
     }
 }
 
 /// The directories of the libraries bundled as Haskell source under the
-/// closure IO model: transformers and stm.
+/// closure IO model: transformers, stm and ST.
 fn source_library_dirs() -> Vec<Utf8PathBuf> {
     transformer_library_dir()
         .into_iter()
-        .chain(stm_library_dir())
+        .chain(source_library_dir())
         .collect()
 }
 

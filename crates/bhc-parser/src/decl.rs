@@ -1994,7 +1994,7 @@ impl<'src> Parser<'src> {
         if !existential_vars.is_empty() {
             let saved_pos = self.pos;
             if let Some(constraints) = self.try_parse_context()? {
-                existential_context = constraints;
+                existential_context = crate::types::opaque_equalities(constraints);
             } else {
                 self.pos = saved_pos;
             }
@@ -2613,7 +2613,7 @@ impl<'src> Parser<'src> {
         let start = self.current_span();
         self.expect(&TokenKind::Class)?;
 
-        let context = self.parse_optional_context()?;
+        let context = crate::types::opaque_equalities(self.parse_optional_context()?);
         let name = self.parse_conid()?;
 
         // Parse one or more type parameters (plain or kind-annotated)
@@ -2729,6 +2729,9 @@ impl<'src> Parser<'src> {
                 return Ok(vec![]);
             }
             constraints
+        } else if let Some(eq) = self.try_parse_equality_constraint()? {
+            // `e ~ SomeException =>`, unparenthesized.
+            vec![eq]
         } else if let Some(TokenKind::ConId(_) | TokenKind::QualConId(_, _)) = self.current_kind() {
             // Could be single constraint `Eq a =>` (or `Semigroup.Semigroup a =>`)
             let class = self.parse_conid()?;
@@ -2764,6 +2767,9 @@ impl<'src> Parser<'src> {
     /// Parse a single constraint item within a context.
     /// Handles normal constraints (C a) and type equality (a ~ b).
     fn parse_constraint_item(&mut self, start_span: Span) -> ParseResult<Option<Constraint>> {
+        if let Some(eq) = self.try_parse_equality_constraint()? {
+            return Ok(Some(eq));
+        }
         // Try to parse as a normal constraint first: ConId Type... (the class
         // may be qualified: `Semigroup.Semigroup (ParsecT s u m a)`, #36)
         if let Some(TokenKind::ConId(_) | TokenKind::QualConId(_, _)) = self.current_kind() {
@@ -3047,6 +3053,7 @@ impl<'src> Parser<'src> {
         let context = self.parse_optional_context()?;
         let class = self.parse_conid()?;
         let ty = self.parse_type()?;
+        let (context, ty) = crate::types::resolve_equalities(context, ty);
 
         // The `where` clause is optional in Haskell
         // e.g., `instance Message Resize` with no methods

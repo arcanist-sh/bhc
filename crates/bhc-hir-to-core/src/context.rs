@@ -202,6 +202,9 @@ pub struct LowerContext {
     /// value — a point-free `(<|>) = mplus` — resolves to that type's instance
     /// method instead of stubbing as a builtin.
     current_instance_type: Option<Ty>,
+    /// All the types of the instance being lowered (`[s, CatchT m]` for
+    /// `MonadState s (CatchT m)`); `current_instance_type` is the first.
+    current_instance_types: Vec<Ty>,
     /// The class of the instance whose method bodies are being lowered
     /// (paired with `current_instance_type`).
     current_instance_class: Option<Symbol>,
@@ -349,6 +352,7 @@ impl LowerContext {
             foreign_imports: Vec::new(),
             monad_type_stack: Vec::new(),
             current_instance_type: None,
+            current_instance_types: Vec::new(),
             current_binding_sig: None,
             instance_method_sig_override: None,
             instance_alias_ty: None,
@@ -4412,6 +4416,27 @@ impl LowerContext {
                 self.current_instance_type()
                     .and_then(head_con)
                     .map(|c| c.name)
+            })
+            // A multi-parameter class names the transformer in a later
+            // parameter: `instance MonadState s m => MonadState s (CatchT m)`
+            // (exceptions' `get = lift get`). Take the first instance type
+            // whose head has a `MonadTrans` instance.
+            .or_else(|| {
+                let instances = self
+                    .class_registry
+                    .instances
+                    .get(&Symbol::intern("MonadTrans"))?;
+                self.current_instance_types
+                    .iter()
+                    .filter_map(|t| head_con(t).map(|c| c.name))
+                    .find(|name| {
+                        instances.iter().any(|i| {
+                            i.instance_types
+                                .first()
+                                .and_then(head_con)
+                                .is_some_and(|c| c.name == *name)
+                        })
+                    })
             })?;
         if head.as_str() == "IO"
             || (!bhc_types::io_closure_mode()
@@ -5371,6 +5396,11 @@ impl LowerContext {
         );
     }
 
+    /// Whether `def_id` is a top-level value the module being lowered defines.
+    pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
+        self.local_value_defs.contains(&def_id)
+    }
+
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
         // Propagate extension flags
@@ -5716,6 +5746,10 @@ impl LowerContext {
                     // resolves to this type's instance method.
                     let prev_instance_type = self.current_instance_type.take();
                     self.current_instance_type = instance_def.types.first().cloned();
+                    let prev_instance_types = std::mem::replace(
+                        &mut self.current_instance_types,
+                        instance_def.types.clone(),
+                    );
                     let prev_instance_class = self.current_instance_class.take();
                     self.current_instance_class = Some(instance_def.class);
                     for method_def in &instance_def.methods {
@@ -5745,6 +5779,19 @@ impl LowerContext {
                                     u32::MAX - 8,
                                     bhc_types::Kind::star_to_star(),
                                 )),
+                                method_def.span,
+                            ));
+                        }
+                        // A hand-written `foldMap` takes its `Monoid m` the same
+                        // way (typeck checks it at `Monoid m => …`, #183);
+                        // `lower_user_fold_map` passes it at every use.
+                        if bhc_types::io_closure_mode()
+                            && instance_def.class.as_str() == "Foldable"
+                            && method_def.name.as_str() == "foldMap"
+                        {
+                            method_level.push(Constraint::new(
+                                Symbol::intern("Monoid"),
+                                Ty::Var(bhc_types::TyVar::new_star(u32::MAX - 9)),
                                 method_def.span,
                             ));
                         }
@@ -5806,6 +5853,7 @@ impl LowerContext {
                         }
                     }
                     self.current_instance_type = prev_instance_type;
+                    self.current_instance_types = prev_instance_types;
                     self.current_instance_class = prev_instance_class;
                 }
                 Item::Fixity(_) => {

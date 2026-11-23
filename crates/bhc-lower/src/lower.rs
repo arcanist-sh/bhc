@@ -2168,6 +2168,7 @@ fn register_standard_module_exports(
         ],
         // === Control modules ===
         "Control.Monad.ST" => &["ST", "runST", "stToIO"],
+        "Control.Monad.ST.Unsafe" => &["unsafeIOToST", "unsafeSTToIO", "unsafeInterleaveST"],
         "Control.Arrow" => &[
             "Arrow",
             "ArrowChoice",
@@ -2228,6 +2229,7 @@ fn register_standard_module_exports(
             "HasCallStack",
             "CallStack",
             "callStack",
+            "emptyCallStack",
             "prettyCallStack",
             "getCallStack",
             "withFrozenCallStack",

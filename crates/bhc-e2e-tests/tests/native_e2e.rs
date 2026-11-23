@@ -3583,3 +3583,57 @@ fn test_tier3_bottom_action_native() {
     }
     run_native_test("tier3_io/bottom_action", Profile::Default);
 }
+
+#[test]
+fn test_tier2_equality_constraints_native() {
+    run_native_test("tier2_functions/equality_constraints", Profile::Default);
+}
+
+#[test]
+fn test_tier3_monad_fail_native() {
+    run_native_test("tier3_io/monad_fail", Profile::Default);
+}
+
+/// Closure IO model only: the ST library is bundled as Haskell source under
+/// the closure model; eager mode keeps the old builtin stubs.
+#[test]
+fn test_tier3_st_monad_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/st_monad", Profile::Default);
+}
+
+/// Closure IO model only: the transformers library is Haskell source under
+/// the closure model (spec/BHC-BRIEF-0005).
+#[test]
+fn test_tier3_transformers_extra_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/transformers_extra", Profile::Default);
+}
+
+#[test]
+fn test_tier3_call_stack_native() {
+    run_native_test("tier3_io/call_stack", Profile::Default);
+}
+
+/// Closure IO model only: a hand-written `foldMap` takes its `Monoid`
+/// dictionary there (#183).
+#[test]
+fn test_tier3_foldable_fold_map_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_fold_map", Profile::Default);
+}
+
+/// Closure IO model only: the transformers library is Haskell source there.
+#[test]
+fn test_tier3_monad_trans_mptc_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_trans_mptc", Profile::Default);
+}

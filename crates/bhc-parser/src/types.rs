@@ -37,6 +37,10 @@ impl<'src> Parser<'src> {
             // constraint is silently dropped from the scheme.
             let ty = self.parse_type_guarded()?;
             let span = start.to(ty.span());
+            let (constraints, ty) = resolve_equalities(constraints, ty);
+            if constraints.is_empty() {
+                return Ok(ty);
+            }
             return Ok(Type::Constrained(constraints, Box::new(ty), span));
         }
 
@@ -111,8 +115,54 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Try to parse a single constraint like `Eq a` or `Functor f`.
-    fn try_parse_constraint(&mut self) -> ParseResult<Option<Constraint>> {
+    /// Try to parse a type equality constraint, `a ~ T` or `f a ~ g b`: a
+    /// constraint named `~` whose two arguments are the sides. Nothing after
+    /// the parser reasons about equalities, so the declaration it belongs to
+    /// resolves it with [`resolve_equalities`].
+    pub(crate) fn try_parse_equality_constraint(&mut self) -> ParseResult<Option<Constraint>> {
+        let saved = self.pos;
+        let start = self.current_span();
+        if !self.is_atype_start() || self.check(&TokenKind::Tilde) {
+            return Ok(None);
+        }
+        let Ok(lhs) = self.parse_equality_side() else {
+            self.pos = saved;
+            return Ok(None);
+        };
+        if !self.eat(&TokenKind::Tilde) {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let Ok(rhs) = self.parse_equality_side() else {
+            self.pos = saved;
+            return Ok(None);
+        };
+        let span = start.to(rhs.span());
+        Ok(Some(Constraint {
+            class: Ident::from_str("~"),
+            args: vec![lhs, rhs],
+            span,
+        }))
+    }
+
+    /// One side of an equality: a type application that stops at `~`,
+    /// which would otherwise be read as a laziness annotation on the next
+    /// argument.
+    fn parse_equality_side(&mut self) -> ParseResult<Type> {
+        let mut ty = self.parse_atype()?;
+        while self.is_atype_start() && !self.check(&TokenKind::Tilde) {
+            let arg = self.parse_atype()?;
+            let span = ty.span().to(arg.span());
+            ty = Type::App(Box::new(ty), Box::new(arg), span);
+        }
+        Ok(ty)
+    }
+
+    /// Try to parse a single constraint like `Eq a`, `Functor f` or `a ~ T`.
+    pub(crate) fn try_parse_constraint(&mut self) -> ParseResult<Option<Constraint>> {
+        if let Some(eq) = self.try_parse_equality_constraint()? {
+            return Ok(Some(eq));
+        }
         let start = self.current_span();
 
         // Constraint class must be a ConId, or a qualified constructor
@@ -472,4 +522,125 @@ fn is_unpack_pragma(content: &str) -> bool {
         content.split_whitespace().next(),
         Some("UNPACK" | "NOUNPACK")
     )
+}
+
+/// Whether `c` is a type equality constraint, `a ~ T`.
+fn is_equality(c: &Constraint) -> bool {
+    c.class.name.as_str() == "~"
+}
+
+/// Resolve the type equalities of a context against the type it constrains.
+///
+/// An equality with a type variable on one side, `a ~ T` or `T ~ a`, is
+/// applied: `a` becomes `T` in `ty` and in the other constraints, and the
+/// equality is dropped. So `a ~ Int => a -> a` is `Int -> Int`, and
+/// `instance e ~ SomeException => MonadThrow (Either e)` is an instance for
+/// `Either SomeException`. GHC selects that instance for any `Either e` and
+/// then requires `e ~ SomeException`; with nothing else for `Either`, the two
+/// agree. An equality between two non-variable types is kept as an opaque
+/// constraint named `~` with no arguments, which later stages ignore.
+pub(crate) fn resolve_equalities(
+    constraints: Vec<Constraint>,
+    ty: Type,
+) -> (Vec<Constraint>, Type) {
+    let mut ty = ty;
+    let mut pending: Vec<Constraint> = constraints;
+    let mut kept: Vec<Constraint> = Vec::new();
+    while let Some(i) = pending.iter().position(is_equality) {
+        let eq = pending.remove(i);
+        let binding = match eq.args.as_slice() {
+            [Type::Var(v, _), other] | [other, Type::Var(v, _)] => {
+                Some((v.name.name, other.clone()))
+            }
+            _ => None,
+        };
+        match binding {
+            Some((var, rep)) if !mentions_var(&rep, var) => {
+                ty = subst_var(&ty, var, &rep);
+                for c in pending.iter_mut().chain(kept.iter_mut()) {
+                    c.args = c.args.iter().map(|a| subst_var(a, var, &rep)).collect();
+                }
+            }
+            _ => kept.push(Constraint { args: vec![], ..eq }),
+        }
+    }
+    kept.extend(pending);
+    (kept, ty)
+}
+
+/// The context with its equalities made opaque (no arguments), for a
+/// context that has no single type to resolve them against.
+pub(crate) fn opaque_equalities(constraints: Vec<Constraint>) -> Vec<Constraint> {
+    constraints
+        .into_iter()
+        .map(|c| {
+            if is_equality(&c) {
+                Constraint { args: vec![], ..c }
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn mentions_var(ty: &Type, var: bhc_intern::Symbol) -> bool {
+    let mut found = false;
+    let _ = map_type(ty, &mut |t| {
+        if let Type::Var(v, _) = t {
+            if v.name.name == var {
+                found = true;
+            }
+        }
+        None
+    });
+    found
+}
+
+/// `ty` with the type variable `var` replaced by `rep`, except under a
+/// `forall` that binds `var` again.
+fn subst_var(ty: &Type, var: bhc_intern::Symbol, rep: &Type) -> Type {
+    map_type(ty, &mut |t| match t {
+        Type::Var(v, _) if v.name.name == var => Some(rep.clone()),
+        _ => None,
+    })
+}
+
+/// Rebuild `ty`, replacing each node for which `f` returns `Some`.
+fn map_type(ty: &Type, f: &mut dyn FnMut(&Type) -> Option<Type>) -> Type {
+    if let Some(t) = f(ty) {
+        return t;
+    }
+    let mut go = |t: &Type| Box::new(map_type(t, f));
+    match ty {
+        Type::Var(..) | Type::Con(..) | Type::QualCon(..) | Type::NatLit(..) => ty.clone(),
+        Type::App(a, b, s) => {
+            let a = go(a);
+            Type::App(a, go(b), *s)
+        }
+        Type::Fun(a, b, s) => {
+            let a = go(a);
+            Type::Fun(a, go(b), *s)
+        }
+        Type::InfixOp(a, op, b, s) => {
+            let a = go(a);
+            Type::InfixOp(a, *op, go(b), *s)
+        }
+        Type::List(a, s) => Type::List(go(a), *s),
+        Type::Paren(a, s) => Type::Paren(go(a), *s),
+        Type::Bang(a, s) => Type::Bang(go(a), *s),
+        Type::Lazy(a, s) => Type::Lazy(go(a), *s),
+        Type::Tuple(ts, s) => Type::Tuple(ts.iter().map(|t| *go(t)).collect(), *s),
+        Type::PromotedList(ts, s) => Type::PromotedList(ts.iter().map(|t| *go(t)).collect(), *s),
+        Type::Forall(vars, body, s) => Type::Forall(vars.clone(), go(body), *s),
+        Type::Constrained(cs, body, s) => Type::Constrained(
+            cs.iter()
+                .map(|c| Constraint {
+                    args: c.args.iter().map(|a| *go(a)).collect(),
+                    ..c.clone()
+                })
+                .collect(),
+            go(body),
+            *s,
+        ),
+    }
 }

@@ -6,6 +6,59 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The `ST` monad works in compiled programs: `Control.Monad.ST`,
+  `Control.Monad.ST.Strict`, `Control.Monad.ST.Unsafe` and `Data.STRef` are
+  a bundled Haskell library, as stm is. `runST`, `newSTRef` and the rest
+  were stubs.
+- `fail` in `IO` throws `userError` (and in Template Haskell's `Q`); it
+  failed code generation. At `Maybe` and lists it was already `Nothing` and
+  `[]`.
+- Separate compilation (`-c`, what hx uses) can call the libraries bhc
+  bundles as Haskell source: transformers/mtl, stm and ST. On first use bhc
+  compiles them into a cached package (interfaces and objects, in the temp
+  directory, keyed by their sources and the compiler version) and resolves
+  imports from it; before, a `-c` build loaded their source only for names,
+  and every call failed with "is not implemented by bhc" (#179). With it,
+  `unliftio-core` and `mtl-compat` build through hx.
+- `Control.Monad.Trans.Cont` (`ContT`, `callCC`, `evalContT`, `reset`,
+  `shift`) and `Control.Monad.Fix` (`MonadFix` with instances for `Maybe`,
+  lists and `IO`; knots through a constructor still fail, #182).
+- A `Foldable` instance that defines only `foldMap` works: `foldMap` gets
+  the `Monoid` dictionary of its result (also inside its local helpers), and
+  `sum`, `length`, `elem`, `foldr` and the other folds go through it. A
+  `foldMap` that used `mempty` failed code generation, and the folds ignored
+  the instance (#183).
+- `lift` inside an instance of a multi-parameter class for a user
+  transformer (`instance MonadState s m => MonadState s (CatchT m) where
+  get = lift get`) calls that transformer's `lift`; it failed code
+  generation. With these, the `exceptions` package builds through hx.
+- `GHC.Stack`'s operations compile: bhc keeps no call stacks, so a stack is
+  empty, `withFrozenCallStack` is the identity, and `emptyCallStack` is
+  exported.
+- The transformers library has `Control.Monad.Trans.Identity`,
+  `Control.Monad.Trans.Accum`, `liftCatch` for `StateT`, and the module
+  names `Control.Monad.Trans.State.Lazy`, `Control.Monad.Trans.Writer.Lazy`
+  and `Control.Monad.Trans.RWS.Lazy` (the same types as the strict ones, as
+  `Control.Monad.Trans.State` already was).
+
+### Fixed
+
+- Type equality constraints parse, with or without parentheses, in
+  instance heads (`instance e ~ SomeException => MonadThrow (Either e)`)
+  and in signatures (`f :: a ~ Int => a -> a`). An equality with a type
+  variable on one side fixes that variable. This was the first error of the
+  `exceptions` package (#176).
+- A library module made of re-exports
+  (`module Control.Monad.Trans.State (module Control.Monad.Trans.State.Strict)`)
+  exported nothing under `-c`, so `import Control.Monad.Trans.State` in a
+  package built through hx brought in no names.
+- `#if MIN_VERSION_transformers(…)` and the other version macros are defined
+  for every package bhc provides (transformers, mtl, stm, array, deepseq,
+  directory, filepath, ghc-prim), at the versions hx reports for them. An
+  undefined one read as 0 and selected code for old releases.
+
 ## [0.2.33] - 2026-11-23
 
 ### Added

@@ -27,6 +27,8 @@ module Control.Monad.Trans.State.Strict
   , modify'
   , gets
   , state
+    -- * Lifting other operations
+  , liftCatch
   ) where
 
 import Control.Monad.IO.Class (MonadIO (..))
@@ -115,3 +117,12 @@ gets f = StateT (\s -> return (f s, s))
 -- | Embed a state transition.
 state :: Monad m => (s -> (a, s)) -> StateT s m a
 state f = StateT (\s -> return (f s))
+
+-- | Lift a @catchE@-style operation to 'StateT': the handler starts from the
+-- state the failed action started from.
+liftCatch
+  :: (m (a, s) -> (e -> m (a, s)) -> m (a, s))
+  -> StateT s m a
+  -> (e -> StateT s m a)
+  -> StateT s m a
+liftCatch catchE m h = StateT (\s -> catchE (runStateT m s) (\e -> runStateT (h e) s))

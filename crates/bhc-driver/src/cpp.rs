@@ -1201,60 +1201,17 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
         );
     }
 
-    // MIN_VERSION macros for common packages.
-    // These are function-like macros: MIN_VERSION_base(major1,major2,minor)
-    // BHC ships with base-4.20, so MIN_VERSION_base(4,20,0) is true.
-    defines.insert(
-        "MIN_VERSION_base".to_string(),
-        MacroDef::Function(
-            vec![
-                "major1".to_string(),
-                "major2".to_string(),
-                "minor".to_string(),
-            ],
-            "(major1 < 4 || (major1 == 4 && (major2 < 20 || (major2 == 20 && minor <= 0))))"
-                .to_string(),
-        ),
-    );
-
-    defines.insert(
-        "MIN_VERSION_text".to_string(),
-        MacroDef::Function(
-            vec![
-                "major1".to_string(),
-                "major2".to_string(),
-                "minor".to_string(),
-            ],
-            "(major1 < 2 || (major1 == 2 && (major2 < 1 || (major2 == 1 && minor <= 0))))"
-                .to_string(),
-        ),
-    );
-
-    defines.insert(
-        "MIN_VERSION_bytestring".to_string(),
-        MacroDef::Function(
-            vec![
-                "major1".to_string(),
-                "major2".to_string(),
-                "minor".to_string(),
-            ],
-            "(major1 < 0 || (major1 == 0 && (major2 < 12 || (major2 == 12 && minor <= 0))))"
-                .to_string(),
-        ),
-    );
-
-    defines.insert(
-        "MIN_VERSION_containers".to_string(),
-        MacroDef::Function(
-            vec![
-                "major1".to_string(),
-                "major2".to_string(),
-                "minor".to_string(),
-            ],
-            "(major1 < 0 || (major1 == 0 && (major2 < 7 || (major2 == 7 && minor <= 0))))"
-                .to_string(),
-        ),
-    );
+    // `MIN_VERSION_<pkg>(major1,major2,minor)` for the packages bhc provides
+    // itself, at the versions hx reports for them (hx-bhc's builtin
+    // packages). Without one, `#if !MIN_VERSION_transformers(0,6,0)` reads
+    // the undefined macro as 0 and selects code for an older release
+    // (`ErrorT`, `ListT`), which bhc's library does not have.
+    for (package, version) in BUILTIN_PACKAGE_VERSIONS {
+        defines.insert(
+            format!("MIN_VERSION_{package}"),
+            min_version_macro(*version),
+        );
+    }
 
     // Process user-supplied defines from CLI (-D flags)
     for def in &options.cpp_defines {
@@ -1268,6 +1225,38 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
     }
 
     CppConfig { defines }
+}
+
+/// The packages bhc provides and their versions, as `MIN_VERSION_` names
+/// (a `-` in a package name becomes `_`).
+const BUILTIN_PACKAGE_VERSIONS: &[(&str, (u32, u32, u32))] = &[
+    ("base", (4, 20, 0)),
+    ("ghc_prim", (0, 11, 0)),
+    ("text", (2, 1, 0)),
+    ("bytestring", (0, 12, 0)),
+    ("containers", (0, 7, 0)),
+    ("transformers", (0, 6, 1)),
+    ("mtl", (2, 3, 1)),
+    ("stm", (2, 5, 3)),
+    ("array", (0, 5, 6)),
+    ("deepseq", (1, 5, 0)),
+    ("directory", (1, 3, 8)),
+    ("filepath", (1, 4, 200)),
+];
+
+/// `MIN_VERSION_<pkg>(major1,major2,minor)`: whether the provided version is
+/// at least `major1.major2.minor`.
+fn min_version_macro((a, b, c): (u32, u32, u32)) -> MacroDef {
+    MacroDef::Function(
+        vec![
+            "major1".to_string(),
+            "major2".to_string(),
+            "minor".to_string(),
+        ],
+        format!(
+            "(major1 < {a} || (major1 == {a} && (major2 < {b} || (major2 == {b} && minor <= {c}))))"
+        ),
+    )
 }
 
 // ============================================================================

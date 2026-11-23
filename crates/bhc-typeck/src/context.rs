@@ -9529,6 +9529,24 @@ impl TyCtxt {
             );
             return Some(Scheme::poly(vec![a, b], ty));
         }
+        // `foldMap :: Monoid m => (a -> m) -> T a -> m`: checked with its own
+        // `Monoid m`, so `mempty`/`<>` in the body (and in its local helpers)
+        // get the dictionary the caller passes (#183).
+        if crate::io_closure_mode()
+            && instance.class.as_str() == "Foldable"
+            && method.as_str() == "foldMap"
+        {
+            let m = self.fresh_ty_var_with_kind(Kind::Star);
+            let a = self.fresh_ty_var_with_kind(Kind::Star);
+            let fun = |x: Ty, y: Ty| Ty::Fun(Box::new(x), Box::new(y));
+            let (mv, av) = (Ty::Var(m.clone()), Ty::Var(a.clone()));
+            let ty = fun(
+                fun(av.clone(), mv.clone()),
+                fun(Ty::App(Box::new(t), Box::new(av)), mv.clone()),
+            );
+            let monoid = Constraint::new(Symbol::intern("Monoid"), mv, instance.span);
+            return Some(Scheme::qualified(vec![m, a], vec![monoid], ty));
+        }
         if !crate::io_closure_mode()
             || instance.class.as_str() != "Traversable"
             || method.as_str() != "traverse"

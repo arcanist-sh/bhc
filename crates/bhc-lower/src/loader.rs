@@ -888,13 +888,78 @@ pub fn load_module(
     };
 
     // Collect exports
-    let exports = collect_exports(&module, ctx, cache);
+    let mut exports = collect_exports(&module, ctx, cache);
+    add_module_reexports(&module, name, search_paths, cache, ctx, &mut exports);
 
     // Cache the result
     cache.end_loading(sym);
     cache.insert(sym, exports.clone());
 
     Ok(exports)
+}
+
+/// Add what an export list's `module M` items re-export: everything this
+/// module imports through an import named or aliased `M`, filtered by that
+/// import's list. A library module made of re-exports
+/// (`module Control.Monad.Trans.State (module Control.Monad.Trans.State.Strict)`)
+/// exported nothing here, so under `-c`, where library modules are only
+/// loaded for their exports, `import Control.Monad.Trans.State` brought in
+/// no names. `module M` naming this module itself is covered by
+/// [`collect_exports`]. A module the compiler provides (no source file)
+/// is left to the builtin fallback, as before.
+fn add_module_reexports(
+    module: &ast::Module,
+    own_name: &str,
+    search_paths: &[Utf8PathBuf],
+    cache: &mut ModuleCache,
+    ctx: &mut LowerContext,
+    exports: &mut ModuleExports,
+) {
+    let Some(list) = &module.exports else {
+        return;
+    };
+    let dotted = |m: &ast::ModuleName| {
+        m.parts
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    for item in list {
+        let ast::Export::Module(target, _) = item else {
+            continue;
+        };
+        let target = dotted(target);
+        if target == own_name {
+            continue;
+        }
+        for import in &module.imports {
+            let imported = dotted(&import.module);
+            let visible_as = import
+                .alias
+                .as_ref()
+                .map_or_else(|| imported.clone(), dotted);
+            if visible_as != target || import.qualified {
+                continue;
+            }
+            let Ok(sub) = load_module(&imported, search_paths, cache, ctx) else {
+                continue;
+            };
+            let sub = apply_import_spec(&sub, &import.spec);
+            for (k, v) in sub.values {
+                exports.values.entry(k).or_insert(v);
+            }
+            for (k, v) in sub.types {
+                exports.types.entry(k).or_insert(v);
+            }
+            for (k, v) in sub.constructors {
+                exports.constructors.entry(k).or_insert(v);
+            }
+            for (k, v) in sub.class_methods {
+                exports.class_methods.entry(k).or_insert(v);
+            }
+        }
+    }
 }
 
 /// The names an `import M (…)` list asks for that `exports` does not have.
@@ -1138,15 +1203,18 @@ pub fn register_imported_names(
     // whole-program builds) define what the builtins only stub: their names —
     // `Endo`, `appEndo`, `getAll` — must win over the always-in-scope
     // builtins, or `Endo (+ 1)` built the stub, which has no `<>` (#60).
-    // The stm library's modules likewise define `atomically`, `newTVar` and
-    // the rest, which the builtins only stub.
+    // The stm and ST libraries' modules likewise define `atomically`,
+    // `runST`, `newSTRef` and the rest, which the builtins only stub.
     let from_bundled_library = matches!(
         module_name.as_str(),
         "Data.Monoid" | "Data.Semigroup" | "Data.Semigroup.Internal"
     ) || module_name == "Control.Concurrent.STM"
         || module_name.starts_with("Control.Concurrent.STM.")
         || module_name == "Control.Monad.STM"
-        || module_name.starts_with("Control.Monad.STM.");
+        || module_name.starts_with("Control.Monad.STM.")
+        || module_name == "Control.Monad.ST"
+        || module_name.starts_with("Control.Monad.ST.")
+        || module_name == "Data.STRef";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

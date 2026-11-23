@@ -279,6 +279,36 @@ pub extern "C" fn bhc_lazy_bs_pack(list: *const u8) -> *mut u8 {
 // Data.ByteString.Lazy — Operations
 // ============================================================
 
+/// Concatenate a list of lazy ByteStrings (and so of `Builder`s, which
+/// are lazy ByteStrings here): `mconcat` for both.
+///
+/// Takes a BHC cons-list, whose cells may be thunks.
+#[no_mangle]
+pub extern "C" fn bhc_lazy_bs_concat(list_ptr: *const u8) -> *mut u8 {
+    let mut parts: Vec<*const u8> = Vec::new();
+    let mut current = list_ptr;
+    // SAFETY: the caller passes a list built by compiled code; each cell is a
+    // constructor object (tag 0 `[]`, tag 1 `:` with head and tail fields) or
+    // a thunk that evaluates to one.
+    unsafe {
+        while !current.is_null() {
+            current = bhc_prelude::force_heap_object(current as *mut u8) as _;
+            if bhc_rts_alloc::object::tag(current) == 0 {
+                break;
+            }
+            parts.push(bhc_rts_alloc::object::field(current, 0) as *const u8);
+            current = bhc_rts_alloc::object::field(current, 1) as *const u8;
+        }
+    }
+    let mut acc = alloc_lazy_empty() as *const u8;
+    for part in parts.into_iter().rev() {
+        // SAFETY: `part` is a list element from above: a value or a thunk.
+        let part = unsafe { bhc_prelude::force_heap_object(part as *mut u8) } as *const u8;
+        acc = bhc_lazy_bs_append(part, acc);
+    }
+    acc as *mut u8
+}
+
 /// Append two lazy ByteStrings.
 #[no_mangle]
 pub extern "C" fn bhc_lazy_bs_append(a: *const u8, b: *const u8) -> *mut u8 {

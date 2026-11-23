@@ -4745,6 +4745,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000448), lbs_append);
+        // bhc_lazy_bs_concat(list) -> ptr: `mconcat` of lazy ByteStrings
+        // and Builders.
+        let lbs_concat = self.module.llvm_module().add_function(
+            "bhc_lazy_bs_concat",
+            ptr_type.fn_type(&[ptr_type.into()], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000496), lbs_concat);
         // bhc_lazy_bs_head(ptr) -> i64
         let lbs_head = self.module.llvm_module().add_function(
             "bhc_lazy_bs_head",
@@ -7941,6 +7949,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "isIllegalOperation" => self.lower_builtin_io_error_pred(args[0], 7),
             "ErrorCall" => self.lower_builtin_error_call(args[0]),
             "ioError" => self.lower_builtin_throw(args[0]),
+            "castWord64ToDouble" | "castDoubleToWord64" | "castWord32ToFloat"
+            | "castFloatToWord32" => self.lower_builtin_float_cast(name, args[0]),
 
             // Misc
             "seq" => self.lower_builtin_seq(args[0], args[1]),
@@ -9848,6 +9858,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             | "Data.ByteString.Builder.toLazyByteString" => self.lower_expr(args[0]),
             "Data.ByteString.Builder.append" | "Data.ByteString.Builder.<>" => {
                 self.lower_builtin_text_binary_ptr_to_ptr(args[0], args[1], 1000448, "bsb_append")
+            }
+            "Data.ByteString.Builder.mconcat" | "Data.ByteString.Lazy.concat" => {
+                self.lower_builtin_text_unary_ptr_to_ptr(args[0], 1000496, "lbs_concat")
             }
             "Data.ByteString.Builder.toStrictByteString" => {
                 self.lower_builtin_text_unary_ptr_to_ptr(args[0], 1000442, "bsb_to_strict")
@@ -20844,6 +20857,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         if matches!(n, "abs" | "negate" | "signum") {
                             return self.expr_returns_double(arg);
                         }
+                        if n == "castWord64ToDouble" {
+                            return true;
+                        }
                         // Type-based inference: check if function returns Double or IO Double
                         self.fun_returns_double(&var.ty)
                     }
@@ -28838,6 +28854,81 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .basic()
             .ok_or_else(|| CodegenError::Internal(format!("{}: returned void", name)))?;
         Ok(Some(self.int_to_ptr(result.into_int_value())?.into()))
+    }
+
+    /// `GHC.Float`'s bit casts: the same bits read as the other type
+    /// (`castWord64ToDouble`, `castDoubleToWord64`), or a `Float`'s 32 bits
+    /// (`castWord32ToFloat`, `castFloatToWord32`; a `Float` is held as an
+    /// `f64`). `binary` encodes floating point through them.
+    fn lower_builtin_float_cast(
+        &mut self,
+        name: &str,
+        expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let internal = |e: &dyn std::fmt::Debug| CodegenError::Internal(format!("{name}: {e:?}"));
+        let val = self
+            .lower_expr(expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no value")))?;
+        let tm = self.type_mapper();
+        let (i32_ty, i64_ty) = (self.llvm_ctx.i32_type(), tm.i64_type());
+        let (f32_ty, f64_ty) = (tm.f32_type(), tm.f64_type());
+        let word = match name {
+            "castWord64ToDouble" => {
+                let bits = {
+                    let w = self.value_to_ptr(val)?;
+                    self.scalar_from_word(w, "cast_w64")?
+                };
+                self.word_from_double_bits(bits)?
+            }
+            "castDoubleToWord64" => {
+                let f = self.coerce_to_f64(val)?;
+                let bits = self
+                    .builder()
+                    .build_bit_cast(f, i64_ty, "cast_d_bits")
+                    .map_err(|e| internal(&e))?
+                    .into_int_value();
+                self.word_from_scalar(bits, "cast_d_word")?
+            }
+            "castWord32ToFloat" => {
+                let bits = {
+                    let w = self.value_to_ptr(val)?;
+                    self.scalar_from_word_as(w, i32_ty, "cast_w32")?
+                };
+                let f = self
+                    .builder()
+                    .build_bit_cast(bits, f32_ty, "cast_f32")
+                    .map_err(|e| internal(&e))?
+                    .into_float_value();
+                let wide = self
+                    .builder()
+                    .build_float_ext(f, f64_ty, "cast_f32_wide")
+                    .map_err(|e| internal(&e))?;
+                let bits = self
+                    .builder()
+                    .build_bit_cast(wide, i64_ty, "cast_f_bits")
+                    .map_err(|e| internal(&e))?
+                    .into_int_value();
+                self.word_from_double_bits(bits)?
+            }
+            _ => {
+                let f = self.coerce_to_f64(val)?;
+                let narrow = self
+                    .builder()
+                    .build_float_trunc(f, f32_ty, "cast_f_narrow")
+                    .map_err(|e| internal(&e))?;
+                let bits = self
+                    .builder()
+                    .build_bit_cast(narrow, i32_ty, "cast_f32_bits")
+                    .map_err(|e| internal(&e))?
+                    .into_int_value();
+                let bits = self
+                    .builder()
+                    .build_int_z_extend(bits, i64_ty, "cast_f32_word")
+                    .map_err(|e| internal(&e))?;
+                self.word_from_scalar(bits, "cast_w32_word")?
+            }
+        };
+        Ok(Some(word.into()))
     }
 
     /// Lower `%` operator — construct a Rational from two Int args.
@@ -67904,6 +67995,9 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         | "isIllegalOperation" => Some(1),
         "ErrorCall" => Some(1),
         "ioError" => Some(1),
+        "castWord64ToDouble" | "castDoubleToWord64" | "castWord32ToFloat" | "castFloatToWord32" => {
+            Some(1)
+        }
 
         // Misc
         "seq" => Some(2),
@@ -68510,6 +68604,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "Data.ByteString.Lazy.length" => Some(1),
         "Data.ByteString.Lazy.pack" => Some(1),
         "Data.ByteString.Lazy.append" | "Data.ByteString.Lazy.<>" => Some(2),
+        "Data.ByteString.Builder.mconcat" | "Data.ByteString.Lazy.concat" => Some(1),
         "Data.ByteString.Lazy.head" => Some(1),
         "Data.ByteString.Lazy.tail" => Some(1),
         "Data.ByteString.Lazy.take" => Some(2),

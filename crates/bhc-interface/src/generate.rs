@@ -47,6 +47,27 @@ pub fn generate_interface(
         })
         .collect();
     LAZY_TEXT_QUALIFIERS.with(|q| *q.borrow_mut() = lazy_text_qualifiers);
+    // Likewise the lazy ByteString modules, whose `ByteString` is lazy.
+    let lazy_bytestring_qualifiers: Vec<String> = ast
+        .imports
+        .iter()
+        .filter(|imp| {
+            matches!(
+                imp.module.to_string().as_str(),
+                "Data.ByteString.Lazy"
+                    | "Data.ByteString.Lazy.Char8"
+                    | "Data.ByteString.Lazy.Internal"
+            )
+        })
+        .flat_map(|imp| {
+            let mut names = vec![imp.module.to_string()];
+            if let Some(alias) = &imp.alias {
+                names.push(alias.to_string());
+            }
+            names
+        })
+        .collect();
+    LAZY_BYTESTRING_QUALIFIERS.with(|q| *q.borrow_mut() = lazy_bytestring_qualifiers);
 
     // Compute a simple hash from the source for consistency checking
     iface.header.module_hash = compute_module_hash(module_name);
@@ -857,6 +878,10 @@ thread_local! {
     /// in the module whose interface is being generated.
     static LAZY_TEXT_QUALIFIERS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The qualifiers (`L`, `Data.ByteString.Lazy`) that name a lazy
+    /// ByteString module.
+    static LAZY_BYTESTRING_QUALIFIERS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
@@ -869,6 +894,14 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
                 && LAZY_TEXT_QUALIFIERS.with(|q| q.borrow().contains(&module.to_string())) =>
         {
             Type::Con("LazyText".to_string())
+        }
+        // `L.ByteString` (binary's `runPut :: Put -> L.ByteString`).
+        bhc_ast::Type::QualCon(module, ident, _)
+            if ident.name.as_str() == "ByteString"
+                && LAZY_BYTESTRING_QUALIFIERS
+                    .with(|q| q.borrow().contains(&module.to_string())) =>
+        {
+            Type::Con("LazyByteString".to_string())
         }
         bhc_ast::Type::Var(tv, _) => Type::Var(tv.name.name.as_str().to_string()),
         bhc_ast::Type::Con(ident, _) => Type::Con(ident.name.as_str().to_string()),

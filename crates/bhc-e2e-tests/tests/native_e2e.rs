@@ -3646,3 +3646,18 @@ fn test_tier3_base_compat_native() {
     }
     run_native_test("tier3_io/base_compat", Profile::Default);
 }
+
+/// Closure IO model only: Builder.Prim and Builder.Extra are bundled
+/// Haskell source there.
+#[test]
+fn test_tier3_bytestring_builder_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_builder", Profile::Default);
+}
+
+#[test]
+fn test_tier3_sized_ints_and_casts_native() {
+    run_native_test("tier3_io/sized_ints_and_casts", Profile::Default);
+}

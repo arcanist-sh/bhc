@@ -4663,6 +4663,23 @@ impl Compiler {
                         .and_then(|sub| sub.values.get(&sym).copied())
                 })
             });
+            // A builtin re-exported from a module bhc provides (binary's
+            // `Data.Binary.Builder` re-exporting `toLazyByteString` from
+            // `Data.ByteString.Builder`): that module has no interface, but the
+            // builtin is defined under its full name, which typeck types and
+            // codegen dispatches on. The bare placeholder below was an
+            // unimplemented name.
+            let resolved = resolved.or_else(|| {
+                if is_type {
+                    return None;
+                }
+                origin
+                    .split(';')
+                    .filter(|c| !c.is_empty() && *c != "*")
+                    .find_map(|candidate| {
+                        ctx.lookup_value(Symbol::intern(&format!("{candidate}.{name}")))
+                    })
+            });
             let def_id = resolved.unwrap_or_else(|| {
                 let fresh = ctx.fresh_def_id();
                 let def_kind = if is_type {
@@ -8111,6 +8128,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TQueue",
     "Control.Concurrent.STM.TBQueue",
     "Control.Concurrent.STM.TSem",
+    "Data.ByteString.Builder.Prim",
+    "Data.ByteString.Builder.Extra",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
@@ -8157,6 +8176,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Concurrent/STM/TSem.hs",
         include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
+    ),
+    (
+        "Data/ByteString/Builder/Prim.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Prim.hs"),
+    ),
+    (
+        "Data/ByteString/Builder/Extra.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Extra.hs"),
     ),
     (
         "Control/Monad/Fix.hs",

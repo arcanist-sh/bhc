@@ -1365,6 +1365,40 @@ impl LowerContext {
                 });
         }
 
+        // `Semigroup Builder` / `Monoid Builder`: `<>`, `mempty` and
+        // `mconcat` on bytestring's `Builder` lowered to a stub, so code
+        // that builds output with `Builder` (binary, aeson) did not compile.
+        {
+            let builder_ty = Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern("Builder"),
+                bhc_types::Kind::Star,
+            ));
+            let mut sg_methods = FxHashMap::default();
+            sg_methods.insert(Symbol::intern("<>"), DefId::new(790_019));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Semigroup"),
+                    instance_types: vec![builder_ty.clone()],
+                    methods: sg_methods,
+                    superclass_instances: Vec::new(),
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+            let mut mo_methods = FxHashMap::default();
+            mo_methods.insert(Symbol::intern("mempty"), DefId::new(790_020));
+            mo_methods.insert(Symbol::intern("mappend"), DefId::new(790_019));
+            mo_methods.insert(Symbol::intern("mconcat"), DefId::new(790_021));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Monoid"),
+                    instance_types: vec![builder_ty.clone()],
+                    methods: mo_methods,
+                    superclass_instances: vec![builder_ty],
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+        }
+
         // `Semigroup ()` / `Monoid ()`. A writer of `()` — pandoc's
         // `AnnotatedTable` runs `RWS ([ColSpec], Int) () RowNumber` — combines
         // its output with `<>` and starts from `mempty` at `()`, and with no
@@ -1842,6 +1876,11 @@ impl LowerContext {
             // 790_017–790_018: the builtin `Applicative []`.
             "Data.List.pure",
             "Data.List.ap",
+            // 790_019–790_021: the builtin `Semigroup Builder` /
+            // `Monoid Builder` (bytestring's `Builder`).
+            "Data.ByteString.Builder.append",
+            "Data.ByteString.Builder.empty",
+            "Data.ByteString.Builder.mconcat",
         ]
         .iter()
         .enumerate()

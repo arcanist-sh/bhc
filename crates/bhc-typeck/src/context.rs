@@ -1452,6 +1452,7 @@ impl TyCtxt {
                     // Num instances
                     ("Num", "Int") | ("Num", "Float") | ("Num", "Double") | ("Num", "Integer") |
                     ("Num", "Word") | ("Num", "Word8") | ("Num", "Word16") | ("Num", "Word32") | ("Num", "Word64") |
+                    ("Num", "Int8") | ("Num", "Int16") | ("Num", "Int32") | ("Num", "Int64") |
                     ("Num", "RowSpan") | ("Num", "ColSpan") | ("Num", "RowHeadColumns") |
                     ("Num", "RowNumber") | ("Num", "ColNumber") |
                     // Eq instances
@@ -1459,6 +1460,7 @@ impl TyCtxt {
                     ("Eq", "Char") | ("Eq", "String") | ("Eq", "Integer") |
                     ("Eq", "Text") | ("Eq", "ByteString") |
                     ("Eq", "Word") | ("Eq", "Word8") | ("Eq", "Word16") | ("Eq", "Word32") | ("Eq", "Word64") |
+                    ("Eq", "Int8") | ("Eq", "Int16") | ("Eq", "Int32") | ("Eq", "Int64") |
                     ("Eq", "RowSpan") | ("Eq", "ColSpan") | ("Eq", "RowHeadColumns") |
                     ("Eq", "RowNumber") | ("Eq", "ColNumber") |
                     ("Eq", "Alignment") | ("Eq", "ColWidth") |
@@ -1471,6 +1473,7 @@ impl TyCtxt {
                     ("Ord", "Int") | ("Ord", "Float") | ("Ord", "Double") | ("Ord", "Char") | ("Ord", "Integer") |
                     ("Ord", "Text") | ("Ord", "ByteString") |
                     ("Ord", "Word") | ("Ord", "Word8") | ("Ord", "Word16") | ("Ord", "Word32") | ("Ord", "Word64") |
+                    ("Ord", "Int8") | ("Ord", "Int16") | ("Ord", "Int32") | ("Ord", "Int64") |
                     ("Ord", "RowSpan") | ("Ord", "ColSpan") | ("Ord", "RowHeadColumns") |
                     ("Ord", "RowNumber") | ("Ord", "ColNumber") |
                     ("Ord", "Alignment") | ("Ord", "Inline") | ("Ord", "Block") |
@@ -1481,6 +1484,7 @@ impl TyCtxt {
                     ("Show", "Char") | ("Show", "String") | ("Show", "Integer") |
                     ("Show", "Text") | ("Show", "ByteString") |
                     ("Show", "Word") | ("Show", "Word8") | ("Show", "Word16") | ("Show", "Word32") | ("Show", "Word64") |
+                    ("Show", "Int8") | ("Show", "Int16") | ("Show", "Int32") | ("Show", "Int64") |
                     ("Show", "RowSpan") | ("Show", "ColSpan") | ("Show", "RowHeadColumns") |
                     ("Show", "Inline") | ("Show", "Block") | ("Show", "Pandoc") | ("Show", "Meta") |
                     ("Show", "Alignment") | ("Show", "ColWidth") |
@@ -1501,10 +1505,13 @@ impl TyCtxt {
                     ("Enum", "Integer") |
                     ("Enum", "RowSpan") | ("Enum", "ColSpan") | ("Enum", "RowHeadColumns") |
                     ("Enum", "Word") | ("Enum", "Word8") | ("Enum", "Word16") | ("Enum", "Word32") | ("Enum", "Word64") |
+                    ("Enum", "Int8") | ("Enum", "Int16") | ("Enum", "Int32") | ("Enum", "Int64") |
                     ("Bounded", "Word") | ("Bounded", "Word8") | ("Bounded", "Word16") | ("Bounded", "Word32") | ("Bounded", "Word64") |
+                    ("Bounded", "Int8") | ("Bounded", "Int16") | ("Bounded", "Int32") | ("Bounded", "Int64") |
                     // Integral instances
                     ("Integral", "Integer") |
-                    ("Integral", "Word") | ("Integral", "Word8") | ("Integral", "Word16") | ("Integral", "Word32") | ("Integral", "Word64")
+                    ("Integral", "Word") | ("Integral", "Word8") | ("Integral", "Word16") | ("Integral", "Word32") | ("Integral", "Word64") |
+                    ("Integral", "Int8") | ("Integral", "Int16") | ("Integral", "Int32") | ("Integral", "Int64")
                 )
             }
             // List instances: Eq [a], Ord [a], Show [a] if element type has the instance

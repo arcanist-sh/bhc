@@ -776,6 +776,16 @@ impl<'src> Parser<'src> {
             self.advance();
             self.eat(&TokenKind::VirtualSemi);
         }
+        // Pragmas first and the doc comment after them (binary's
+        // `{-# INLINE [0] readN #-}`, `{-# RULES … #-}`, then `-- | Ensure …`
+        // before `ensureN`): the doc comment belongs to the declaration.
+        let doc = if doc.is_none() && self.current_kind().is_some_and(TokenKind::is_doc_comment) {
+            let doc = self.collect_doc_comments();
+            self.eat(&TokenKind::VirtualSemi);
+            doc
+        } else {
+            doc
+        };
 
         let tok = self.current().ok_or(ParseError::UnexpectedEof {
             expected: "declaration".to_string(),

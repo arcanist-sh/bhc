@@ -2997,6 +2997,23 @@ impl Builtins {
                 // realToFrac :: Double -> Double (simplified, could be polymorphic)
                 Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone()))
             }),
+            // GHC.Float's bit casts.
+            (
+                "castWord64ToDouble",
+                Scheme::mono(Ty::fun(self.word64_ty.clone(), self.double_ty.clone())),
+            ),
+            (
+                "castDoubleToWord64",
+                Scheme::mono(Ty::fun(self.double_ty.clone(), self.word64_ty.clone())),
+            ),
+            (
+                "castWord32ToFloat",
+                Scheme::mono(Ty::fun(self.word32_ty.clone(), self.float_ty.clone())),
+            ),
+            (
+                "castFloatToWord32",
+                Scheme::mono(Ty::fun(self.float_ty.clone(), self.word32_ty.clone())),
+            ),
             ("truncate", {
                 // truncate :: (RealFrac a, Integral b) => a -> b
                 Scheme::poly(
@@ -8189,67 +8206,71 @@ impl Builtins {
         {
             let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
 
-            // Int -> Builder (singleton, word8, charUtf8, char7, char8, intDec, all *Dec, all BE/LE/Host, hex)
-            let int_to_builder =
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.builder_ty.clone()));
-            for (id, name) in [
-                (11450, "Data.ByteString.Builder.singleton"),
-                (11451, "Data.ByteString.Builder.word8"),
-                (11452, "Data.ByteString.Builder.charUtf8"),
-                (11453, "Data.ByteString.Builder.intDec"),
-                (11454, "Data.ByteString.Builder.int8Dec"),
-                (11455, "Data.ByteString.Builder.int16Dec"),
-                (11456, "Data.ByteString.Builder.int32Dec"),
-                (11457, "Data.ByteString.Builder.int64Dec"),
-                (11458, "Data.ByteString.Builder.integerDec"),
-                (11459, "Data.ByteString.Builder.wordDec"),
-                (11460, "Data.ByteString.Builder.word8Dec"),
-                (11461, "Data.ByteString.Builder.word16Dec"),
-                (11462, "Data.ByteString.Builder.word32Dec"),
-                (11463, "Data.ByteString.Builder.word64Dec"),
-                (11464, "Data.ByteString.Builder.char7"),
-                (11465, "Data.ByteString.Builder.char8"),
-                (11466, "Data.ByteString.Builder.word16BE"),
-                (11467, "Data.ByteString.Builder.word32BE"),
-                (11468, "Data.ByteString.Builder.word64BE"),
-                (11469, "Data.ByteString.Builder.int16BE"),
-                (11470, "Data.ByteString.Builder.int32BE"),
-                (11471, "Data.ByteString.Builder.int64BE"),
-                (11472, "Data.ByteString.Builder.word16LE"),
-                (11473, "Data.ByteString.Builder.word32LE"),
-                (11474, "Data.ByteString.Builder.word64LE"),
-                (11475, "Data.ByteString.Builder.int16LE"),
-                (11476, "Data.ByteString.Builder.int32LE"),
-                (11477, "Data.ByteString.Builder.int64LE"),
-                (11478, "Data.ByteString.Builder.word16Host"),
-                (11479, "Data.ByteString.Builder.word32Host"),
-                (11480, "Data.ByteString.Builder.word64Host"),
-                (11481, "Data.ByteString.Builder.int16Host"),
-                (11482, "Data.ByteString.Builder.int32Host"),
-                (11483, "Data.ByteString.Builder.int64Host"),
-                (11484, "Data.ByteString.Builder.wordHex"),
-                (11485, "Data.ByteString.Builder.word8Hex"),
-                (11486, "Data.ByteString.Builder.word16Hex"),
-                (11487, "Data.ByteString.Builder.word32Hex"),
-                (11488, "Data.ByteString.Builder.word64Hex"),
-                (11489, "Data.ByteString.Builder.word8HexFixed"),
-                (11490, "Data.ByteString.Builder.word16HexFixed"),
-                (11491, "Data.ByteString.Builder.word32HexFixed"),
-                (11492, "Data.ByteString.Builder.word64HexFixed"),
-                (11493, "Data.ByteString.Builder.floatBE"),
-                (11494, "Data.ByteString.Builder.doubleBE"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), int_to_builder.clone());
-            }
-
-            // Float/Double -> Builder (floatLE/floatHost/doubleLE/doubleHost)
-            for (id, name) in [
-                (11495, "Data.ByteString.Builder.floatLE"),
-                (11496, "Data.ByteString.Builder.doubleLE"),
-                (11497, "Data.ByteString.Builder.floatHost"),
-                (11498, "Data.ByteString.Builder.doubleHost"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), int_to_builder.clone());
+            // Each encoder at its argument's type (`word16BE :: Word16 ->
+            // Builder`, `charUtf8 :: Char -> Builder`, …). They were all
+            // `Int -> Builder`, so a package's own signature
+            // (`putWord16be :: Word16 -> Builder; putWord16be = B.word16BE`)
+            // did not check. Codegen treats every one of them as a machine
+            // word, so the representation is unchanged.
+            let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+            let to_builder = |t: Ty| Scheme::mono(Ty::fun(t, self.builder_ty.clone()));
+            let entries: &[(usize, &str, Ty)] = &[
+                (11450, "singleton", self.word8_ty.clone()),
+                (11451, "word8", self.word8_ty.clone()),
+                (11452, "charUtf8", self.char_ty.clone()),
+                (11453, "intDec", self.int_ty.clone()),
+                (11454, "int8Dec", con("Int8")),
+                (11455, "int16Dec", con("Int16")),
+                (11456, "int32Dec", con("Int32")),
+                (11457, "int64Dec", con("Int64")),
+                (11458, "integerDec", self.integer_ty.clone()),
+                (11459, "wordDec", self.word_ty.clone()),
+                (11460, "word8Dec", self.word8_ty.clone()),
+                (11461, "word16Dec", self.word16_ty.clone()),
+                (11462, "word32Dec", self.word32_ty.clone()),
+                (11463, "word64Dec", self.word64_ty.clone()),
+                (11464, "char7", self.char_ty.clone()),
+                (11465, "char8", self.char_ty.clone()),
+                (11466, "word16BE", self.word16_ty.clone()),
+                (11467, "word32BE", self.word32_ty.clone()),
+                (11468, "word64BE", self.word64_ty.clone()),
+                (11469, "int16BE", con("Int16")),
+                (11470, "int32BE", con("Int32")),
+                (11471, "int64BE", con("Int64")),
+                (11472, "word16LE", self.word16_ty.clone()),
+                (11473, "word32LE", self.word32_ty.clone()),
+                (11474, "word64LE", self.word64_ty.clone()),
+                (11475, "int16LE", con("Int16")),
+                (11476, "int32LE", con("Int32")),
+                (11477, "int64LE", con("Int64")),
+                (11478, "word16Host", self.word16_ty.clone()),
+                (11479, "word32Host", self.word32_ty.clone()),
+                (11480, "word64Host", self.word64_ty.clone()),
+                (11481, "int16Host", con("Int16")),
+                (11482, "int32Host", con("Int32")),
+                (11483, "int64Host", con("Int64")),
+                (11484, "wordHex", self.word_ty.clone()),
+                (11485, "word8Hex", self.word8_ty.clone()),
+                (11486, "word16Hex", self.word16_ty.clone()),
+                (11487, "word32Hex", self.word32_ty.clone()),
+                (11488, "word64Hex", self.word64_ty.clone()),
+                (11489, "word8HexFixed", self.word8_ty.clone()),
+                (11490, "word16HexFixed", self.word16_ty.clone()),
+                (11491, "word32HexFixed", self.word32_ty.clone()),
+                (11492, "word64HexFixed", self.word64_ty.clone()),
+                (11493, "floatBE", self.float_ty.clone()),
+                (11494, "doubleBE", self.double_ty.clone()),
+                (11495, "floatLE", self.float_ty.clone()),
+                (11496, "doubleLE", self.double_ty.clone()),
+                (11497, "floatHost", self.float_ty.clone()),
+                (11498, "doubleHost", self.double_ty.clone()),
+            ];
+            for (id, name, arg) in entries {
+                env.register_value(
+                    DefId::new(*id),
+                    Symbol::intern(&format!("Data.ByteString.Builder.{name}")),
+                    to_builder(arg.clone()),
+                );
             }
 
             // String -> Builder (stringUtf8, string7, string8)
@@ -8277,12 +8298,21 @@ impl Builtins {
             // ByteString -> Builder
             let bs_to_builder =
                 Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.builder_ty.clone()));
-            for (id, name) in [
-                (11514, "Data.ByteString.Builder.byteString"),
-                (11515, "Data.ByteString.Builder.shortByteString"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), bs_to_builder.clone());
-            }
+            env.register_value(
+                DefId::new(11514),
+                Symbol::intern("Data.ByteString.Builder.byteString"),
+                bs_to_builder,
+            );
+            // ShortByteString -> Builder: a distinct type from `ByteString`
+            // (codegen copies it as a strict one).
+            env.register_value(
+                DefId::new(11515),
+                Symbol::intern("Data.ByteString.Builder.shortByteString"),
+                Scheme::mono(Ty::fun(
+                    Ty::Con(TyCon::new(Symbol::intern("ShortByteString"), Kind::Star)),
+                    self.builder_ty.clone(),
+                )),
+            );
 
             // LazyByteString -> Builder (lazyByteString)
             env.register_value(

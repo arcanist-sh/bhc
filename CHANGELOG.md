@@ -16,6 +16,15 @@ All notable changes to BHC are recorded here. The format follows
 - `Control.DeepSeq`'s `$!!` and `rwhnf`.
 - A wildcard in a type application (`fromIntegral @_ @Int`) leaves that
   type to inference; it failed to parse.
+- bytestring's `Builder` is a `Semigroup` and `Monoid` (`<>`, `mempty`,
+  `mconcat`), and each encoder has its own argument type (`word16BE ::
+  Word16 -> Builder`, `charUtf8 :: Char -> Builder`, …; all were `Int`).
+  `Data.ByteString.Builder.Prim` (fixed and bounded primitives as the
+  `Builder` they produce) and `Data.ByteString.Builder.Extra` exist.
+- `Data.Int`'s `Int8`–`Int64` have their `Num`, `Eq`, `Ord`, `Show`,
+  `Enum`, `Bounded` and `Integral` instances; `5 :: Int64` did not check.
+- `GHC.Float`'s `castWord64ToDouble`, `castDoubleToWord64`,
+  `castWord32ToFloat` and `castFloatToWord32`.
 
 ### Fixed
 
@@ -26,6 +35,13 @@ All notable changes to BHC are recorded here. The format follows
   same name; it resolved to the module's own.
 - `# define NAME ()` is an object-like macro whose body is `()`; any `(`
   on the line made it a malformed function-like one.
+- `L.ByteString`, with `L` a lazy ByteString module, is the lazy type, in
+  signatures and in interfaces (it was the strict one), as `TL.Text` is.
+- A name a module re-exports from a module bhc provides (binary's
+  `Data.Binary.Builder` re-exporting `toLazyByteString`) is that builtin in
+  importers; it was an unimplemented placeholder.
+- Pragmas followed by a documented declaration (`{-# INLINE … #-}`,
+  `{-# RULES … #-}`, then `-- | …`) parse; the doc comment was rejected.
 
 ## [0.2.34] - 2026-11-23
 

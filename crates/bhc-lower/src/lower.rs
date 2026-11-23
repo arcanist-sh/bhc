@@ -648,7 +648,15 @@ pub(crate) fn is_prelude_export(name: &str) -> bool {
 /// (`Numeric.showFFloat`, …): they are values, not stubs, so using one
 /// neither warns nor aborts.
 fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
-    module_name == "Numeric" && matches!(export, "showFFloat" | "showHex" | "showOct")
+    (module_name == "Numeric" && matches!(export, "showFFloat" | "showHex" | "showOct"))
+        || (module_name == "GHC.Float"
+            && matches!(
+                export,
+                "castWord64ToDouble"
+                    | "castDoubleToWord64"
+                    | "castWord32ToFloat"
+                    | "castFloatToWord32"
+            ))
 }
 
 fn register_standard_module_exports(
@@ -2341,6 +2349,10 @@ fn register_standard_module_exports(
             "maxBound",
         ],
         "GHC.Float" => &[
+            "castWord64ToDouble",
+            "castDoubleToWord64",
+            "castWord32ToFloat",
+            "castFloatToWord32",
             "Float",
             "Double",
             "Floating",
@@ -9337,6 +9349,12 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
             let symbol =
                 if ident.name.as_str() == "Text" && ctx.qualifier_names_lazy_text(qualifier) {
                     Symbol::intern("LazyText")
+                } else if ident.name.as_str() == "ByteString"
+                    && ctx.qualifier_names_lazy_bytestring(qualifier)
+                {
+                    // `L.ByteString` (binary's `fromLazyByteString ::
+                    // L.ByteString -> Builder`) is the lazy type.
+                    Symbol::intern("LazyByteString")
                 } else {
                     ident.name
                 };

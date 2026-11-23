@@ -53115,6 +53115,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         closure_ptr: PointerValue<'ctx>,
         site: &str,
     ) -> CodegenResult<PointerValue<'ctx>> {
+        // A callee or action that is ⊥ (`g = error "…"`, eta-expanded to
+        // `\x -> error "…" x`, or an IO action that threw while it was being
+        // built) is the exception sentinel: pass it on instead of reading
+        // through null.
+        self.propagate_null_sentinel(closure_ptr, "callee")?;
         let fn_ptr = self.extract_closure_fn_ptr(closure_ptr)?;
         let Some(current_fn) = self
             .builder()

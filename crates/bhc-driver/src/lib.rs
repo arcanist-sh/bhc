@@ -5898,14 +5898,15 @@ impl Compiler {
         if self.session.options.compile_only {
             return Ok(found);
         }
-        let Some(lib_dir) = transformer_library_dir() else {
+        let lib_dirs = source_library_dirs();
+        if lib_dirs.is_empty() {
             return Ok(found);
-        };
+        }
         for path in paths {
-            if path.starts_with(&lib_dir) {
+            if lib_dirs.iter().any(|dir| path.starts_with(dir)) {
                 continue;
             }
-            for module in self.discover_modules(path, std::slice::from_ref(&lib_dir))? {
+            for module in self.discover_modules(path, &lib_dirs)? {
                 if !paths.contains(&module) && !found.contains(&module) {
                     found.push(module);
                 }
@@ -6974,7 +6975,10 @@ impl Compiler {
             "Options.Applicative.Types",
         ]
         .into_iter()
-        .filter(|m| !(bhc_types::io_closure_mode() && TRANSFORMER_LIBRARY_MODULES.contains(m)))
+        .filter(|m| {
+            !(bhc_types::io_closure_mode()
+                && (TRANSFORMER_LIBRARY_MODULES.contains(m) || STM_LIBRARY_MODULES.contains(m)))
+        })
         .collect()
     }
 
@@ -8019,6 +8023,62 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
     ),
 ];
 
+/// Modules that `stdlib/bhc-concurrent/hs` provides as ordinary Haskell
+/// source (the stm package's API). Under the closure IO model they are
+/// compiled like a user library instead of being treated as builtins.
+const STM_LIBRARY_MODULES: &[&str] = &[
+    "Control.Monad.STM.Internal",
+    "Control.Monad.STM",
+    "Control.Concurrent.STM",
+    "Control.Concurrent.STM.TVar",
+    "Control.Concurrent.STM.TMVar",
+    "Control.Concurrent.STM.TChan",
+    "Control.Concurrent.STM.TQueue",
+    "Control.Concurrent.STM.TBQueue",
+    "Control.Concurrent.STM.TSem",
+];
+
+/// The stm library, bundled into the compiler as Haskell source:
+/// `(relative path, source)`.
+const STM_LIBRARY: &[(&str, &str)] = &[
+    (
+        "Control/Monad/STM/Internal.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Monad/STM/Internal.hs"),
+    ),
+    (
+        "Control/Monad/STM.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Monad/STM.hs"),
+    ),
+    (
+        "Control/Concurrent/STM.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TVar.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TVar.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TMVar.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TMVar.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TChan.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TChan.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TQueue.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TQueue.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TBQueue.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TBQueue.hs"),
+    ),
+    (
+        "Control/Concurrent/STM/TSem.hs",
+        include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
+    ),
+];
+
 /// Write `sources` (`(relative path, contents)`) under a temp directory named
 /// `prefix` plus a hash of them, and return that directory. A compiler with
 /// different sources never reads stale files, and an existing identical file
@@ -8078,10 +8138,36 @@ fn transformer_library_dir() -> Option<Utf8PathBuf> {
     }
 }
 
+/// The directory holding the stm library sources (closure IO model): the
+/// copy bundled into the compiler. Like the transformers library it is
+/// ordinary Haskell compiled with the program, and imported from source by
+/// `-c` builds.
+fn stm_library_dir() -> Option<Utf8PathBuf> {
+    if !bhc_types::io_closure_mode() {
+        return None;
+    }
+    match materialize_sources("bhc-stm", STM_LIBRARY) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not write the bundled stm library");
+            None
+        }
+    }
+}
+
+/// The directories of the libraries bundled as Haskell source under the
+/// closure IO model: transformers and stm.
+fn source_library_dirs() -> Vec<Utf8PathBuf> {
+    transformer_library_dir()
+        .into_iter()
+        .chain(stm_library_dir())
+        .collect()
+}
+
 /// Append the transformers library directory (closure IO model only) after
 /// the user's search paths, so a user module of the same name still wins.
 fn push_transformer_library(search_paths: &mut Vec<Utf8PathBuf>) {
-    if let Some(dir) = transformer_library_dir() {
+    for dir in source_library_dirs() {
         if !search_paths.contains(&dir) {
             search_paths.push(dir);
         }

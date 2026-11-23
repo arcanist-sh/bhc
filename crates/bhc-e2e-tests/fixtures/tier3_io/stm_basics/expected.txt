@@ -1,0 +1,21 @@
+10
+10
+100
+2
+second
+2
+alt
+caught ErrorCall
+2
+False
+'x'
+True
+Nothing
+(1,0,[0,2,3,4,5])
+Nothing
+(True,False,2,2)
+["a","b"]
+Nothing
+"ppq"
+busy got
+(True,False)

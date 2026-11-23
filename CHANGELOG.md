@@ -16,6 +16,18 @@ All notable changes to BHC are recorded here. The format follows
   `IO`. Of the 152 programs the WASM test suite runs, 150 give the same
   output through the playground's compiler.
 - The WebAssembly backend supports function composition (`f . g`).
+- Software transactional memory works in compiled programs. `atomically`,
+  `TVar`, `retry`, `orElse` and the rest were stubs that compiled to nothing.
+  They are now an ordinary Haskell library bundled with the compiler, with
+  the stm package's modules and API: `Control.Monad.STM`,
+  `Control.Concurrent.STM` and its `TVar`, `TMVar`, `TChan`, `TQueue`,
+  `TBQueue` and `TSem` modules (not `TArray`). A transaction holds one global
+  lock while it runs and undoes its writes when it retries or throws; a
+  transaction blocked in `retry` waits until another commits a write. Like
+  the transformers library, it is compiled from source both in whole-program
+  builds and under `-c`, so packages that depend on `stm` can build with hx
+  once hx treats `stm` as a package bhc provides. Capacities that the stm
+  package takes as `Natural` are `Int`, and there is no `mkWeakTVar`.
 
 ### Changed
 
@@ -25,6 +37,12 @@ All notable changes to BHC are recorded here. The format follows
   worker/wrapper, dictionary specialization, fold fusion) run from one
   function, `bhc_core::pipeline::optimize_module`, which the driver and the
   playground share.
+
+### Fixed
+
+- Calling a function that is ⊥ (`g = error "…"`, then `g 1`), or running an
+  IO action that is ⊥ through `restore`, crashed with a segmentation fault
+  instead of throwing. Both now throw, and `try`/`catch` see the exception.
 
 ## [0.2.32] - 2026-11-22
 

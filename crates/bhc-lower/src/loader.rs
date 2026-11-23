@@ -1138,10 +1138,15 @@ pub fn register_imported_names(
     // whole-program builds) define what the builtins only stub: their names —
     // `Endo`, `appEndo`, `getAll` — must win over the always-in-scope
     // builtins, or `Endo (+ 1)` built the stub, which has no `<>` (#60).
+    // The stm library's modules likewise define `atomically`, `newTVar` and
+    // the rest, which the builtins only stub.
     let from_bundled_library = matches!(
         module_name.as_str(),
         "Data.Monoid" | "Data.Semigroup" | "Data.Semigroup.Internal"
-    );
+    ) || module_name == "Control.Concurrent.STM"
+        || module_name.starts_with("Control.Concurrent.STM.")
+        || module_name == "Control.Monad.STM"
+        || module_name.starts_with("Control.Monad.STM.");
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

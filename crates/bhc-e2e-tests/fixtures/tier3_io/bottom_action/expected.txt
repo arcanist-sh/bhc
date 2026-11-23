@@ -1,0 +1,6 @@
+bottom function called: caught
+bottom function in a newtype: caught
+restore of a bottom action: caught
+cleanup ran
+with onException: caught
+still running

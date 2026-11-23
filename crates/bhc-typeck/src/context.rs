@@ -4257,7 +4257,14 @@ impl TyCtxt {
                 // must be a fresh var, not `String` — otherwise `throwIO
                 // (PandocFilterError …)` fails with `expected [Char], found
                 // PandocError`.
-                "throwIO" | "throw" => {
+                // throw :: Exception e => e -> a — any type, not only an IO
+                // action: `impureThrow = E.throw . toSyncException` is pure,
+                // and `throw` inside an STM transaction is an `STM a` (#177).
+                "throw" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(Ty::Var(b.clone()), Ty::Var(a.clone())),
+                ),
+                "throwIO" => {
                     let io_a = Ty::App(
                         Box::new(Ty::Con(self.builtins.io_con.clone())),
                         Box::new(Ty::Var(a.clone())),

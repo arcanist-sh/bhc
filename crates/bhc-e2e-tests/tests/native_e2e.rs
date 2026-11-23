@@ -3637,3 +3637,12 @@ fn test_tier3_monad_trans_mptc_native() {
     }
     run_native_test("tier3_io/monad_trans_mptc", Profile::Default);
 }
+
+/// Closure IO model only: uses the stm library.
+#[test]
+fn test_tier3_base_compat_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_compat", Profile::Default);
+}

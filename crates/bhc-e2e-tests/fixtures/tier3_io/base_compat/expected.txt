@@ -1,0 +1,8 @@
+3
+caught negative
+caught user error (in stm)
+0
+caught user error (local throw)
+True
+3
+3.5

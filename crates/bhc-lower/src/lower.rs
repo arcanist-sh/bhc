@@ -958,6 +958,8 @@ fn register_standard_module_exports(
         "Control.Exception" => &[
             "Exception",
             "SomeException",
+            "SomeAsyncException",
+            "AsyncException",
             "IOException",
             "ErrorCall",
             "catch",
@@ -1381,7 +1383,7 @@ fn register_standard_module_exports(
             "Generic", "Rep", "from", "to", "V1", "U1", "K1", "Rec0", "M1", "D1", "C1", "S1", "L1",
             "R1", ":+:", ":*:",
         ],
-        "Control.DeepSeq" => &["NFData", "rnf", "deepseq", "force"],
+        "Control.DeepSeq" => &["NFData", "rnf", "deepseq", "force", "$!!", "rwhnf"],
         "Data.Text.Lazy" => &[
             "uncons",
             "Text",
@@ -2225,12 +2227,14 @@ fn register_standard_module_exports(
             "writeTChan",
         ],
         // === GHC modules ===
-        "GHC.Stack" => &[
+        "GHC.Stack" | "GHC.Stack.Types" => &[
             "HasCallStack",
             "CallStack",
+            "SrcLoc",
             "callStack",
             "emptyCallStack",
             "prettyCallStack",
+            "prettySrcLoc",
             "getCallStack",
             "withFrozenCallStack",
         ],
@@ -6445,8 +6449,15 @@ fn register_standard_module_exports(
             // an unqualified stub that panics at runtime.
             let full_qualified = Symbol::intern(&format!("{module_name}.{export}"));
             let prelude_bound = ctx.lookup_value(full_qualified);
+            // The builtin the bare name means at the import: `E.throw` must
+            // stay `Control.Exception.throw` when the module defines a
+            // `throw` of its own (safe-exceptions does), which the indirect
+            // mapping, resolved at the use, found instead.
+            let builtin_now = ctx
+                .lookup_value(unqualified)
+                .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT);
             if ctx.lookup_value(aliased_qualified).is_none() {
-                if let Some(def_id) = prelude_bound {
+                if let Some(def_id) = prelude_bound.or(builtin_now) {
                     ctx.bind_value(aliased_qualified, def_id);
                 } else {
                     ctx.register_qualified_name(aliased_qualified, unqualified);
@@ -7969,6 +7980,15 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
     match expr {
         ast::Expr::Var(ident, span) => {
             let name = ident.name;
+            // `?callStack` (the lexer's spelling of the implicit parameter
+            // `HasCallStack` stands for) is `GHC.Stack.callStack`, whether or
+            // not the module imports it: bhc keeps no call stacks, and
+            // `callStack` lowers to the empty one.
+            if name.as_str() == "?callStack" {
+                let def_id = ctx.fresh_def_id();
+                ctx.define(def_id, Symbol::intern("callStack"), DefKind::Value, *span);
+                return hir::Expr::Var(ctx.def_ref(def_id, *span));
+            }
             if let Some(desugared) = desugar_base_helper(ctx, None, name, *span) {
                 return desugared;
             }
@@ -9241,6 +9261,18 @@ fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Sc
 #[allow(clippy::only_used_in_recursion)]
 pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Ty {
     match ty {
+        // A wildcard (`@_`, which the parser names `_w<offset>`) is a type
+        // left to inference: `Error`, which a type application skips.
+        ast::Type::Var(tyvar, _)
+            if tyvar
+                .name
+                .name
+                .as_str()
+                .strip_prefix("_w")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            bhc_types::Ty::Error
+        }
         ast::Type::Var(tyvar, _) => {
             bhc_types::Ty::Var(bhc_types::TyVar::new_star(tyvar.name.name.as_u32()))
         }

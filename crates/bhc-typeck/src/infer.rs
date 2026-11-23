@@ -746,6 +746,10 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     subst.insert(var.id, Ty::Var(fresh));
                 }
                 for (i, ty_arg) in type_args.iter().enumerate() {
+                    // `@_` leaves this parameter to inference.
+                    if matches!(ty_arg, Ty::Error) {
+                        continue;
+                    }
                     if let Some(fresh_ty) = scheme.vars.get(i).and_then(|v| subst.get(&v.id)) {
                         let fresh_ty = fresh_ty.clone();
                         ctx.unify(&fresh_ty, ty_arg, *_span);

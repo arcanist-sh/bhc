@@ -8314,7 +8314,8 @@ enum PlusMonad {
 }
 
 /// Which of `Maybe`/list a value type `m a` is in.
-/// `GHC.Stack`'s operations, which bhc does not track: a call stack is
+/// `Control.DeepSeq`'s `$!!` and `rwhnf`, and `GHC.Stack`'s operations,
+/// which bhc does not track: a call stack is
 /// always empty, so `withFrozenCallStack` is the identity, `getCallStack`
 /// gives `[]` and `prettyCallStack` gives `""`. They failed code generation,
 /// and `exceptions` uses `withFrozenCallStack` in `throwM`'s callers. A
@@ -8344,6 +8345,40 @@ fn lower_call_stack_builtin(name: Symbol, span: Span) -> Option<core::Expr> {
                 span,
             ))
         }
+        // `f $!! x`: `x` to normal form, then `f x`; bhc's `deepseq`
+        // evaluates its first argument and returns its second.
+        "$!!" => {
+            let f = Var {
+                name: Symbol::intern("$dsf"),
+                id: VarId::new(0xFFE0_0104),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            let x = Var {
+                name: Symbol::intern("$dsx"),
+                id: VarId::new(0xFFE0_0105),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            let body = app(
+                app(
+                    nullary_var("deepseq", span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                app(
+                    core::Expr::Var(f.clone(), span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+            );
+            Some(core::Expr::Lam(
+                f,
+                Box::new(core::Expr::Lam(x, Box::new(body), span)),
+                span,
+            ))
+        }
+        "rwhnf" => Some(lam(nullary_var("()", span))),
         "callStack" | "emptyCallStack" => Some(nullary_var("[]", span)),
         "getCallStack" | "prettyCallStack" | "prettySrcLoc" => Some(lam(nullary_var("[]", span))),
         _ => None,
@@ -10119,6 +10154,18 @@ fn lower_type_app(
     ty: &Ty,
     span: Span,
 ) -> LowerResult<core::Expr> {
+    // A wildcard anywhere in `f @_ @Int` leaves that parameter to inference,
+    // and the remaining arguments would read as the wrong positions: lower
+    // `f` alone and let the inferred types say what it is used at.
+    let mut head = expr;
+    let mut has_wildcard = matches!(ty, Ty::Error);
+    while let Expr::TypeApp(inner, t, _) = head {
+        has_wildcard |= matches!(t, Ty::Error);
+        head = inner.as_ref();
+    }
+    if has_wildcard {
+        return lower_expr(ctx, head);
+    }
     // Check if this is a type application to a class method
     if let Expr::Var(def_ref) = expr {
         if let Some(var) = ctx.lookup_var(def_ref.def_id) {

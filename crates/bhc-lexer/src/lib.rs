@@ -1330,6 +1330,20 @@ impl<'src> Lexer<'src> {
             }
             '?' => {
                 self.advance();
+                // `?callStack`, the implicit parameter `HasCallStack` stands
+                // for (safe-exceptions: `StringException s ?callStack`). bhc
+                // keeps no call stacks: lowering reads it as `callStack`, the
+                // empty one. Other implicit parameters are not supported.
+                const CALL_STACK: &str = "callStack";
+                if self.remaining().starts_with(CALL_STACK)
+                    && !self.remaining()[CALL_STACK.len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '\'')
+                {
+                    for _ in 0..CALL_STACK.len() {
+                        self.advance();
+                    }
+                    return Token::new(TokenKind::Ident(Symbol::intern("?callStack")));
+                }
                 if !self.peek().is_some_and(Self::is_operator_char) {
                     return Token::new(TokenKind::Question);
                 }

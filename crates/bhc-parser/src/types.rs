@@ -287,6 +287,15 @@ impl<'src> Parser<'src> {
                 Ok(Type::Var(TyVar { name: ident, span }, span))
             }
 
+            // A wildcard, `fromIntegral @_ @Int`: a type to infer. Each `_`
+            // is a variable of its own, named after its position.
+            TokenKind::Underscore => {
+                let span = tok.span;
+                self.advance();
+                let ident = Ident::from_str(&format!("_w{}", span.lo.0));
+                Ok(Type::Var(TyVar { name: ident, span }, span))
+            }
+
             TokenKind::ConId(sym) => {
                 let ident = Ident::new(*sym);
                 let span = tok.span;

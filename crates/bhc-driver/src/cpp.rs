@@ -318,8 +318,14 @@ impl CppPreprocessor {
             });
         }
 
-        // Check for function-like macro: NAME(args)
-        if let Some(paren_pos) = rest.find('(') {
+        // A function-like macro has `(` immediately after its name
+        // (`NAME(args) body`); with a space it is an object-like macro whose
+        // body starts with `(`, as in `# define HAS_CALL_STACK ()`.
+        let name_end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if rest[name_end..].starts_with('(') {
+            let paren_pos = name_end;
             let name = &rest[..paren_pos];
             // Ensure name is a valid identifier
             if !is_cpp_ident(name) {
@@ -328,7 +334,6 @@ impl CppPreprocessor {
                     message: format!("invalid macro name: {}", name),
                 });
             }
-            // Only treat as function-like if '(' immediately follows name (no space)
             let after_name = &rest[paren_pos..];
             if let Some(close_paren) = after_name.find(')') {
                 let args_str = &after_name[1..close_paren];
@@ -1214,7 +1219,32 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
     }
 
     // Process user-supplied defines from CLI (-D flags)
+    // `-DNAME(args)=body` defines a function-like macro, which is how a
+    // package manager passes `MIN_VERSION_<pkg>(major1,major2,minor)` for a
+    // dependency it builds against (cabal writes the same into
+    // `cabal_macros.h` for GHC).
     for def in &options.cpp_defines {
+        let name_end = def
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(def.len());
+        if def[name_end..].starts_with('(') {
+            if let Some(close) = def[name_end..].find(')') {
+                let params: Vec<String> = def[name_end + 1..name_end + close]
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let body = def[name_end + close + 1..]
+                    .strip_prefix('=')
+                    .unwrap_or("")
+                    .to_string();
+                defines.insert(
+                    def[..name_end].to_string(),
+                    MacroDef::Function(params, body),
+                );
+                continue;
+            }
+        }
         if let Some(eq_pos) = def.find('=') {
             let name = def[..eq_pos].to_string();
             let value = def[eq_pos + 1..].to_string();
@@ -1295,6 +1325,13 @@ mod tests {
         };
         let mut cpp = CppPreprocessor::new(config);
         cpp.preprocess(source).unwrap_err()
+    }
+
+    #[test]
+    fn object_macro_whose_body_starts_with_a_paren() {
+        let source = "#define UNIT ()\nx = UNIT\n";
+        let out = preprocess(source);
+        assert!(out.contains("x = ()"), "{out}");
     }
 
     #[test]

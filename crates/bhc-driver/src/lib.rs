@@ -6750,6 +6750,7 @@ impl Compiler {
             "GHC.Err",
             "GHC.List",
             "GHC.Stack",
+            "GHC.Stack.Types",
             "GHC.Exts",
             "GHC.TypeLits",
             "GHC.TypeNats",

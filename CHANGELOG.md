@@ -6,6 +6,27 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `-DNAME(args)=body` defines a function-like macro, so a package manager
+  can pass `MIN_VERSION_<pkg>(major1,major2,minor)` for each dependency (hx
+  does, hx#90).
+- `?callStack`, the implicit parameter `HasCallStack` stands for, is the
+  (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
+- `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- A wildcard in a type application (`fromIntegral @_ @Int`) leaves that
+  type to inference; it failed to parse.
+
+### Fixed
+
+- `throw` has its type `e -> a` (any result, not only an IO action), so
+  pure code and STM transactions can throw (#177).
+- A qualified builtin (`E.throw` under `import qualified Control.Exception
+  as E`) means the builtin even when the module defines a function of the
+  same name; it resolved to the module's own.
+- `# define NAME ()` is an object-like macro whose body is `()`; any `(`
+  on the line made it a malformed function-like one.
+
 ## [0.2.34] - 2026-11-23
 
 ### Added

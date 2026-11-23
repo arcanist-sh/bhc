@@ -5570,6 +5570,122 @@ fn lower_user_traversal(
     )))
 }
 
+/// The `Monoid` dictionary of a list, which is a builtin instance with no
+/// dictionary in the registry: `(semigroup, mempty, mappend, mconcat)` with
+/// the semigroup `((<>), sconcat)`, as a derived dictionary is laid out,
+/// built from `(++)`, `[]` and `concat`. `None` for any other type.
+fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
+    let is_list = match ty {
+        Ty::List(_) => true,
+        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
+        _ => false,
+    };
+    if !is_list {
+        return None;
+    }
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let semigroup = app(
+        app(nullary_var("(,)", span), nullary_var("++", span)),
+        nullary_var("concat", span),
+    );
+    Some(app(
+        app(
+            app(
+                app(nullary_var("(,,,)", span), semigroup),
+                nullary_var("[]", span),
+            ),
+            nullary_var("++", span),
+        ),
+        nullary_var("concat", span),
+    ))
+}
+
+/// `foldMap g c` where `c`'s type has a hand-written `Foldable` instance
+/// that defines `foldMap`: a call of that method with the `Monoid`
+/// dictionary of the result type first, as the instance method expects
+/// (#183). `None` for any other call, and when no dictionary resolves.
+fn try_lower_user_fold_map(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    x: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    if !io_closure_mode() {
+        return Ok(None);
+    }
+    let Expr::App(head, g, _) = f else {
+        return Ok(None);
+    };
+    let Expr::Var(head_ref) = head.as_ref() else {
+        return Ok(None);
+    };
+    let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    if name.as_str().rsplit('.').next() != Some("foldMap") {
+        return Ok(None);
+    }
+    // The container's type constructor; a variable head would match
+    // whichever instance comes first.
+    let con_ty = match ctx
+        .resolved_expr_ty_opt(x.span())
+        .or_else(|| try_infer_arg_type(ctx, x))
+    {
+        Some(Ty::App(con_ty, _)) if applied_head_name(&con_ty).is_some() => *con_ty,
+        _ => return Ok(None),
+    };
+    if matches!(
+        applied_head_name(&con_ty)
+            .map(|n| n.as_str().to_string())
+            .as_deref(),
+        Some("[]" | "List" | "Maybe")
+    ) {
+        return Ok(None);
+    }
+    let fold_map = Symbol::intern("foldMap");
+    let Some(method) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern("Foldable"), &con_ty)
+        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
+        .and_then(|id| ctx.lookup_var(id).cloned())
+    else {
+        return Ok(None);
+    };
+    // The monoid: the call's result type, else `g`'s result type.
+    let result_ty = ctx.resolved_expr_ty_opt(span).or_else(|| {
+        match ctx
+            .resolved_expr_ty_opt(g.span())
+            .or_else(|| try_infer_arg_type(ctx, g))?
+        {
+            Ty::Fun(_, r) => Some(*r),
+            _ => None,
+        }
+    });
+    let Some(monoid_ty) = result_ty else {
+        return Ok(None);
+    };
+    let monoid = Symbol::intern("Monoid");
+    let dict = match &monoid_ty {
+        Ty::Var(_) => ctx
+            .dict_known_for_var(monoid, &monoid_ty, head_ref.span)
+            .or_else(|| ctx.dict_in_scope_or_via_superclass(monoid, head_ref.span)),
+        _ => ctx.resolve_dictionary(
+            &bhc_types::Constraint::new(monoid, monoid_ty.clone(), span),
+            span,
+        ),
+    };
+    let Some(dict) = dict.or_else(|| list_monoid_dict(&monoid_ty, span)) else {
+        return Ok(None);
+    };
+    let g = lower_expr(ctx, g)?;
+    let c = lower_expr(ctx, x)?;
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    Ok(Some(app(
+        app(app(core::Expr::Var(method, span), dict), g),
+        c,
+    )))
+}
+
 /// `traverse`/`mapM`/`for`/`forM`/`sequenceA`/`sequence` (and their `_`
 /// forms) over a container with a generated traversal
 /// ([`derived_traversal_fn`]): a stock-derived `Traversable` of this module
@@ -6304,6 +6420,59 @@ fn try_lower_bare_sequence(
 /// builtins read the element type off their argument, and an untyped
 /// application made `sum` add boxed elements as raw words. `None` for a list
 /// and for a container with no instance.
+/// Whether the `Foldable` instance of `foldable_ty` is hand-written with a
+/// `foldMap` (a derived instance has only `foldr`).
+fn defines_fold_map(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
+    ctx.class_registry()
+        .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
+        .is_some_and(|(inst, _)| inst.methods.contains_key(&Symbol::intern("foldMap")))
+}
+
+/// The list of a container whose hand-written `Foldable` instance defines
+/// `foldMap` but no `foldr`: `foldMap (\x -> [x]) container`, with the
+/// list's `Monoid` dictionary. `length`, `sum`, `foldr` and the other folds
+/// walk this list; without it they did not use the instance at all (#183).
+/// `None` when the instance defines `foldr` (the folds use that) or has no
+/// `foldMap`.
+fn fold_map_list(
+    ctx: &LowerContext,
+    foldable_ty: &Ty,
+    container: core::Expr,
+    span: Span,
+) -> Result<core::Expr, Box<core::Expr>> {
+    let method = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
+        .filter(|(inst, _)| !inst.methods.contains_key(&Symbol::intern("foldr")))
+        .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("foldMap")).copied())
+        .and_then(|id| ctx.lookup_var(id).cloned());
+    let (Some(method), Some(dict)) = (
+        method,
+        list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span),
+    ) else {
+        return Err(Box::new(container));
+    };
+    let x = Var {
+        name: Symbol::intern("$fold_map_x"),
+        id: VarId::new(0xFFE0_0110),
+        ty: Ty::Error,
+        checked_ty: Ty::Error,
+    };
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let singleton = core::Expr::Lam(
+        x.clone(),
+        Box::new(app(
+            app(nullary_var(":", span), core::Expr::Var(x, span)),
+            nullary_var("[]", span),
+        )),
+        span,
+    );
+    Ok(app(
+        app(app(core::Expr::Var(method, span), dict), singleton),
+        container,
+    ))
+}
+
 fn foldable_list(
     ctx: &mut LowerContext,
     container_ty: &Ty,
@@ -6322,13 +6491,20 @@ fn foldable_list(
     // (pandoc's `Many a = Many (Seq a)`), so it keeps them. (Its derived
     // `foldr` used to hand `f` the whole field; routing `Many` through it
     // crashed pandoc's HTML writer.)
+    // A hand-written instance that defines `foldMap` is not structural, so
+    // it is used for a newtype too (its `foldr` comes from that `foldMap`).
     if head
         .as_deref()
         .is_some_and(|h| ctx.is_newtype_name(Symbol::intern(h)))
+        && !defines_fold_map(ctx, foldable_ty)
     {
         return None;
     }
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    let container = match fold_map_list(ctx, foldable_ty, container, span) {
+        Ok(list) => return Some(typed_list(ctx, elem_ty, list, span)),
+        Err(container) => *container,
+    };
     let list = if head.as_deref() == Some("Maybe") {
         let x = ctx.fresh_var("$foldable_x", Ty::Error, span);
         let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::Star);
@@ -6473,6 +6649,16 @@ fn lower_foldable_consumer(
     if !is_foldable_non_list(&container_ty) {
         return Ok(None);
     }
+    // `foldMap` of a container whose instance defines it calls that method
+    // ([`try_lower_user_fold_map`]); through the list it would go via the
+    // `foldr` derived from this very `foldMap`, without end.
+    if bare == "foldMap" {
+        if let Ty::App(foldable_ty, _) = &container_ty {
+            if defines_fold_map(ctx, foldable_ty) {
+                return Ok(None);
+            }
+        }
+    }
     let container = lower_expr(ctx, args[container_pos])?;
     let Some(list) = foldable_list(ctx, &container_ty, container, span) else {
         // A newtype keeps the builtin, but `toList`'s list still needs its
@@ -6519,9 +6705,24 @@ fn lower_user_foldr(
     let Some(con) = applied_head_name(&con_ty) else {
         return Ok(None);
     };
-    if matches!(con.as_str(), "[]" | "List") || ctx.is_newtype_name(con) {
+    if matches!(con.as_str(), "[]" | "List")
+        || (ctx.is_newtype_name(con) && !defines_fold_map(ctx, &con_ty))
+    {
         return Ok(None);
     }
+    // An instance with `foldMap` but no `foldr`: the list's `foldr` over the
+    // list `foldMap` builds.
+    let container = lower_expr(ctx, args[2])?;
+    let container = match fold_map_list(ctx, &con_ty, container, span) {
+        Ok(list) => {
+            let f = lower_expr(ctx, args[0])?;
+            let z = lower_expr(ctx, args[1])?;
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            return Ok(Some(app(app(app(nullary_var("foldr", span), f), z), list)));
+        }
+        Err(container) => *container,
+    };
     let foldr = Symbol::intern("foldr");
     let Some(method) = ctx
         .class_registry()
@@ -6533,11 +6734,15 @@ fn lower_user_foldr(
         return Ok(None);
     };
     let mut call = core::Expr::Var(method, span);
-    for arg in args {
+    for arg in &args[..2] {
         let a = lower_expr(ctx, arg)?;
         call = core::Expr::App(Box::new(call), Box::new(a), span);
     }
-    Ok(Some(call))
+    Ok(Some(core::Expr::App(
+        Box::new(call),
+        Box::new(container),
+        span,
+    )))
 }
 
 /// Whether `ty` is `T a` for a `T` that is not the list type, so a
@@ -8387,6 +8592,10 @@ fn lower_app(
         return Ok(result);
     }
     if let Some(result) = try_lower_monad_plus_app(ctx, f, x, span)? {
+        return Ok(result);
+    }
+
+    if let Some(result) = try_lower_user_fold_map(ctx, f, x, span)? {
         return Ok(result);
     }
 

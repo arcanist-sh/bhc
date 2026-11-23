@@ -25,6 +25,15 @@ All notable changes to BHC are recorded here. The format follows
 - `Control.Monad.Trans.Cont` (`ContT`, `callCC`, `evalContT`, `reset`,
   `shift`) and `Control.Monad.Fix` (`MonadFix` with instances for `Maybe`,
   lists and `IO`; knots through a constructor still fail, #182).
+- A `Foldable` instance that defines only `foldMap` works: `foldMap` gets
+  the `Monoid` dictionary of its result (also inside its local helpers), and
+  `sum`, `length`, `elem`, `foldr` and the other folds go through it. A
+  `foldMap` that used `mempty` failed code generation, and the folds ignored
+  the instance (#183).
+- `lift` inside an instance of a multi-parameter class for a user
+  transformer (`instance MonadState s m => MonadState s (CatchT m) where
+  get = lift get`) calls that transformer's `lift`; it failed code
+  generation. With these, the `exceptions` package builds through hx.
 - `GHC.Stack`'s operations compile: bhc keeps no call stacks, so a stack is
   empty, `withFrozenCallStack` is the identity, and `emptyCallStack` is
   exported.

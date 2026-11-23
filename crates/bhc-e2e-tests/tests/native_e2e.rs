@@ -3618,3 +3618,22 @@ fn test_tier3_transformers_extra_native() {
 fn test_tier3_call_stack_native() {
     run_native_test("tier3_io/call_stack", Profile::Default);
 }
+
+/// Closure IO model only: a hand-written `foldMap` takes its `Monoid`
+/// dictionary there (#183).
+#[test]
+fn test_tier3_foldable_fold_map_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_fold_map", Profile::Default);
+}
+
+/// Closure IO model only: the transformers library is Haskell source there.
+#[test]
+fn test_tier3_monad_trans_mptc_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_trans_mptc", Profile::Default);
+}

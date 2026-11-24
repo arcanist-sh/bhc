@@ -1014,6 +1014,33 @@ impl<'src> Parser<'src> {
             self.pos = saved;
         }
 
+        // An infix definition whose left operand is an as-pattern:
+        // `` c0@(RGBA _ a0) `over` (RGBA c1 a1) = … `` (colour).
+        if matches!(self.current_kind(), Some(TokenKind::Ident(_)))
+            && matches!(self.peek_nth(1).map(|t| &t.node.kind), Some(TokenKind::At))
+        {
+            let saved = self.pos;
+            if let Ok(left_pat) = self.parse_pattern() {
+                if self.is_infix_var_op_start() {
+                    return self.finish_infix_op_def(start, doc.clone(), left_pat);
+                }
+            }
+            self.pos = saved;
+        }
+
+        // A list pattern binding, `[x, y, z] = take 3 xs` (colour), or an
+        // infix definition whose left operand is a list pattern.
+        if self.check(&TokenKind::LBracket) {
+            let saved = self.pos;
+            if let Ok(left_pat) = self.parse_pattern() {
+                if self.is_infix_var_op_start() {
+                    return self.finish_infix_op_def(start, doc.clone(), left_pat);
+                }
+            }
+            self.pos = saved;
+            return self.parse_pattern_binding(start);
+        }
+
         // Also handle bang patterns and lazy patterns at top level: !pat = ... or ~pat = ...
         if self.check(&TokenKind::Bang) || self.check(&TokenKind::Tilde) {
             return self.parse_pattern_binding(start);

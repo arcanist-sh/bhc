@@ -38,6 +38,25 @@ All notable changes to BHC are recorded here. The format follows
   now `Char -> ShowS`, as in base (it was `show` for `Char`).
 - `Data.List` re-exports the Prelude's list functions (`Data.List.sum`,
   `L.maximum`), also in a module that defines a function of the same name.
+- `Read` with precedence (BHC-BRIEF-0006 step 4a): `readsPrec`,
+  `readParen` and `lex` (Haskell 2010's lexer, in the runtime). A
+  hand-written `readsPrec` instance built from them works, and `read`,
+  `reads` and `readMaybe` at its type go through it; `readsPrec` at a
+  builtin or derived type reads a parenthesized value (`(-4)`). With them,
+  `splitmix` builds through hx.
+- `Data.Bits`: `finiteBitSize`, `bitSize`, `countLeadingZeros`,
+  `countTrailingZeros`, `popCount`, `zeroBits`, `bit`, `testBit`,
+  `setBit`, `clearBit`, `complementBit`, `unsafeShiftL`/`unsafeShiftR`, at
+  the argument type's width; `shiftR` at a `Word` type is a logical shift.
+  The class functions are polymorphic (they were `Int -> Int`).
+- `properFraction` (its integral part an `Int`), `unzip3`, `foldl1'`, and
+  `asTypeOf`; `recip` at any `Fractional` type, also in polymorphic code.
+- `mappend` at a type whose `Monoid` instance does not define it is the
+  type's `<>`, as base's default.
+- A function written without a type signature is exported from a module
+  compiled with `-c`, with its inferred type; importers could not find it.
+- A list pattern binding (`[x, y, z] = take 3 xs`) and an infix definition
+  whose left operand is an as-pattern (`` c@(P a) `op` b = … ``) parse.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -59,6 +78,8 @@ All notable changes to BHC are recorded here. The format follows
   parses.
 - On WebAssembly, `show` and `print` of a `Char` give `'x'` (with GHC's
   escapes); they printed the character's code.
+- `maxBound`/`minBound` at `Word8`, `Word16` and `Word32` are their own
+  (they were `Int`'s).
 - The cached library package of `-c` builds is keyed by the compiler build
   as well as its version, so a rebuilt compiler does not reuse one an older
   build made.

@@ -580,6 +580,22 @@ impl Builtins {
         let _num_constraint = |ty: Ty| Constraint::new(num_class, ty, Span::default());
 
         // Helper to create common type schemes
+        // a -> Int -> a and a -> Int, for `Data.Bits`.
+        let bits_shift = || {
+            Scheme::poly(
+                vec![a.clone()],
+                Ty::fun(
+                    Ty::Var(a.clone()),
+                    Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                ),
+            )
+        };
+        let bits_count = || {
+            Scheme::poly(
+                vec![a.clone()],
+                Ty::fun(Ty::Var(a.clone()), self.int_ty.clone()),
+            )
+        };
         let num_binop = || {
             // a -> a -> a (polymorphic, allows Int, Integer, Float, Double)
             Scheme::poly(
@@ -3089,9 +3105,14 @@ impl Builtins {
                 ))
             }),
             ("recip", {
-                // recip :: Fractional a => a -> a
-                // Using Double for now (no type class constraints)
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone()))
+                // recip :: Fractional a => a -> a (the constraint is attached by
+                // name, as for `/`). Typed `Double -> Double`, a `Fractional a =>`
+                // function using it was "less polymorphic than its signature"
+                // (colour's `colourChannel`).
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                )
             }),
             // Data.Function
             ("on", {
@@ -3492,64 +3513,45 @@ impl Builtins {
             (".|.", num_binop()),
             (".&.", num_binop()),
             ("xor", num_binop()),
+            // At any bit type, as `Data.Bits`' class methods: the value's
+            // type flows through, so `shiftR` at `Word64` is known to be
+            // unsigned (hir-to-core's `lower_bits_builtin`).
             ("complement", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                )
             }),
-            ("shiftL", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("shiftR", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("rotateL", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("rotateR", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
+            ("shiftL", bits_shift()),
+            ("shiftR", bits_shift()),
+            ("unsafeShiftL", bits_shift()),
+            ("unsafeShiftR", bits_shift()),
+            ("rotateL", bits_shift()),
+            ("rotateR", bits_shift()),
             ("bit", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                )
             }),
-            ("setBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("clearBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("complementBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
+            ("setBit", bits_shift()),
+            ("clearBit", bits_shift()),
+            ("complementBit", bits_shift()),
             ("testBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.bool_ty.clone()),
-                ))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::fun(self.int_ty.clone(), self.bool_ty.clone()),
+                    ),
+                )
             }),
-            ("popCount", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+            ("popCount", bits_count()),
+            ("finiteBitSize", bits_count()),
+            ("bitSize", bits_count()),
+            ("zeroBits", {
+                Scheme::poly(vec![a.clone()], Ty::Var(a.clone()))
             }),
-            ("zeroBits", { Scheme::mono(self.int_ty.clone()) }),
             // Data.Typeable
             ("cast", {
                 Scheme::poly(
@@ -6067,22 +6069,10 @@ impl Builtins {
                 "fromString",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
-            (
-                "shift",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "rotate",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "countLeadingZeros",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "countTrailingZeros",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("shift", bits_shift()),
+            ("rotate", bits_shift()),
+            ("countLeadingZeros", bits_count()),
+            ("countTrailingZeros", bits_count()),
             (
                 "asProxyTypeOf",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
@@ -8127,6 +8117,52 @@ impl Builtins {
                 DefId::new(12222),
                 Symbol::intern("showSpace"),
                 Scheme::mono(shows_ty),
+            );
+            // readsPrec :: Read a => Int -> ReadS a, readParen :: Bool ->
+            // ReadS a -> ReadS a, lex :: ReadS String, where ReadS a =
+            // String -> [(a, String)].
+            let reads_of = |t: Ty| {
+                Ty::fun(
+                    self.string_ty.clone(),
+                    Ty::List(Box::new(Ty::Tuple(vec![t, self.string_ty.clone()]))),
+                )
+            };
+            env.register_value(
+                DefId::new(12223),
+                Symbol::intern("readsPrec"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.int_ty.clone(), reads_of(Ty::Var(a.clone()))),
+                ),
+            );
+            env.register_value(
+                DefId::new(12224),
+                Symbol::intern("readParen"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.bool_ty.clone(),
+                        Ty::fun(reads_of(Ty::Var(a.clone())), reads_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+            );
+            // properFraction :: a -> (Int, a), the integral part an `Int`
+            // (base's is any `Integral`; an `Integer` part is not supported).
+            env.register_value(
+                DefId::new(12226),
+                Symbol::intern("properFraction"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![self.int_ty.clone(), Ty::Var(a.clone())]),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12225),
+                Symbol::intern("lex"),
+                Scheme::mono(reads_of(self.string_ty.clone())),
             );
             // rnf :: a -> ()
             env.register_value(

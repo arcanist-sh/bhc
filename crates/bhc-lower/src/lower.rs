@@ -1201,6 +1201,10 @@ fn register_standard_module_exports(
             "zeroBits",
             "countLeadingZeros",
             "countTrailingZeros",
+            "finiteBitSize",
+            "bitSize",
+            "unsafeShiftL",
+            "unsafeShiftR",
         ],
         "Data.Bool" => &["bool"],
         "Data.Char" => &[

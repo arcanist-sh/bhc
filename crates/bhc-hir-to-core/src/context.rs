@@ -1121,7 +1121,11 @@ impl LowerContext {
                 (80, "fromInteger"),
             ],
         );
-        self.register_builtin_instance("Fractional", &float_ty, &[(21, "/"), (81, "fromRational")]);
+        self.register_builtin_instance(
+            "Fractional",
+            &float_ty,
+            &[(21, "/"), (81, "fromRational"), (21, "recip")],
+        );
         self.register_builtin_instance("Show", &float_ty, &[(92, "show")]);
 
         // === Register instances for Bool ===

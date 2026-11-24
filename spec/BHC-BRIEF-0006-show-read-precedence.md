@@ -1,7 +1,7 @@
 # BHC-BRIEF-0006: `Show` and `Read` with precedence
 
-**Status:** Accepted (2026-11-23); steps 1 and 2 implemented 2026-11-24, see
-"Implementation status" at the end
+**Status:** Accepted (2026-11-23); steps 1, 2 and 4a implemented 2026-11-24,
+see "Implementation status" at the end
 **Motivation:** the compatibility index. `colour` (blocks 7 packages),
 `splitmix` (9) and `base-orphans` (6, plus `data-default` behind it) stop on
 `showsPrec`, `readsPrec` or `readPrec_to_S`. Hand-written `Show` and `Read`
@@ -144,3 +144,18 @@ form than proposed:
   instance. `showChar` is now base's `Char -> ShowS`.
 - Not done: `showList` as a method (lists still show through `show`),
   `showCommaSpace`/`showListWith`, and step 3 (derived `showsPrec`).
+
+Step 4a is in, with fixture `tier3_io/read_precedence`:
+
+- `readsPrec`, `readParen` and `lex` are builtins at fixed DefIds
+  12223–12225. `lex` is the runtime's (`bhc_lex`, Haskell 2010's lexemes);
+  `readParen` is base's definition in Core, its parentheses matched by
+  `bhc_lex_expect`.
+- `readsPrec` at a type with a hand-written instance is that instance's;
+  otherwise it is `reads` at the type through the generic reader, ignoring
+  the precedence (more permissive than GHC: `readsPrec 11 "-4"` reads).
+- `read`/`reads`/`readMaybe` at a hand-written instance's type use its
+  `readsPrec 0`; `read` takes the first parse whose remainder is white space.
+- The type checker checks `readsPrec`/`readList` bodies for their types.
+- Not done: `readList` as a method, step 3 (derived `showsPrec`), 4b
+  (`ReadPrec`).

@@ -7019,6 +7019,61 @@ impl TyCtxt {
                         Ty::fun(self.builtins.string_ty.clone(), Ty::List(Box::new(pair))),
                     )
                 }
+                // The precedence functions of `Show` and `Read`
+                // (BHC-BRIEF-0006); a Prelude import gives them fresh DefIds,
+                // so they are typed here by name as well as at their fixed
+                // ones (builtins.rs).
+                // readsPrec :: Read a => Int -> ReadS a
+                "readsPrec" => {
+                    let pair = Ty::Tuple(vec![Ty::Var(a.clone()), self.builtins.string_ty.clone()]);
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            Ty::fun(self.builtins.string_ty.clone(), Ty::List(Box::new(pair))),
+                        ),
+                    )
+                }
+                // readParen :: Bool -> ReadS a -> ReadS a
+                "readParen" => {
+                    let pair = Ty::Tuple(vec![Ty::Var(a.clone()), self.builtins.string_ty.clone()]);
+                    let reads = Ty::fun(self.builtins.string_ty.clone(), Ty::List(Box::new(pair)));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(self.builtins.bool_ty.clone(), Ty::fun(reads.clone(), reads)),
+                    )
+                }
+                // foldl1' :: (a -> a -> a) -> [a] -> a (Data.List)
+                "foldl1'" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(Ty::List(Box::new(Ty::Var(a.clone()))), Ty::Var(a.clone())),
+                    ),
+                ),
+                // properFraction :: a -> (Int, a) (see builtins.rs)
+                "properFraction" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![self.builtins.int_ty.clone(), Ty::Var(a.clone())]),
+                    ),
+                ),
+                // showsPrec :: Show a => Int -> a -> ShowS
+                "showsPrec" => {
+                    let shows =
+                        Ty::fun(self.builtins.string_ty.clone(), self.builtins.string_ty.clone());
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(self.builtins.int_ty.clone(), Ty::fun(Ty::Var(a.clone()), shows)),
+                    )
+                }
+                // shows :: Show a => a -> ShowS
+                "shows" => {
+                    let shows =
+                        Ty::fun(self.builtins.string_ty.clone(), self.builtins.string_ty.clone());
+                    Scheme::poly(vec![a.clone()], Ty::fun(Ty::Var(a.clone()), shows))
+                }
                 // lex :: String -> [(String, String)]
                 "lex" => {
                     let pair = Ty::Tuple(vec![
@@ -8856,6 +8911,33 @@ impl TyCtxt {
                     // `fmap sequence` was expanded at the enclosing monad.
                     "when"
                         | "unless"
+                        // `Data.Bits`, whose builtin schemes are the class
+                        // methods' types: typed fresh, `complement zeroBits
+                        // \`shiftR\` n :: Word64` lost the `Word64` that
+                        // makes the shift logical (splitmix).
+                        | "complement"
+                        | "xor"
+                        | ".&."
+                        | ".|."
+                        | "zeroBits"
+                        | "shiftL"
+                        | "shiftR"
+                        | "unsafeShiftL"
+                        | "unsafeShiftR"
+                        | "shift"
+                        | "rotate"
+                        | "rotateL"
+                        | "rotateR"
+                        | "bit"
+                        | "setBit"
+                        | "clearBit"
+                        | "complementBit"
+                        | "testBit"
+                        | "popCount"
+                        | "countLeadingZeros"
+                        | "countTrailingZeros"
+                        | "finiteBitSize"
+                        | "bitSize"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"
@@ -11010,9 +11092,10 @@ fn is_typeck_builtin_class(name: &str) -> bool {
 }
 
 /// `showsPrec :: Int -> T -> ShowS` or `showList :: [T] -> ShowS` of a
-/// single-parameter `Show` instance at `T`; `None` for anything else.
+/// single-parameter `Show` instance at `T`, or `readsPrec :: Int -> ReadS T`
+/// / `readList :: ReadS [T]` of a `Read` instance; `None` for anything else.
 fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
-    if instance.class.as_str() != "Show" || instance.types.len() != 1 {
+    if !matches!(instance.class.as_str(), "Show" | "Read") || instance.types.len() != 1 {
         return None;
     }
     let t = instance.types[0].clone();
@@ -11021,12 +11104,23 @@ fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
         Symbol::intern("Char"),
         Kind::Star,
     ))));
+    let int = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+    if instance.class.as_str() == "Read" {
+        let reads_of = |x: Ty| {
+            fun(
+                string.clone(),
+                Ty::List(Box::new(Ty::Tuple(vec![x, string.clone()]))),
+            )
+        };
+        return match method.as_str() {
+            "readsPrec" => Some(fun(int, reads_of(t))),
+            "readList" => Some(reads_of(Ty::List(Box::new(t)))),
+            _ => None,
+        };
+    }
     let shows = fun(string.clone(), string);
     match method.as_str() {
-        "showsPrec" => Some(fun(
-            Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
-            fun(t, shows),
-        )),
+        "showsPrec" => Some(fun(int, fun(t, shows))),
         "showList" => Some(fun(Ty::List(Box::new(t)), shows)),
         _ => None,
     }

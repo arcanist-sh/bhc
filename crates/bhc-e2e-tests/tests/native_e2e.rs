@@ -1492,6 +1492,21 @@ fn test_tier3_show_types_native() {
 }
 
 #[test]
+fn test_tier3_read_precedence_native() {
+    run_native_test("tier3_io/read_precedence", Profile::Default);
+}
+
+#[test]
+fn test_tier2_data_bits_native() {
+    run_native_test("tier2_functions/data_bits", Profile::Default);
+}
+
+#[test]
+fn test_tier2_base_numeric_extras_native() {
+    run_native_test("tier2_functions/base_numeric_extras", Profile::Default);
+}
+
+#[test]
 fn test_tier3_show_precedence_native() {
     run_native_test("tier3_io/show_precedence", Profile::Default);
 }

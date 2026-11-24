@@ -1999,7 +1999,16 @@ impl LowerContext {
         // BHC-BRIEF-0006): Prelude names, so they are builtins. The fixed
         // range keeps the sequential builtin DefIds, which the builtin
         // instances refer to by number, where they are.
-        for &(id, name) in &[(12220, "showsPrec"), (12221, "shows"), (12222, "showSpace")] {
+        // `Read`'s, likewise (12223-12225).
+        for &(id, name) in &[
+            (12220, "showsPrec"),
+            (12221, "shows"),
+            (12222, "showSpace"),
+            (12223, "readsPrec"),
+            (12224, "readParen"),
+            (12225, "lex"),
+            (12226, "properFraction"),
+        ] {
             let sym = Symbol::intern(name);
             let def_id = DefId::new(id);
             self.define(def_id, sym, DefKind::Value, Span::default());

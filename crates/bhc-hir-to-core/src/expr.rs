@@ -1382,6 +1382,12 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         "Int32" => Literal::Int(i64::from(if is_max { i32::MAX } else { i32::MIN })),
         "Int16" => Literal::Int(i64::from(if is_max { i16::MAX } else { i16::MIN })),
         "Int8" => Literal::Int(i64::from(if is_max { i8::MAX } else { i8::MIN })),
+        // The narrower unsigned types fit the 64-bit word; `Word`/`Word64`'s
+        // maximum does not (it is stored as -1 and would show signed), so it
+        // is left as it was.
+        "Word32" => Literal::Int(if is_max { i64::from(u32::MAX) } else { 0 }),
+        "Word16" => Literal::Int(if is_max { i64::from(u16::MAX) } else { 0 }),
+        "Word8" => Literal::Int(if is_max { i64::from(u8::MAX) } else { 0 }),
         "Char" => Literal::Char(if is_max { char::MAX } else { '\0' }),
         _ => return None,
     };
@@ -1686,12 +1692,9 @@ fn generic_read(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::
         Some(("Prelude" | "Text.Read" | "GHC.Read", op)) => op,
         Some(_) => return None,
     };
-    let reader = match bare {
-        "read" => "$read_generic",
-        "readMaybe" => "$readMaybe_generic",
-        "reads" => "$reads_generic",
-        _ => return None,
-    };
+    if !matches!(bare, "read" | "readMaybe" | "reads") {
+        return None;
+    }
     let Ty::Fun(_, result) = ctx.resolved_expr_ty_opt(span)? else {
         return None;
     };
@@ -1707,12 +1710,127 @@ fn generic_read(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::
         },
         _ => return None,
     };
+    if let Some(e) = read_via_hand_written(ctx, bare, &target, span) {
+        return Some(e);
+    }
+    generic_read_at(ctx, bare, &target, span, false)
+}
+
+/// `read`, `readMaybe` or `reads` at a type whose `Read` instance is written
+/// by hand, through its `readsPrec` as in base: `reads = readsPrec 0`, and
+/// `read`/`readMaybe` take the first parse whose remainder is only white
+/// space (`lex` of it gives `""`). `None` for any other type.
+fn read_via_hand_written(
+    ctx: &mut LowerContext,
+    bare: &str,
+    target: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if matches!(target, Ty::Var(_) | Ty::Error) {
+        return None;
+    }
+    let read_class = Symbol::intern("Read");
+    let reads_prec = Symbol::intern("readsPrec");
+    let hand_written = ctx
+        .class_registry()
+        .resolve_instance(read_class, target)
+        .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
+        .and_then(|id| ctx.lookup_var(id))
+        .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
+    if !hand_written {
+        return None;
+    }
+    let method = ctx.resolve_method_at_concrete_type(reads_prec, read_class, target, span)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let b = |n: &str| nullary_var(n, span);
+    let reads = app(method, core::Expr::Lit(Literal::Int(0), Ty::Error, span));
+    if bare == "reads" {
+        return Some(reads);
+    }
+    let s = ctx.fresh_var("$read_s", Ty::Error, span);
+    let q = ctx.fresh_var("$read_q", Ty::Error, span);
+    let x = ctx.fresh_var("$read_x", Ty::Error, span);
+    let t = ctx.fresh_var("$read_t", Ty::Error, span);
+    let ignored = ctx.fresh_var("$read_end", Ty::Error, span);
+    let results = ctx.fresh_var("$read_results", Ty::Error, span);
+    let pair_con = core::DataCon {
+        name: Symbol::intern("(,)"),
+        ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let empty = core::Expr::Lit(Literal::String(Symbol::intern("")), Ty::Error, span);
+    // concatMap (\q -> case q of (x, t) -> map (\_ -> x) (lexExpect "" t))
+    let complete = core::Expr::Lam(
+        q.clone(),
+        Box::new(core::Expr::Case(
+            Box::new(var(&q)),
+            vec![core::Alt {
+                con: core::AltCon::DataCon(pair_con),
+                binders: vec![x.clone(), t.clone()],
+                rhs: app(
+                    app(b("map"), core::Expr::Lam(ignored, Box::new(var(&x)), span)),
+                    app(app(b("$lex_expect"), empty), var(&t)),
+                ),
+            }],
+            Ty::Error,
+            span,
+        )),
+        span,
+    );
+    let found = app(app(b("concatMap"), complete), app(reads, var(&s)));
+    let first = app(b("head"), var(&results));
+    let body = match bare {
+        "readMaybe" => make_if_expr(
+            app(b("null"), var(&results)),
+            b("Nothing"),
+            app(b("Just"), first),
+            span,
+        ),
+        _ => make_if_expr(
+            app(b("null"), var(&results)),
+            make_error_expr("Prelude.read: no parse", span),
+            first,
+            span,
+        ),
+    };
+    Some(core::Expr::Lam(
+        s,
+        Box::new(core::Expr::Let(
+            Box::new(Bind::NonRec(results, Box::new(found))),
+            Box::new(body),
+            span,
+        )),
+        span,
+    ))
+}
+
+/// [`generic_read`] at a given `target` type: `bare` is `read`, `readMaybe`
+/// or `reads`. With `scalars`, `Int`/`Double`/`Float` use the generic reader
+/// too (it accepts `(-4)`, which the builtin `reads` does not).
+fn generic_read_at(
+    ctx: &mut LowerContext,
+    bare: &str,
+    target: &Ty,
+    span: Span,
+    scalars: bool,
+) -> Option<core::Expr> {
+    let reader = match bare {
+        "read" => "$read_generic",
+        "readMaybe" => "$readMaybe_generic",
+        "reads" => "$reads_generic",
+        _ => return None,
+    };
+    let target = target.clone();
     if has_type_variables(&target) {
         return None;
     }
     let scalar =
         |t: &Ty| matches!(t, Ty::Con(c) if matches!(c.name.as_str(), "Int" | "Double" | "Float"));
-    if scalar(&target) || (bare == "read" && matches!(&target, Ty::List(e) if scalar(e))) {
+    if !scalars
+        && (scalar(&target) || (bare == "read" && matches!(&target, Ty::List(e) if scalar(e))))
+    {
         return None;
     }
     let description = crate::read_desc::read_description(&ctx.read_shapes, &target)?;
@@ -1802,6 +1920,15 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 return Ok(e);
             }
             if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_bits_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
                 return Ok(e);
             }
         }
@@ -6429,6 +6556,378 @@ fn defines_fold_map(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
     ctx.class_registry()
         .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
         .is_some_and(|(inst, _)| inst.methods.contains_key(&Symbol::intern("foldMap")))
+}
+
+/// `Read`'s precedence functions (BHC-BRIEF-0006):
+///
+/// - `lex` is the runtime lexer (`bhc_lex`).
+/// - `readParen b g` is base's: `optional r = g r ++ mandatory r`,
+///   `mandatory r = [(x, u) | ("(", s) <- lex r, (x, t) <- optional s,
+///   (")", u) <- lex t]`, then `mandatory` if `b` else `optional`. The
+///   parentheses are matched in the runtime (`bhc_lex_expect`).
+/// - `readsPrec` at the type its occurrence is used at: that type's
+///   hand-written `readsPrec`, or else `reads` at the type (builtin and
+///   derived instances), ignoring the precedence, as `reads` accepts a value
+///   in parentheses or not.
+fn lower_read_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    if !matches!(bare, "lex" | "readParen" | "readsPrec") {
+        return None;
+    }
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let b = |n: &str| nullary_var(n, span);
+    let string_lit = |t: &str| core::Expr::Lit(Literal::String(Symbol::intern(t)), Ty::Error, span);
+    match bare {
+        "lex" => {
+            let s = ctx.fresh_var("$lex_s", Ty::Error, span);
+            Some(lam(s.clone(), app(b("$lex"), var(&s))))
+        }
+        "readParen" => {
+            // Typed from the occurrence (`Bool -> ReadS T -> ReadS T`), so the
+            // result's type is known where it is shown.
+            let occ = ctx
+                .resolved_expr_ty_opt(span)
+                .map(|t| crate::context::canonical_list_spelling(&t))
+                .unwrap_or(Ty::Error);
+            let reads_ty = fun_result(&occ)
+                .and_then(|t| fun_arg(&t))
+                .unwrap_or(Ty::Error);
+            let string_ty = fun_arg(&reads_ty).unwrap_or(Ty::Error);
+            let bool_ty = fun_arg(&occ).unwrap_or(Ty::Error);
+            let flag = ctx.fresh_var("$rp_b", bool_ty, span);
+            let g = ctx.fresh_var("$rp_g", reads_ty.clone(), span);
+            let r0 = ctx.fresh_var("$rp_r0", string_ty, span);
+            let optional = ctx.fresh_var("$rp_optional", reads_ty.clone(), span);
+            let mandatory = ctx.fresh_var("$rp_mandatory", reads_ty.clone(), span);
+            // optional = \r -> g r ++ mandatory r
+            let r = ctx.fresh_var("$rp_r", Ty::Error, span);
+            let optional_body = lam(
+                r.clone(),
+                app(
+                    app(b("++"), app(var(&g), var(&r))),
+                    app(var(&mandatory), var(&r)),
+                ),
+            );
+            // mandatory = \r -> concatMap (\s -> concatMap (\q -> case q of
+            //   (x, t) -> map (\u -> (x, u)) (lexExpect ")" t)) (optional s))
+            //   (lexExpect "(" r)
+            let r2 = ctx.fresh_var("$rp_r", Ty::Error, span);
+            let s_v = ctx.fresh_var("$rp_s", Ty::Error, span);
+            let q = ctx.fresh_var("$rp_q", Ty::Error, span);
+            let x = ctx.fresh_var("$rp_x", Ty::Error, span);
+            let t = ctx.fresh_var("$rp_t", Ty::Error, span);
+            let u = ctx.fresh_var("$rp_u", Ty::Error, span);
+            let pair = app(app(b("(,)"), var(&x)), var(&u));
+            let close = app(app(b("$lex_expect"), string_lit(")")), var(&t));
+            let pair_con = core::DataCon {
+                name: Symbol::intern("(,)"),
+                ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+                tag: 0,
+                arity: 2,
+            };
+            let per_result = lam(
+                q.clone(),
+                core::Expr::Case(
+                    Box::new(var(&q)),
+                    vec![core::Alt {
+                        con: core::AltCon::DataCon(pair_con),
+                        binders: vec![x.clone(), t.clone()],
+                        rhs: app(app(b("map"), lam(u, pair)), close),
+                    }],
+                    Ty::Error,
+                    span,
+                ),
+            );
+            let per_open = lam(
+                s_v.clone(),
+                app(
+                    app(b("concatMap"), per_result),
+                    app(var(&optional), var(&s_v)),
+                ),
+            );
+            let open = app(app(b("$lex_expect"), string_lit("(")), var(&r2));
+            let mandatory_body = lam(r2, app(app(b("concatMap"), per_open), open));
+            let mut chosen = make_if_expr(var(&flag), var(&mandatory), var(&optional), span);
+            if let core::Expr::Case(_, _, ty, _) = &mut chosen {
+                *ty = reads_ty;
+            }
+            let body = core::Expr::Let(
+                Box::new(Bind::Rec(vec![
+                    (optional, Box::new(optional_body)),
+                    (mandatory, Box::new(mandatory_body)),
+                ])),
+                Box::new(app(chosen, var(&r0))),
+                span,
+            );
+            Some(lam(flag, lam(g, lam(r0, body))))
+        }
+        _ => {
+            // readsPrec :: Int -> String -> [(T, String)] at this occurrence.
+            let occ = ctx.resolved_expr_ty_opt(span)?;
+            let target = match fun_result(&occ).and_then(|t| fun_result(&t)) {
+                Some(Ty::List(pair)) => match *pair {
+                    Ty::Tuple(parts) if parts.len() == 2 => parts[0].clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let read_class = Symbol::intern("Read");
+            let reads_prec = Symbol::intern("readsPrec");
+            let hand_written = !matches!(target, Ty::Var(_) | Ty::Error)
+                && ctx
+                    .class_registry()
+                    .resolve_instance(read_class, &target)
+                    .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
+                    .and_then(|id| ctx.lookup_var(id))
+                    .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
+            if hand_written {
+                return ctx.resolve_method_at_concrete_type(reads_prec, read_class, &target, span);
+            }
+            let d = ctx.fresh_var("$rp_d", Ty::Error, span);
+            let reads = match generic_read_at(ctx, "reads", &target, span, true) {
+                Some(e) => e,
+                None => {
+                    // `Int`/`Double`/`Float` (and an unknown type): the builtin
+                    // `reads`, typed so codegen reads that type.
+                    let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+                        Symbol::intern("Char"),
+                        Kind::Star,
+                    ))));
+                    let ty = Ty::Fun(
+                        Box::new(string.clone()),
+                        Box::new(Ty::List(Box::new(Ty::Tuple(vec![target, string])))),
+                    );
+                    core::Expr::Var(
+                        Var {
+                            name: Symbol::intern("reads"),
+                            id: VarId::new(0),
+                            ty: ty.clone(),
+                            checked_ty: ty,
+                        },
+                        span,
+                    )
+                }
+            };
+            Some(lam(d, reads))
+        }
+    }
+}
+
+/// The width in bits of a fixed-size integral type, for `Data.Bits`.
+fn fixed_int_width(ty: &Ty) -> Option<i64> {
+    let Ty::Con(c) = ty else {
+        return None;
+    };
+    match c.name.as_str() {
+        "Int" | "Word" | "Int64" | "Word64" => Some(64),
+        "Int32" | "Word32" => Some(32),
+        "Int16" | "Word16" => Some(16),
+        "Int8" | "Word8" => Some(8),
+        _ => None,
+    }
+}
+
+/// `Data.Bits`' size and counting functions at the argument's type, whose
+/// width they depend on, and the Prelude's `asTypeOf`:
+///
+/// - `finiteBitSize`/`bitSize` are the width, a constant.
+/// - `countLeadingZeros`, `countTrailingZeros` and `popCount` count on the
+///   64-bit word the value is stored in, masked to the width (`$clz`,
+///   `$ctz`, `$popcnt`); a narrower type's leading zeros above its width
+///   are subtracted, and a zero counts as many trailing zeros as the width.
+/// - `shiftR` at an unsigned type is a logical shift of the masked value.
+/// - `zeroBits` is `0` (no bit set) at every type, and `bit i` is `1` shifted
+///   left by `i`; `testBit`, `setBit`, `clearBit` and `complementBit` are
+///   built from it.
+/// - `asTypeOf x _ = x`, `unzip3` as three `map`s, and `foldl1'` as the
+///   builtin `foldl1` (the same result).
+fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    if bare == "foldl1'" {
+        // The same result as the builtin `foldl1`.
+        return Some(b("foldl1"));
+    }
+    if bare == "unzip3" {
+        // unzip3 xs = (map sel0 xs, map sel1 xs, map sel2 xs), each `selN`
+        // a case on the triple.
+        let xs = ctx.fresh_var("$unzip3_xs", Ty::Error, span);
+        let triple = core::DataCon {
+            name: Symbol::intern("(,,)"),
+            ty_con: TyCon::new(Symbol::intern("(,,)"), Kind::Star),
+            tag: 0,
+            arity: 3,
+        };
+        let mut parts = Vec::new();
+        for index in 0..3 {
+            let t = ctx.fresh_var("$unzip3_t", Ty::Error, span);
+            let fields: Vec<Var> = (0..3)
+                .map(|_| ctx.fresh_var("$unzip3_f", Ty::Error, span))
+                .collect();
+            let select = core::Expr::Lam(
+                t.clone(),
+                Box::new(core::Expr::Case(
+                    Box::new(core::Expr::Var(t, span)),
+                    vec![core::Alt {
+                        con: core::AltCon::DataCon(triple.clone()),
+                        binders: fields.clone(),
+                        rhs: core::Expr::Var(fields[index].clone(), span),
+                    }],
+                    Ty::Error,
+                    span,
+                )),
+                span,
+            );
+            parts.push(app(
+                app(b("map"), select),
+                core::Expr::Var(xs.clone(), span),
+            ));
+        }
+        let mut tuple = b("(,,)");
+        for part in parts {
+            tuple = app(tuple, part);
+        }
+        return Some(core::Expr::Lam(xs, Box::new(tuple), span));
+    }
+    if bare == "zeroBits" {
+        return Some(int(0));
+    }
+    if matches!(bare, "testBit" | "setBit" | "clearBit" | "complementBit") {
+        // testBit x i = x .&. bit i /= 0; setBit x i = x .|. bit i;
+        // clearBit x i = x .&. complement (bit i); complementBit x i =
+        // x `xor` bit i.
+        let x = ctx.fresh_var("$bit_x", Ty::Error, span);
+        let i = ctx.fresh_var("$bit_i", Ty::Error, span);
+        let xe = core::Expr::Var(x.clone(), span);
+        let the_bit = app(app(b("shiftL"), int(1)), core::Expr::Var(i.clone(), span));
+        let body = match bare {
+            "testBit" => app(app(b("/="), app(app(b(".&."), xe), the_bit)), int(0)),
+            "setBit" => app(app(b(".|."), xe), the_bit),
+            "clearBit" => app(app(b(".&."), xe), app(b("complement"), the_bit)),
+            _ => app(app(b("xor"), xe), the_bit),
+        };
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
+    if bare == "bit" {
+        let i = ctx.fresh_var("$bit_i", Ty::Error, span);
+        let shifted = app(app(b("shiftL"), int(1)), core::Expr::Var(i.clone(), span));
+        return Some(core::Expr::Lam(i, Box::new(shifted), span));
+    }
+    if bare == "asTypeOf" {
+        let x = ctx.fresh_var("$astype_x", Ty::Error, span);
+        let ignored = ctx.fresh_var("$astype_y", Ty::Error, span);
+        return Some(core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(
+                ignored,
+                Box::new(core::Expr::Var(x, span)),
+                span,
+            )),
+            span,
+        ));
+    }
+    if !matches!(
+        bare,
+        "finiteBitSize"
+            | "bitSize"
+            | "countLeadingZeros"
+            | "countTrailingZeros"
+            | "popCount"
+            | "shiftR"
+            | "unsafeShiftR"
+    ) {
+        return None;
+    }
+    // The operand's type. An infix occurrence can be recorded with the whole
+    // application's type instead (the eager IO model's operator sections):
+    // for a shift, whose result type is its operand's, that is the same.
+    let shift = matches!(bare, "shiftR" | "unsafeShiftR");
+    let arg_ty = ctx.resolved_expr_ty_opt(span).and_then(|occ| match occ {
+        Ty::Fun(..) | Ty::Forall(..) => fun_arg(&occ),
+        Ty::Con(_) if shift => Some(occ),
+        _ => None,
+    });
+    let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
+    if matches!(bare, "shiftR" | "unsafeShiftR") && !unsigned {
+        return None;
+    }
+    // An argument of unknown type is taken as the 64-bit word (`Int`); a
+    // known type that is not fixed-width (`Integer`) is left to the stub.
+    let width = match &arg_ty {
+        None | Some(Ty::Var(_) | Ty::Error) => 64,
+        Some(t) => fixed_int_width(t)?,
+    };
+    let x = ctx.fresh_var("$bits_x", Ty::Error, span);
+    let xe = core::Expr::Var(x.clone(), span);
+    let masked = || {
+        if width == 64 {
+            xe.clone()
+        } else {
+            app(app(b(".&."), xe.clone()), int((1i64 << width) - 1))
+        }
+    };
+    let body = match bare {
+        "finiteBitSize" | "bitSize" => int(width),
+        "countLeadingZeros" => {
+            let clz = app(b("$clz"), masked());
+            if width == 64 {
+                clz
+            } else {
+                app(app(b("-"), clz), int(64 - width))
+            }
+        }
+        "shiftR" | "unsafeShiftR" => {
+            let n = ctx.fresh_var("$bits_n", Ty::Error, span);
+            let shifted = app(app(b("$lshr"), masked()), core::Expr::Var(n.clone(), span));
+            core::Expr::Lam(n, Box::new(shifted), span)
+        }
+        "countTrailingZeros" => {
+            let arg = if width == 64 {
+                xe.clone()
+            } else {
+                app(app(b(".|."), xe.clone()), int(1i64 << width))
+            };
+            app(b("$ctz"), arg)
+        }
+        _ => app(b("$popcnt"), masked()),
+    };
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
+/// `mappend` at a type whose `Monoid` instance does not define it is the
+/// type's `Semigroup` `<>`, base's default (`mappend = (<>)`). colour's
+/// `instance Monoid (Colour a)` defines only `mempty` and `mconcat`, and
+/// uses `mappend` as a value (`foldl1' mappend`).
+fn lower_mappend_default(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next() != Some("mappend") {
+        return None;
+    }
+    let ty = fun_arg(&ctx.resolved_expr_ty_opt(span)?)?;
+    if matches!(ty, Ty::Var(_) | Ty::Error) {
+        return None;
+    }
+    let monoid = Symbol::intern("Monoid");
+    let defines_mappend = ctx
+        .class_registry()
+        .resolve_instance(monoid, &ty)
+        .map(|(inst, _)| inst.methods.contains_key(&Symbol::intern("mappend")))?;
+    if defines_mappend {
+        return None;
+    }
+    ctx.resolve_method_at_concrete_type(
+        Symbol::intern("<>"),
+        Symbol::intern("Semigroup"),
+        &ty,
+        span,
+    )
 }
 
 /// The parameter type of a function type, looking through `forall`s.

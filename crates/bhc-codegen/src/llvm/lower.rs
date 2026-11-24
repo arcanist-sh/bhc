@@ -8536,6 +8536,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .ok_or_else(|| CodegenError::Internal(format!("{name}: no remainder")))?;
                 Ok(Some(self.alloc_pair(quotient, remainder)?.into()))
             }
+            "properFraction" => self.lower_builtin_proper_fraction(args[0]),
             "divMod" => self.lower_builtin_divmod(args[0], args[1]),
             "quotRem" => self.lower_builtin_quotrem(args[0], args[1]),
 
@@ -8900,6 +8901,99 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             }
             // `read`/`readMaybe`/`reads` at a described type (hir-to-core's
             // `read_desc`): the runtime parses against the description.
+            // `Data.Bits`' counting functions on the 64-bit word (hir-to-core
+            // masks narrower types first): `llvm.ctlz`/`llvm.cttz`/`llvm.ctpop`.
+            // `shiftR` at an unsigned type: a logical shift (`shiftR` is
+            // arithmetic, right for the signed types).
+            "$lshr" => {
+                let mut ints = Vec::new();
+                for a in &args[..2] {
+                    let v = self
+                        .lower_expr(a)?
+                        .ok_or_else(|| CodegenError::Internal("lshr: no value".to_string()))?;
+                    let v = self.coerce_to_int(v)?;
+                    ints.push(self.widen_to_i64(v)?);
+                }
+                Ok(Some(
+                    self.builder()
+                        .build_right_shift(ints[0], ints[1], false, "lshr")
+                        .map_err(|e| CodegenError::Internal(format!("lshr: {e:?}")))?
+                        .into(),
+                ))
+            }
+            "$clz" | "$ctz" | "$popcnt" => {
+                let value = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal(format!("{name}: no value")))?;
+                let value = self.coerce_to_int(value)?;
+                let value = self.widen_to_i64(value)?;
+                let intrinsic_name = match name {
+                    "$clz" => "llvm.ctlz",
+                    "$ctz" => "llvm.cttz",
+                    _ => "llvm.ctpop",
+                };
+                let intrinsic = inkwell::intrinsics::Intrinsic::find(intrinsic_name)
+                    .ok_or_else(|| CodegenError::Internal(format!("{intrinsic_name} not found")))?;
+                let i64_type = self.type_mapper().i64_type();
+                let decl = intrinsic
+                    .get_declaration(self.module.llvm_module(), &[i64_type.into()])
+                    .ok_or_else(|| {
+                        CodegenError::Internal(format!("{intrinsic_name}: no declaration"))
+                    })?;
+                let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum> =
+                    vec![value.into()];
+                if name != "$popcnt" {
+                    // `is_zero_poison` false: a zero word counts 64.
+                    call_args.push(self.llvm_context().bool_type().const_zero().into());
+                }
+                Ok(self
+                    .builder()
+                    .build_call(decl, &call_args, "bitcount")
+                    .map_err(|e| CodegenError::Internal(format!("{name}: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
+            // `lex` and `readParen`'s token test (BHC-BRIEF-0006): the RTS
+            // lexer, `bhc_lex(text)` / `bhc_lex_expect(token, text)`.
+            "$lex" | "$lex_expect" => {
+                let ptr_type = self.type_mapper().ptr_type();
+                let mut call_args = Vec::new();
+                if name == "$lex_expect" {
+                    let Expr::Lit(Literal::String(token), _, _) = args[0] else {
+                        return Err(CodegenError::Internal(
+                            "lex: the expected token is not a literal".to_string(),
+                        ));
+                    };
+                    let token = self
+                        .builder()
+                        .build_global_string_ptr(token.as_str(), "lex_token")
+                        .map_err(|e| CodegenError::Internal(format!("lex token: {e:?}")))?
+                        .as_pointer_value();
+                    call_args.push(token.into());
+                }
+                let text = self
+                    .lower_expr(args[args.len() - 1])?
+                    .ok_or_else(|| CodegenError::Internal("lex: no string".to_string()))?;
+                call_args.push(self.value_to_ptr(text)?.into());
+                let rts_name = if name == "$lex" {
+                    "bhc_lex"
+                } else {
+                    "bhc_lex_expect"
+                };
+                let params: Vec<_> = call_args.iter().map(|_| ptr_type.into()).collect();
+                let func = match self.module.get_function(rts_name) {
+                    Some(f) => f,
+                    None => self
+                        .module
+                        .add_function(rts_name, ptr_type.fn_type(&params, false)),
+                };
+                Ok(self
+                    .builder()
+                    .build_call(func, &call_args, "lex")
+                    .map_err(|e| CodegenError::Internal(format!("lex: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
             "$read_generic" | "$readMaybe_generic" | "$reads_generic" => {
                 let Expr::Lit(Literal::String(description), _, _) = args[0] else {
                     return Err(CodegenError::Internal(
@@ -29952,6 +30046,40 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .into_int_value();
 
         self.allocate_int_pair_tuple(div_result, mod_result, "divmod")
+    }
+
+    /// Lower `properFraction x` for a `Double`/`Float`: `(n, x - n)` with `n`
+    /// the integral part, truncated toward zero, as an `Int`. The fraction
+    /// keeps the sign of `x`. A `Double` is a word holding its f64 bits, so
+    /// the pair is two words.
+    fn lower_builtin_proper_fraction(
+        &mut self,
+        x_expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let x = self
+            .lower_expr(x_expr)?
+            .ok_or_else(|| CodegenError::Internal("properFraction: no value".to_string()))?;
+        let x = self.coerce_to_f64(x)?;
+        let i64_type = self.type_mapper().i64_type();
+        let f64_type = self.llvm_context().f64_type();
+        let whole = self
+            .builder()
+            .build_float_to_signed_int(x, i64_type, "pf_whole")
+            .map_err(|e| CodegenError::Internal(format!("properFraction: {e:?}")))?;
+        let whole_f = self
+            .builder()
+            .build_signed_int_to_float(whole, f64_type, "pf_whole_f")
+            .map_err(|e| CodegenError::Internal(format!("properFraction: {e:?}")))?;
+        let frac = self
+            .builder()
+            .build_float_sub(x, whole_f, "pf_frac")
+            .map_err(|e| CodegenError::Internal(format!("properFraction: {e:?}")))?;
+        let frac_bits = self
+            .builder()
+            .build_bit_cast(frac, i64_type, "pf_frac_bits")
+            .map_err(|e| CodegenError::Internal(format!("properFraction: {e:?}")))?
+            .into_int_value();
+        self.allocate_int_pair_tuple(whole, frac_bits, "proper_fraction")
     }
 
     /// Lower `quotRem a b` — returns (Int, Int) tuple with truncation-toward-zero semantics.
@@ -68103,6 +68231,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "gcd" => Some(2),
         "lcm" => Some(2),
         "^" => Some(2),
+        "properFraction" => Some(1),
         "divMod" => Some(2),
         "quotRem" => Some(2),
         "%" => Some(2),
@@ -68174,6 +68303,10 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "showFFloat" | "Numeric.showFFloat" => Some(3),
         "$printf_fixed" => Some(2),
         "$read_generic" | "$readMaybe_generic" | "$reads_generic" => Some(2),
+        "$lex" => Some(1),
+        "$clz" | "$ctz" | "$popcnt" => Some(1),
+        "$lshr" => Some(2),
+        "$lex_expect" => Some(2),
         "$printf_pad" => Some(4),
         "showHex" | "Numeric.showHex" | "showOct" | "Numeric.showOct" => Some(2),
         "\\\\" => Some(2),

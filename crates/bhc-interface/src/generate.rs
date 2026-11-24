@@ -347,9 +347,68 @@ pub fn generate_interface(
                     methods,
                 });
             }
-            // Other declarations (FunBind without sig, fixity, foreign, etc.) — skip for MVP
+            // Other declarations (fixity, foreign, etc.); a FunBind without a
+            // signature is exported below with its inferred type.
             _ => {}
         }
+    }
+
+    // Top-level functions written without a signature are exported with the
+    // type the checker inferred. They were left out, so an importer could not
+    // find them at all (colour's `Data.Colour.Chan.over`).
+    let signed: std::collections::HashSet<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            bhc_ast::Decl::TypeSig(sig) => Some(sig.names.iter().map(|n| n.name.as_str())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut unsigned: Vec<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            bhc_ast::Decl::FunBind(fb) => Some(fb.name.name.as_str()),
+            _ => None,
+        })
+        .filter(|name| !name.starts_with('$') && !signed.contains(name))
+        .collect();
+    unsigned.dedup();
+    for name in unsigned {
+        let scheme = typed.hir.items.iter().find_map(|item| match item {
+            bhc_hir::Item::Value(v) if v.name.as_str() == name => typed.def_schemes.get(&v.id),
+            _ => None,
+        });
+        let Some(scheme) = scheme else {
+            continue;
+        };
+        let Some(ty) = ty_to_iface(&scheme.ty) else {
+            continue;
+        };
+        let constraints: Option<Vec<Constraint>> = scheme
+            .constraints
+            .iter()
+            .map(|c| {
+                Some(Constraint {
+                    class: c.class.as_str().to_string(),
+                    args: c.args.iter().map(ty_to_iface).collect::<Option<Vec<_>>>()?,
+                })
+            })
+            .collect();
+        let Some(constraints) = constraints else {
+            continue;
+        };
+        iface.add_value(ExportedValue {
+            name: name.to_string(),
+            signature: TypeSignature {
+                type_vars: Vec::new(),
+                constraints,
+                ty: expand_synonyms(ty, &aliases, 0),
+            },
+            inline: crate::InlineInfo::None,
+            arity: None,
+        });
     }
 
     // Record re-exports so the consumer side can resolve names this module

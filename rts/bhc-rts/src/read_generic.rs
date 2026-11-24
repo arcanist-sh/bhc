@@ -817,9 +817,152 @@ pub unsafe extern "C" fn bhc_read_generic(
     }
 }
 
+/// The first lexeme of `chars`, as the Haskell 2010 Prelude's `lex` reads it:
+/// `(lexeme, characters consumed)` with leading white space skipped, or `None`
+/// when no lexeme starts there. At the end of the input the lexeme is empty.
+///
+/// A lexeme is a character or string literal (kept as written, quotes and
+/// escapes included), one of `,;()[]{}` and the backquote, a run of symbol
+/// characters, an identifier (letters, digits, `_` and `'`), or a number with
+/// an optional fraction and exponent.
+fn lex_token(chars: &[char]) -> Option<(String, usize)> {
+    const SINGLE: &str = ",;()[]{}`";
+    const SYMBOL: &str = "!@#$%&*+./<=>?\\^|:-~";
+    let mut i = 0;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    let Some(&c) = chars.get(i) else {
+        return Some((String::new(), i));
+    };
+    let take = |end: usize| Some((chars[start..end].iter().collect::<String>(), end));
+    let digits_end = |mut j: usize| {
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        j
+    };
+    match c {
+        '\'' | '"' => {
+            // A literal up to its unescaped closing quote.
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != c {
+                j += if chars[j] == '\\' { 2 } else { 1 };
+            }
+            if j >= chars.len() || (c == '\'' && j == i + 1) {
+                return None;
+            }
+            take(j + 1)
+        }
+        _ if SINGLE.contains(c) => take(i + 1),
+        _ if SYMBOL.contains(c) => {
+            let mut j = i + 1;
+            while j < chars.len() && SYMBOL.contains(chars[j]) {
+                j += 1;
+            }
+            take(j)
+        }
+        _ if c.is_alphabetic() || c == '_' => {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '\'')
+            {
+                j += 1;
+            }
+            take(j)
+        }
+        _ if c.is_ascii_digit() => {
+            let mut j = digits_end(i);
+            // A fraction needs a digit after the point.
+            if chars.get(j) == Some(&'.') && chars.get(j + 1).is_some_and(char::is_ascii_digit) {
+                j = digits_end(j + 1);
+            }
+            // An exponent is taken only when it is complete.
+            if matches!(chars.get(j), Some('e' | 'E')) {
+                let mut k = j + 1;
+                if matches!(chars.get(k), Some('+' | '-')) {
+                    k += 1;
+                }
+                if chars.get(k).is_some_and(char::is_ascii_digit) {
+                    j = digits_end(k);
+                }
+            }
+            take(j)
+        }
+        _ => None,
+    }
+}
+
+/// `lex :: ReadS String`: `[(lexeme, rest)]`, or `[]` when no lexeme starts
+/// the string (see [`lex_token`]).
+///
+/// # Safety
+///
+/// `str_list` must be a BHC list of characters or a thunk evaluating to one.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_lex(str_list: *mut u8) -> *mut u8 {
+    unsafe {
+        let (cells, chars) = string_cells(str_list);
+        match lex_token(&chars) {
+            Some((token, used)) => {
+                let rest = cells.get(used).copied().unwrap_or_else(|| alloc_nil());
+                let pair = alloc_con(0, &[build_string(&token), rest]);
+                alloc_cons(pair, alloc_nil())
+            }
+            None => alloc_nil(),
+        }
+    }
+}
+
+/// `[rest | (tok, rest) <- lex s, tok == expected]`: the remainders after
+/// the lexeme `expected` (`readParen`'s parentheses), without building the
+/// lexeme or comparing strings in compiled code.
+///
+/// # Safety
+///
+/// `expected` must be a NUL-terminated UTF-8 string and `str_list` a BHC list
+/// of characters or a thunk evaluating to one.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_lex_expect(expected: *const c_char, str_list: *mut u8) -> *mut u8 {
+    unsafe {
+        let expected = CStr::from_ptr(expected).to_str().unwrap_or("");
+        let (cells, chars) = string_cells(str_list);
+        match lex_token(&chars) {
+            Some((token, used)) if token == expected => {
+                let rest = cells.get(used).copied().unwrap_or_else(|| alloc_nil());
+                alloc_cons(rest, alloc_nil())
+            }
+            _ => alloc_nil(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lexed(text: &str) -> Option<(String, String)> {
+        let chars: Vec<char> = text.chars().collect();
+        lex_token(&chars).map(|(t, n)| (t, chars[n..].iter().collect()))
+    }
+
+    #[test]
+    fn lex_reads_haskell_lexemes() {
+        let p = |t: &str, r: &str| Some((t.to_string(), r.to_string()));
+        assert_eq!(lexed("  SMGen 1 2"), p("SMGen", " 1 2"));
+        assert_eq!(lexed("(x)"), p("(", "x)"));
+        assert_eq!(lexed("12.5e-3 rest"), p("12.5e-3", " rest"));
+        assert_eq!(lexed("1.x"), p("1", ".x"));
+        assert_eq!(lexed("1ex"), p("1", "ex"));
+        assert_eq!(lexed("<+> a"), p("<+>", " a"));
+        assert_eq!(lexed("\"a\\\"b\" c"), p("\"a\\\"b\"", " c"));
+        assert_eq!(lexed("'x' y"), p("'x'", " y"));
+        assert_eq!(lexed("x' y"), p("x'", " y"));
+        assert_eq!(lexed("   "), p("", ""));
+        assert_eq!(lexed(""), p("", ""));
+        assert_eq!(lexed("\"open"), None);
+    }
 
     fn read(description: &str, text: &str) -> Option<Value> {
         let description = parse_description(description).expect("description parses");

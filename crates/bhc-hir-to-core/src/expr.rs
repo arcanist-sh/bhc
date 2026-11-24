@@ -1801,6 +1801,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
         }
         // `guard :: Alternative f => Bool -> f ()` — an external constrained
         // FUNCTION (not a class method), unimplemented as a builtin, so it
@@ -6428,6 +6431,165 @@ fn defines_fold_map(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
         .is_some_and(|(inst, _)| inst.methods.contains_key(&Symbol::intern("foldMap")))
 }
 
+/// The parameter type of a function type, looking through `forall`s.
+fn fun_arg(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fun(a, _) => Some(a.as_ref().clone()),
+        Ty::Forall(_, t) => fun_arg(t),
+        _ => None,
+    }
+}
+
+/// The result type of a function type, looking through `forall`s.
+fn fun_result(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fun(_, r) => Some(r.as_ref().clone()),
+        Ty::Forall(_, t) => fun_result(t),
+        _ => None,
+    }
+}
+
+/// `showsPrec d x` and `shows x` (`showsPrec 0`), BHC-BRIEF-0006. Where
+/// `x`'s type has a hand-written `Show` instance that defines `showsPrec`,
+/// that method. Otherwise `x` is shown at its type and parenthesized as
+/// GHC's builtin and derived instances do: a negative number when `d > 6`,
+/// an application (text with a space, not already bracketed or quoted) when
+/// `d > 10`; then the rest of the output follows. `None` when the head is
+/// neither, or `x`'s type is unknown.
+fn try_lower_shows_prec(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    x: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let (head_ref, prec) = match f {
+        Expr::App(head, d, _) => match head.as_ref() {
+            Expr::Var(r) => (r, Some(d.as_ref())),
+            _ => return Ok(None),
+        },
+        Expr::Var(r) => (r, None),
+        _ => return Ok(None),
+    };
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
+    let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    match (bare, prec.is_some()) {
+        ("showsPrec", true) | ("shows", false) => {}
+        _ => return Ok(None),
+    }
+    // The argument's type, or else the one the occurrence of `showsPrec` /
+    // `shows` was instantiated at (`Int -> a -> ShowS`, `a -> ShowS`): a
+    // pattern variable in an instance method has no recorded type of its own.
+    let from_head = || {
+        let head_ty = ctx.resolved_expr_ty_opt(head_ref.span)?;
+        let head_ty = if prec.is_some() {
+            fun_result(&head_ty)?
+        } else {
+            head_ty
+        };
+        fun_arg(&head_ty)
+    };
+    let x_ty_opt = ctx
+        .resolved_expr_ty_opt(x.span())
+        .or_else(|| try_infer_arg_type(ctx, x))
+        .or_else(from_head);
+    let Some(x_ty) = x_ty_opt else {
+        return Ok(None);
+    };
+    if matches!(x_ty, Ty::Error) {
+        return Ok(None);
+    }
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let d = match prec {
+        Some(d) => lower_expr(ctx, d)?,
+        None => int(0),
+    };
+    let show_class = Symbol::intern("Show");
+    let shows_prec = Symbol::intern("showsPrec");
+    // A hand-written `showsPrec` at this type, with the instance's
+    // dictionaries applied (`instance Show a => Show (T a)`).
+    let has_user_method = !matches!(x_ty, Ty::Var(_))
+        && ctx
+            .class_registry()
+            .resolve_instance(show_class, &x_ty)
+            .is_some_and(|(inst, _)| inst.methods.contains_key(&shows_prec));
+    let user_method = if has_user_method {
+        ctx.resolve_method_at_concrete_type(shows_prec, show_class, &x_ty, span)
+    } else {
+        None
+    };
+    // At a type variable `show` is the builtin one, as for a `show x` there:
+    // `Show` is not dictionary-passed.
+    let x_core = lower_expr(ctx, x)?;
+    if let Some(method) = user_method {
+        return Ok(Some(app(app(method, d), x_core)));
+    }
+    // `let x' = x; s = show x' in \rest -> wrap d s ++ rest`, `x'` at its type
+    // so `show` dispatches on it.
+    let xv = ctx.fresh_var("$shows_x", x_ty, span);
+    let dv = ctx.fresh_var("$shows_d", Ty::Error, span);
+    let sv = ctx.fresh_var("$shows_s", Ty::Error, span);
+    let rest = ctx.fresh_var("$shows_rest", Ty::Error, span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let b = |n: &str| nullary_var(n, span);
+    let app2 = |f: core::Expr, a: core::Expr, c: core::Expr| app(app(f, a), c);
+    let chr = |c: char| core::Expr::Lit(Literal::Char(c), Ty::Error, span);
+    let head = app(b("head"), var(&sv));
+    let negative = app2(
+        b("&&"),
+        app2(b(">"), var(&dv), int(6)),
+        app2(b("=="), head.clone(), chr('-')),
+    );
+    let bracketed = app2(
+        b("||"),
+        app2(b("=="), head.clone(), chr('(')),
+        app2(
+            b("||"),
+            app2(b("=="), head.clone(), chr('[')),
+            app2(
+                b("||"),
+                app2(b("=="), head.clone(), chr('"')),
+                app2(b("=="), head, chr('\'')),
+            ),
+        ),
+    );
+    let compound = app2(
+        b("&&"),
+        app2(b(">"), var(&dv), int(10)),
+        app2(
+            b("&&"),
+            app2(b("elem"), chr(' '), var(&sv)),
+            app(b("not"), bracketed),
+        ),
+    );
+    let wrapped = app2(
+        b(":"),
+        chr('('),
+        app2(b("++"), var(&sv), app2(b(":"), chr(')'), var(&rest))),
+    );
+    let plain = app2(b("++"), var(&sv), var(&rest));
+    let body = make_if_expr(app2(b("||"), negative, compound), wrapped, plain, span);
+    let show_x = app(b("show"), var(&xv));
+    Ok(Some(core::Expr::Let(
+        Box::new(Bind::NonRec(xv, Box::new(x_core))),
+        Box::new(core::Expr::Let(
+            Box::new(Bind::NonRec(dv, Box::new(d))),
+            Box::new(core::Expr::Let(
+                Box::new(Bind::NonRec(sv, Box::new(show_x))),
+                Box::new(core::Expr::Lam(rest, Box::new(body), span)),
+                span,
+            )),
+            span,
+        )),
+        span,
+    )))
+}
+
 /// The list of a container whose hand-written `Foldable` instance defines
 /// `foldMap` but no `foldr`: `foldMap (\x -> [x]) container`, with the
 /// list's `Monoid` dictionary. `length`, `sum`, `foldr` and the other folds
@@ -8313,7 +8475,52 @@ enum PlusMonad {
     List,
 }
 
-/// Which of `Maybe`/list a value type `m a` is in.
+/// The `ShowS` combinators, as the functions on strings they are in base
+/// (BHC-BRIEF-0006): `showString s = (s ++)`, `showChar c = (c :)`,
+/// `showSpace = (' ' :)`, `showParen b p = if b then showChar '(' . p .
+/// showChar ')' else p`. `showParen` was a stub and `showChar` the
+/// type-specialised `show` for `Char` (`Char -> String`), so a hand-written
+/// `showsPrec` built from them did not compile or crashed.
+fn lower_show_combinator(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    if !matches!(bare, "showString" | "showChar" | "showSpace" | "showParen") {
+        return None;
+    }
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let chr = |c: char| core::Expr::Lit(Literal::Char(c), Ty::Error, span);
+    let cons = |h: core::Expr, t: core::Expr| app(app(nullary_var(":", span), h), t);
+    let rest = ctx.fresh_var("$shows_rest", Ty::Error, span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    Some(match bare {
+        "showString" => {
+            let s = ctx.fresh_var("$shows_str", Ty::Error, span);
+            lam(
+                s.clone(),
+                lam(
+                    rest.clone(),
+                    app(app(nullary_var("++", span), var(&s)), var(&rest)),
+                ),
+            )
+        }
+        "showChar" => {
+            let c = ctx.fresh_var("$shows_char", Ty::Error, span);
+            lam(c.clone(), lam(rest.clone(), cons(var(&c), var(&rest))))
+        }
+        "showSpace" => lam(rest.clone(), cons(chr(' '), var(&rest))),
+        _ => {
+            let b = ctx.fresh_var("$shows_paren", Ty::Error, span);
+            let p = ctx.fresh_var("$shows_inner", Ty::Error, span);
+            let wrapped = cons(chr('('), app(var(&p), cons(chr(')'), var(&rest))));
+            let plain = app(var(&p), var(&rest));
+            lam(
+                b.clone(),
+                lam(p, lam(rest, make_if_expr(var(&b), wrapped, plain, span))),
+            )
+        }
+    })
+}
+
 /// `Control.DeepSeq`'s `$!!` and `rwhnf`, and `GHC.Stack`'s operations,
 /// which bhc does not track: a call stack is
 /// always empty, so `withFrozenCallStack` is the identity, `getCallStack`
@@ -8391,6 +8598,7 @@ fn is_io_like(ty: &Ty) -> bool {
     matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "IO" | "Q")))
 }
 
+/// Which of `Maybe`/list a value type `m a` is in.
 fn plus_monad_of(ty: &Ty) -> Option<PlusMonad> {
     match ty {
         Ty::List(_) => Some(PlusMonad::List),
@@ -8631,6 +8839,9 @@ fn lower_app(
     }
 
     if let Some(result) = try_lower_user_fold_map(ctx, f, x, span)? {
+        return Ok(result);
+    }
+    if let Some(result) = try_lower_shows_prec(ctx, f, x, span)? {
         return Ok(result);
     }
 

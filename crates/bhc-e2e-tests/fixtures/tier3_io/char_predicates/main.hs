@@ -9,5 +9,5 @@ main = do
     putStrLn (showBool (isLower 'a'))
     let u = toUpper 'a'
     let l = toLower 'Z'
-    putStrLn (showChar u)
-    putStrLn (showChar l)
+    putStrLn (show u)
+    putStrLn (show l)

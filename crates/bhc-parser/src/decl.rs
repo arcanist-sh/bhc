@@ -89,6 +89,25 @@ impl<'src> Parser<'src> {
                 break;
             }
 
+            // A Haskell 2010 `default (T1, T2)` declaration chooses the types
+            // ambiguous numeric literals default to; bhc always defaults to
+            // `Integer` and `Double`. It is skipped with a warning (colour's
+            // `default (Rational)`) rather than failing the module.
+            if self.check(&TokenKind::Default) {
+                let span = self.current().map(|t| t.span).unwrap_or(start);
+                self.emit(
+                    bhc_diagnostics::Diagnostic::warning(
+                        "`default` declaration ignored: bhc defaults numeric literals to \
+                         `Integer` and `Double`",
+                    )
+                    .with_label(
+                        bhc_span::FullSpan::new(self.file_id, span),
+                        "ambiguous literals in this module may default differently than in GHC",
+                    ),
+                );
+                self.recover_to_next_decl();
+                continue;
+            }
             match self.parse_top_decl() {
                 Ok(decl) => decls.push(decl),
                 Err(e) => {
@@ -1440,6 +1459,8 @@ impl<'src> Parser<'src> {
                     | TokenKind::Dot
                     | TokenKind::Star
                     | TokenKind::Percent
+                    // `(x :+ y) - (x' :+ y') = …` (a `Num` instance's `-`).
+                    | TokenKind::Minus
             )
         )
     }
@@ -1477,6 +1498,10 @@ impl<'src> Parser<'src> {
                 TokenKind::Percent => {
                     self.advance();
                     Ok(Ident::new(Symbol::intern("%")))
+                }
+                TokenKind::Minus => {
+                    self.advance();
+                    Ok(Ident::new(Symbol::intern("-")))
                 }
                 _ => Err(ParseError::Unexpected {
                     found: tok.node.kind.description().to_string(),
@@ -1536,6 +1561,18 @@ impl<'src> Parser<'src> {
                 // `(!) a b = ...` — a bare `!` lexes as Bang, not Operator.
                 TokenKind::Bang => {
                     let ident = Ident::new(Symbol::intern("!"));
+                    self.advance();
+                    ident
+                }
+                // `(*) = liftA2 (*)` (tagged's `Num` instance) and `(%)`:
+                // their own tokens too, as in `parse_infix_op`.
+                TokenKind::Star => {
+                    let ident = Ident::new(Symbol::intern("*"));
+                    self.advance();
+                    ident
+                }
+                TokenKind::Percent => {
+                    let ident = Ident::new(Symbol::intern("%"));
                     self.advance();
                     ident
                 }

@@ -4299,6 +4299,22 @@ impl LowerContext {
                 self.register_var(method_def.id, var);
             }
         }
+        // A `Show` instance that defines `showsPrec` but not `show` gets
+        // GHC's default `show x = showsPrec 0 x ""` (BHC-BRIEF-0006): `print`
+        // dispatches to `show`, and found none (an empty line, or an address
+        // inside `Just`). The binding is emitted with the instance's methods
+        // (`lower_module`); its DefId is derived from `showsPrec`'s.
+        if let Some(show_def) = Self::default_show_def(instance_def) {
+            let enc = instance_def
+                .types
+                .iter()
+                .map(type_name_for_instance)
+                .collect::<Vec<_>>()
+                .join("_");
+            let var = self.named_var(Symbol::intern(&format!("$instance_show_{enc}")), Ty::Error);
+            self.register_var(show_def, var);
+            methods.insert(Symbol::intern("show"), show_def);
+        }
 
         // If the class isn't registered — an EXTERNAL class like Data.Default's
         // `Default`, which has no local `class` decl in this module, only this
@@ -5435,6 +5451,72 @@ impl LowerContext {
         );
     }
 
+    /// The DefId of the `show` a `Show` instance gets from its `showsPrec`,
+    /// when it defines `showsPrec` and not `show`.
+    fn default_show_def(instance_def: &bhc_hir::InstanceDef) -> Option<DefId> {
+        if instance_def.class.as_str() != "Show"
+            || instance_def
+                .methods
+                .iter()
+                .any(|m| m.name.as_str() == "show")
+        {
+            return None;
+        }
+        let shows_prec = instance_def
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == "showsPrec")?;
+        Some(DefId::new(970_000_000 + shows_prec.id.index()))
+    }
+
+    /// `show = \$d.. x -> showsPrec $d.. 0 x ""` for an instance with a
+    /// `showsPrec` and no `show`: the instance's dictionary parameters (one
+    /// per context constraint, as every method of the instance takes them)
+    /// are passed through to `showsPrec`.
+    fn default_show_binding(
+        &mut self,
+        instance_def: &bhc_hir::InstanceDef,
+        dict_params: usize,
+    ) -> Option<Bind> {
+        let show_def = Self::default_show_def(instance_def)?;
+        let show_var = self.lookup_var(show_def)?.clone();
+        let shows_prec = instance_def
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == "showsPrec")?;
+        let shows_prec_var = self.lookup_var(shows_prec.id)?.clone();
+        let span = shows_prec.span;
+        let dicts: Vec<Var> = (0..dict_params)
+            .map(|i| self.fresh_var(&format!("$dshow{i}"), Ty::Error, span))
+            .collect();
+        let x = self.fresh_var("$show_x", Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let mut call = core::Expr::Var(shows_prec_var, span);
+        for d in &dicts {
+            call = app(call, core::Expr::Var(d.clone(), span));
+        }
+        call = app(
+            call,
+            core::Expr::Lit(core::Literal::Int(0), Ty::Error, span),
+        );
+        call = app(call, core::Expr::Var(x.clone(), span));
+        let nil = core::Expr::Var(
+            Var {
+                name: Symbol::intern("[]"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        call = app(call, nil);
+        let mut body = core::Expr::Lam(x, Box::new(call), span);
+        for d in dicts.into_iter().rev() {
+            body = core::Expr::Lam(d, Box::new(body), span);
+        }
+        Some(Bind::NonRec(show_var, Box::new(body)))
+    }
+
     /// Whether `def_id` is a top-level value the module being lowered defines.
     pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
         self.local_value_defs.contains(&def_id)
@@ -5890,6 +5972,11 @@ impl LowerContext {
                             }
                             bindings.push(bind);
                         }
+                    }
+                    if let Some(bind) =
+                        self.default_show_binding(instance_def, inst_constraints.len())
+                    {
+                        bindings.push(bind);
                     }
                     self.current_instance_type = prev_instance_type;
                     self.current_instance_types = prev_instance_types;

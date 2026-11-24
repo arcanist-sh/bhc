@@ -25,6 +25,21 @@ All notable changes to BHC are recorded here. The format follows
   `Enum`, `Bounded` and `Integral` instances; `5 :: Int64` did not check.
 - `GHC.Float`'s `castWord64ToDouble`, `castDoubleToWord64`,
   `castWord32ToFloat` and `castFloatToWord32`.
+- `Data.Functor.Const`, also imported through `Control.Applicative
+  (Const (..))`; `Data.Complex` (its values are wrong at run time until
+  #186, a cross-module bug); `getPOSIXTime`, `getCPUTime` and
+  `cpuTimePrecision` from the system clocks. With them, `assoc` builds
+  through hx.
+- `Show` with precedence (BHC-BRIEF-0006): `showsPrec`, `shows`,
+  `showSpace`, `showString`, `showChar` and `showParen` work as in base. An
+  instance that defines only `showsPrec` prints through it (it printed an
+  empty line, or an address inside `Just`), and `showsPrec 11` of a builtin
+  type parenthesizes negatives and applications as GHC does. `showChar` is
+  now `Char -> ShowS`, as in base (it was `show` for `Char`).
+- `Data.List` re-exports the Prelude's list functions (`Data.List.sum`,
+  `L.maximum`), also in a module that defines a function of the same name.
+- A `default (…)` declaration is accepted, with a warning that bhc still
+  defaults to `Integer` and `Double`; it failed to parse.
 
 ### Fixed
 
@@ -35,13 +50,18 @@ All notable changes to BHC are recorded here. The format follows
   same name; it resolved to the module's own.
 - `# define NAME ()` is an object-like macro whose body is `()`; any `(`
   on the line made it a malformed function-like one.
-- `L.ByteString`, with `L` a lazy ByteString module, is the lazy type, in
-  signatures and in interfaces (it was the strict one), as `TL.Text` is.
 - A name a module re-exports from a module bhc provides (binary's
   `Data.Binary.Builder` re-exporting `toLazyByteString`) is that builtin in
   importers; it was an unimplemented placeholder.
 - Pragmas followed by a documented declaration (`{-# INLINE … #-}`,
   `{-# RULES … #-}`, then `-- | …`) parse; the doc comment was rejected.
+- An operator method defined as `(*) = …`, `(%) = …` or infix `a - b = …`
+  parses.
+- On WebAssembly, `show` and `print` of a `Char` give `'x'` (with GHC's
+  escapes); they printed the character's code.
+- The cached library package of `-c` builds is keyed by the compiler build
+  as well as its version, so a rebuilt compiler does not reuse one an older
+  build made.
 
 ## [0.2.34] - 2026-11-23
 

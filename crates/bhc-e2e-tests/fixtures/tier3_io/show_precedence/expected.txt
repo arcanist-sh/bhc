@@ -1,0 +1,13 @@
+V 1 (-2)
+Just (V 3 4)
+[V 5 6,V 7 8]
+[W5]
+Just (N (-1))
+W6!
+(-5)
+2.5
+(Just 'c')
+[1,2,3] end
+(x)
+abc
+Node Leaf (-1) (Node Leaf 2 Leaf)

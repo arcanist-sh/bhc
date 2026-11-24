@@ -522,6 +522,68 @@ impl<'src> Parser<'src> {
     }
 }
 
+/// Names a module bhc provides re-exports from a module bhc bundles as
+/// Haskell source: `(module, source module, names)`. The provided module
+/// has no source to re-export from, so an import that lists one of these
+/// names also imports it from the source module.
+const LIBRARY_REEXPORTS: &[(&str, &str, &[&str])] = &[(
+    "Control.Applicative",
+    "Data.Functor.Const",
+    &["Const", "getConst"],
+)];
+
+/// For `import Control.Applicative (Const (..))`, add
+/// `import Data.Functor.Const (Const (..))` with the same qualification and
+/// alias (see [`LIBRARY_REEXPORTS`]). Only an import list that names the
+/// re-exported names gets one: an open import would bring `Const` into
+/// every module that imports `Control.Applicative`.
+fn add_library_reexport_imports(module: &mut Module) {
+    let mut extra = Vec::new();
+    for import in &module.imports {
+        let name = import
+            .module
+            .parts
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        for (provided, source, names) in LIBRARY_REEXPORTS {
+            if name != *provided {
+                continue;
+            }
+            let Some(bhc_ast::ImportSpec::Only(items)) = &import.spec else {
+                continue;
+            };
+            let listed: Vec<bhc_ast::Import> = items
+                .iter()
+                .filter(|item| {
+                    let ident = match item {
+                        bhc_ast::Import::Var(i, _)
+                        | bhc_ast::Import::Type(i, _, _)
+                        | bhc_ast::Import::Pattern(i, _) => i,
+                    };
+                    names.contains(&ident.name.as_str())
+                })
+                .cloned()
+                .collect();
+            if listed.is_empty() {
+                continue;
+            }
+            extra.push(bhc_ast::ImportDecl {
+                module: bhc_ast::ModuleName {
+                    parts: source.split('.').map(bhc_intern::Symbol::intern).collect(),
+                    span: import.module.span,
+                },
+                qualified: import.qualified,
+                alias: import.alias.clone(),
+                spec: Some(bhc_ast::ImportSpec::Only(listed)),
+                span: import.span,
+            });
+        }
+    }
+    module.imports.extend(extra);
+}
+
 /// Parse a module from source code.
 pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnostic>) {
     let mut parser = Parser::new(src, file_id);
@@ -536,7 +598,10 @@ pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnost
             eprintln!("{line}:{col} {:?}", tok.node.kind);
         }
     }
-    let module = parser.parse_module();
+    let module = parser.parse_module().map(|mut m| {
+        add_library_reexport_imports(&mut m);
+        m
+    });
     let diagnostics = parser.take_diagnostics();
 
     match module {

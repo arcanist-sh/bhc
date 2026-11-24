@@ -649,6 +649,8 @@ pub(crate) fn is_prelude_export(name: &str) -> bool {
 /// neither warns nor aborts.
 fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
     (module_name == "Numeric" && matches!(export, "showFFloat" | "showHex" | "showOct"))
+        || (module_name == "Data.Time.Clock.POSIX" && export == "getPOSIXTime")
+        || (module_name == "System.CPUTime" && matches!(export, "getCPUTime" | "cpuTimePrecision"))
         || (module_name == "GHC.Float"
             && matches!(
                 export,
@@ -900,6 +902,75 @@ fn register_standard_module_exports(
             "genericTake",
             "genericDrop",
             "\\\\",
+            // The Prelude's list functions, which `Data.List` re-exports:
+            // `Data.List.sum` and `L.product` (colour) resolve to them.
+            "map",
+            "filter",
+            "foldr",
+            "foldl",
+            "foldr1",
+            "foldl1",
+            "sum",
+            "product",
+            "maximum",
+            "minimum",
+            "maximumBy",
+            "minimumBy",
+            "length",
+            "null",
+            "head",
+            "last",
+            "tail",
+            "init",
+            "reverse",
+            "concat",
+            "concatMap",
+            "and",
+            "or",
+            "any",
+            "all",
+            "elem",
+            "notElem",
+            "lookup",
+            "zip",
+            "zip3",
+            "zipWith",
+            "zipWith3",
+            "unzip",
+            "unzip3",
+            "take",
+            "drop",
+            "splitAt",
+            "takeWhile",
+            "dropWhile",
+            "dropWhileEnd",
+            "replicate",
+            "iterate",
+            "repeat",
+            "cycle",
+            "lines",
+            "words",
+            "unlines",
+            "unwords",
+            "scanl",
+            "scanl1",
+            "scanr",
+            "scanr1",
+            "!!",
+            "++",
+            "insert",
+            "insertBy",
+            "elemIndex",
+            "elemIndices",
+            "findIndex",
+            "findIndices",
+            "isSubsequenceOf",
+            "uncons",
+            "genericReplicate",
+            "genericSplitAt",
+            "genericIndex",
+            "zip4",
+            "foldl1'",
         ],
         "Data.Maybe" => &[
             "maybe",
@@ -6465,9 +6536,19 @@ fn register_standard_module_exports(
             // stay `Control.Exception.throw` when the module defines a
             // `throw` of its own (safe-exceptions does), which the indirect
             // mapping, resolved at the use, found instead.
+            //
+            // When the module defines the bare name itself (colour's
+            // `Data.Colour.Chan.sum`, written as `Data.List.sum` over
+            // channels), the scope already holds that; the builtin is found
+            // by name instead. Only for Prelude modules' re-exports.
             let builtin_now = ctx
                 .lookup_value(unqualified)
-                .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT);
+                .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT)
+                .or_else(|| {
+                    matches!(module_name, "Data.List" | "Prelude")
+                        .then(|| ctx.builtin_values.get(&unqualified).copied())
+                        .flatten()
+                });
             if ctx.lookup_value(aliased_qualified).is_none() {
                 if let Some(def_id) = prelude_bound.or(builtin_now) {
                     ctx.bind_value(aliased_qualified, def_id);
@@ -9349,12 +9430,6 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
             let symbol =
                 if ident.name.as_str() == "Text" && ctx.qualifier_names_lazy_text(qualifier) {
                     Symbol::intern("LazyText")
-                } else if ident.name.as_str() == "ByteString"
-                    && ctx.qualifier_names_lazy_bytestring(qualifier)
-                {
-                    // `L.ByteString` (binary's `fromLazyByteString ::
-                    // L.ByteString -> Builder`) is the lazy type.
-                    Symbol::intern("LazyByteString")
                 } else {
                     ident.name
                 };

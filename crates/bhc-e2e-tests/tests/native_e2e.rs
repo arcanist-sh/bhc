@@ -1491,6 +1491,11 @@ fn test_tier3_show_types_native() {
     run_native_test("tier3_io/show_types", Profile::Default);
 }
 
+#[test]
+fn test_tier3_show_precedence_native() {
+    run_native_test("tier3_io/show_precedence", Profile::Default);
+}
+
 // Data.Text.IO - native Text file I/O
 #[test]
 fn test_tier3_text_io_native() {
@@ -2234,6 +2239,14 @@ fn test_tier2_show_tuples_chars() {
 #[test]
 fn test_tier2_show_as_value() {
     run_native_test("tier2_functions/show_as_value", Profile::Default);
+}
+
+#[test]
+fn test_tier2_data_list_prelude_reexports_native() {
+    run_native_test(
+        "tier2_functions/data_list_prelude_reexports",
+        Profile::Default,
+    );
 }
 
 #[test]
@@ -3660,4 +3673,13 @@ fn test_tier3_bytestring_builder_native() {
 #[test]
 fn test_tier3_sized_ints_and_casts_native() {
     run_native_test("tier3_io/sized_ints_and_casts", Profile::Default);
+}
+
+/// Closure IO model only: Data.Functor.Const is bundled Haskell source.
+#[test]
+fn test_tier3_base_extras_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_extras", Profile::Default);
 }

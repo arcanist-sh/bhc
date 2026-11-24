@@ -2997,6 +2997,24 @@ impl Builtins {
                 // realToFrac :: Double -> Double (simplified, could be polymorphic)
                 Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone()))
             }),
+            // The clocks (`Data.Time.Clock.POSIX`, `System.CPUTime`). Being
+            // here also makes the two actions IO primitives of the closure IO
+            // model (`io_primitive_names`): run, not returned.
+            (
+                "getPOSIXTime",
+                Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.io_con.clone())),
+                    Box::new(self.double_ty.clone()),
+                )),
+            ),
+            (
+                "getCPUTime",
+                Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.io_con.clone())),
+                    Box::new(self.integer_ty.clone()),
+                )),
+            ),
+            ("cpuTimePrecision", Scheme::mono(self.integer_ty.clone())),
             // GHC.Float's bit casts.
             (
                 "castWord64ToDouble",
@@ -8081,6 +8099,34 @@ impl Builtins {
                     vec![a.clone()],
                     Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                 ),
+            );
+            // showsPrec :: Show a => Int -> a -> ShowS, shows :: Show a => a
+            // -> ShowS, showSpace :: ShowS (BHC-BRIEF-0006). The `Show`
+            // constraint is checked where hir-to-core resolves the call.
+            let shows_ty = Ty::fun(self.string_ty.clone(), self.string_ty.clone());
+            env.register_value(
+                DefId::new(12220),
+                Symbol::intern("showsPrec"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.int_ty.clone(),
+                        Ty::fun(Ty::Var(a.clone()), shows_ty.clone()),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12221),
+                Symbol::intern("shows"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), shows_ty.clone()),
+                ),
+            );
+            env.register_value(
+                DefId::new(12222),
+                Symbol::intern("showSpace"),
+                Scheme::mono(shows_ty),
             );
             // rnf :: a -> ()
             env.register_value(

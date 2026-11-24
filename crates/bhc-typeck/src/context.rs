@@ -4590,6 +4590,17 @@ impl TyCtxt {
                     Box::new(Ty::Con(self.builtins.io_con.clone())),
                     Box::new(Ty::List(Box::new(self.builtins.string_ty.clone()))),
                 )),
+                // getPOSIXTime :: IO POSIXTime, a `Double` here (seconds).
+                "getPOSIXTime" => Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.builtins.io_con.clone())),
+                    Box::new(self.builtins.double_ty.clone()),
+                )),
+                // getCPUTime :: IO Integer (picoseconds).
+                "getCPUTime" => Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.builtins.io_con.clone())),
+                    Box::new(self.builtins.integer_ty.clone()),
+                )),
+                "cpuTimePrecision" => Scheme::mono(self.builtins.integer_ty.clone()),
                 // getProgName, getCurrentDirectory :: IO String
                 "getProgName" | "getCurrentDirectory" => Scheme::mono(Ty::App(
                     Box::new(Ty::Con(self.builtins.io_con.clone())),
@@ -9448,6 +9459,26 @@ impl TyCtxt {
                 let mut typed = method.clone();
                 typed.sig = Some(scheme);
                 self.check_value_def(&typed);
+            } else if let Some(shape) =
+                show_method_shape(instance, method.name).map(|shape| own.apply(&shape))
+            {
+                // `showsPrec`/`showList` of a hand-written `Show` instance
+                // (BHC-BRIEF-0006): checked so the `showsPrec 11 x` calls
+                // inside have types to dispatch on. These bodies were never
+                // checked before, so only the recorded types are wanted and
+                // their errors are dropped, as for imported classes below.
+                let mut typed = method.clone();
+                typed.sig = Some(Scheme::mono(shape));
+                let earlier = self.diag.take_diagnostics();
+                self.check_value_def(&typed);
+                let body_diags = self.diag.take_diagnostics();
+                for d in earlier.into_iter().chain(
+                    body_diags
+                        .into_iter()
+                        .filter(|d| !matches!(d.severity, bhc_diagnostics::Severity::Error)),
+                ) {
+                    self.diag.emit(d);
+                }
             } else if let Some(shape) = builtin_value_method_shape(instance, method.name)
                 .or_else(|| self.monad_family_method_shape(instance, method.name))
                 .map(|shape| own.apply(&shape))
@@ -10976,6 +11007,29 @@ fn is_typeck_builtin_class(name: &str) -> bool {
             | "MonadPlus"
             | "MonadFail"
     )
+}
+
+/// `showsPrec :: Int -> T -> ShowS` or `showList :: [T] -> ShowS` of a
+/// single-parameter `Show` instance at `T`; `None` for anything else.
+fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
+    if instance.class.as_str() != "Show" || instance.types.len() != 1 {
+        return None;
+    }
+    let t = instance.types[0].clone();
+    let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
+    let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+        Symbol::intern("Char"),
+        Kind::Star,
+    ))));
+    let shows = fun(string.clone(), string);
+    match method.as_str() {
+        "showsPrec" => Some(fun(
+            Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+            fun(t, shows),
+        )),
+        "showList" => Some(fun(Ty::List(Box::new(t)), shows)),
+        _ => None,
+    }
 }
 
 /// The declared type of a builtin `Semigroup`/`Monoid` method at a

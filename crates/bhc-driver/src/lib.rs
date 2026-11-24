@@ -346,6 +346,13 @@ thread_local! {
 }
 
 thread_local! {
+    /// The files whose parser warnings were already reported: a module can
+    /// be parsed more than once (dependency discovery, then compilation).
+    static PARSE_WARNED_FILES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+thread_local! {
     /// The warning flags of the module this thread parsed last, from its
     /// `OPTIONS_GHC` pragmas, by module name (see [`pragma_warning_flags`]).
     static MODULE_WARNING_FLAGS: std::cell::RefCell<Option<(String, Vec<String>)>> =
@@ -1530,6 +1537,22 @@ impl Compiler {
         let maybe_module = if strict { None } else { maybe_module };
         match maybe_module {
             Some(module) => {
+                // A parse that succeeds can still warn (an ignored `default`
+                // declaration).
+                let warnings: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|d| !d.is_error())
+                    .cloned()
+                    .collect();
+                let first_time =
+                    PARSE_WARNED_FILES.with(|seen| seen.borrow_mut().insert(unit.path.to_string()));
+                if !warnings.is_empty() && first_time {
+                    report_diagnostics(
+                        &parsed_name,
+                        &warnings,
+                        self.session.options.json_diagnostics,
+                    );
+                }
                 if self.session.options.dump_ir.dump_ast {
                     Self::print_dump("AST", &unit.module_name, &format!("{module:#?}"));
                 }
@@ -8130,6 +8153,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TSem",
     "Data.ByteString.Builder.Prim",
     "Data.ByteString.Builder.Extra",
+    "Data.Functor.Const",
+    "Data.Complex",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
@@ -8184,6 +8209,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Builder/Extra.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Extra.hs"),
+    ),
+    (
+        "Data/Functor/Const.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Const.hs"),
+    ),
+    (
+        "Data/Complex.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Complex.hs"),
     ),
     (
         "Control/Monad/Fix.hs",
@@ -8292,7 +8325,7 @@ fn source_library_dir() -> Option<Utf8PathBuf> {
 const LIBRARY_PACKAGE_BUILDING: &str = "BHC_BUILDING_LIBRARY_PACKAGE";
 
 /// Compile the bundled libraries with `-c` into a directory keyed by their
-/// sources and the compiler's version (`<temp>/bhc-libpkg-<hash>`), and
+/// sources and the compiler build (`<temp>/bhc-libpkg-<hash>`), and
 /// return it. The compiler runs itself on the sources, in a fresh process,
 /// into a private directory that is renamed into place when complete, so
 /// concurrent builds (hx compiles modules in parallel) each finish with a
@@ -8304,6 +8337,16 @@ fn build_library_package() -> Result<Utf8PathBuf, String> {
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     TRANSFORMER_LIBRARY.hash(&mut hasher);
     SOURCE_LIBRARY.hash(&mut hasher);
+    // The compiler build too: a rebuilt compiler of the same version can
+    // compile the same sources differently, and must not reuse a package an
+    // older build made.
+    if let Some(modified) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::metadata(exe).ok())
+        .and_then(|meta| meta.modified().ok())
+    {
+        modified.hash(&mut hasher);
+    }
     let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .map_err(|p| format!("non-UTF-8 temp dir {}", p.display()))?;
     let dir = temp.join(format!("bhc-libpkg-{:016x}", hasher.finish()));

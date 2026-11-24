@@ -1763,6 +1763,13 @@ impl<'a> WasmLowering<'a> {
             instrs.push(WasmInstr::Call(self.runtime.show_string_idx));
             return Ok(());
         }
+        // A Char renders quoted (`show 'x' == "'x'"`); as an Int it printed
+        // its code.
+        if is_char_expr(arg) {
+            self.lower_expr(arg, instrs, locals, local_count, false)?;
+            instrs.push(WasmInstr::Call(self.runtime.show_char_idx));
+            return Ok(());
+        }
         // Structural show for statically-known compound values: lists, tuples,
         // and constructor applications with fields. Each element/field is shown
         // recursively (its type comes from its sub-expression).
@@ -11264,6 +11271,30 @@ fn is_string_expr(expr: &Expr) -> bool {
         return true;
     }
     matches!(list_element_ty(&e.ty()), Some(Ty::Con(c)) if c.name.as_str() == "Char")
+}
+
+/// Whether `expr` is a `Char`: a character literal, a value typed `Char`, or
+/// a call of a `Char -> Char` builtin.
+fn is_char_expr(expr: &Expr) -> bool {
+    let e = peel_runtime_identity(expr);
+    if matches!(e, Expr::Lit(Literal::Char(_), _, _)) {
+        return true;
+    }
+    let is_char = |t: &Ty| matches!(t, Ty::Con(c) if c.name.as_str() == "Char");
+    if let Expr::Var(v, _) = e {
+        if is_char(&v.ty) || is_char(&v.checked_ty) {
+            return true;
+        }
+    }
+    let (head, args) = collect_app_spine(e);
+    if let (Expr::Var(v, _), [arg]) = (head, args.as_slice()) {
+        match strip_qualifier(v.name.as_str()) {
+            "toUpper" | "toLower" | "chr" | "intToDigit" => return true,
+            "succ" | "pred" if is_char_expr(arg) => return true,
+            _ => {}
+        }
+    }
+    is_char(&e.ty())
 }
 
 fn is_nonstring_list_ty(ty: &Ty) -> bool {

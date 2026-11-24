@@ -6063,6 +6063,34 @@ pub extern "C" fn bhc_integer_from_i64(n: i64) -> *mut u8 {
     new_integer(BigInt::from(n))
 }
 
+/// `getPOSIXTime`: seconds since the Unix epoch, with the fraction, as the
+/// boxed `Double` word (a `POSIXTime` is a `Double` here).
+#[no_mangle]
+pub extern "C" fn bhc_get_posix_time() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// `getCPUTime`: the CPU time this process has used, in picoseconds, as an
+/// `Integer`.
+#[no_mangle]
+pub extern "C" fn bhc_get_cpu_time() -> *mut u8 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for clock_gettime to fill.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0;
+    let picos = if ok {
+        BigInt::from(ts.tv_sec) * 1_000_000_000_000_i64 + BigInt::from(ts.tv_nsec) * 1_000_i64
+    } else {
+        BigInt::from(0)
+    };
+    new_integer(picos)
+}
+
 /// Create an `Integer` from a C string representation.
 #[no_mangle]
 pub extern "C" fn bhc_integer_from_str(s: *const c_char) -> *mut u8 {

@@ -291,6 +291,10 @@ pub struct LowerContext {
     /// something for its alias to resolve through. Such a name is not really in
     /// scope, so an import that genuinely exports it may take it back.
     pub qualified_leak_names: FxHashSet<Symbol>,
+    /// Every builtin value by name (DefIds below [`BUILTIN_DEF_LIMIT`]),
+    /// whatever the module later binds over the name: `Data.List.sum` is
+    /// the Prelude's `sum` even in a module that defines a `sum` of its own.
+    pub builtin_values: FxHashMap<Symbol, DefId>,
     /// Constructors loaded from `.bhi` interfaces for codegen metadata:
     /// (name, tag, arity, owning type name, is_newtype).
     pub interface_constructors: Vec<InterfaceConstructorEntry>,
@@ -342,9 +346,6 @@ pub struct LowerContext {
     /// `import_aliases`, which holds one module per alias: pandoc imports
     /// `Data.Text.Lazy` and `Data.Text.Lazy.Encoding` both `as TL`.
     lazy_text_qualifiers: rustc_hash::FxHashSet<Symbol>,
-    /// Aliases the lazy ByteString modules were imported under: their
-    /// `ByteString` is `LazyByteString`, as lazy `Text` is `LazyText`.
-    lazy_bytestring_qualifiers: rustc_hash::FxHashSet<Symbol>,
     /// Qualified imports: maps "Module.name" to the unqualified name for resolution
     qualified_names: FxHashMap<Symbol, Symbol>,
     /// Type signatures: maps function name to its declared type
@@ -380,6 +381,7 @@ impl LowerContext {
             interface_symbols: Vec::new(),
             interface_value_modules: FxHashMap::default(),
             qualified_leak_names: FxHashSet::default(),
+            builtin_values: FxHashMap::default(),
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),
             interface_instances: Vec::new(),
@@ -392,7 +394,6 @@ impl LowerContext {
             prelude_values: FxHashMap::default(),
             import_aliases: FxHashMap::default(),
             lazy_text_qualifiers: rustc_hash::FxHashSet::default(),
-            lazy_bytestring_qualifiers: rustc_hash::FxHashSet::default(),
             qualified_names: FxHashMap::default(),
             type_signatures: FxHashMap::default(),
             class_param_counts: FxHashMap::default(),
@@ -1994,6 +1995,17 @@ impl LowerContext {
             self.bind_value(sym, def_id);
         }
 
+        // `Show`'s precedence functions (fixed DefIds 12220-12222,
+        // BHC-BRIEF-0006): Prelude names, so they are builtins. The fixed
+        // range keeps the sequential builtin DefIds, which the builtin
+        // instances refer to by number, where they are.
+        for &(id, name) in &[(12220, "showsPrec"), (12221, "shows"), (12222, "showSpace")] {
+            let sym = Symbol::intern(name);
+            let def_id = DefId::new(id);
+            self.define(def_id, sym, DefKind::Value, Span::default());
+            self.bind_value(sym, def_id);
+        }
+
         // GHC.Generics representation constructors (fixed DefIds 12410-12415)
         let generics_cons: &[(usize, &str)] = &[
             (12410, "U1"),
@@ -2512,6 +2524,9 @@ impl LowerContext {
 
     /// Records a definition.
     pub fn define(&mut self, id: DefId, name: Symbol, kind: DefKind, span: Span) {
+        if id.index() < BUILTIN_DEF_LIMIT && kind == DefKind::Value {
+            self.builtin_values.entry(name).or_insert(id);
+        }
         self.defs.insert(
             id,
             DefInfo {
@@ -2833,9 +2848,6 @@ impl LowerContext {
         ) {
             self.lazy_text_qualifiers.insert(alias);
         }
-        if is_lazy_bytestring_module(module.as_str()) {
-            self.lazy_bytestring_qualifiers.insert(alias);
-        }
         self.import_aliases.insert(alias, module);
     }
 
@@ -2849,14 +2861,6 @@ impl LowerContext {
                 qualifier.as_str(),
                 "Data.Text.Lazy" | "Data.Text.Internal.Lazy"
             )
-    }
-
-    /// Whether a qualifier names a lazy ByteString module (an alias or the
-    /// full module name).
-    #[must_use]
-    pub fn qualifier_names_lazy_bytestring(&self, qualifier: Symbol) -> bool {
-        self.lazy_bytestring_qualifiers.contains(&qualifier)
-            || is_lazy_bytestring_module(qualifier.as_str())
     }
 
     /// Every qualified spelling (`Alias.name`) registered for `unqualified`.
@@ -3073,14 +3077,6 @@ impl LowerContext {
             .iter()
             .map(|(name, (args, pat))| (*name, args.as_slice(), pat))
     }
-}
-
-/// The modules whose `ByteString` is the lazy one.
-fn is_lazy_bytestring_module(module: &str) -> bool {
-    matches!(
-        module,
-        "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
-    )
 }
 
 #[cfg(test)]

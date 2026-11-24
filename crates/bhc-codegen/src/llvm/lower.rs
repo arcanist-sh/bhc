@@ -5300,6 +5300,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .llvm_module()
                 .add_function("bhc_get_prog_name", void_to_ptr, None);
         self.functions.insert(VarId::new(1000316), get_prog_name);
+        // bhc_get_posix_time() -> f64 and bhc_get_cpu_time() -> Integer:
+        // `getPOSIXTime` and `getCPUTime`.
+        let get_posix_time = self.module.llvm_module().add_function(
+            "bhc_get_posix_time",
+            self.type_mapper().f64_type().fn_type(&[], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000497), get_posix_time);
+        let get_cpu_time =
+            self.module
+                .llvm_module()
+                .add_function("bhc_get_cpu_time", void_to_ptr, None);
+        self.functions.insert(VarId::new(1000498), get_cpu_time);
         // bhc_get_current_directory() -> *i8
         let get_cur_dir =
             self.module
@@ -8594,6 +8607,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "removeFile" => self.lower_builtin_remove_file(args[0]),
             "getArgs" => self.lower_builtin_get_args(),
             "getProgName" => self.lower_builtin_get_prog_name(),
+            "getPOSIXTime" | "getCPUTime" | "cpuTimePrecision" => self.lower_builtin_clock(name),
             "getEnv" => self.lower_builtin_get_env(args[0]),
             "lookupEnv" => self.lower_builtin_lookup_env(args[0]),
             "newUnique" => self.lower_builtin_new_unique(),
@@ -31221,6 +31235,36 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .basic()
             .ok_or_else(|| CodegenError::Internal("getProgName: returned void".to_string()))?;
         Ok(Some(result))
+    }
+
+    /// `getPOSIXTime` (seconds since the epoch, a `Double` word),
+    /// `getCPUTime` (picoseconds, an `Integer`) and `cpuTimePrecision` (one
+    /// microsecond in picoseconds, the precision `clock_gettime` gives here).
+    fn lower_builtin_clock(&mut self, name: &str) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let internal = |e: &dyn std::fmt::Debug| CodegenError::Internal(format!("{name}: {e:?}"));
+        let (id, args): (usize, Vec<inkwell::values::BasicMetadataValueEnum<'ctx>>) = match name {
+            "getPOSIXTime" => (1000497, vec![]),
+            "getCPUTime" => (1000498, vec![]),
+            _ => (
+                1000600,
+                vec![self
+                    .type_mapper()
+                    .i64_type()
+                    .const_int(1_000_000, false)
+                    .into()],
+            ),
+        };
+        let rts_fn = *self.functions.get(&VarId::new(id)).ok_or_else(|| {
+            CodegenError::Internal(format!("{name}: runtime function not declared"))
+        })?;
+        let result = self
+            .builder()
+            .build_call(rts_fn, &args, name)
+            .map_err(|e| internal(&e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: returned void")))?;
+        Ok(Some(self.value_to_ptr(result)?.into()))
     }
 
     /// Lower `newUnique` — an RTS atomic counter; the Unique value IS its id.
@@ -68205,6 +68249,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "removeFile" => Some(1),
         "getArgs" => Some(0),
         "getProgName" => Some(0),
+        "getPOSIXTime" | "getCPUTime" | "cpuTimePrecision" => Some(0),
         "getEnv" => Some(1),
         "lookupEnv" => Some(1),
         "newUnique" => Some(0),

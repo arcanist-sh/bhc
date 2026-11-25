@@ -87,6 +87,10 @@ All notable changes to BHC are recorded here. The format follows
   at `Int` (`f 0.25` was rejected), and where it did generalize, its
   `Double` copy kept `Int` literals and computed garbage (`g a = a + 1` at
   `2.5` printed an integer) (#187).
+- A class-polymorphic function that calls another one doing arithmetic
+  (`hue h = h \`mod'\` 360`, a polymorphic `<>` through a user instance)
+  is specialized too, so the callee runs at the caller's type; it ran the
+  generic body and printed wrong values at `Double` (#187).
 - `^` in a class-polymorphic function: its `Double` copy counted the
   exponent down from `3.0` and never stopped.
 - A fractional value where a class-polymorphic body expects a machine word

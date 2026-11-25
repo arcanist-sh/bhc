@@ -39,7 +39,7 @@ use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;
 use bhc_types::{Kind, Subst, Ty, TyCon, TyVar};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Most copies made of any one binding (bounds polymorphic recursion).
 const MAX_SPECS_PER_BINDING: usize = 16;
@@ -74,7 +74,10 @@ pub fn specialize_numeric(
         memo: FxHashMap::default(),
         counts: FxHashMap::default(),
         new_bindings: Vec::new(),
+        sensitive_ids: FxHashSet::default(),
+        sensitive_names: FxHashSet::default(),
     };
+    compute_sensitive(&mut ctx);
     let mut bindings = std::mem::take(&mut module.bindings);
     for bind in &mut bindings {
         match bind {
@@ -101,6 +104,12 @@ struct Ctx<'a> {
     memo: FxHashMap<(VarId, String), Var>,
     counts: FxHashMap<VarId, usize>,
     new_bindings: Vec<Bind>,
+    /// Top-level and imported bindings whose bodies use a class-sensitive
+    /// builtin, or call one that does (transitively). A copy of `hue h =
+    /// md h 360` is needed when `md` does arithmetic: otherwise `hue` was
+    /// compiled once at its type variable, and called `md`'s generic body.
+    sensitive_ids: FxHashSet<VarId>,
+    sensitive_names: FxHashSet<String>,
 }
 
 /// Redirect occurrences in `e`. `subst` is `Some` inside a copy being built:
@@ -182,7 +191,13 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // shows a value: codegen picks `show`'s implementation from the operand's
     // type, which the library's generic body does not have, so `strPoly
     // Nothing True` from another module printed the Bool's machine word.
-    if !copy_needed(&image, &body) || (is_imported && !is_numeric(&image) && !uses_show(&body)) {
+    // An imported body is copied only when it uses a class-sensitive builtin
+    // itself: copied because it merely CALLS one, stm's `newTVar` (whose
+    // `newTVarWith` counts ids) was copied at `Integer` and the copy broke.
+    if !copy_needed(&image, &body, ctx)
+        || (is_imported && !uses_class_builtin(&body))
+        || (is_imported && !is_numeric(&image) && !uses_show(&body))
+    {
         return None;
     }
     let key = (orig.id, format!("{image:?}"));
@@ -417,8 +432,86 @@ fn uses_show(e: &Expr) -> bool {
 }
 
 /// Whether a specialized copy at `image` is needed for a body.
-fn copy_needed(image: &Ty, body: &Expr) -> bool {
-    !has_free_tyvar(image) && uses_class_builtin(body) && (needs_copy(image) || uses_show(body))
+fn copy_needed(image: &Ty, body: &Expr, ctx: &Ctx) -> bool {
+    !has_free_tyvar(image)
+        && (uses_class_builtin(body) || calls_sensitive(body, ctx))
+        && (needs_copy(image) || uses_show(body))
+}
+
+/// Whether `e` calls a binding in [`Ctx::sensitive_ids`]/`sensitive_names`.
+fn calls_sensitive(e: &Expr, ctx: &Ctx) -> bool {
+    let mut found = false;
+    visit_vars(e, &mut |v| {
+        if ctx.sensitive_ids.contains(&v.id) || ctx.sensitive_names.contains(v.name.as_str()) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Call `f` on every variable occurrence in `e`.
+fn visit_vars(e: &Expr, f: &mut dyn FnMut(&Var)) {
+    match e {
+        Expr::Var(v, _) => f(v),
+        Expr::App(a, b, _) => {
+            visit_vars(a, f);
+            visit_vars(b, f);
+        }
+        Expr::TyApp(a, _, _)
+        | Expr::Lam(_, a, _)
+        | Expr::TyLam(_, a, _)
+        | Expr::Lazy(a, _)
+        | Expr::Cast(a, _, _)
+        | Expr::Tick(_, a, _) => visit_vars(a, f),
+        Expr::Let(bind, body, _) => {
+            match bind.as_ref() {
+                Bind::NonRec(_, r) => visit_vars(r, f),
+                Bind::Rec(bs) => {
+                    for (_, r) in bs {
+                        visit_vars(r, f);
+                    }
+                }
+            }
+            visit_vars(body, f);
+        }
+        Expr::Case(scrut, alts, _, _) => {
+            visit_vars(scrut, f);
+            for a in alts {
+                visit_vars(&a.rhs, f);
+            }
+        }
+        Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+    }
+}
+
+/// Fill [`Ctx::sensitive_ids`] and `sensitive_names` to a fixpoint. An
+/// imported binding counts only by its own body (see `specialize_at`).
+fn compute_sensitive(ctx: &mut Ctx) {
+    for (name, (_, body)) in ctx.imported.iter() {
+        if uses_class_builtin(body) {
+            ctx.sensitive_names.insert(name.clone());
+        }
+    }
+    let bodies: Vec<(VarId, Expr)> = ctx
+        .top
+        .iter()
+        .map(|(id, (_, body))| (*id, body.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (id, body) in &bodies {
+            if ctx.sensitive_ids.contains(id) {
+                continue;
+            }
+            if uses_class_builtin(body) || calls_sensitive(body, ctx) {
+                ctx.sensitive_ids.insert(*id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Whether `e` mentions a variable whose unqualified name satisfies `pred`.
@@ -832,7 +925,7 @@ fn retarget_local(
             let Some(image) = m.get(tv).cloned() else {
                 return;
             };
-            if !copy_needed(&image, rhs) {
+            if !copy_needed(&image, rhs, ctx) {
                 return;
             }
             let key = format!("{image:?}");

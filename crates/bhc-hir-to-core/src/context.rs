@@ -1800,6 +1800,43 @@ impl LowerContext {
         self.class_registry.register_instance(instance_info);
     }
 
+    /// The `MonadFail IO` dictionary, `(Monad IO dictionary, fail)` with
+    /// `fail s = ioError (userError s)`, as `MonadFail IO` is. `None` for any
+    /// other constraint.
+    fn io_monad_fail_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "MonadFail" {
+            return None;
+        }
+        let arg = constraint.args.first()?;
+        if !matches!(arg, Ty::Con(c) if c.name.as_str() == "IO") {
+            return None;
+        }
+        let monad = Constraint::new(Symbol::intern("Monad"), arg.clone(), span);
+        let monad_dict = self.resolve_dictionary(&monad, span)?;
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let message = self.fresh_var("$fail_msg", Ty::Error, span);
+        let fail = core::Expr::Lam(
+            message.clone(),
+            Box::new(app(
+                named("ioError"),
+                app(named("userError"), core::Expr::Var(message, span)),
+            )),
+            span,
+        );
+        Some(app(app(named("(,)"), monad_dict), fail))
+    }
+
     /// Register builtins using `DefIds` from the lowering pass.
     ///
     /// This replaces the hardcoded `DefIds` with the actual `DefIds` assigned
@@ -2884,6 +2921,9 @@ impl LowerContext {
             if let Some(dict) = crate::builtin_dicts::value_monad_dict(self, constraint, span) {
                 return Some(dict);
             }
+            if let Some(dict) = self.io_monad_fail_dict(constraint, span) {
+                return Some(dict);
+            }
         }
         // 0. A fully concrete constraint names its instance directly. The
         // in-scope lookup below matches by CLASS alone and can hand back a
@@ -3966,7 +4006,7 @@ impl LowerContext {
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),
-                    "Monad" | "Applicative" | "MonadPlus" | "Alternative"
+                    "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
                 )
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (value_class_dicts_enabled()

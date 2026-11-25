@@ -52,6 +52,7 @@ pub(crate) fn value_monad_dict(
         "Monad" => Some(b.monad()),
         "Alternative" => Some(b.alternative()),
         "MonadPlus" => Some(b.monad_plus()),
+        "MonadFail" => Some(b.monad_fail()),
         _ => None,
     }
 }
@@ -286,7 +287,8 @@ impl Builder<'_> {
 
     // Layouts follow the class registry: Functor [fmap, <$]; Applicative
     // [Functor | pure, <*>, *>, <*]; Monad [Applicative | >>=, >>];
-    // Alternative [Applicative | <|>, empty]; MonadPlus [Monad | mplus, mzero].
+    // Alternative [Applicative | <|>, empty]; MonadPlus [Monad | mplus, mzero];
+    // MonadFail [Monad | fail].
 
     fn functor(&mut self) -> core::Expr {
         let fields = vec![self.fmap(), self.replace()];
@@ -316,6 +318,14 @@ impl Builder<'_> {
 
     fn monad_plus(&mut self) -> core::Expr {
         let fields = vec![self.monad(), self.plus(), self.zero()];
+        self.tuple(fields)
+    }
+
+    /// MonadFail [Monad | fail]: `fail _ = Nothing` / `[]`.
+    fn monad_fail(&mut self) -> core::Expr {
+        let message = self.fresh("$fail_msg");
+        let fail = self.lam(message, self.zero());
+        let fields = vec![self.monad(), fail];
         self.tuple(fields)
     }
 }

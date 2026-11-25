@@ -61,6 +61,10 @@ All notable changes to BHC are recorded here. The format follows
   `showHex`/`showOct` at any of them (they were `Int`-only); `pi` at any
   `Floating` type; a bundled `Data.Fixed` with `div'`, `mod'` and `divMod'`
   (constrained to `RealFrac`, the integral results an `Int`).
+- A function generic over `MonadFail m` takes its `MonadFail` dictionary,
+  so `fail` (and `return`, through its `Monad` superclass) work at `Maybe`,
+  lists, `IO` and user monads; `fail` there was an unimplemented stub. With
+  it, `colour` builds through hx.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 

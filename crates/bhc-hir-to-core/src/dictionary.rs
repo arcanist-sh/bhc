@@ -424,7 +424,9 @@ impl ClassRegistry {
     #[must_use]
     pub fn constraint_needs_dict_param(&self, class_name: Symbol) -> bool {
         let name = class_name.as_str();
-        if monad_witness_enabled() && matches!(name, "Monad" | "Applicative") {
+        // `MonadFail` too: `readColourName :: MonadFail m => String -> m
+        // (Colour a)` (colour) fails in whatever monad it is used at.
+        if monad_witness_enabled() && matches!(name, "Monad" | "Applicative" | "MonadFail") {
             return true;
         }
         // Under the closure IO model `Functor` too: the transformers library's

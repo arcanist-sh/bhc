@@ -1527,6 +1527,11 @@ fn test_tier3_numeric_read_show_extras_native() {
 }
 
 #[test]
+fn test_tier3_monad_fail_generic_native() {
+    run_native_test("tier3_io/monad_fail_generic", Profile::Default);
+}
+
+#[test]
 fn test_tier3_read_precedence_native() {
     run_native_test("tier3_io/read_precedence", Profile::Default);
 }

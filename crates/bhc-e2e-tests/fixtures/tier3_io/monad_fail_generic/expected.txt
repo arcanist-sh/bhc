@@ -1,0 +1,7 @@
+Just 1
+Nothing
+([2],[])
+Result (Right 2)
+Result (Left "unknown: five")
+(Just 3,Result (Left "unknown: six"))
+2

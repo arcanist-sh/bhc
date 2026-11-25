@@ -19,5 +19,5 @@ main = do
   print (readHex "zz" :: [(Int, String)])
   putStrLn (showHex (255 :: Word8) (showOct (8 :: Word16) ""))
   print (7.5 `mod'` (2 :: Double), (-30) `mod'` (360 :: Double))
-  print (div' (7.5 :: Double) 2 :: Int)
+  print (div' (7.5 :: Double) 2 :: Int, divMod' (-7.5 :: Double) 2 :: (Int, Double))
   print (deg (180 :: Double), deg (90 :: Float))

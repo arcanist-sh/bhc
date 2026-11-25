@@ -1508,6 +1508,11 @@ fn test_tier2_nested_numeric_polymorphism_native() {
 }
 
 #[test]
+fn test_tier2_multi_var_numeric_native() {
+    run_native_test("tier2_functions/multi_var_numeric", Profile::Default);
+}
+
+#[test]
 fn test_tier2_polymorphic_power_native() {
     run_native_test("tier2_functions/polymorphic_power", Profile::Default);
 }

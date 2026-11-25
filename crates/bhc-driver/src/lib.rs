@@ -2109,6 +2109,7 @@ impl Compiler {
         let numspec = bhc_core::numeric_specialize::specialize_numeric(
             &mut core,
             &typed.resolved_expr_types,
+            &typed.sig_var_origins,
             &loaded_bodies.unwrap_or_default(),
         );
         if numspec > 0 {

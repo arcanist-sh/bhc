@@ -60,7 +60,7 @@ All notable changes to BHC are recorded here. The format follows
 - `readHex`, `readOct` and `readDec` at the machine-word types;
   `showHex`/`showOct` at any of them (they were `Int`-only); `pi` at any
   `Floating` type; a bundled `Data.Fixed` with `div'`, `mod'` and `divMod'`
-  (constrained to `RealFrac`).
+  (constrained to `RealFrac`, the integral results an `Int`).
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -91,6 +91,11 @@ All notable changes to BHC are recorded here. The format follows
   (`hue h = h \`mod'\` 360`, a polymorphic `<>` through a user instance)
   is specialized too, so the callee runs at the caller's type; it ran the
   generic body and printed wrong values at `Double` (#187).
+- A function over two numeric type variables (`dm :: (RealFrac a,
+  Integral b) => …`, `fromIntegral k * x`) is specialized with each
+  occurrence at its own resolved type; it was compiled once and computed
+  wrong values at `Double` (#187). Not yet for library functions, so the
+  bundled `Data.Fixed`'s `div'`/`divMod'` return an `Int`.
 - `^` in a class-polymorphic function: its `Double` copy counted the
   exponent down from `3.0` and never stopped.
 - A fractional value where a class-polymorphic body expects a machine word

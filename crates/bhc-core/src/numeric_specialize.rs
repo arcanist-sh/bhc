@@ -49,6 +49,7 @@ const MAX_SPECS_PER_BINDING: usize = 16;
 pub fn specialize_numeric(
     module: &mut CoreModule,
     resolved: &FxHashMap<Span, Ty>,
+    sig_var_origins: &FxHashMap<u32, u32>,
     imported: &FxHashMap<String, (Var, Expr)>,
 ) -> usize {
     if std::env::var_os("BHC_NO_NUMSPEC").is_some() {
@@ -71,6 +72,7 @@ pub fn specialize_numeric(
         top,
         imported,
         resolved,
+        sig_var_origins,
         memo: FxHashMap::default(),
         counts: FxHashMap::default(),
         new_bindings: Vec::new(),
@@ -100,6 +102,9 @@ struct Ctx<'a> {
     /// Imported bindings by name (`.bhc` sidecars); see the module docs.
     imported: &'a FxHashMap<String, (Var, Expr)>,
     resolved: &'a FxHashMap<Span, Ty>,
+    /// The type checker's map from a signature's checking copy's variables
+    /// to the signature's own (`TypedModule::sig_var_origins`).
+    sig_var_origins: &'a FxHashMap<u32, u32>,
     /// (binder id, concrete type) -> specialized binder.
     memo: FxHashMap<(VarId, String), Var>,
     counts: FxHashMap<VarId, usize>,
@@ -177,6 +182,15 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     };
     let mut vars: Vec<TyVar> = Vec::new();
     collect_tyvars(&orig.ty, &mut vars);
+    if vars.len() > 1 {
+        // Several quantified variables: only for this module's own bindings,
+        // whose occurrences have resolved types to copy from.
+        return if is_imported {
+            None
+        } else {
+            specialize_multi(&orig, &body, &vars, occ, ctx)
+        };
+    }
     let [tv] = vars.as_slice() else { return None };
     let mut m = Subst::new();
     let (orig_ty, occ) = (expand_string(&orig.ty), expand_string(occ));
@@ -270,6 +284,123 @@ fn substitute_var_ty(v: &Var, subst: &Subst) -> Ty {
         }
     }
     subst.apply(&v.ty)
+}
+
+/// [`specialize_at`] for a binding of this module quantified over several
+/// type variables (`dm :: (RealFrac a, Integral b) => a -> a -> (b, a)`).
+///
+/// Every body type variable cannot simply denote one image here, so each
+/// occurrence takes the type the checker resolved for it, with the
+/// signature's variables (and the variables of the copy of the signature the
+/// body was checked against, `sig_var_origins`) replaced by their images:
+/// `fromIntegral f` in `dm` at `(Double, Int)` is `Int -> Double`. Literals
+/// stamped with such a variable follow through `substitute`.
+fn specialize_multi(
+    orig: &Var,
+    body: &Expr,
+    vars: &[TyVar],
+    occ: &Ty,
+    ctx: &mut Ctx,
+) -> Option<Var> {
+    let mut m = Subst::new();
+    if !match_ty(&expand_string(&orig.ty), &expand_string(occ), &mut m) {
+        return None;
+    }
+    let images: Vec<Ty> = vars
+        .iter()
+        .map(|v| m.get(v).cloned())
+        .collect::<Option<_>>()?;
+    if images.iter().any(has_free_tyvar)
+        || !images.iter().any(|image| copy_needed(image, body, ctx))
+    {
+        return None;
+    }
+    let key = (orig.id, format!("{images:?}"));
+    if let Some(spec) = ctx.memo.get(&key) {
+        return Some(spec.clone());
+    }
+    let count = ctx.counts.entry(orig.id).or_insert(0);
+    if *count >= MAX_SPECS_PER_BINDING {
+        return None;
+    }
+    *count += 1;
+
+    let mut subst = Subst::new();
+    for (v, image) in vars.iter().zip(&images) {
+        subst.insert(v, image.clone());
+    }
+    for (copy_id, sig_id) in ctx.sig_var_origins {
+        if let Some((v, image)) = vars.iter().zip(&images).find(|(v, _)| v.id == *sig_id) {
+            subst.insert(&TyVar::new(*copy_id, v.kind.clone()), image.clone());
+        }
+    }
+    let mut retyped = body.clone();
+    retype_occurrences(&mut retyped, &subst, ctx.resolved);
+
+    let id = fresh_var_id();
+    let name = Symbol::intern(&format!("{}$$num{}", orig.name.as_str(), id.index()));
+    let spec = Var::new(name, id, subst.apply(&orig.ty));
+    ctx.memo.insert(key, spec.clone());
+    let mut copy = substitute(&retyped, &subst);
+    freshen_binders(&mut copy, &mut FxHashMap::default());
+    propagate(&mut copy, &mut FxHashMap::default());
+    redirect(&mut copy, Some(&subst), ctx);
+    if let Ok(filter) = std::env::var("BHC_DUMP_NUMSPEC") {
+        if orig.name.as_str().contains(filter.as_str()) {
+            eprintln!(
+                "=== NUMSPEC {} :: {:?} ===\n{:#?}",
+                name.as_str(),
+                spec.ty,
+                copy
+            );
+        }
+    }
+    ctx.new_bindings
+        .push(Bind::NonRec(spec.clone(), Box::new(copy)));
+    Some(spec)
+}
+
+/// Give each variable occurrence in `e` its resolved type with `subst`
+/// applied, where that leaves no type variable.
+fn retype_occurrences(e: &mut Expr, subst: &Subst, resolved: &FxHashMap<Span, Ty>) {
+    match e {
+        Expr::Var(v, span) => {
+            if let Some(t) = resolved.get(span) {
+                let t = subst.apply(t);
+                if !has_free_tyvar(&t) {
+                    v.ty = t;
+                }
+            }
+        }
+        Expr::App(f, x, _) => {
+            retype_occurrences(f, subst, resolved);
+            retype_occurrences(x, subst, resolved);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => retype_occurrences(f, subst, resolved),
+        Expr::Let(bind, body, _) => {
+            match bind.as_mut() {
+                Bind::NonRec(_, r) => retype_occurrences(r, subst, resolved),
+                Bind::Rec(bs) => {
+                    for (_, r) in bs {
+                        retype_occurrences(r, subst, resolved);
+                    }
+                }
+            }
+            retype_occurrences(body, subst, resolved);
+        }
+        Expr::Case(scrut, alts, _, _) => {
+            retype_occurrences(scrut, subst, resolved);
+            for a in alts {
+                retype_occurrences(&mut a.rhs, subst, resolved);
+            }
+        }
+        Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+    }
 }
 
 /// Give every binder of a copy a fresh id. Codegen keys facts about a local

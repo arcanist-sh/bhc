@@ -5,7 +5,10 @@
 --
 -- Part of BHC's base library: 'div'', 'mod'' and 'divMod''. They are
 -- constrained to 'RealFrac' (base's are 'Real', which also admits the
--- integral types), and the fixed-precision 'Fixed' types are not provided.
+-- integral types), the integral result of 'div'' and 'divMod'' is an 'Int'
+-- (base's is any 'Integral'; a library function over two numeric type
+-- variables is not specialized correctly yet, #187), and the
+-- fixed-precision 'Fixed' types are not provided.
 module Data.Fixed
   ( div'
   , mod'
@@ -16,7 +19,7 @@ module Data.Fixed
 --
 -- >>> div' 7.5 2 :: Int
 -- 3
-div' :: (RealFrac a, Integral b) => a -> a -> b
+div' :: RealFrac a => a -> a -> Int
 div' n d = floor (n / d)
 
 -- | Generalisation of 'mod' to real fractions: the remainder has the sign
@@ -29,10 +32,10 @@ div' n d = floor (n / d)
 mod' :: RealFrac a => a -> a -> a
 mod' n d = n - fromIntegral f * d
   where
-    f = div' n d :: Int
+    f = div' n d
 
 -- | 'div'' and 'mod'' together.
-divMod' :: (RealFrac a, Integral b) => a -> a -> (b, a)
+divMod' :: RealFrac a => a -> a -> (Int, a)
 divMod' n d = (f, n - fromIntegral f * d)
   where
     f = div' n d

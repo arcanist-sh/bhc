@@ -103,6 +103,12 @@ pub struct TypedModule {
     /// infers value widths assuming many `expr_types` leaves stay unresolved,
     /// and the fuller resolution here regresses it.
     pub resolved_expr_types: FxHashMap<Span, Ty>,
+    /// For a definition with a signature, its body is checked against a
+    /// fresh copy of the signature: the copy's type variables (as they appear
+    /// in `resolved_expr_types` within the body), by id, to the signature's
+    /// own. Numeric specialization maps a body occurrence's resolved type to
+    /// the signature's variables through it (#187).
+    pub sig_var_origins: FxHashMap<u32, u32>,
     /// Type schemes for each definition (indexed by `DefId`).
     pub def_schemes: FxHashMap<DefId, Scheme>,
     /// The type of every variable a pattern binds (lambda parameters, case

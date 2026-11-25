@@ -208,6 +208,8 @@ pub struct TyCtxt {
     /// defaulted: `let h x = x + 1` defaulted to `Int` there left `h`'s Core
     /// binder at `Int -> Int` though it is used at `Integer` (#57).
     pub(crate) local_generalized_vars: rustc_hash::FxHashSet<TyVar>,
+    /// See [`crate::TypedModule::sig_var_origins`].
+    pub(crate) sig_var_origins: rustc_hash::FxHashMap<u32, u32>,
     /// The type variables of the signature being checked (their ids under
     /// the current substitution). A constraint on one is not defaulted: it
     /// must come from the signature's context
@@ -404,6 +406,7 @@ impl TyCtxt {
             env: TypeEnv::new(),
             generalizing: Vec::new(),
             local_generalized_vars: rustc_hash::FxHashSet::default(),
+            sig_var_origins: rustc_hash::FxHashMap::default(),
             rigid_vars: rustc_hash::FxHashSet::default(),
             diag: DiagnosticHandler::new(),
             builtins: Builtins::default(),
@@ -10378,6 +10381,15 @@ impl TyCtxt {
         }
         let unsolved = self.solve_constraints_partition(constraint_start);
         self.rigid_vars = outer_rigid;
+        for (sig_id, copy) in &sig_instance {
+            for ty in [copy.clone(), self.subst.apply_resolved(copy)] {
+                if let Ty::Var(w) = ty {
+                    if w.id != *sig_id {
+                        self.sig_var_origins.insert(w.id, *sig_id);
+                    }
+                }
+            }
+        }
         if check_context {
             if let Some(sig) = &value_def.sig {
                 self.check_signature_context(value_def, sig, &sig_instance, &unsolved);
@@ -10930,6 +10942,7 @@ impl TyCtxt {
             hir,
             expr_types,
             resolved_expr_types,
+            sig_var_origins: self.sig_var_origins.clone(),
             def_schemes,
             binder_types,
             type_aliases: self.type_aliases.clone(),

@@ -938,9 +938,58 @@ pub unsafe extern "C" fn bhc_lex_expect(expected: *const c_char, str_list: *mut 
     }
 }
 
+/// The digits of `radix` that start `chars`, as `(value, digits consumed)`,
+/// or `None` when no digit starts there (no sign, no leading space: `readHex`
+/// and friends read a bare natural number). Wraps on overflow.
+fn read_radix_prefix(chars: &[char], radix: u32) -> Option<(i64, usize)> {
+    let mut value: i64 = 0;
+    let mut used = 0;
+    while let Some(digit) = chars.get(used).and_then(|c| c.to_digit(radix)) {
+        value = value
+            .wrapping_mul(i64::from(radix))
+            .wrapping_add(i64::from(digit));
+        used += 1;
+    }
+    (used > 0).then_some((value, used))
+}
+
+/// `readHex`/`readOct`/`readDec :: ReadS a` at a machine-word type: `[(n,
+/// rest)]` for the digits of `radix` that start the string, or `[]`.
+///
+/// # Safety
+///
+/// `str_list` must be a BHC list of characters or a thunk evaluating to one.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_read_radix(radix: i64, str_list: *mut u8) -> *mut u8 {
+    unsafe {
+        let (cells, chars) = string_cells(str_list);
+        let radix = u32::try_from(radix).unwrap_or(10);
+        match read_radix_prefix(&chars, radix) {
+            Some((value, used)) => {
+                let rest = cells.get(used).copied().unwrap_or_else(|| alloc_nil());
+                let pair = alloc_con(0, &[bhc_rts_alloc::object::word_of_int(value), rest]);
+                alloc_cons(pair, alloc_nil())
+            }
+            None => alloc_nil(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_radix_reads_a_digit_prefix() {
+        let digits = |t: &str, r| read_radix_prefix(&t.chars().collect::<Vec<_>>(), r);
+        assert_eq!(digits("ff rest", 16), Some((255, 2)));
+        assert_eq!(digits("0A", 16), Some((10, 2)));
+        assert_eq!(digits("17x", 8), Some((15, 2)));
+        assert_eq!(digits("42", 10), Some((42, 2)));
+        assert_eq!(digits("g1", 16), None);
+        assert_eq!(digits(" 1", 16), None);
+        assert_eq!(digits("", 16), None);
+    }
 
     fn lexed(text: &str) -> Option<(String, String)> {
         let chars: Vec<char> = text.chars().collect();

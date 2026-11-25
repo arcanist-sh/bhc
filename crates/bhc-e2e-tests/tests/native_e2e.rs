@@ -1492,6 +1492,28 @@ fn test_tier3_show_types_native() {
 }
 
 #[test]
+fn test_tier2_unsigned_numeric_generalization_native() {
+    run_native_test(
+        "tier2_functions/unsigned_numeric_generalization",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_polymorphic_power_native() {
+    run_native_test("tier2_functions/polymorphic_power", Profile::Default);
+}
+
+/// Closure IO model only: Data.Fixed is bundled Haskell source.
+#[test]
+fn test_tier3_numeric_read_show_extras_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/numeric_read_show_extras", Profile::Default);
+}
+
+#[test]
 fn test_tier3_read_precedence_native() {
     run_native_test("tier3_io/read_precedence", Profile::Default);
 }

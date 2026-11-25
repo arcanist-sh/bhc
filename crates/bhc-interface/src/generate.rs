@@ -520,12 +520,19 @@ pub fn generate_interface(
                             .insert(name.to_string(), import_origin(name, false));
                     }
                 }
-                bhc_ast::Export::Type(ident, _, _) => {
+                bhc_ast::Export::Type(ident, children, _) => {
                     let name = ident.name.as_str();
                     if !local_types.contains(name) {
+                        // `type0:` for a type re-exported without children
+                        // (`module Data.Colour (Colour) where import
+                        // Data.Colour.Internal`): its constructors stay
+                        // hidden, as in GHC. Expanded, `Internal`'s `RGB`
+                        // constructor reached every importer and shadowed
+                        // `Data.Colour.RGB`'s.
+                        let key = if children.is_none() { "type0" } else { "type" };
                         iface
                             .reexports
-                            .insert(format!("type:{name}"), import_origin(name, true));
+                            .insert(format!("{key}:{name}"), import_origin(name, true));
                     }
                 }
                 bhc_ast::Export::Pattern(_, _) => {}

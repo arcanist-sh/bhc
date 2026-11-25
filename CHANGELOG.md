@@ -57,6 +57,10 @@ All notable changes to BHC are recorded here. The format follows
   compiled with `-c`, with its inferred type; importers could not find it.
 - A list pattern binding (`[x, y, z] = take 3 xs`) and an infix definition
   whose left operand is an as-pattern (`` c@(P a) `op` b = … ``) parse.
+- `readHex`, `readOct` and `readDec` at the machine-word types;
+  `showHex`/`showOct` at any of them (they were `Int`-only); `pi` at any
+  `Floating` type; a bundled `Data.Fixed` with `div'`, `mod'` and `divMod'`
+  (constrained to `RealFrac`).
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -78,6 +82,18 @@ All notable changes to BHC are recorded here. The format follows
   parses.
 - On WebAssembly, `show` and `print` of a `Char` give `'x'` (with GHC's
   escapes); they printed the character's code.
+- A function without a type signature is generalized over its numeric
+  classes, as in Haskell: `f a = 1 - a` is `Num a => a -> a`. It was fixed
+  at `Int` (`f 0.25` was rejected), and where it did generalize, its
+  `Double` copy kept `Int` literals and computed garbage (`g a = a + 1` at
+  `2.5` printed an integer) (#187).
+- `^` in a class-polymorphic function: its `Double` copy counted the
+  exponent down from `3.0` and never stopped.
+- A fractional value where a class-polymorphic body expects a machine word
+  is stored as its bits instead of failing code generation.
+- A type a module re-exports without its constructors (`module Data.Colour
+  (Colour)`) no longer brings them into importers under `-c`; `colour`'s
+  `RGB` constructor shadowed another module's.
 - `maxBound`/`minBound` at `Word8`, `Word16` and `Word32` are their own
   (they were `Int`'s).
 - The cached library package of `-c` builds is keyed by the compiler build

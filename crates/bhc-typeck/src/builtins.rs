@@ -6454,13 +6454,18 @@ impl Builtins {
             );
         }
 
-        // `pi` at fixed DefId 10351 (kept in sync with bhc-lower). `Double`,
-        // like `sqrt` and the other `Floating` builtins here.
-        env.register_value(
-            DefId::new(10351),
-            Symbol::intern("pi"),
-            Scheme::mono(self.double_ty.clone()),
-        );
+        // `pi` at fixed DefId 10351 (kept in sync with bhc-lower), at any
+        // `Floating` type: codegen's constant is an f64, which is also how a
+        // `Float` is stored. Typed `Double`, a `Floating a =>` function using
+        // it was "less polymorphic than its signature" (colour's `okLCh`).
+        {
+            let a = TyVar::new_star(0xFFFF_0000);
+            env.register_value(
+                DefId::new(10351),
+                Symbol::intern("pi"),
+                Scheme::poly(vec![a.clone()], Ty::Var(a)),
+            );
+        }
 
         // IORef operations at fixed DefIds 10400-10406, at their real types.
         // They used to take the reference as its own contents

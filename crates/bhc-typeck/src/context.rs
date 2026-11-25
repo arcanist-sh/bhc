@@ -3970,13 +3970,16 @@ impl TyCtxt {
                         ),
                     )
                 }
-                // showHex, showOct :: Int -> ShowS
+                // showHex, showOct :: Integral a => a -> ShowS, at the
+                // fixed-width types (codegen reads a machine word, and rejects
+                // an `Integer`). Typed `Int -> ShowS`, colour's `showHex` of a
+                // `Word8` channel was rejected.
                 "showHex" | "Numeric.showHex" | "showOct" | "Numeric.showOct" => {
                     let string = self.builtins.string_ty.clone();
-                    Scheme::mono(Ty::fun(
-                        self.builtins.int_ty.clone(),
-                        Ty::fun(string.clone(), string),
-                    ))
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(string.clone(), string)),
+                    )
                 }
                 "comparing" => {
                     let ordering_ty = Ty::Con(self.builtins.ordering_con.clone());
@@ -7041,6 +7044,15 @@ impl TyCtxt {
                     Scheme::poly(
                         vec![a.clone()],
                         Ty::fun(self.builtins.bool_ty.clone(), Ty::fun(reads.clone(), reads)),
+                    )
+                }
+                // readHex, readOct, readDec :: (Eq a, Num a) => ReadS a
+                "readHex" | "Numeric.readHex" | "readOct" | "Numeric.readOct" | "readDec"
+                | "Numeric.readDec" => {
+                    let pair = Ty::Tuple(vec![Ty::Var(a.clone()), self.builtins.string_ty.clone()]);
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(self.builtins.string_ty.clone(), Ty::List(Box::new(pair))),
                     )
                 }
                 // foldl1' :: (a -> a -> a) -> [a] -> a (Data.List)
@@ -10342,6 +10354,28 @@ impl TyCtxt {
                 }
             }
         }
+        // A FUNCTION binding without a signature is generalized over its
+        // class-constrained variables, as in Haskell: `f a = 1 - a` is
+        // `Num a => a -> a`. Defaulting them here fixed such a function at
+        // `Int` (`f 0.25` was rejected), and defaulting the body's recorded
+        // types later left `Int` literals in its `Double` copy, which then
+        // computed garbage (#187). A pattern binding (`x = 1 + 2`, or a
+        // point-free `f = \x -> …`) keeps the monomorphism restriction.
+        let unsigned_function = value_def.sig.is_none()
+            && !self.checking_instance_methods
+            && value_def
+                .equations
+                .first()
+                .is_some_and(|eq| !eq.pats.is_empty());
+        if unsigned_function {
+            // Fully resolved: the substitution is triangular, and one step of
+            // it can leave the argument at a variable the result is bound
+            // through (`g a = a + 1` read `v1 -> v2` with `v1 := v2`), which
+            // then is not quantified and is defaulted.
+            let resolved = self.subst.apply_resolved(&inferred_ty);
+            let candidates = self.generalize(&resolved).vars;
+            self.local_generalized_vars.extend(candidates);
+        }
         let unsolved = self.solve_constraints_partition(constraint_start);
         self.rigid_vars = outer_rigid;
         if check_context {
@@ -10351,7 +10385,11 @@ impl TyCtxt {
         }
 
         // Generalize and store the scheme
-        let final_ty = self.apply_subst(&inferred_ty);
+        let final_ty = if unsigned_function {
+            self.subst.apply_resolved(&inferred_ty)
+        } else {
+            self.apply_subst(&inferred_ty)
+        };
         if !self.checking_instance_methods && self.diag.error_count() == errors_at_start {
             self.check_ambiguous_container_number(value_def, &final_ty, &unsolved);
         }

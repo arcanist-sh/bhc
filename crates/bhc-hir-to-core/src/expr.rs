@@ -6743,11 +6743,39 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
 ///   built from it.
 /// - `asTypeOf x _ = x`, `unzip3` as three `map`s, and `foldl1'` as the
 ///   builtin `foldl1` (the same result).
+/// - `readHex`/`readOct`/`readDec` at a machine-word type, read by the
+///   runtime (`bhc_read_radix`).
 fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
     let bare = name.as_str().rsplit('.').next().unwrap_or("");
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
     let b = |n: &str| nullary_var(n, span);
     let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    if let Some(radix) = match bare {
+        "readHex" => Some(16),
+        "readOct" => Some(8),
+        "readDec" => Some(10),
+        _ => None,
+    } {
+        // At a machine-word result type only: an `Integer` reading is left
+        // to the stub (it would need a bignum).
+        let occ = ctx.resolved_expr_ty_opt(span);
+        let target = occ.as_ref().and_then(fun_result).and_then(|t| match t {
+            Ty::List(pair) => match *pair {
+                Ty::Tuple(parts) if parts.len() == 2 => Some(parts[0].clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        if matches!(&target, Some(Ty::Con(c)) if c.name.as_str() == "Integer") {
+            return None;
+        }
+        let s = ctx.fresh_var("$read_radix_s", Ty::Error, span);
+        let call = app(
+            app(b("$read_radix"), int(radix)),
+            core::Expr::Var(s.clone(), span),
+        );
+        return Some(core::Expr::Lam(s, Box::new(call), span));
+    }
     if bare == "foldl1'" {
         // The same result as the builtin `foldl1`.
         return Some(b("foldl1"));

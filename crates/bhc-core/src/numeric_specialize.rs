@@ -230,6 +230,33 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     Some(spec)
 }
 
+/// A variable's type in the copy. Every body type variable denotes the
+/// image, except the exponent of `^`/`^^`, which is its own integral type:
+/// left a variable, it is `Int`, the default. Mapped to the image, `x ^ 3`
+/// at `Double` was lowered with a `Double` exponent, and codegen failed to
+/// coerce it (colour's `Data.Colour.CIE`).
+fn substitute_var_ty(v: &Var, subst: &Subst) -> Ty {
+    let power = matches!(v.name.as_str().rsplit('.').next(), Some("^" | "^^"));
+    if power {
+        if let Ty::Fun(base, rest) = &v.ty {
+            if let Ty::Fun(exponent, result) = rest.as_ref() {
+                let exponent = match exponent.as_ref() {
+                    Ty::Var(_) => Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Int"),
+                        bhc_types::Kind::Star,
+                    )),
+                    other => subst.apply(other),
+                };
+                return Ty::Fun(
+                    Box::new(subst.apply(base)),
+                    Box::new(Ty::Fun(Box::new(exponent), Box::new(subst.apply(result)))),
+                );
+            }
+        }
+    }
+    subst.apply(&v.ty)
+}
+
 /// Give every binder of a copy a fresh id. Codegen keys facts about a local
 /// by its id (an `Integer`-typed binder takes the BigInt paths), so two
 /// copies of one body at different types must not share binders: the
@@ -475,7 +502,7 @@ fn collect_body_tyvars(e: &Expr, out: &mut Vec<TyVar>) {
 /// integer literal whose type becomes `Integer` or a floating type becomes a
 /// literal of that type (the generic body built a machine-int literal).
 fn substitute(e: &Expr, subst: &Subst) -> Expr {
-    let var = |v: &Var| Var::new(v.name, v.id, subst.apply(&v.ty));
+    let var = |v: &Var| Var::new(v.name, v.id, substitute_var_ty(v, subst));
     match e {
         Expr::Var(v, s) => Expr::Var(var(v), *s),
         Expr::Lit(lit, t, s) => {
@@ -605,7 +632,18 @@ fn propagate(e: &mut Expr, env: &mut FxHashMap<VarId, Ty>) {
                 }
                 if let Expr::Var(h, _) = cur {
                     let mut t = env.get(&h.id).cloned().unwrap_or_else(|| h.ty.clone());
-                    for _ in 0..spine.len() {
+                    // `^`/`^^`'s exponent is its own (integral) type, but the
+                    // copy maps every body type variable to the image, so the
+                    // head reads `Double -> Double -> Double`: typing the
+                    // exponent from it made `x ^ 3` count down from 3.0 and
+                    // never stop. Only the base is typed.
+                    let power = matches!(h.name.as_str().rsplit('.').next(), Some("^" | "^^"));
+                    let wanted = if power {
+                        spine.len().min(1)
+                    } else {
+                        spine.len()
+                    };
+                    for _ in 0..wanted {
                         match t {
                             Ty::Fun(a, r) => {
                                 params.push(*a);

@@ -4523,7 +4523,7 @@ impl Compiler {
         let mut reexports: Vec<(&String, &String)> = iface.reexports.iter().collect();
         // Types first: a re-exported `ExceptT (..)` brings its record fields
         // (`runExceptT`), which a later name-level entry then finds present.
-        reexports.sort_by_key(|(key, _)| (!key.starts_with("type:"), (*key).clone()));
+        reexports.sort_by_key(|(key, _)| (!key.starts_with("type"), (*key).clone()));
 
         // Whole-module re-exports: merge the origin module's full surface.
         for &(origin, kind) in &reexports {
@@ -4559,9 +4559,13 @@ impl Compiler {
             if origin == "*" {
                 continue;
             }
-            let (is_type, name) = match key.strip_prefix("type:") {
-                Some(n) => (true, n),
-                None => (false, key.as_str()),
+            // `type0:` is a type re-exported without its children.
+            let (is_type, abstract_type, name) = match key.strip_prefix("type:") {
+                Some(n) => (true, false, n),
+                None => match key.strip_prefix("type0:") {
+                    Some(n) => (true, true, n),
+                    None => (false, false, key.as_str()),
+                },
             };
             let sym = Symbol::intern(name);
             let present = if is_type {
@@ -4602,6 +4606,7 @@ impl Compiler {
                     };
                     let Some(hit) = hit else { continue };
                     let has_children = !is_type
+                        || abstract_type
                         || sub.class_methods.contains_key(&sym)
                         || sub.constructors.values().any(|c| c.type_con_name == sym);
                     if has_children {
@@ -4630,7 +4635,7 @@ impl Compiler {
             // origin here — otherwise `Text.Pandoc.Parsing` re-exporting
             // `HasMacros (..)` delivers the class but not `extractMacros`,
             // and `QuoteContext (..)` delivers the type but not `NoQuote`.
-            if is_type && resolved.is_some() {
+            if is_type && !abstract_type && resolved.is_some() {
                 if let Some(sub) = sub_exports {
                     if let Some(methods) = sub.class_methods.get(&sym) {
                         for method in methods {
@@ -8155,6 +8160,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.ByteString.Builder.Extra",
     "Data.Functor.Const",
     "Data.Complex",
+    "Data.Fixed",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
@@ -8217,6 +8223,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/Complex.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Complex.hs"),
+    ),
+    (
+        "Data/Fixed.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Fixed.hs"),
     ),
     (
         "Control/Monad/Fix.hs",

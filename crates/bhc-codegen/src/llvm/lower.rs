@@ -6283,6 +6283,31 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     })?;
                 Ok(result.into())
             }
+            // Float into a 64-bit integer slot: the word holding its f64 bits,
+            // the same representation a boxed Double has (the arm above). A
+            // class-polymorphic body is compiled at the word representation,
+            // and a fractional subexpression in it (`(6/29) ^ 2` in colour's
+            // `Data.Colour.CIE`) produced a double where the word was wanted.
+            (BasicValueEnum::FloatValue(f), inkwell::types::BasicTypeEnum::IntType(int_ty))
+                if int_ty.get_bit_width() == 64 =>
+            {
+                let f64_val = if f.get_type() == tm.f32_type() {
+                    self.builder()
+                        .build_float_ext(f, tm.f64_type(), "coerce_f32_to_f64")
+                        .map_err(|e| {
+                            CodegenError::Internal(format!("failed to extend f32: {:?}", e))
+                        })?
+                } else {
+                    f
+                };
+                let bits = self
+                    .builder()
+                    .build_bit_cast(f64_val, int_ty, "float_to_word")
+                    .map_err(|e| {
+                        CodegenError::Internal(format!("failed to cast float to word: {:?}", e))
+                    })?;
+                Ok(bits)
+            }
             _ => {
                 // Types don't match and we don't know how to coerce
                 Err(CodegenError::Internal(format!(
@@ -8921,6 +8946,34 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         .into(),
                 ))
             }
+            // `readHex`/`readOct`/`readDec` at a machine-word type:
+            // `bhc_read_radix(radix, text)` (hir-to-core passes the radix).
+            "$read_radix" => {
+                let radix = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("readHex: no radix".to_string()))?;
+                let radix = self.coerce_to_int(radix)?;
+                let radix = self.widen_to_i64(radix)?;
+                let text = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("readHex: no string".to_string()))?;
+                let text = self.value_to_ptr(text)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let i64_type = self.type_mapper().i64_type();
+                let f = match self.module.get_function("bhc_read_radix") {
+                    Some(f) => f,
+                    None => self.module.add_function(
+                        "bhc_read_radix",
+                        ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false),
+                    ),
+                };
+                Ok(self
+                    .builder()
+                    .build_call(f, &[radix.into(), text.into()], "read_radix")
+                    .map_err(|e| CodegenError::Internal(format!("readHex: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
             "$clz" | "$ctz" | "$popcnt" => {
                 let value = self
                     .lower_expr(args[0])?
@@ -9080,6 +9133,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .basic())
             }
             "showHex" | "Numeric.showHex" | "showOct" | "Numeric.showOct" => {
+                if self.builtin_at_integer(args[0]) {
+                    return Err(CodegenError::Internal(format!(
+                        "`{name}` of an `Integer` is not implemented by bhc (it reads a \
+                         machine word); convert a value that fits with `fromIntegral`"
+                    )));
+                }
                 let radix = if name.ends_with("showOct") { 8 } else { 16 };
                 let n = self
                     .lower_expr(args[0])?
@@ -68306,6 +68365,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$lex" => Some(1),
         "$clz" | "$ctz" | "$popcnt" => Some(1),
         "$lshr" => Some(2),
+        "$read_radix" => Some(2),
         "$lex_expect" => Some(2),
         "$printf_pad" => Some(4),
         "showHex" | "Numeric.showHex" | "showOct" | "Numeric.showOct" => Some(2),

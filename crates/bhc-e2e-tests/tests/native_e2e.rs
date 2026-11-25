@@ -1531,6 +1531,15 @@ fn test_tier3_monad_fail_generic_native() {
     run_native_test("tier3_io/monad_fail_generic", Profile::Default);
 }
 
+/// Closure IO model only: ReadP and ReadPrec are bundled Haskell source.
+#[test]
+fn test_tier3_readp_readprec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/readp_readprec", Profile::Default);
+}
+
 #[test]
 fn test_tier3_read_precedence_native() {
     run_native_test("tier3_io/read_precedence", Profile::Default);

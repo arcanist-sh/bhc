@@ -1214,7 +1214,12 @@ pub fn register_imported_names(
         || module_name.starts_with("Control.Monad.STM.")
         || module_name == "Control.Monad.ST"
         || module_name.starts_with("Control.Monad.ST.")
-        || module_name == "Data.STRef";
+        || module_name == "Data.STRef"
+        // ReadP's `many`, `get`, `optional`, `count` … are its own: the
+        // builtins of those names (Alternative's `many`, MonadState's `get`)
+        // are not Prelude names, and `many (satisfy isDigit)` ran the
+        // builtin `many` on a ReadP.
+        || module_name.starts_with("Text.ParserCombinators.");
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

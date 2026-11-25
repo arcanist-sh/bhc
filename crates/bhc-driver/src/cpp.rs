@@ -172,11 +172,24 @@ impl CppPreprocessor {
             }
             "include" => {
                 if self.is_active() {
-                    tracing::warn!(
-                        "CPP #include at line {} is not supported, skipping: {}",
-                        line_num,
-                        rest
-                    );
+                    let header = rest.trim().trim_matches(|c| matches!(c, '"' | '<' | '>'));
+                    if header == "MachDeps.h" {
+                        // GHC's machine-dependency constants (primitive's
+                        // `Data.Primitive.MachDeps` reads `SIZEOF_HSCHAR` …),
+                        // for bhc's 64-bit targets.
+                        for (name, value) in MACH_DEPS {
+                            self.config.defines.insert(
+                                (*name).to_string(),
+                                MacroDef::Object((*value).to_string()),
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            "CPP #include at line {} is not supported, skipping: {}",
+                            line_num,
+                            rest
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -1293,8 +1306,64 @@ fn min_version_macro((a, b, c): (u32, u32, u32)) -> MacroDef {
 // Tests
 // ============================================================================
 
+/// GHC's `MachDeps.h` constants for a 64-bit target (LP64): what
+/// `#include "MachDeps.h"` defines.
+const MACH_DEPS: &[(&str, &str)] = &[
+    ("SIZEOF_HSCHAR", "4"),
+    ("ALIGNMENT_HSCHAR", "4"),
+    ("SIZEOF_HSINT", "8"),
+    ("ALIGNMENT_HSINT", "8"),
+    ("SIZEOF_HSWORD", "8"),
+    ("ALIGNMENT_HSWORD", "8"),
+    ("SIZEOF_HSDOUBLE", "8"),
+    ("ALIGNMENT_HSDOUBLE", "8"),
+    ("SIZEOF_HSFLOAT", "4"),
+    ("ALIGNMENT_HSFLOAT", "4"),
+    ("SIZEOF_HSPTR", "8"),
+    ("ALIGNMENT_HSPTR", "8"),
+    ("SIZEOF_HSFUNPTR", "8"),
+    ("ALIGNMENT_HSFUNPTR", "8"),
+    ("SIZEOF_HSSTABLEPTR", "8"),
+    ("ALIGNMENT_HSSTABLEPTR", "8"),
+    ("SIZEOF_INT8", "1"),
+    ("ALIGNMENT_INT8", "1"),
+    ("SIZEOF_WORD8", "1"),
+    ("ALIGNMENT_WORD8", "1"),
+    ("SIZEOF_INT16", "2"),
+    ("ALIGNMENT_INT16", "2"),
+    ("SIZEOF_WORD16", "2"),
+    ("ALIGNMENT_WORD16", "2"),
+    ("SIZEOF_INT32", "4"),
+    ("ALIGNMENT_INT32", "4"),
+    ("SIZEOF_WORD32", "4"),
+    ("ALIGNMENT_WORD32", "4"),
+    ("SIZEOF_INT64", "8"),
+    ("ALIGNMENT_INT64", "8"),
+    ("SIZEOF_WORD64", "8"),
+    ("ALIGNMENT_WORD64", "8"),
+    ("SIZEOF_VOID_P", "8"),
+    ("SIZEOF_LONG", "8"),
+    ("SIZEOF_LONG_LONG", "8"),
+    ("SIZEOF_INT", "4"),
+    ("SIZEOF_SHORT", "2"),
+    ("SIZEOF_CHAR", "1"),
+    ("SIZEOF_DOUBLE", "8"),
+    ("SIZEOF_FLOAT", "4"),
+    ("WORD_SIZE_IN_BITS", "64"),
+    ("WORD_SIZE_IN_BITS_FLOAT", "64.0"),
+    ("TAG_BITS", "3"),
+    ("TAG_MASK", "7"),
+];
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mach_deps_include_defines_sizes() {
+        let out = preprocess("#include \"MachDeps.h\"\nx = SIZEOF_HSCHAR\ny = WORD_SIZE_IN_BITS\n");
+        assert!(out.contains("x = 4"), "{out}");
+        assert!(out.contains("y = 64"), "{out}");
+    }
+
     use super::*;
 
     fn preprocess(source: &str) -> String {

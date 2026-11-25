@@ -65,6 +65,11 @@ All notable changes to BHC are recorded here. The format follows
   so `fail` (and `return`, through its `Monad` superclass) work at `Maybe`,
   lists, `IO` and user monads; `fail` there was an unimplemented stub. With
   it, `colour` builds through hx.
+- `Text.ParserCombinators.ReadP` and `Text.ParserCombinators.ReadPrec`
+  (BHC-BRIEF-0006 step 4b), as bundled Haskell: base's combinators and
+  result order, `readP_to_S`, `readPrec_to_S`, `prec`/`step`/`reset`.
+- `#include "MachDeps.h"` defines GHC's machine-dependency constants
+  (`SIZEOF_HSINT`, `WORD_SIZE_IN_BITS`, …) for a 64-bit target.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 

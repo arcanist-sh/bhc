@@ -55,6 +55,10 @@ All notable changes to BHC are recorded here. The format follows
   type's `<>`, as base's default.
 - A function written without a type signature is exported from a module
   compiled with `-c`, with its inferred type; importers could not find it.
+- A quantified constraint (`(forall a. Eq a => Eq (t a)) =>`) in a class or
+  function context parses; it is dropped, as bhc does not reason with it.
+- A view pattern whose function is a lambda (`((\() -> True) -> False)`)
+  parses.
 - A list pattern binding (`[x, y, z] = take 3 xs`) and an infix definition
   whose left operand is an as-pattern (`` c@(P a) `op` b = … ``) parse.
 - `readHex`, `readOct` and `readDec` at the machine-word types;

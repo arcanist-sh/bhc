@@ -413,7 +413,25 @@ impl<'src> Parser<'src> {
     /// `parse_pattern` itself.
     fn parse_pattern_or_view(&mut self) -> ParseResult<Pat> {
         let start = self.current_span();
-        let first = self.parse_pattern()?;
+        let start_pos = self.pos;
+        let first = match self.parse_pattern() {
+            Ok(first) => first,
+            Err(err) => {
+                // A view expression that is no pattern at all, a lambda:
+                // `((\() -> True) -> False)` (th-abstraction). Read it as an
+                // expression up to the view arrow.
+                self.pos = start_pos;
+                if let Ok(view_expr) = self.parse_expr() {
+                    if self.eat(&TokenKind::Arrow) {
+                        let result_pat = self.parse_pattern()?;
+                        let span = start.to(result_pat.span());
+                        return Ok(Pat::View(Box::new(view_expr), Box::new(result_pat), span));
+                    }
+                }
+                self.pos = start_pos;
+                return Err(err);
+            }
+        };
 
         // Simple view pattern: `expr -> pat`
         if self.check(&TokenKind::Arrow) {

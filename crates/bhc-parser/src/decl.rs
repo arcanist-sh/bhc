@@ -2782,13 +2782,20 @@ impl<'src> Parser<'src> {
                 // - ConId Type... (normal constraint like Eq a)
                 // - Type ~ Type (type equality)
                 // - Type (just a type, might be part of equality)
-                let constraint = self.parse_constraint_item(start_span)?;
-                if let Some(c) = constraint {
-                    constraints.push(c);
+                // A quantified constraint is skipped (see
+                // `skip_quantified_constraint`).
+                if !self.skip_quantified_constraint() {
+                    let constraint = self.parse_constraint_item(start_span)?;
+                    if let Some(c) = constraint {
+                        constraints.push(c);
+                    }
                 }
 
                 // Parse more constraints
                 while self.eat(&TokenKind::Comma) {
+                    if self.skip_quantified_constraint() {
+                        continue;
+                    }
                     let c_start = self.current_span();
                     let constraint = self.parse_constraint_item(c_start)?;
                     if let Some(c) = constraint {

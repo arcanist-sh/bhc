@@ -1513,6 +1513,14 @@ fn test_tier2_multi_var_numeric_native() {
 }
 
 #[test]
+fn test_tier2_quantified_constraints_view_lambdas_native() {
+    run_native_test(
+        "tier2_functions/quantified_constraints_view_lambdas",
+        Profile::Default,
+    );
+}
+
+#[test]
 fn test_tier2_polymorphic_power_native() {
     run_native_test("tier2_functions/polymorphic_power", Profile::Default);
 }

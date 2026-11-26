@@ -4707,6 +4707,13 @@ impl Compiler {
                     .filter(|c| !c.is_empty() && *c != "*")
                     .find_map(|candidate| {
                         ctx.lookup_value(Symbol::intern(&format!("{candidate}.{name}")))
+                            // A name that is another builtin under a
+                            // different name (binary's `Data.Binary.Internal`
+                            // re-exporting `accursedUnutterablePerformIO`).
+                            .or_else(|| {
+                                bhc_lower::builtin_export_alias(candidate, name)
+                                    .and_then(|target| ctx.lookup_value(Symbol::intern(target)))
+                            })
                     })
             });
             let def_id = resolved.unwrap_or_else(|| {

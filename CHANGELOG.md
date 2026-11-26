@@ -81,6 +81,11 @@ All notable changes to BHC are recorded here. The format follows
   floating, `Char`, `Bool` and pointer types, and `Foreign.Marshal.Alloc`
   (`malloc`, `mallocBytes`, `calloc`, `alloca`, `allocaBytes`, `free`).
   Memory never moves and is not freed yet. `Foreign.C.ConstPtr` exists.
+- `Data.ByteString.Unsafe` (`unsafeTake`, `unsafeDrop`, `unsafeIndex`,
+  `unsafeHead`, …, `unsafeUseAsCString`, `unsafeUseAsCStringLen`) and
+  `Data.ByteString.Internal.accursedUnutterablePerformIO`, also through a
+  module that re-exports them; strict `splitAt` and `concat`. `some`/`many`
+  reach an `Alternative` instance's own definitions.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -123,6 +128,15 @@ All notable changes to BHC are recorded here. The format follows
 - A type a module re-exports without its constructors (`module Data.Colour
   (Colour)`) no longer brings them into importers under `-c`; `colour`'s
   `RGB` constructor shadowed another module's.
+- A qualified lazy ByteString type in a signature (`L.ByteString` under
+  `import qualified Data.ByteString.Lazy as L`) is the lazy type; it was the
+  strict one; so is a bare `ByteString` in a module that imports the type
+  unqualified from `Data.ByteString.Lazy` (pandoc's `Text.Pandoc.PDF`). The
+  lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
+  `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
+  ByteStrings, as the runtime implements them.
+- A strict ByteString inside a tuple or `Just` shows as its string; it
+  showed as an address.
 - `print` of a sized integer (`Int8` … `Word64`) computed at run time prints
   it; it printed an empty line or crashed (`print (fromIntegral n :: Int8)`).
 - `maxBound`/`minBound` at `Word8`, `Word16` and `Word32` are their own

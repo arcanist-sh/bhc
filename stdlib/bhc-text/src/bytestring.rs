@@ -158,6 +158,18 @@ pub extern "C" fn bhc_bs_unpack(bs: *const u8, index: i64) -> i64 {
     }
 }
 
+/// The address of a ByteString's first byte (its buffer plus its offset),
+/// as a word: `Data.ByteString.Unsafe.unsafeUseAsCString` hands it to
+/// foreign code (spec/BHC-BRIEF-0007). The bytes never move.
+///
+/// # Safety
+///
+/// `bs` must be a ByteString header.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_bs_data_address(bs: *const u8) -> i64 {
+    unsafe { bs_data_ptr(bs).add(bs_offset(bs)) as i64 }
+}
+
 /// Return the number of bytes in a ByteString (O(1)).
 #[no_mangle]
 pub extern "C" fn bhc_bs_length(bs: *const u8) -> i64 {

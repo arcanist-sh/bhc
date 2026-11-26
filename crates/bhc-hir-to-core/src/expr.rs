@@ -1931,6 +1931,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_instance_some_many(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_foreign_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -6933,6 +6936,54 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     Some(core::Expr::Lam(x, Box::new(body), span))
 }
 
+/// `some`/`many` at a type whose `Alternative` instance defines them (and
+/// has no context): that instance's method. They are not methods of bhc's
+/// builtin `Alternative` class, so binary's `instance Alternative Get`,
+/// whose `many p` recurses through `many`, reached the unimplemented
+/// builtin.
+fn lower_instance_some_many(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "some" | "many") {
+        return None;
+    }
+    // The type it is used at; inside the instance's own methods (which the
+    // type checker does not check for a builtin class), the instance's.
+    let ty = match ctx.resolved_expr_ty_opt(span).and_then(|t| fun_arg(&t)) {
+        Some(ty) => ty,
+        None if ctx.current_instance_class().map(|c| c.as_str()) == Some("Alternative") => {
+            ctx.current_instance_type()?.clone()
+        }
+        None => return None,
+    };
+    let head = {
+        let mut t = &ty;
+        while let Ty::App(f, _) = t {
+            t = f;
+        }
+        t.clone()
+    };
+    if !matches!(head, Ty::Con(_)) {
+        return None;
+    }
+    let (inst, _) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern("Alternative"), &head)
+        .or_else(|| {
+            ctx.class_registry()
+                .resolve_instance(Symbol::intern("Alternative"), &ty)
+        })?;
+    if !inst.instance_constraints.is_empty() {
+        return None;
+    }
+    let id = *inst.methods.get(&Symbol::intern(bare))?;
+    let method = ctx.lookup_var(id)?.clone();
+    Some(core::Expr::Var(method, span))
+}
+
 /// `mappend` at a type whose `Monoid` instance does not define it is the
 /// type's `Semigroup` `<>`, base's default (`mappend = (<>)`). colour's
 /// `instance Monoid (Colour a)` defines only `mempty` and `mconcat`, and
@@ -6993,6 +7044,75 @@ fn storable_layout(ty: &Ty) -> Option<(i64, i64)> {
 /// take the element type from the occurrence, and an element type without a
 /// layout here (a user `Storable` instance) is left to class dispatch.
 fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    // `Data.ByteString.splitAt n bs = (take n bs, drop n bs)`, over the
+    // builtins (binary's `Get.Internal`). By its full name: bare `splitAt`
+    // is the list function.
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.splitAt" | "Data.ByteString.Char8.splitAt"
+    ) {
+        // Typed, so the pair's type (and so how it is shown) is known.
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let pair_ty = Ty::Tuple(vec![bs_ty.clone(), bs_ty.clone()]);
+        let n = ctx.fresh_var("$bs_n", int_ty.clone(), span);
+        let bs = ctx.fresh_var("$bs_s", bs_ty.clone(), span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let half_ty = Ty::fun(int_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone()));
+        let half = |op: &str| app(app(typed(op, half_ty.clone()), var(&n)), var(&bs));
+        let pair_con_ty = Ty::fun(bs_ty.clone(), Ty::fun(bs_ty, pair_ty));
+        let pair = app(
+            app(typed("(,)", pair_con_ty), half("Data.ByteString.take")),
+            half("Data.ByteString.drop"),
+        );
+        return Some(core::Expr::Lam(
+            n,
+            Box::new(core::Expr::Lam(bs, Box::new(pair), span)),
+            span,
+        ));
+    }
+    // `Data.ByteString.concat = foldr append empty`, over the builtins.
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.concat" | "Data.ByteString.Char8.concat"
+    ) {
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let append = typed(
+            "Data.ByteString.append",
+            Ty::fun(bs_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone())),
+        );
+        let empty = typed("Data.ByteString.empty", bs_ty.clone());
+        let xs = ctx.fresh_var("$bs_xs", Ty::List(Box::new(bs_ty)), span);
+        let body = app(
+            app(app(nullary_var("foldr", span), append), empty),
+            core::Expr::Var(xs.clone(), span),
+        );
+        return Some(core::Expr::Lam(xs, Box::new(body), span));
+    }
     let bare = name.as_str().rsplit('.').next().unwrap_or("");
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
     let b = |n: &str| nullary_var(n, span);
@@ -7026,6 +7146,20 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             }));
         }
         "free" => return Some(lam1(ctx, &|p| app(b("$mem_free"), p))),
+        // unsafeUseAsCString bs f = f (address of bs's bytes); the bytes
+        // never move, and are not NUL-terminated (as in base).
+        "unsafeUseAsCString" => {
+            return Some(lam2(ctx, &|bs, f| app(f, app(b("$bs_address"), bs))));
+        }
+        "unsafeUseAsCStringLen" => {
+            return Some(lam2(ctx, &|bs, f| {
+                let pair = app(
+                    app(b("(,)"), app(b("$bs_address"), bs.clone())),
+                    app(b("Data.ByteString.length"), bs),
+                );
+                app(f, pair)
+            }));
+        }
         "mallocBytes" | "callocBytes" => return Some(lam1(ctx, &|n| app(b("$mem_alloc"), n))),
         "allocaBytes" => {
             // allocaBytes n f = $mem_alloc n >>= f (never reclaimed, as nothing is)

@@ -304,6 +304,7 @@ fn process_imports(
     search_paths: &[Utf8PathBuf],
     cache: &mut ModuleCache,
 ) {
+    ctx.bare_bytestring_lazy = ast::bare_bytestring_is_lazy(imports);
     for import in imports {
         // Get the full module name
         let module_name = import
@@ -659,6 +660,29 @@ fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
                     | "castWord32ToFloat"
                     | "castFloatToWord32"
             ))
+}
+
+/// The builtin a name of a module bhc provides stands for, when it is
+/// another builtin under a different name: `Data.ByteString.Unsafe`'s
+/// unchecked operations are the checked ones, and
+/// `accursedUnutterablePerformIO` is `unsafePerformIO`. Used where the module
+/// is imported and where another module re-exports the name (the driver's
+/// interface loading).
+#[must_use]
+pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> {
+    Some(match (module, export) {
+        ("Data.ByteString.Internal", "accursedUnutterablePerformIO" | "unsafeDupablePerformIO") => {
+            "unsafePerformIO"
+        }
+        ("Data.ByteString.Unsafe", "unsafeTake") => "Data.ByteString.take",
+        ("Data.ByteString.Unsafe", "unsafeDrop") => "Data.ByteString.drop",
+        ("Data.ByteString.Unsafe", "unsafeIndex") => "Data.ByteString.index",
+        ("Data.ByteString.Unsafe", "unsafeHead") => "Data.ByteString.head",
+        ("Data.ByteString.Unsafe", "unsafeTail") => "Data.ByteString.tail",
+        ("Data.ByteString.Unsafe", "unsafeLast") => "Data.ByteString.last",
+        ("Data.ByteString.Unsafe", "unsafeInit") => "Data.ByteString.init",
+        _ => return None,
+    })
 }
 
 fn register_standard_module_exports(
@@ -1821,6 +1845,22 @@ fn register_standard_module_exports(
         "Control.Monad.Identity" | "Data.Functor.Identity" => &["Identity", "runIdentity"],
         "Control.Monad.Fail" => &["MonadFail", "fail"],
         // === ByteString ===
+        // The unchecked operations are the builtins of the checked ones
+        // (bound in the alias table below); the CString ones are lowered in
+        // hir-to-core (spec/BHC-BRIEF-0007).
+        // `accursedUnutterablePerformIO` is `unsafePerformIO` (aliased below).
+        "Data.ByteString.Internal" => &["accursedUnutterablePerformIO", "unsafeDupablePerformIO"],
+        "Data.ByteString.Unsafe" => &[
+            "unsafeTake",
+            "unsafeDrop",
+            "unsafeIndex",
+            "unsafeHead",
+            "unsafeTail",
+            "unsafeLast",
+            "unsafeInit",
+            "unsafeUseAsCString",
+            "unsafeUseAsCStringLen",
+        ],
         "Data.ByteString" => &[
             "ByteString",
             "empty",
@@ -6284,8 +6324,11 @@ fn register_standard_module_exports(
                 | "Data.Foldable"
                 | "Data.Semigroup"
                 | "Data.Monoid"
+                | "Data.ByteString.Unsafe"
+                | "Data.ByteString.Internal"
         ) {
             let target = match (module_name, export) {
+                (m, e) if builtin_export_alias(m, e).is_some() => builtin_export_alias(m, e),
                 (_, "fmapDefault") => Some("fmap"),
                 (_, "foldMapDefault") => Some("foldMap"),
                 (_, "nubOrd" | "nubInt") => Some("nub"),
@@ -9386,7 +9429,12 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
         }
 
         ast::Type::Con(ident, _) => {
-            bhc_types::Ty::Con(bhc_types::TyCon::new(ident.name, bhc_types::Kind::Star))
+            let name = if ident.name.as_str() == "ByteString" && ctx.bare_bytestring_lazy {
+                Symbol::intern("LazyByteString")
+            } else {
+                ident.name
+            };
+            bhc_types::Ty::Con(bhc_types::TyCon::new(name, bhc_types::Kind::Star))
         }
 
         ast::Type::App(f, a, _) => {
@@ -9442,9 +9490,15 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
             // writer failed to check (`expected LazyText, found Text`).
             let qualifier = Symbol::intern(&module_name.to_string());
             ctx.qualified_type_names.insert(ident.name);
+            // Lazy `ByteString` likewise: binary's `fromLazyByteString ::
+            // L.ByteString -> Builder` was typed at the strict ByteString.
             let symbol =
                 if ident.name.as_str() == "Text" && ctx.qualifier_names_lazy_text(qualifier) {
                     Symbol::intern("LazyText")
+                } else if ident.name.as_str() == "ByteString"
+                    && ctx.qualifier_names_lazy_bytestring(qualifier)
+                {
+                    Symbol::intern("LazyByteString")
                 } else {
                     ident.name
                 };

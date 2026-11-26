@@ -346,6 +346,11 @@ pub struct LowerContext {
     /// `import_aliases`, which holds one module per alias: pandoc imports
     /// `Data.Text.Lazy` and `Data.Text.Lazy.Encoding` both `as TL`.
     lazy_text_qualifiers: rustc_hash::FxHashSet<Symbol>,
+    /// Likewise for the lazy ByteString modules (`L.ByteString`).
+    lazy_bytestring_qualifiers: rustc_hash::FxHashSet<Symbol>,
+    /// Whether this module's bare `ByteString` is the lazy one
+    /// ([`bhc_ast::bare_bytestring_is_lazy`]).
+    pub bare_bytestring_lazy: bool,
     /// Qualified imports: maps "Module.name" to the unqualified name for resolution
     qualified_names: FxHashMap<Symbol, Symbol>,
     /// Type signatures: maps function name to its declared type
@@ -394,6 +399,8 @@ impl LowerContext {
             prelude_values: FxHashMap::default(),
             import_aliases: FxHashMap::default(),
             lazy_text_qualifiers: rustc_hash::FxHashSet::default(),
+            lazy_bytestring_qualifiers: rustc_hash::FxHashSet::default(),
+            bare_bytestring_lazy: false,
             qualified_names: FxHashMap::default(),
             type_signatures: FxHashMap::default(),
             class_param_counts: FxHashMap::default(),
@@ -2857,6 +2864,9 @@ impl LowerContext {
         ) {
             self.lazy_text_qualifiers.insert(alias);
         }
+        if is_lazy_bytestring_module(module.as_str()) {
+            self.lazy_bytestring_qualifiers.insert(alias);
+        }
         self.import_aliases.insert(alias, module);
     }
 
@@ -2870,6 +2880,14 @@ impl LowerContext {
                 qualifier.as_str(),
                 "Data.Text.Lazy" | "Data.Text.Internal.Lazy"
             )
+    }
+
+    /// Whether a qualifier names a lazy ByteString module, as
+    /// [`Self::qualifier_names_lazy_text`] for Text.
+    #[must_use]
+    pub fn qualifier_names_lazy_bytestring(&self, qualifier: Symbol) -> bool {
+        self.lazy_bytestring_qualifiers.contains(&qualifier)
+            || is_lazy_bytestring_module(qualifier.as_str())
     }
 
     /// Every qualified spelling (`Alias.name`) registered for `unqualified`.
@@ -3177,4 +3195,12 @@ mod tests {
         let map_fn = Symbol::intern("map");
         assert!(ctx.lookup_value(map_fn).is_some());
     }
+}
+
+/// The modules whose `ByteString` is the lazy one.
+pub(crate) fn is_lazy_bytestring_module(module: &str) -> bool {
+    matches!(
+        module,
+        "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
+    )
 }

@@ -545,6 +545,52 @@ pub enum ImportSpec {
     Hiding(Vec<Import>),
 }
 
+/// Whether a module's bare `ByteString` (an unqualified type name) is the
+/// LAZY ByteString: it imports the type unqualified from a lazy ByteString
+/// module and not from a strict one. pandoc's `Text.Pandoc.PDF` has
+/// `import Data.ByteString.Lazy (ByteString)`, and its `ByteString`
+/// signatures are lazy.
+#[must_use]
+pub fn bare_bytestring_is_lazy(imports: &[ImportDecl]) -> bool {
+    let brings_bytestring = |import: &ImportDecl| {
+        if import.qualified {
+            return false;
+        }
+        let names_it = |items: &[Import]| {
+            items.iter().any(
+                |i| matches!(i, Import::Type(ident, _, _) if ident.name.as_str() == "ByteString"),
+            )
+        };
+        match &import.spec {
+            None => true,
+            Some(ImportSpec::Only(items)) => names_it(items),
+            Some(ImportSpec::Hiding(items)) => !names_it(items),
+        }
+    };
+    let module_of = |import: &ImportDecl| {
+        import
+            .module
+            .parts
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let lazy = imports.iter().any(|i| {
+        matches!(
+            module_of(i).as_str(),
+            "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8"
+        ) && brings_bytestring(i)
+    });
+    let strict = imports.iter().any(|i| {
+        matches!(
+            module_of(i).as_str(),
+            "Data.ByteString" | "Data.ByteString.Char8"
+        ) && brings_bytestring(i)
+    });
+    lazy && !strict
+}
+
 /// A single import item.
 #[derive(Clone, Debug)]
 pub enum Import {

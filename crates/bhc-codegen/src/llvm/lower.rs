@@ -8938,6 +8938,33 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "$mem_alloc" | "$mem_peek" | "$mem_poke" | "$mem_free" => {
                 self.lower_builtin_foreign_memory(name, args)
             }
+            // The address of a ByteString's bytes (`unsafeUseAsCString`).
+            "$bs_address" => {
+                let bs = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("bs address: no value".to_string()))?;
+                let bs = self.value_to_ptr(bs)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let i64_type = self.type_mapper().i64_type();
+                let f = match self.module.get_function("bhc_bs_data_address") {
+                    Some(f) => f,
+                    None => self.module.add_function(
+                        "bhc_bs_data_address",
+                        i64_type.fn_type(&[ptr_type.into()], false),
+                    ),
+                };
+                let address = self
+                    .builder()
+                    .build_call(f, &[bs.into()], "bs_address")
+                    .map_err(|e| CodegenError::Internal(format!("bs address: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal("bs address: void".to_string()))?
+                    .into_int_value();
+                Ok(Some(
+                    self.word_from_scalar(address, "bs_address_word")?.into(),
+                ))
+            }
             // `shiftR` at an unsigned type: a logical shift (`shiftR` is
             // arithmetic, right for the signed types).
             "$lshr" => {
@@ -32954,7 +32981,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     ShowCoerce::Double
                 } else if self.is_float_type(&ty) {
                     ShowCoerce::Float
-                } else if self.is_text_type(&ty) {
+                } else if self.is_text_type(&ty)
+                    || matches!(&ty, Ty::Con(c) if c.name.as_str() == "ByteString")
+                {
+                    // A strict ByteString has Text's layout, and shows as the
+                    // same quoted string; inside a tuple or `Just` it was
+                    // shown as its address.
                     ShowCoerce::Text
                 } else if self.is_string_type(&ty) {
                     ShowCoerce::StringList
@@ -68556,6 +68588,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$lshr" => Some(2),
         "$mem_alloc" | "$mem_free" => Some(1),
         "$mem_peek" => Some(3),
+        "$bs_address" => Some(1),
         "$mem_poke" => Some(4),
         "$read_radix" => Some(2),
         "$lex_expect" => Some(2),

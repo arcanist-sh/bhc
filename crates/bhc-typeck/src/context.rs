@@ -5158,14 +5158,16 @@ impl TyCtxt {
                     self.builtins.lazy_text_ty.clone(),
                     self.builtins.string_ty.clone(),
                 )),
-                // Data.Text.Lazy.Encoding: TL.Text -> BL.ByteString
+                // Data.Text.Lazy.Encoding: TL.Text -> BL.ByteString (the
+                // runtime's lazy chunks; typed strict, a `BL.ByteString`
+                // signature could not hold the result)
                 "Data.Text.Lazy.Encoding.encodeUtf8" => Scheme::mono(Ty::fun(
                     self.builtins.lazy_text_ty.clone(),
-                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.lazy_bs_ty.clone(),
                 )),
                 // Data.Text.Lazy.Encoding: BL.ByteString -> TL.Text
                 "Data.Text.Lazy.Encoding.decodeUtf8" => Scheme::mono(Ty::fun(
-                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.lazy_bs_ty.clone(),
                     self.builtins.lazy_text_ty.clone(),
                 )),
                 // The `'` (prime) decoders are total: they return
@@ -5174,18 +5176,22 @@ impl TyCtxt {
                 // polymorphic (a wildcard `Left _` binds it to anything).
                 "Data.Text.Encoding.decodeUtf8'"
                 | "Data.Text.Lazy.Encoding.decodeUtf8'" => {
-                    // ByteString -> Either e Text
+                    // ByteString -> Either e Text, or the lazy types for the
+                    // lazy module (pandoc's `utf8ToText` decodes a lazy one)
+                    let lazy = raw_name.starts_with("Data.Text.Lazy.");
+                    let (bytes, text) = if lazy {
+                        (self.builtins.lazy_bs_ty.clone(), self.builtins.lazy_text_ty.clone())
+                    } else {
+                        (self.builtins.bytestring_ty.clone(), self.builtins.text_ty.clone())
+                    };
                     let either_ty = Ty::App(
                         Box::new(Ty::App(
                             Box::new(Ty::Con(self.builtins.either_con.clone())),
                             Box::new(Ty::Var(a.clone())),
                         )),
-                        Box::new(self.builtins.text_ty.clone()),
+                        Box::new(text),
                     );
-                    Scheme::poly(
-                        vec![a.clone()],
-                        Ty::fun(self.builtins.bytestring_ty.clone(), either_ty),
-                    )
+                    Scheme::poly(vec![a.clone()], Ty::fun(bytes, either_ty))
                 }
                 // E.20: Data.ByteString — ByteString (constant)
                 "Data.ByteString.empty" => Scheme::mono(self.builtins.bytestring_ty.clone()),
@@ -7094,6 +7100,26 @@ impl TyCtxt {
                         Ty::fun(
                             Ty::Con(TyCon::new(Symbol::intern(source), Kind::Star)),
                             self.ptr_of(Ty::Var(a.clone())),
+                        ),
+                    )
+                }
+                // unsafeUseAsCString :: ByteString -> (CString -> IO a) -> IO a
+                "unsafeUseAsCString" | "unsafeUseAsCStringLen" => {
+                    let cchar = Ty::Con(TyCon::new(Symbol::intern("CChar"), Kind::Star));
+                    let cstring = self.ptr_of(cchar);
+                    let arg = if def_info.name.as_str() == "unsafeUseAsCStringLen" {
+                        Ty::Tuple(vec![cstring, self.builtins.int_ty.clone()])
+                    } else {
+                        cstring
+                    };
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            self.builtins.bytestring_ty.clone(),
+                            Ty::fun(
+                                Ty::fun(arg, self.io_of(Ty::Var(a.clone()))),
+                                self.io_of(Ty::Var(a.clone())),
+                            ),
                         ),
                     )
                 }
@@ -9019,6 +9045,26 @@ impl TyCtxt {
 
                 // Unknown builtins - skip here, will be handled in second pass
                 _ => continue,
+            };
+
+            // The lazy Char8 functions share the strict ones' schemes above,
+            // but take and give lazy ByteStrings (the runtime's
+            // `Data.ByteString.Lazy.Char8.unpack` walks lazy chunks). Typed
+            // strict, `LC.unpack` of an `L.ByteString` could not check. The
+            // lazy Text encodings likewise (pandoc's App decodes a PDF
+            // program's lazy output with `TE.decodeUtf8With`).
+            let scheme = if raw_name.starts_with("Data.ByteString.Lazy.Char8.")
+                || raw_name.starts_with("Data.Text.Lazy.Encoding.")
+            {
+                let strict = &self.builtins.bytestring_ty;
+                let lazy = &self.builtins.lazy_bs_ty;
+                Scheme {
+                    vars: scheme.vars.clone(),
+                    constraints: scheme.constraints.clone(),
+                    ty: replace_ty(&scheme.ty, strict, lazy),
+                }
+            } else {
+                scheme
             };
 
             // Register the builtin with its DefId from the lowering pass
@@ -11525,5 +11571,26 @@ mod tests {
         let user_ty = con("MyRecord", Kind::Star);
         assert!(!ctx.is_builtin_instance(Symbol::intern("Functor"), &user_ty));
         assert!(!ctx.is_builtin_instance(Symbol::intern("Foldable"), &user_ty));
+    }
+}
+
+/// `ty` with every occurrence of `from` replaced by `to`.
+fn replace_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
+    if ty == from {
+        return to.clone();
+    }
+    match ty {
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(replace_ty(a, from, to)),
+            Box::new(replace_ty(b, from, to)),
+        ),
+        Ty::App(f, x) => Ty::App(
+            Box::new(replace_ty(f, from, to)),
+            Box::new(replace_ty(x, from, to)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(replace_ty(e, from, to))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| replace_ty(t, from, to)).collect()),
+        Ty::Forall(vs, b) => Ty::Forall(vs.clone(), Box::new(replace_ty(b, from, to))),
+        other => other.clone(),
     }
 }

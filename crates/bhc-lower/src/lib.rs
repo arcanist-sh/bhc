@@ -56,7 +56,7 @@ pub use context::{
     InterfaceInstanceEntry, LowerContext, Scope, ScopeId, BUILTIN_DEF_LIMIT,
 };
 pub use loader::{ConstructorInfo, LoadError, ModuleCache, ModuleExports};
-pub use lower::{lower_module, lower_module_with_cache, LowerConfig};
+pub use lower::{builtin_export_alias, lower_module, lower_module_with_cache, LowerConfig};
 
 use bhc_span::Span;
 use thiserror::Error;

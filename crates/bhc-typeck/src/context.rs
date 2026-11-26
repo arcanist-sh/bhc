@@ -9747,6 +9747,14 @@ impl TyCtxt {
             for v in t.free_vars() {
                 if own.get(&v).is_none() {
                     let fresh = self.fresh_ty();
+                    // A Show instance's copy, back to the head's variable
+                    // (BHC-BRIEF-0008): lowering marks the head's parameters
+                    // in the body's types to show them through `targs`.
+                    if instance.class.as_str() == "Show" {
+                        if let Ty::Var(w) = &fresh {
+                            self.sig_var_origins.insert(w.id, v.id);
+                        }
+                    }
                     own.insert(&v, fresh);
                 }
             }
@@ -11445,8 +11453,10 @@ fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
             _ => None,
         };
     }
-    let shows = fun(string.clone(), string);
+    let shows = fun(string.clone(), string.clone());
     match method.as_str() {
+        // `show` too (BHC-BRIEF-0008): its body's `show x` needs `x`'s type.
+        "show" => Some(fun(t, string)),
         "showsPrec" => Some(fun(int, fun(t, shows))),
         "showList" => Some(fun(Ty::List(Box::new(t)), shows)),
         _ => None,

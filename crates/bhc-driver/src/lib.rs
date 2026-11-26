@@ -3185,6 +3185,14 @@ impl Compiler {
                         _ => None,
                     });
                     let is_newtype = newtype_def.is_some();
+                    let data_scheme = hir.items.iter().find_map(|item| match item {
+                        bhc_hir::Item::Data(d) => d
+                            .cons
+                            .iter()
+                            .find(|c| c.id == def_info.id)
+                            .and_then(|c| data_con_scheme(d, c)),
+                        _ => None,
+                    });
                     let con_info = bhc_lower::loader::ConstructorInfo {
                         def_id: def_info.id,
                         arity,
@@ -3193,7 +3201,7 @@ impl Compiler {
                         tag,
                         field_names,
                         is_newtype,
-                        type_scheme: newtype_def.and_then(newtype_con_scheme),
+                        type_scheme: newtype_def.and_then(newtype_con_scheme).or(data_scheme),
                     };
                     exports.constructors.insert(export_con_name, con_info);
                     // Also export constructor as a value (constructors are
@@ -7825,6 +7833,43 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
         nt.params.clone(),
         bhc_types::Ty::fun(field, head),
     ))
+}
+
+/// An ordinary data constructor's type, `forall params. fields -> T params`,
+/// for its export to modules compiled in the same build. Without it the
+/// importer synthesized one variable per field, unrelated to the result's:
+/// `Mk (1 :: Double) 2` stored the `2` as an `Int`, and an imported
+/// `Complex Double` showed its parts as bits. `None` for a GADT or
+/// existential constructor, or one whose fields mention no parameter (the
+/// synthesized type is then exact).
+fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc_types::Scheme> {
+    if data.is_gadt
+        || con.gadt_return_ty.is_some()
+        || !con.existential_vars.is_empty()
+        || !con.existential_context.is_empty()
+        || data.params.is_empty()
+    {
+        return None;
+    }
+    let fields: Vec<bhc_types::Ty> = match &con.fields {
+        bhc_hir::ConFields::Positional(tys) => tys.clone(),
+        bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+    };
+    if !fields.iter().any(|f| ty_mentions_any(f, &data.params)) {
+        return None;
+    }
+    let kind = data.params.iter().fold(bhc_types::Kind::Star, |k, p| {
+        bhc_types::Kind::Arrow(Box::new(p.kind.clone()), Box::new(k))
+    });
+    let head = data.params.iter().fold(
+        bhc_types::Ty::Con(bhc_types::TyCon::new(data.name, kind)),
+        |acc, p| bhc_types::Ty::App(Box::new(acc), Box::new(bhc_types::Ty::Var(p.clone()))),
+    );
+    let ty = fields
+        .into_iter()
+        .rev()
+        .fold(head, |acc, f| bhc_types::Ty::fun(f, acc));
+    Some(bhc_types::Scheme::poly(data.params.clone(), ty))
 }
 
 /// Each constructor's declared field types, by constructor name, from a

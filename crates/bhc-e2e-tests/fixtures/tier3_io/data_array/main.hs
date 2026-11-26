@@ -32,3 +32,6 @@ main = do
   print (range ((0, 0), (1, 1) :: (Int, Int)), index ((0, 0), (2, 3) :: (Int, Int)) (1, 2))
   print (elems (array (1, 3) [(3, 30), (1, 10), (2, 20)] :: Array Int Int))
   print (accumArray (+) 0 (0, 2) [(0, 1), (2, 5), (0, 3)] :: Array Int Int)
+  print grid
+  print letters
+  print (listArray (1, 2) ["one", "two"] :: Array Int String)

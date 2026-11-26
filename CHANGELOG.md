@@ -155,6 +155,13 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- A hand-written `Show` instance over a parameterized type shows its
+  parameters at their types (spec/BHC-BRIEF-0008): `instance Show a => Show
+  (C a)` printed a `Double` as its bits, a `Char` as a number and a pair or
+  `String` as an address. `Data.Array` and `Data.Complex` show correctly.
+- A data constructor imported from a module compiled in the same build has
+  its declared type: `Mk (1 :: Double) 2` stored the `2` as an `Int`, and
+  `Mk (1 :: Double) (2 :: Int)` was accepted.
 - A `Show` instance written by hand in another module is used by `print`
   and `show`; they printed a blank line or the value's address.
 - With two dictionaries of one class in scope (`f :: (Ix i, Ix j) => …`),

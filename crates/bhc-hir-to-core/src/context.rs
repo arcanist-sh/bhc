@@ -101,6 +101,10 @@ pub struct LowerContext {
     /// The type checker's `sig_var_origins` for this module
     /// (`crate::set_sig_var_origins`).
     pub(crate) sig_var_origins: FxHashMap<u32, u32>,
+    /// While lowering a hand-written Show instance's `$instance_showt_T`
+    /// (BHC-BRIEF-0008): its `targs` parameter, and the position among the
+    /// head type's arguments of each head variable (by id).
+    pub(crate) show_targs: Option<(Var, FxHashMap<u32, usize>)>,
 
     /// The type of each pattern-bound variable, from the checker
     /// (`TypedModule::binder_types`). Read only to give a binder its
@@ -336,6 +340,7 @@ impl LowerContext {
             expr_types: FxHashMap::default(),
             resolved_expr_types: FxHashMap::default(),
             sig_var_origins: FxHashMap::default(),
+            show_targs: None,
             binder_types: FxHashMap::default(),
             expected_arg_tys: FxHashMap::default(),
             method_level_active: FxHashSet::default(),
@@ -5726,6 +5731,100 @@ impl LowerContext {
         Some(Bind::NonRec(show_var, Box::new(body)))
     }
 
+    /// `$instance_showt_T = \targs x -> …` for a hand-written `Show` instance
+    /// over a parameterized type (BHC-BRIEF-0008): the instance's show (its
+    /// `show`, or `showsPrec 0 x ""`) lowered a second time with `targs` in
+    /// scope, so a `show`/`showsPrec` of a value whose type mentions the
+    /// head's variables shows it through their descriptors
+    /// (`lower_show_with_targs`). Codegen dispatches `print` at known type
+    /// arguments to it, as to a derived `$derived_showt_T`. `None` for any
+    /// other instance.
+    fn instance_showt_binding(
+        &mut self,
+        instance_def: &bhc_hir::InstanceDef,
+    ) -> LowerResult<Option<Bind>> {
+        if instance_def.class.as_str() != "Show" || instance_def.types.len() != 1 {
+            return Ok(None);
+        }
+        // The head's arguments, by position; only variable ones are marked.
+        let mut args = Vec::new();
+        let mut head = &instance_def.types[0];
+        while let Ty::App(f, a) = head {
+            args.push(a.as_ref());
+            head = f.as_ref();
+        }
+        args.reverse();
+        if !matches!(head, Ty::Con(_)) {
+            return Ok(None);
+        }
+        let positions: FxHashMap<u32, usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                Ty::Var(v) => Some((v.id, i)),
+                _ => None,
+            })
+            .collect();
+        if positions.is_empty() {
+            return Ok(None);
+        }
+        let method = instance_def
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == "show")
+            .or_else(|| {
+                instance_def
+                    .methods
+                    .iter()
+                    .find(|m| m.name.as_str() == "showsPrec")
+            });
+        let Some(method) = method else {
+            return Ok(None);
+        };
+        let span = method.span;
+        let enc = type_name_for_instance(&instance_def.types[0]);
+        let targs = self.fresh_var("$targs", Ty::Error, span);
+        let outer = self.show_targs.replace((targs.clone(), positions));
+        let lowered = self.lower_value_def(method);
+        self.show_targs = outer;
+        let Some(Bind::NonRec(_, body)) = lowered? else {
+            return Ok(None);
+        };
+        let x = self.fresh_var("$show_x", Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let call = if method.name.as_str() == "show" {
+            app(*body, core::Expr::Var(x.clone(), span))
+        } else {
+            let nil = core::Expr::Var(
+                Var {
+                    name: Symbol::intern("[]"),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            );
+            app(
+                app(
+                    app(
+                        *body,
+                        core::Expr::Lit(core::Literal::Int(0), Ty::Error, span),
+                    ),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                nil,
+            )
+        };
+        let showt_var =
+            self.named_var(Symbol::intern(&format!("$instance_showt_{enc}")), Ty::Error);
+        let showt = core::Expr::Lam(
+            targs,
+            Box::new(core::Expr::Lam(x, Box::new(call), span)),
+            span,
+        );
+        Ok(Some(Bind::NonRec(showt_var, Box::new(showt))))
+    }
+
     /// Whether `def_id` is a top-level value the module being lowered defines.
     pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
         self.local_value_defs.contains(&def_id)
@@ -6186,6 +6285,11 @@ impl LowerContext {
                         self.default_show_binding(instance_def, inst_constraints.len())
                     {
                         bindings.push(bind);
+                    }
+                    if inst_constraints.is_empty() {
+                        if let Some(bind) = self.instance_showt_binding(instance_def)? {
+                            bindings.push(bind);
+                        }
                     }
                     self.current_instance_type = prev_instance_type;
                     self.current_instance_types = prev_instance_types;

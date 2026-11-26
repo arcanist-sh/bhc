@@ -3272,6 +3272,22 @@ pub extern "C" fn bhc_show_with_targs(
     bhc_show_with_desc(ptr, desc)
 }
 
+/// [`bhc_show_with_targs`] at a precedence: `showsPrec d e` in a
+/// hand-written instance over a parameterized type (BHC-BRIEF-0008), where
+/// `e`'s type mentions the type's parameters.
+#[no_mangle]
+pub extern "C" fn bhc_show_with_targs_prec(
+    ptr: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+    prec: i64,
+) -> *mut c_char {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    let prec = i32::try_from(prec).unwrap_or(i32::MAX);
+    let result = unsafe { show_any_prec(ptr, &*desc, prec) };
+    CString::new(result).unwrap().into_raw()
+}
+
 /// Show any value using a recursive type descriptor.
 /// This is the main entry point for nested compound type show.
 #[no_mangle]

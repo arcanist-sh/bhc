@@ -2070,14 +2070,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let showt = sym.name.as_str().strip_prefix("$derived_showt_");
             let show = sym.name.as_str().strip_prefix("$derived_show_");
             let manual = sym.name.as_str().strip_prefix("$instance_show_");
-            let (rest, table_is_showt, arity) = match (showt, show, manual) {
-                (Some(rest), _, _) => (Some(rest), true, 2),
-                (None, Some(rest), _) => (Some(rest), false, 1),
-                (None, None, Some(rest)) => (Some(rest), false, 1),
+            let manual_t = sym.name.as_str().strip_prefix("$instance_showt_");
+            let (rest, table_is_showt, arity) = match (showt, show, manual, manual_t) {
+                (Some(rest), _, _, _) => (Some(rest), true, 2),
+                (None, Some(rest), _, _) => (Some(rest), false, 1),
+                (None, None, Some(rest), _) => (Some(rest), false, 1),
+                (None, None, None, Some(rest)) => (Some(rest), true, 2),
                 _ => (None, false, 0),
             };
             if let Some(rest) = rest {
-                let type_name = if manual.is_some() {
+                let type_name = if manual.is_some() || manual_t.is_some() {
                     Self::instance_head_key(rest).to_string()
                 } else {
                     Self::strip_deriving_counter_suffix(rest)
@@ -3785,6 +3787,23 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000512), show_with_targs);
+        // bhc_show_with_targs_prec(value, template, targs, prec) -> C string
+        // (BHC-BRIEF-0008)
+        let show_with_targs_prec = self.module.llvm_module().add_function(
+            "bhc_show_with_targs_prec",
+            ptr_type.fn_type(
+                &[
+                    ptr_type.into(),
+                    ptr_type.into(),
+                    ptr_type.into(),
+                    i64_type.into(),
+                ],
+                false,
+            ),
+            None,
+        );
+        self.functions
+            .insert(VarId::new(1000513), show_with_targs_prec);
 
         // ---- String RTS functions (VarId 1176-1179) ----
         // bhc_string_lines(str_ptr) -> ptr
@@ -8848,6 +8867,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "maximum" => self.lower_builtin_maximum(args[0]),
             "$null_targs" => Ok(Some(self.type_mapper().ptr_type().const_null().into())),
             "$show_field" => self.lower_show_field(args[0], args[1]),
+            "$show_field_prec" => self.lower_show_field_prec(args[0], args[1], args[2]),
             "minimum" => self.lower_builtin_minimum(args[0]),
             "elem" => self.lower_builtin_elem(args[0], args[1]),
             "notElem" => self.lower_builtin_not_elem(args[0], args[1]),
@@ -33341,6 +33361,46 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(list.into()))
     }
 
+    /// `$show_field_prec targs d e`: [`Self::lower_show_field`] at
+    /// precedence `d` (`showsPrec d e` in a hand-written instance,
+    /// BHC-BRIEF-0008).
+    fn lower_show_field_prec(
+        &mut self,
+        targs_expr: &Expr,
+        prec_expr: &Expr,
+        field: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let targs = self
+            .lower_expr(targs_expr)?
+            .ok_or_else(|| CodegenError::Internal("$show_field_prec: no targs".to_string()))?;
+        let targs = self.value_to_ptr(targs)?;
+        let prec = self
+            .lower_expr(prec_expr)?
+            .ok_or_else(|| CodegenError::Internal("$show_field_prec: no precedence".to_string()))?;
+        let prec = self.coerce_to_int(prec)?;
+        let val = self
+            .lower_expr(field)?
+            .ok_or_else(|| CodegenError::Internal("$show_field_prec: no value".to_string()))?;
+        let val = self.value_to_ptr(val)?;
+        let template = self.build_show_descriptor(field);
+        let rts_fn = *self.functions.get(&VarId::new(1000513)).ok_or_else(|| {
+            CodegenError::Internal("bhc_show_with_targs_prec not declared".to_string())
+        })?;
+        let cstr = self
+            .builder()
+            .build_call(
+                rts_fn,
+                &[val.into(), template.into(), targs.into(), prec.into()],
+                "show_field_prec",
+            )
+            .map_err(|e| CodegenError::Internal(format!("show_with_targs_prec: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("show_with_targs_prec: void".to_string()))?;
+        let list = self.cstring_to_char_list(cstr.into_pointer_value())?;
+        Ok(Some(list.into()))
+    }
+
     /// Build a descriptor for the element type of a list expression.
     /// A stand-in expression carrying just a type, for descriptor building.
     ///
@@ -54871,6 +54931,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     self.derived_showt_fns.insert(type_name.clone(), var.id);
                     self.tag_constructors_with_type(expr, &type_name);
                 }
+                // A hand-written instance's show over a parameterized type,
+                // taking its type arguments' descriptors (BHC-BRIEF-0008).
+                else if let Some(remainder) = name.strip_prefix("$instance_showt_") {
+                    let type_name = Self::instance_head_key(remainder).to_string();
+                    self.derived_showt_fns.insert(type_name, var.id);
+                }
                 // Detect auto-derived instance methods ($derived_show_TypeName_COUNTER)
                 else if let Some(remainder) = name.strip_prefix("$derived_show_") {
                     let type_name = Self::strip_deriving_counter_suffix(remainder);
@@ -68477,6 +68543,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         // Derived show of a parameterized type (#59)
         "$null_targs" => Some(0),
         "$show_field" => Some(2),
+        "$show_field_prec" => Some(3),
         // List operations
         "head" => Some(1),
         "tail" => Some(1),

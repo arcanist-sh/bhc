@@ -340,6 +340,11 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
         Expr::Con(def_ref) => lower_con(ctx, def_ref),
 
         Expr::App(f, x, span) => {
+            if ctx.show_targs.is_some() {
+                if let Some(e) = lower_show_with_targs(ctx, expr, *span)? {
+                    return Ok(e);
+                }
+            }
             let mut head = f.as_ref();
             while let Expr::App(g, _, _) = head {
                 head = g.as_ref();
@@ -13058,5 +13063,139 @@ mod tests {
         ];
         let result = lower_list(&mut ctx, &elems, Span::default());
         assert!(result.is_ok());
+    }
+}
+
+/// Inside a hand-written Show instance's `$instance_showt_T`
+/// (BHC-BRIEF-0008, `ctx.show_targs`): `show e`, `shows e` and
+/// `showsPrec d e` where `e`'s type mentions the instance head's variables,
+/// shown through the descriptors in `targs` (`$show_field`,
+/// `$show_field_prec`), the type's parameters marked `$targ<i>` as a derived
+/// show marks them. Further arguments (`showsPrec d e s`) are applied to the
+/// result. `None` for any other application.
+fn lower_show_with_targs(
+    ctx: &mut LowerContext,
+    app_expr: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let mut args = Vec::new();
+    let mut head = app_expr;
+    while let hir::Expr::App(f, a, _) = head {
+        args.push(a.as_ref());
+        head = f.as_ref();
+    }
+    args.reverse();
+    let hir::Expr::Var(def_ref) = head else {
+        return Ok(None);
+    };
+    let Some(name) = ctx.lookup_var(def_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    let (prec, value, rest) = match (name.as_str(), args.as_slice()) {
+        ("show" | "shows", [e, rest @ ..]) => (None, *e, rest),
+        ("showsPrec", [d, e, rest @ ..]) => (Some(*d), *e, rest),
+        _ => return Ok(None),
+    };
+    let Some((targs, positions)) = ctx.show_targs.clone() else {
+        return Ok(None);
+    };
+    let Some(value_ty) = ctx.resolved_expr_ty_opt(value.span()) else {
+        return Ok(None);
+    };
+    let marked = mark_show_head_vars(ctx, &value_ty, &positions);
+    if !mentions_targ(&marked) {
+        return Ok(None);
+    }
+    // The value at its marked type: a reflexive cast, which the simplifier
+    // keeps (a `let` of it was inlined away, losing the type), and codegen
+    // lowers as the value while `build_show_descriptor` reads its type.
+    let value_core = lower_expr(ctx, value)?;
+    let typed_value = core::Expr::Cast(
+        Box::new(value_core),
+        core::Coercion {
+            source_ty: value_ty,
+            result_ty: marked,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    );
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let targs_e = core::Expr::Var(targs, span);
+    let shown = match prec {
+        None => app(app(nullary_var("$show_field", span), targs_e), typed_value),
+        Some(d) => {
+            let d_core = lower_expr(ctx, d)?;
+            app(
+                app(app(nullary_var("$show_field_prec", span), targs_e), d_core),
+                typed_value,
+            )
+        }
+    };
+    // `show e` is the string; `shows e` and `showsPrec d e` are `(str ++)`.
+    let mut result = if name.as_str() == "show" {
+        shown
+    } else {
+        let s = ctx.fresh_var("$show_s", Ty::Error, span);
+        let body = app(
+            app(nullary_var("++", span), shown),
+            core::Expr::Var(s.clone(), span),
+        );
+        core::Expr::Lam(s, Box::new(body), span)
+    };
+    for arg in rest {
+        let arg_core = lower_expr(ctx, arg)?;
+        result = app(result, arg_core);
+    }
+    Ok(Some(result))
+}
+
+/// `ty` with each type variable that stands for an instance head's variable
+/// (through `sig_var_origins`, possibly several copies deep) replaced by
+/// `$targ<position>`.
+fn mark_show_head_vars(
+    ctx: &LowerContext,
+    ty: &Ty,
+    positions: &rustc_hash::FxHashMap<u32, usize>,
+) -> Ty {
+    match ty {
+        Ty::Var(v) => {
+            let mut id = v.id;
+            for _ in 0..4 {
+                if let Some(&i) = positions.get(&id) {
+                    return Ty::Con(TyCon::new(Symbol::intern(&format!("$targ{i}")), Kind::Star));
+                }
+                match ctx.sig_var_origins.get(&id) {
+                    Some(&next) => id = next,
+                    None => break,
+                }
+            }
+            ty.clone()
+        }
+        Ty::App(f, a) => Ty::App(
+            Box::new(mark_show_head_vars(ctx, f, positions)),
+            Box::new(mark_show_head_vars(ctx, a, positions)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(mark_show_head_vars(ctx, a, positions)),
+            Box::new(mark_show_head_vars(ctx, b, positions)),
+        ),
+        Ty::List(a) => Ty::List(Box::new(mark_show_head_vars(ctx, a, positions))),
+        Ty::Tuple(ts) => Ty::Tuple(
+            ts.iter()
+                .map(|t| mark_show_head_vars(ctx, t, positions))
+                .collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+/// Whether `ty` mentions a `$targ<i>` marker.
+fn mentions_targ(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(c) => c.name.as_str().starts_with("$targ"),
+        Ty::App(f, a) | Ty::Fun(f, a) => mentions_targ(f) || mentions_targ(a),
+        Ty::List(a) => mentions_targ(a),
+        Ty::Tuple(ts) => ts.iter().any(mentions_targ),
+        _ => false,
     }
 }

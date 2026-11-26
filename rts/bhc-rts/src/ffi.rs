@@ -2903,6 +2903,13 @@ pub struct ShowTypeDesc {
     pub child1: *const ShowTypeDesc,
     /// Second child descriptor (snd for Tuple2, right for Either).
     pub child2: *const ShowTypeDesc,
+    /// For a user type (tags 14 and 19), its equality: `fn(env, a, b) ->
+    /// Bool` for tag 14, `fn(env, targs, a, b) -> Bool` for tag 19 (its
+    /// `$…_eqt_T`, BHC-BRIEF-0009). Null when not known; [`eq_any`] then
+    /// compares the two words.
+    pub eq_fn: *const (),
+    /// Likewise its ordering, returning an `Ordering`. Null when not known.
+    pub cmp_fn: *const (),
 }
 
 /// A `Float` held in a value word.
@@ -3255,6 +3262,8 @@ unsafe fn resolve_show_desc(
             tag: d.tag,
             child1,
             child2,
+            eq_fn: d.eq_fn,
+            cmp_fn: d.cmp_fn,
         }))
     }
 }
@@ -3286,6 +3295,237 @@ pub extern "C" fn bhc_show_with_targs_prec(
     let prec = i32::try_from(prec).unwrap_or(i32::MAX);
     let result = unsafe { show_any_prec(ptr, &*desc, prec) };
     CString::new(result).unwrap().into_raw()
+}
+
+// ----------------------------------------------------------------------------
+// Eq and Ord by descriptor (BHC-BRIEF-0009)
+// ----------------------------------------------------------------------------
+
+/// `a == b` at the type `desc` describes: a value of a derived or
+/// hand-written instance's head variable, whose type compiled code knows only
+/// through the instance's `targs`. The structure follows [`show_any`].
+///
+/// # Safety
+///
+/// `a` and `b` are values of the type `desc` describes.
+unsafe fn eq_any(a: *const u8, b: *const u8, desc: &ShowTypeDesc) -> bool {
+    unsafe { compare_any_with(a, b, desc, true) == std::cmp::Ordering::Equal }
+}
+
+/// `compare a b` at the type `desc` describes (see [`eq_any`]).
+///
+/// # Safety
+///
+/// As for [`eq_any`].
+unsafe fn compare_any(a: *const u8, b: *const u8, desc: &ShowTypeDesc) -> std::cmp::Ordering {
+    unsafe { compare_any_with(a, b, desc, false) }
+}
+
+/// The shared walk. With `eq_only`, a user type is compared by its equality
+/// (answering `Equal` or `Less` for unequal), so a type with `Eq` and no
+/// `Ord` is still usable for `==`.
+unsafe fn compare_any_with(
+    a: *const u8,
+    b: *const u8,
+    desc: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // Not forced: a value at a type-variable position may be a raw scalar,
+    // which `bhc_force` cannot tell from a pointer (as in `show_any`).
+    unsafe {
+        match desc.tag {
+            0 => object::int_of(a).cmp(&object::int_of(b)),
+            1 => object::double_of(a)
+                .partial_cmp(&object::double_of(b))
+                .unwrap_or(Ordering::Less),
+            2 => float_of(a)
+                .partial_cmp(&float_of(b))
+                .unwrap_or(Ordering::Less),
+            3 => nullary_tag(a, 1).cmp(&nullary_tag(b, 1)),
+            4 => object::char_of(a).cmp(&object::char_of(b)),
+            // A String compares by code point; UTF-8 byte order agrees.
+            5 => read_char_list(a).cmp(&read_char_list(b)),
+            6 => Ordering::Equal,
+            7 => nullary_tag(a, 2).cmp(&nullary_tag(b, 2)),
+            8 => bhc_text_show_str(a).cmp(&bhc_text_show_str(b)),
+            9 => integer(a).cmp(integer(b)),
+            10 => compare_lists(a, b, &*desc.child1, eq_only),
+            11 => {
+                // Nothing (tag 0) < Just.
+                let (ta, tb) = (object::tag(a), object::tag(b));
+                if ta != tb || ta == 0 {
+                    return ta.cmp(&tb);
+                }
+                compare_any_with(
+                    object::field(a, 0),
+                    object::field(b, 0),
+                    &*desc.child1,
+                    eq_only,
+                )
+            }
+            12 => compare_any_with(
+                object::field(a, 0),
+                object::field(b, 0),
+                &*desc.child1,
+                eq_only,
+            )
+            .then_with(|| {
+                compare_any_with(
+                    object::field(a, 1),
+                    object::field(b, 1),
+                    &*desc.child2,
+                    eq_only,
+                )
+            }),
+            13 => {
+                // Left (tag 0) < Right.
+                let (ta, tb) = (object::tag(a), object::tag(b));
+                if ta != tb {
+                    return ta.cmp(&tb);
+                }
+                let side = if ta == 0 { desc.child1 } else { desc.child2 };
+                compare_any_with(object::field(a, 0), object::field(b, 0), &*side, eq_only)
+            }
+            15 => {
+                let count = desc.child2 as usize;
+                let descs = desc.child1 as *const *const ShowTypeDesc;
+                for i in 0..count {
+                    let o = compare_any_with(
+                        object::field(a, i),
+                        object::field(b, i),
+                        &**descs.add(i),
+                        eq_only,
+                    );
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            }
+            14 | 19 => compare_user(a, b, desc, eq_only),
+            21 => match bhc_rational_compare(a.cast_mut(), b.cast_mut()) {
+                -1 => Ordering::Less,
+                0 => Ordering::Equal,
+                _ => Ordering::Greater,
+            },
+            // Unknown, or a placeholder with no type argument: the words.
+            _ => object::order_key(a).cmp(&object::order_key(b)),
+        }
+    }
+}
+
+/// Two lists, element by element, then by length.
+unsafe fn compare_lists(
+    mut a: *const u8,
+    mut b: *const u8,
+    elem: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    unsafe {
+        loop {
+            let (ta, tb) = (object::tag(a), object::tag(b));
+            match (ta == 0, tb == 0) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                (false, false) => {}
+            }
+            let o = compare_any_with(object::field(a, 0), object::field(b, 0), elem, eq_only);
+            if o != Ordering::Equal {
+                return o;
+            }
+            a = bhc_force(object::field(a, 1)).cast_const();
+            b = bhc_force(object::field(b, 1)).cast_const();
+        }
+    }
+}
+
+/// A user type by its own `==` / `compare` (the descriptor's `eq_fn` and
+/// `cmp_fn`); with neither known, by the words.
+unsafe fn compare_user(
+    a: *const u8,
+    b: *const u8,
+    desc: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let targs = desc.child2.cast::<*const ShowTypeDesc>();
+    let from_tag = |t: i64| match t {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    };
+    unsafe {
+        if !desc.cmp_fn.is_null() && !eq_only {
+            let r = if desc.tag == 19 {
+                let f: extern "C" fn(
+                    *const u8,
+                    *const *const ShowTypeDesc,
+                    *const u8,
+                    *const u8,
+                ) -> *const u8 = std::mem::transmute(desc.cmp_fn);
+                f(std::ptr::null(), targs, a, b)
+            } else {
+                let f: extern "C" fn(*const u8, *const u8, *const u8) -> *const u8 =
+                    std::mem::transmute(desc.cmp_fn);
+                f(std::ptr::null(), a, b)
+            };
+            return from_tag(nullary_tag(r, 2));
+        }
+        if !desc.eq_fn.is_null() {
+            let r = if desc.tag == 19 {
+                let f: extern "C" fn(
+                    *const u8,
+                    *const *const ShowTypeDesc,
+                    *const u8,
+                    *const u8,
+                ) -> *const u8 = std::mem::transmute(desc.eq_fn);
+                f(std::ptr::null(), targs, a, b)
+            } else {
+                let f: extern "C" fn(*const u8, *const u8, *const u8) -> *const u8 =
+                    std::mem::transmute(desc.eq_fn);
+                f(std::ptr::null(), a, b)
+            };
+            return if nullary_tag(r, 1) != 0 {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            };
+        }
+        object::order_key(a).cmp(&object::order_key(b))
+    }
+}
+
+/// `a == b` by a descriptor TEMPLATE filled from `targs`: a value of a
+/// type parameter inside an `Eq` instance (BHC-BRIEF-0009). 1 or 0.
+#[no_mangle]
+pub extern "C" fn bhc_eq_with_targs(
+    a: *const u8,
+    b: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> i64 {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    i64::from(unsafe { eq_any(a, b, &*desc) })
+}
+
+/// `compare a b` by a descriptor template filled from `targs`, as the
+/// `Ordering` constructor tag: 0 `LT`, 1 `EQ`, 2 `GT`.
+#[no_mangle]
+pub extern "C" fn bhc_compare_with_targs(
+    a: *const u8,
+    b: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> i64 {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    match unsafe { compare_any(a, b, &*desc) } {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    }
 }
 
 /// Show any value using a recursive type descriptor.

@@ -13091,6 +13091,9 @@ fn lower_show_with_targs(
     let Some(name) = ctx.lookup_var(def_ref.def_id).map(|v| v.name) else {
         return Ok(None);
     };
+    if let ("==" | "/=" | "compare", [a, b, rest @ ..]) = (name.as_str(), args.as_slice()) {
+        return lower_compare_with_targs(ctx, name.as_str(), a, b, rest, span);
+    }
     let (prec, value, rest) = match (name.as_str(), args.as_slice()) {
         ("show" | "shows", [e, rest @ ..]) => (None, *e, rest),
         ("showsPrec", [d, e, rest @ ..]) => (Some(*d), *e, rest),
@@ -13198,4 +13201,66 @@ fn mentions_targ(ty: &Ty) -> bool {
         Ty::Tuple(ts) => ts.iter().any(mentions_targ),
         _ => false,
     }
+}
+
+/// `a == b`, `a /= b` or `compare a b` inside an instance's targs form
+/// (BHC-BRIEF-0009) where the operands' type mentions the head's variables:
+/// `$eq_field targs a b` (negated for `/=`) or `$compare_field targs a b`,
+/// the operands at their marked type.
+fn lower_compare_with_targs(
+    ctx: &mut LowerContext,
+    op: &str,
+    a: &hir::Expr,
+    b: &hir::Expr,
+    rest: &[&hir::Expr],
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let Some((targs, positions)) = ctx.show_targs.clone() else {
+        return Ok(None);
+    };
+    let Some(operand_ty) = ctx
+        .resolved_expr_ty_opt(a.span())
+        .or_else(|| ctx.resolved_expr_ty_opt(b.span()))
+    else {
+        return Ok(None);
+    };
+    let marked = mark_show_head_vars(ctx, &operand_ty, &positions);
+    if !mentions_targ(&marked) {
+        return Ok(None);
+    }
+    let typed = |ctx: &mut LowerContext, e: &hir::Expr| -> LowerResult<core::Expr> {
+        let core_e = lower_expr(ctx, e)?;
+        Ok(core::Expr::Cast(
+            Box::new(core_e),
+            core::Coercion {
+                source_ty: operand_ty.clone(),
+                result_ty: marked.clone(),
+                kind: core::CoercionKind::Refl,
+            },
+            span,
+        ))
+    };
+    let a_core = typed(ctx, a)?;
+    let b_core = typed(ctx, b)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let prim = if op == "compare" {
+        "$compare_field"
+    } else {
+        "$eq_field"
+    };
+    let mut result = app(
+        app(
+            app(nullary_var(prim, span), core::Expr::Var(targs, span)),
+            a_core,
+        ),
+        b_core,
+    );
+    if op == "/=" {
+        result = app(nullary_var("not", span), result);
+    }
+    for arg in rest {
+        let arg_core = lower_expr(ctx, arg)?;
+        result = app(result, arg_core);
+    }
+    Ok(Some(result))
 }

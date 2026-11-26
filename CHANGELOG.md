@@ -155,6 +155,13 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- `==`, `compare` and the orderings at a parameterized type compare its
+  parameters at their types (spec/BHC-BRIEF-0009), for derived and
+  hand-written instances, local or imported: `P "ab" == P "ab"` with
+  `data P a = P a deriving Eq` was `False`, as was `C "ab" == C "ab"` under
+  `instance Eq a => Eq (C a)`. The runtime compares by type descriptor.
+  The eager IO model leaves some `==` at a derived type untyped, which keeps
+  the old behaviour there.
 - A hand-written `Show` instance over a parameterized type shows its
   parameters at their types (spec/BHC-BRIEF-0008): `instance Show a => Show
   (C a)` printed a `Double` as its bits, a `Char` as a number and a pair or

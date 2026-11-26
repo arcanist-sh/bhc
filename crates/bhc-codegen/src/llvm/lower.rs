@@ -482,6 +482,11 @@ pub struct Lowering<'ctx, 'm> {
     /// Type name -> its `$derived_showt_<T>` (a parameterized type's show,
     /// taking the type arguments' descriptors first; #59).
     derived_showt_fns: FxHashMap<String, VarId>,
+    /// Type name -> its `==` taking its type arguments' descriptors
+    /// (`$derived_eqt_T` / `$instance_eqt_T`, BHC-BRIEF-0009).
+    derived_eqt_fns: FxHashMap<String, VarId>,
+    /// Type name -> its `compare` taking its type arguments' descriptors.
+    derived_comparet_fns: FxHashMap<String, VarId>,
     /// Map from type name → VarId of the $derived_read_TypeName function.
     derived_read_fns: FxHashMap<String, VarId>,
     /// Map from type name → VarId of the $derived_eq_TypeName function.
@@ -633,6 +638,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             writer_t_functions: FxHashSet::default(),
             derived_show_fns: FxHashMap::default(),
             derived_showt_fns: FxHashMap::default(),
+            derived_eqt_fns: FxHashMap::default(),
+            derived_comparet_fns: FxHashMap::default(),
             derived_read_fns: FxHashMap::default(),
             derived_eq_fns: FxHashMap::default(),
             derived_compare_fns: FxHashMap::default(),
@@ -701,6 +708,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             writer_t_functions: FxHashSet::default(),
             derived_show_fns: FxHashMap::default(),
             derived_showt_fns: FxHashMap::default(),
+            derived_eqt_fns: FxHashMap::default(),
+            derived_comparet_fns: FxHashMap::default(),
             derived_read_fns: FxHashMap::default(),
             derived_eq_fns: FxHashMap::default(),
             derived_compare_fns: FxHashMap::default(),
@@ -2078,6 +2087,44 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 (None, None, None, Some(rest)) => (Some(rest), true, 2),
                 _ => (None, false, 0),
             };
+            // `==` / `compare` taking type-argument descriptors, imported
+            // (BHC-BRIEF-0009).
+            let eqt_like = [
+                ("$derived_eqt_", false, true),
+                ("$derived_comparet_", false, false),
+                ("$instance_eqt_", true, true),
+                ("$instance_comparet_", true, false),
+            ]
+            .into_iter()
+            .find_map(|(prefix, manual, eq)| {
+                sym.name
+                    .as_str()
+                    .strip_prefix(prefix)
+                    .map(|r| (r, manual, eq))
+            });
+            if let Some((rest, manual, eq)) = eqt_like {
+                let type_name = if manual {
+                    Self::instance_head_key(rest).to_string()
+                } else {
+                    Self::strip_deriving_counter_suffix(rest)
+                };
+                let known = if eq {
+                    self.derived_eqt_fns.contains_key(&type_name)
+                } else {
+                    self.derived_comparet_fns.contains_key(&type_name)
+                };
+                if sym.param_count == 3 && !known {
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static NEXT_EQT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 6_000_000);
+                    let id = VarId::new(NEXT_EQT_ID.fetch_sub(1, Ordering::Relaxed));
+                    self.functions.insert(id, fn_val);
+                    if eq {
+                        self.derived_eqt_fns.insert(type_name, id);
+                    } else {
+                        self.derived_comparet_fns.insert(type_name, id);
+                    }
+                }
+            }
             if let Some(rest) = rest {
                 let type_name = if manual.is_some() || manual_t.is_some() {
                     Self::instance_head_key(rest).to_string()
@@ -3804,6 +3851,27 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         );
         self.functions
             .insert(VarId::new(1000513), show_with_targs_prec);
+        // bhc_eq_with_targs / bhc_compare_with_targs(a, b, template, targs)
+        // -> i64 (BHC-BRIEF-0009)
+        for (id, sym) in [
+            (1000514, "bhc_eq_with_targs"),
+            (1000515, "bhc_compare_with_targs"),
+        ] {
+            let f = self.module.llvm_module().add_function(
+                sym,
+                i64_type.fn_type(
+                    &[
+                        ptr_type.into(),
+                        ptr_type.into(),
+                        ptr_type.into(),
+                        ptr_type.into(),
+                    ],
+                    false,
+                ),
+                None,
+            );
+            self.functions.insert(VarId::new(id), f);
+        }
 
         // ---- String RTS functions (VarId 1176-1179) ----
         // bhc_string_lines(str_ptr) -> ptr
@@ -8868,6 +8936,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "$null_targs" => Ok(Some(self.type_mapper().ptr_type().const_null().into())),
             "$show_field" => self.lower_show_field(args[0], args[1]),
             "$show_field_prec" => self.lower_show_field_prec(args[0], args[1], args[2]),
+            "$eq_field" | "$compare_field" => {
+                self.lower_eq_field(name == "$eq_field", args[0], args[1], args[2])
+            }
             "minimum" => self.lower_builtin_minimum(args[0]),
             "elem" => self.lower_builtin_elem(args[0], args[1]),
             "notElem" => self.lower_builtin_not_elem(args[0], args[1]),
@@ -29838,6 +29909,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         a_expr: &Expr,
         b_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        // At a type containing a parameterized type with a `comparet`
+        // (BHC-BRIEF-0009): through the RTS.
+        let op_ty = self.current_builtin_ty.clone();
+        if let Some(tag) = self.targs_comparison_tag(false, &[a_expr, b_expr], &op_ty)? {
+            return self.allocate_ordering_adt(tag, "targs_compare");
+        }
         // Check if comparing user ADTs with derived Ord
         let adt_type = Self::is_user_adt_expr(a_expr, &self.constructor_metadata)
             .or_else(|| Self::is_user_adt_expr(b_expr, &self.constructor_metadata));
@@ -33054,15 +33131,37 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         child1: Option<PointerValue<'ctx>>,
         child2: Option<PointerValue<'ctx>>,
     ) -> PointerValue<'ctx> {
+        self.create_desc_global(tag, child1, child2, None, None)
+    }
+
+    /// A descriptor (`ShowTypeDesc` in the RTS): tag, two children, and for
+    /// a user type its equality and ordering functions (BHC-BRIEF-0009).
+    fn create_desc_global(
+        &mut self,
+        tag: i64,
+        child1: Option<PointerValue<'ctx>>,
+        child2: Option<PointerValue<'ctx>>,
+        eq_fn: Option<PointerValue<'ctx>>,
+        cmp_fn: Option<PointerValue<'ctx>>,
+    ) -> PointerValue<'ctx> {
         let i64_type = self.type_mapper().i64_type();
         let ptr_type = self.type_mapper().ptr_type();
-        let struct_type = self
-            .llvm_ctx
-            .struct_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false);
+        let struct_type = self.llvm_ctx.struct_type(
+            &[
+                i64_type.into(),
+                ptr_type.into(),
+                ptr_type.into(),
+                ptr_type.into(),
+                ptr_type.into(),
+            ],
+            false,
+        );
         let struct_val = struct_type.const_named_struct(&[
             i64_type.const_int(tag as u64, false).into(),
             child1.unwrap_or(ptr_type.const_null()).into(),
             child2.unwrap_or(ptr_type.const_null()).into(),
+            eq_fn.unwrap_or(ptr_type.const_null()).into(),
+            cmp_fn.unwrap_or(ptr_type.const_null()).into(),
         ]);
         let name = format!("show_desc_{}", self.show_desc_counter);
         self.show_desc_counter += 1;
@@ -33263,7 +33362,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 head = f;
             }
             match head {
-                Ty::Con(c) if self.derived_show_fns.contains_key(c.name.as_str()) => {
+                Ty::Con(c)
+                    if self.derived_show_fns.contains_key(c.name.as_str())
+                        || self.derived_eq_fns.contains_key(c.name.as_str())
+                        || self.derived_compare_fns.contains_key(c.name.as_str())
+                        || self.derived_eqt_fns.contains_key(c.name.as_str()) =>
+                {
                     Some(c.name.as_str().to_string())
                 }
                 _ => None,
@@ -33281,13 +33385,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             args.reverse();
             args
         };
-        if !ty_args.is_empty() {
-            if let Some(showt) = self
-                .derived_showt_fns
+        // A type's function from one of the dispatch tables, when it takes
+        // the expected number of parameters (environment included): one
+        // with dictionary parameters cannot be called from the RTS.
+        let fn_of = |this: &Self, table: &FxHashMap<String, VarId>, params: u32| {
+            table
                 .get(&type_name)
-                .and_then(|id| self.functions.get(id))
-                .copied()
-            {
+                .and_then(|id| this.functions.get(id))
+                .filter(|f| f.count_params() == params)
+                .map(|f| f.as_global_value().as_pointer_value())
+        };
+        if !ty_args.is_empty() {
+            let showt = fn_of(self, &self.derived_showt_fns, 3);
+            let eqt = fn_of(self, &self.derived_eqt_fns, 4);
+            let comparet = fn_of(self, &self.derived_comparet_fns, 4);
+            if showt.is_some() || eqt.is_some() || comparet.is_some() {
                 let descs: Vec<PointerValue<'ctx>> = ty_args
                     .iter()
                     .map(|t| {
@@ -33296,14 +33408,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     })
                     .collect();
                 let args = self.create_show_desc_array(&descs);
-                let fn_ptr = showt.as_global_value().as_pointer_value();
-                return Some(self.create_show_desc_global(19, Some(fn_ptr), Some(args)));
+                return Some(self.create_desc_global(19, showt, Some(args), eqt, comparet));
             }
         }
-        let show_var_id = *self.derived_show_fns.get(&type_name)?;
-        let show_fn = *self.functions.get(&show_var_id)?;
-        let fn_ptr = show_fn.as_global_value().as_pointer_value();
-        Some(self.create_show_desc_global(14, Some(fn_ptr), None))
+        let show_fn = fn_of(self, &self.derived_show_fns, 2);
+        let eq_fn = fn_of(self, &self.derived_eq_fns, 3);
+        let cmp_fn = fn_of(self, &self.derived_compare_fns, 3);
+        if show_fn.is_none() && eq_fn.is_none() && cmp_fn.is_none() {
+            return None;
+        }
+        Some(self.create_desc_global(14, show_fn, None, eq_fn, cmp_fn))
     }
 
     /// A null-terminated global array of descriptor pointers (tag 19's
@@ -33359,6 +33473,163 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("show_with_targs: void".to_string()))?;
         let list = self.cstring_to_char_list(cstr.into_pointer_value())?;
         Ok(Some(list.into()))
+    }
+
+    /// `a op b` at a parameterized user type with an `eqt` (for `==`/`/=`)
+    /// or a `comparet` (for the orderings): the type's full descriptor, and
+    /// `bhc_eq_with_targs` / `bhc_compare_with_targs` without `targs`
+    /// (BHC-BRIEF-0009). `None` when the operands' type is not such a type.
+    fn lower_targs_comparison(
+        &mut self,
+        op: PrimOp,
+        args: &[&Expr],
+        op_ty: &Ty,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let is_eq = matches!(op, PrimOp::Eq | PrimOp::Ne);
+        if !is_eq && !matches!(op, PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge) {
+            return Ok(None);
+        }
+        let Some(tag) = self.targs_comparison_tag(is_eq, args, op_ty)? else {
+            return Ok(None);
+        };
+        if is_eq {
+            if matches!(op, PrimOp::Ne) {
+                let one = self.type_mapper().i64_type().const_int(1, false);
+                let inverted = self
+                    .builder()
+                    .build_int_sub(one, tag, "targs_ne")
+                    .map_err(|e| CodegenError::Internal(format!("targs ne: {e:?}")))?;
+                return Ok(Some(inverted.into()));
+            }
+            return Ok(Some(tag.into()));
+        }
+        Ok(Some(self.ordering_satisfies(op, tag)?.into()))
+    }
+
+    /// The RTS's answer for [`Self::lower_targs_comparison`]: 1/0 for `==`,
+    /// the `Ordering` tag otherwise. `None` when the operands' type needs no
+    /// descriptors.
+    fn targs_comparison_tag(
+        &mut self,
+        is_eq: bool,
+        args: &[&Expr],
+        op_ty: &Ty,
+    ) -> CodegenResult<Option<IntValue<'ctx>>> {
+        let structured = |t: &Ty| matches!(t, Ty::App(..) | Ty::List(_) | Ty::Tuple(_));
+        let operand_ty = match op_ty {
+            Ty::Fun(a, _) if structured(a) => a.as_ref().clone(),
+            _ => [args[0].ty(), args[1].ty()]
+                .into_iter()
+                .find(structured)
+                .unwrap_or(Ty::Error),
+        };
+        // Whether `ty` mentions, at any depth, a type applied to arguments
+        // whose `eqt`/`comparet` is known.
+        fn needs(ty: &Ty, table: &FxHashMap<String, VarId>) -> bool {
+            match ty {
+                Ty::App(f, a) => {
+                    let mut head = f.as_ref();
+                    while let Ty::App(g, _) = head {
+                        head = g;
+                    }
+                    matches!(head, Ty::Con(c) if table.contains_key(c.name.as_str()))
+                        || needs(f, table)
+                        || needs(a, table)
+                }
+                Ty::List(e) => needs(e, table),
+                Ty::Tuple(ts) => ts.iter().any(|t| needs(t, table)),
+                _ => false,
+            }
+        }
+        let table = if is_eq {
+            &self.derived_eqt_fns
+        } else {
+            &self.derived_comparet_fns
+        };
+        // A type with an unresolved variable (the eager IO model leaves
+        // `Tree a` at `==` untyped) would describe the variable as an `Int`:
+        // left to the existing paths.
+        if !needs(&operand_ty, table) || !operand_ty.free_vars().is_empty() {
+            return Ok(None);
+        }
+        let Some(desc) = self.descriptor_from_ty(&operand_ty) else {
+            return Ok(None);
+        };
+        let lhs = self
+            .lower_expr(args[0])?
+            .ok_or_else(|| CodegenError::Internal("targs comparison: no lhs".to_string()))?;
+        let rhs = self
+            .lower_expr(args[1])?
+            .ok_or_else(|| CodegenError::Internal("targs comparison: no rhs".to_string()))?;
+        let lhs = self.value_to_ptr(lhs)?;
+        let rhs = self.value_to_ptr(rhs)?;
+        let rts_fn = *self
+            .functions
+            .get(&VarId::new(if is_eq { 1000514 } else { 1000515 }))
+            .ok_or_else(|| CodegenError::Internal("targs comparison: RTS".to_string()))?;
+        let null = self.type_mapper().ptr_type().const_null();
+        let tag = self
+            .builder()
+            .build_call(
+                rts_fn,
+                &[lhs.into(), rhs.into(), desc.into(), null.into()],
+                "targs_cmp",
+            )
+            .map_err(|e| CodegenError::Internal(format!("targs comparison: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("targs comparison: void".to_string()))?
+            .into_int_value();
+        Ok(Some(tag))
+    }
+
+    /// `$eq_field targs a b` / `$compare_field targs a b`: `a == b` /
+    /// `compare a b` of two values whose type mentions the enclosing
+    /// instance's parameters (`$targ<i>`, BHC-BRIEF-0009), by a descriptor
+    /// template the RTS fills from `targs`. A `Bool` / an `Ordering`.
+    fn lower_eq_field(
+        &mut self,
+        is_eq: bool,
+        targs_expr: &Expr,
+        a_expr: &Expr,
+        b_expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let what = if is_eq { "$eq_field" } else { "$compare_field" };
+        let targs = self
+            .lower_expr(targs_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: no targs")))?;
+        let targs = self.value_to_ptr(targs)?;
+        let a = self
+            .lower_expr(a_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: no left value")))?;
+        let a = self.value_to_ptr(a)?;
+        let b = self
+            .lower_expr(b_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: no right value")))?;
+        let b = self.value_to_ptr(b)?;
+        let template = self.build_show_descriptor(a_expr);
+        let id = if is_eq { 1000514 } else { 1000515 };
+        let rts_fn = *self
+            .functions
+            .get(&VarId::new(id))
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: RTS not declared")))?;
+        let tag = self
+            .builder()
+            .build_call(
+                rts_fn,
+                &[a.into(), b.into(), template.into(), targs.into()],
+                "eq_field",
+            )
+            .map_err(|e| CodegenError::Internal(format!("{what}: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: void")))?
+            .into_int_value();
+        if is_eq {
+            self.allocate_bool_adt(tag, "eq_field")
+        } else {
+            self.allocate_ordering_adt(tag, "compare_field")
+        }
     }
 
     /// `$show_field_prec targs d e`: [`Self::lower_show_field`] at
@@ -54937,6 +55208,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     let type_name = Self::instance_head_key(remainder).to_string();
                     self.derived_showt_fns.insert(type_name, var.id);
                 }
+                // `==` / `compare` taking type-argument descriptors
+                // (BHC-BRIEF-0009), derived or hand-written.
+                else if let Some(remainder) = name.strip_prefix("$derived_eqt_") {
+                    let type_name = Self::strip_deriving_counter_suffix(remainder);
+                    self.derived_eqt_fns.insert(type_name, var.id);
+                } else if let Some(remainder) = name.strip_prefix("$derived_comparet_") {
+                    let type_name = Self::strip_deriving_counter_suffix(remainder);
+                    self.derived_comparet_fns.insert(type_name, var.id);
+                } else if let Some(remainder) = name.strip_prefix("$instance_eqt_") {
+                    let type_name = Self::instance_head_key(remainder).to_string();
+                    self.derived_eqt_fns.insert(type_name, var.id);
+                } else if let Some(remainder) = name.strip_prefix("$instance_comparet_") {
+                    let type_name = Self::instance_head_key(remainder).to_string();
+                    self.derived_comparet_fns.insert(type_name, var.id);
+                }
                 // Detect auto-derived instance methods ($derived_show_TypeName_COUNTER)
                 else if let Some(remainder) = name.strip_prefix("$derived_show_") {
                     let type_name = Self::strip_deriving_counter_suffix(remainder);
@@ -61775,6 +62061,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
             // Binary comparison operations
             PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+                // A type containing a parameterized type whose `==` /
+                // `compare` takes its type arguments' descriptors
+                // (BHC-BRIEF-0009): through the RTS. `P "ab" == P "ab"`, and
+                // `[P "z"] == [P "z"]`, compared the strings' addresses.
+                if let Some(result) = self.lower_targs_comparison(op, args, op_ty)? {
+                    return Ok(Some(result));
+                }
                 // Check if we're comparing lists - need special handling
                 // Since type info may be Error, check structurally if expr is a list
                 // Text is an opaque RTS handle: compare it through the RTS,
@@ -68544,6 +68837,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$null_targs" => Some(0),
         "$show_field" => Some(2),
         "$show_field_prec" => Some(3),
+        "$eq_field" | "$compare_field" => Some(3),
         // List operations
         "head" => Some(1),
         "tail" => Some(1),

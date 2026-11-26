@@ -1559,6 +1559,20 @@ fn test_tier3_lazy_bytestring_internal_native() {
 }
 
 #[test]
+fn test_tier3_eq_ord_local_native() {
+    run_native_test("tier3_io/eq_ord_local", Profile::Default);
+}
+
+/// Closure IO model only: it uses the bundled Data.Complex and Data.Array.
+#[test]
+fn test_tier3_eq_ord_targs_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/eq_ord_targs", Profile::Default);
+}
+
+#[test]
 fn test_tier3_show_instance_local_native() {
     run_native_test("tier3_io/show_instance_local", Profile::Default);
 }

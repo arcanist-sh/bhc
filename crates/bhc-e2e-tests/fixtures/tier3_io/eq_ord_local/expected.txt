@@ -1,0 +1,3 @@
+(True,True,GT,True)
+(True,True,True)
+(True,False)

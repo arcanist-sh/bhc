@@ -59,6 +59,11 @@ pub struct DerivingContext {
     /// `targs` parameter. A field whose type mentions a type parameter is
     /// shown through it (#59).
     show_targs: Option<Var>,
+    /// While generating a parameterized type's `$derived_eqt_<T>` or
+    /// `$derived_comparet_<T>` (BHC-BRIEF-0009): its `targs` parameter and
+    /// the type's parameters. A field whose type mentions them is compared
+    /// through `$eq_field` / `$compare_field`.
+    cmp_targs: Option<(Var, Vec<TyVar>)>,
 }
 
 impl DerivingContext {
@@ -72,6 +77,7 @@ impl DerivingContext {
             eq_vars: FxHashMap::default(),
             compare_vars: FxHashMap::default(),
             show_targs: None,
+            cmp_targs: None,
         }
     }
 
@@ -903,7 +909,8 @@ impl DerivingContext {
             instance_constraints: vec![],
         };
 
-        let bindings = vec![Bind::NonRec(eq_method_var, Box::new(eq_body))];
+        let mut bindings = vec![Bind::NonRec(eq_method_var, Box::new(eq_body))];
+        bindings.extend(self.targs_form(data_def, "eq", Self::generate_eq_body));
 
         Some(DerivedInstance { instance, bindings })
     }
@@ -1082,6 +1089,9 @@ impl DerivingContext {
     /// the field type is erased and (on native) nullary constructors are heap
     /// values that a bare comparison would treat as pointers.
     fn make_eq_call(&mut self, x: &Var, y: &Var, field_ty: Option<&Ty>, span: Span) -> core::Expr {
+        if let Some(e) = self.targs_field_call("$eq_field", x, y, field_ty, span) {
+            return e;
+        }
         let eq_var = match field_ty.and_then(|t| self.local_eq_field_type(t)) {
             Some(ty_name) => self.eq_var_for(ty_name),
             None => Var {
@@ -1221,10 +1231,9 @@ impl DerivingContext {
             instance_constraints: vec![],
         };
 
-        Some(DerivedInstance {
-            instance,
-            bindings: vec![Bind::NonRec(compare_method_var, Box::new(compare_body))],
-        })
+        let mut bindings = vec![Bind::NonRec(compare_method_var, Box::new(compare_body))];
+        bindings.extend(self.targs_form(data_def, "compare", Self::generate_compare_body));
+        Some(DerivedInstance { instance, bindings })
     }
 
     /// Generate the body of the compare method.
@@ -1457,6 +1466,9 @@ impl DerivingContext {
         field_ty: Option<&Ty>,
         span: Span,
     ) -> core::Expr {
+        if let Some(e) = self.targs_field_call("$compare_field", x, y, field_ty, span) {
+            return e;
+        }
         let compare_var = match field_ty.and_then(|t| self.local_ord_field_type(t)) {
             Some(ty_name) => self.compare_var_for(ty_name),
             None => Var {
@@ -1477,6 +1489,78 @@ impl DerivingContext {
             span,
         );
         core::Expr::App(Box::new(app1), Box::new(core::Expr::Var(y, span)), span)
+    }
+
+    /// In an `eqt`/`comparet` body (`cmp_targs`): `prim targs x y` for a field
+    /// whose type mentions the data type's parameters, the operands typed
+    /// with them marked `$targ<i>`, so codegen's descriptor template has the
+    /// placeholders the RTS fills from `targs` (BHC-BRIEF-0009).
+    fn targs_field_call(
+        &self,
+        prim: &str,
+        x: &Var,
+        y: &Var,
+        field_ty: Option<&Ty>,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let (targs, params) = self.cmp_targs.as_ref()?;
+        let marked = mark_type_params(field_ty?, params);
+        if !mentions_type_param_marker(&marked) {
+            return None;
+        }
+        let var = |v: &Var| {
+            core::Expr::Var(
+                Var {
+                    ty: marked.clone(),
+                    ..v.clone()
+                },
+                span,
+            )
+        };
+        let prim = core::Expr::Var(
+            Var {
+                name: Symbol::intern(prim),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        Some(app(
+            app(app(prim, core::Expr::Var(targs.clone(), span)), var(x)),
+            var(y),
+        ))
+    }
+
+    /// `\targs -> body` named `$derived_<kind>t_<T>`, `body` generated with
+    /// `cmp_targs` set: the targs form of a parameterized type's derived
+    /// `==` or `compare` (BHC-BRIEF-0009). `None` for a type without
+    /// parameters.
+    fn targs_form(
+        &mut self,
+        data_def: &DataDef,
+        kind: &str,
+        generate: fn(&mut Self, &DataDef, Span) -> core::Expr,
+    ) -> Option<Bind> {
+        if data_def.params.is_empty() {
+            return None;
+        }
+        let span = data_def.span;
+        let targs = self.fresh_var("targs", Ty::Error);
+        let outer = self
+            .cmp_targs
+            .replace((targs.clone(), data_def.params.clone()));
+        let body = generate(self, data_def, span);
+        self.cmp_targs = outer;
+        let var = self.fresh_var(
+            &format!("$derived_{kind}t_{}", data_def.name.as_str()),
+            Ty::Error,
+        );
+        Some(Bind::NonRec(
+            var,
+            Box::new(core::Expr::Lam(targs, Box::new(body), span)),
+        ))
     }
 
     /// A compared field variable carries its field type when that is

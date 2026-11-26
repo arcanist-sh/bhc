@@ -5739,11 +5739,18 @@ impl LowerContext {
     /// (`lower_show_with_targs`). Codegen dispatches `print` at known type
     /// arguments to it, as to a derived `$derived_showt_T`. `None` for any
     /// other instance.
-    fn instance_showt_binding(
+    ///
+    /// Likewise `$instance_eqt_T = \targs a b -> …` from an `Eq` instance's
+    /// `==`, and `$instance_comparet_T` from an `Ord` instance's `compare`
+    /// (BHC-BRIEF-0009): their `==`/`/=`/`compare` at the head's variables
+    /// compare through `targs`, and codegen's descriptor for `T` carries
+    /// them, so the RTS reaches them from `C "ab" == C "ab"`.
+    fn instance_targs_binding(
         &mut self,
         instance_def: &bhc_hir::InstanceDef,
     ) -> LowerResult<Option<Bind>> {
-        if instance_def.class.as_str() != "Show" || instance_def.types.len() != 1 {
+        let class = instance_def.class.as_str();
+        if !matches!(class, "Show" | "Eq" | "Ord") || instance_def.types.len() != 1 {
             return Ok(None);
         }
         // The head's arguments, by position; only variable ones are marked.
@@ -5768,16 +5775,14 @@ impl LowerContext {
         if positions.is_empty() {
             return Ok(None);
         }
-        let method = instance_def
-            .methods
+        let wanted: &[&str] = match class {
+            "Show" => &["show", "showsPrec"],
+            "Eq" => &["=="],
+            _ => &["compare"],
+        };
+        let method = wanted
             .iter()
-            .find(|m| m.name.as_str() == "show")
-            .or_else(|| {
-                instance_def
-                    .methods
-                    .iter()
-                    .find(|m| m.name.as_str() == "showsPrec")
-            });
+            .find_map(|w| instance_def.methods.iter().find(|m| m.name.as_str() == *w));
         let Some(method) = method else {
             return Ok(None);
         };
@@ -5792,6 +5797,29 @@ impl LowerContext {
         };
         let x = self.fresh_var("$show_x", Ty::Error, span);
         let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        if class != "Show" {
+            // `\targs a b -> method a b`
+            let y = self.fresh_var("$cmp_y", Ty::Error, span);
+            let call = app(
+                app(*body, core::Expr::Var(x.clone(), span)),
+                core::Expr::Var(y.clone(), span),
+            );
+            let kind = if class == "Eq" { "eqt" } else { "comparet" };
+            let var = self.named_var(
+                Symbol::intern(&format!("$instance_{kind}_{enc}")),
+                Ty::Error,
+            );
+            let lam = core::Expr::Lam(
+                targs,
+                Box::new(core::Expr::Lam(
+                    x,
+                    Box::new(core::Expr::Lam(y, Box::new(call), span)),
+                    span,
+                )),
+                span,
+            );
+            return Ok(Some(Bind::NonRec(var, Box::new(lam))));
+        }
         let call = if method.name.as_str() == "show" {
             app(*body, core::Expr::Var(x.clone(), span))
         } else {
@@ -6287,7 +6315,7 @@ impl LowerContext {
                         bindings.push(bind);
                     }
                     if inst_constraints.is_empty() {
-                        if let Some(bind) = self.instance_showt_binding(instance_def)? {
+                        if let Some(bind) = self.instance_targs_binding(instance_def)? {
                             bindings.push(bind);
                         }
                     }

@@ -9747,10 +9747,11 @@ impl TyCtxt {
             for v in t.free_vars() {
                 if own.get(&v).is_none() {
                     let fresh = self.fresh_ty();
-                    // A Show instance's copy, back to the head's variable
-                    // (BHC-BRIEF-0008): lowering marks the head's parameters
-                    // in the body's types to show them through `targs`.
-                    if instance.class.as_str() == "Show" {
+                    // A Show/Eq/Ord instance's copy, back to the head's
+                    // variable (BHC-BRIEF-0008, -0009): lowering marks the
+                    // head's parameters in the body's types to show and
+                    // compare them through `targs`.
+                    if matches!(instance.class.as_str(), "Show" | "Eq" | "Ord") {
                         if let Ty::Var(w) = &fresh {
                             self.sig_var_origins.insert(w.id, v.id);
                         }
@@ -11399,12 +11400,27 @@ impl TyCtxt {
 /// single-parameter `Show` instance at `T`, or `readsPrec :: Int -> ReadS T`
 /// / `readList :: ReadS [T]` of a `Read` instance; `None` for anything else.
 fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
-    if !matches!(instance.class.as_str(), "Show" | "Read" | "Storable") || instance.types.len() != 1
+    if !matches!(
+        instance.class.as_str(),
+        "Show" | "Read" | "Storable" | "Eq" | "Ord"
+    ) || instance.types.len() != 1
     {
         return None;
     }
     let t = instance.types[0].clone();
     let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
+    // Eq and Ord (BHC-BRIEF-0009): checked so `x == y` / `compare x y` at
+    // the head's variables have types to compare them through `targs`.
+    if matches!(instance.class.as_str(), "Eq" | "Ord") {
+        let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+        let binary = |r: Ty| fun(t.clone(), fun(t.clone(), r));
+        return match method.as_str() {
+            "==" | "/=" | "<" | "<=" | ">" | ">=" => Some(binary(con("Bool"))),
+            "compare" => Some(binary(con("Ordering"))),
+            "max" | "min" => Some(binary(t.clone())),
+            _ => None,
+        };
+    }
     if instance.class.as_str() == "Storable" {
         // sizeOf/alignment :: T -> Int; peek :: Ptr T -> IO T; poke :: Ptr T
         // -> T -> IO (); the ElemOff/ByteOff forms with an Int offset (the

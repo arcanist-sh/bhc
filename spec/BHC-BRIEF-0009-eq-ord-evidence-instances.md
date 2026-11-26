@@ -1,6 +1,6 @@
 # BHC-BRIEF-0009: Eq and Ord evidence for hand-written instances
 
-**Status:** Proposed (2026-11-26)
+**Status:** Accepted (option A); implemented 2026-11-26
 **Follows:** BHC-BRIEF-0008 (the same gap for `Show`, fixed by descriptors)
 
 ## The gap
@@ -22,6 +22,10 @@ right for an `Int` and wrong for anything boxed: a `String`, `Text`, a tuple,
 `Maybe`, a `Double`. `Data.Array`'s `Ord` (compare of `assocs`) and
 `Data.Complex`'s `Eq` are such instances, and so is most user code that
 writes `Eq`/`Ord` by hand for a container.
+
+Derived instances had the same gap: `data P a = P a deriving Eq` compared
+`P "ab" == P "ab"` as `False`, because a derived `==` compares a
+parameter-typed field without its type.
 
 Ordinary `Eq s =>`/`Ord s =>` functions mostly work: specialization copies
 them at the call's type. One case still fails, `eqP (Just [1.5 :: Double])
@@ -88,3 +92,25 @@ instances if A proves too broad.
    `Data.Complex`'s `==`, an imported instance.
 
 Each step runs native e2e in both IO models, the pandoc chain, and WASM.
+
+## Implementation status (2026-11-26)
+
+Option A is in, with fixtures `tier3_io/eq_ord_local` (both IO models) and
+`tier3_io/eq_ord_targs` (closure model; imported, `Complex`, `Array`).
+
+- **Runtime.** `ShowTypeDesc` gained `eq_fn` and `cmp_fn`. `eq_any` and
+  `compare_any` walk a descriptor as `show_any` does, without forcing
+  (a type-variable value may be a raw scalar). `bhc_eq_with_targs` and
+  `bhc_compare_with_targs` resolve a template against `targs` first.
+- **Derived.** A parameterized type also gets `$derived_eqt_T` /
+  `$derived_comparet_T`, whose parameter-typed fields (recursive ones
+  included) compare through `$eq_field` / `$compare_field`.
+- **Hand-written.** `$instance_eqt_T` from `==`, and `$instance_comparet_T`
+  from `compare`, built like `$instance_showt_T`. typeck checks the bodies
+  of `Eq`/`Ord` instances against their method shapes. An instance that
+  defines only `/=` or `<=` gets no targs form yet.
+- **Codegen.** User-type descriptors carry the type's functions.
+  `==`/`/=`/`<`/`<=`/`>`/`>=` and `compare` at a type containing such a type
+  go through the runtime with the full descriptor. They step aside when the
+  operand type still has unresolved variables: the eager IO model does not
+  type `==` at a derived type, and keeps the old behaviour there.

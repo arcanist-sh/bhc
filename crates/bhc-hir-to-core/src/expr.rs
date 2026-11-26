@@ -2197,7 +2197,10 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             // This is a class method - we need to select it from a dictionary
             // Look for an in-scope dictionary for this class
             let dict_matches = in_scope_dict_matches(ctx, class_name, def_ref.span);
-            if let Some(dict_var) = ctx.lookup_dict(class_name).filter(|_| dict_matches) {
+            let occurrence_dict = ctx
+                .lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span)
+                .filter(|_| dict_matches);
+            if let Some(dict_var) = occurrence_dict.as_ref() {
                 // Select the method from the dictionary. `<$>` is `fmap`: the
                 // Functor dictionary has no slot under the operator's name, so
                 // `Con <$> action` in an instance method with its own
@@ -7050,6 +7053,31 @@ fn storable_layout(ty: &Ty) -> Option<(i64, i64)> {
 /// take the element type from the occurrence, and an element type without a
 /// layout here (a user `Storable` instance) is left to class dispatch.
 fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    // `decodeFloat`/`encodeFloat` (binary's Double/Float instances): the
+    // runtime decodes the IEEE bits; which width is the occurrence's type
+    // (`decodeFloat :: T -> (Integer, Int)`, `encodeFloat :: Integer -> Int
+    // -> T`). At an unresolved type, Double.
+    if matches!(name.as_str(), "decodeFloat" | "encodeFloat") {
+        let occ = ctx.resolved_expr_ty_opt(span);
+        let float_ty = occ.as_ref().and_then(|t| {
+            if name.as_str() == "decodeFloat" {
+                fun_arg(t)
+            } else {
+                fun_result(&fun_result(t)?)
+            }
+        });
+        let single = matches!(&float_ty, Some(Ty::Con(c)) if c.name.as_str() == "Float");
+        let prim = format!(
+            "${}{}",
+            if name.as_str() == "decodeFloat" {
+                "decode_float"
+            } else {
+                "encode_float"
+            },
+            if single { "_single" } else { "" }
+        );
+        return Some(nullary_var(&prim, span));
+    }
     // `Data.ByteString.splitAt n bs = (take n bs, drop n bs)`, over the
     // builtins (binary's `Get.Internal`). By its full name: bare `splitAt`
     // is the list function.
@@ -9905,7 +9933,9 @@ fn lower_app(
                 // Select the method from the dictionary and apply the argument.
                 let dict_matches = in_scope_dict_matches(ctx, class_name, span);
                 if is_user && dict_matches {
-                    if let Some(dict_var) = ctx.lookup_dict(class_name).cloned() {
+                    if let Some(dict_var) =
+                        ctx.lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span)
+                    {
                         if let Some(method_expr) =
                             ctx.select_method_from_dict(&dict_var, class_name, method_name, span)
                         {
@@ -10428,7 +10458,11 @@ fn lower_app(
                 // Dict in scope (from existential pattern): select method from dict,
                 // then apply all collected args + final arg
                 if is_user {
-                    if let Some(dict_var) = ctx.lookup_dict(class_name).cloned() {
+                    if let Some(dict_var) = ctx.lookup_dict_at_occurrence(
+                        class_name,
+                        head_def_ref.def_id,
+                        head_def_ref.span,
+                    ) {
                         if let Some(method_expr) =
                             ctx.select_method_from_dict(&dict_var, class_name, method_name, span)
                         {

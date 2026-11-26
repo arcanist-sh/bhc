@@ -98,6 +98,9 @@ pub struct LowerContext {
     /// call at a user-defined monad; never used to type a Core node. Empty
     /// unless threaded from `TypedModule::resolved_expr_types`.
     resolved_expr_types: crate::ExprTypeMap,
+    /// The type checker's `sig_var_origins` for this module
+    /// (`crate::set_sig_var_origins`).
+    pub(crate) sig_var_origins: FxHashMap<u32, u32>,
 
     /// The type of each pattern-bound variable, from the checker
     /// (`TypedModule::binder_types`). Read only to give a binder its
@@ -332,6 +335,7 @@ impl LowerContext {
             type_schemes: FxHashMap::default(),
             expr_types: FxHashMap::default(),
             resolved_expr_types: FxHashMap::default(),
+            sig_var_origins: FxHashMap::default(),
             binder_types: FxHashMap::default(),
             expected_arg_tys: FxHashMap::default(),
             method_level_active: FxHashSet::default(),
@@ -2817,6 +2821,17 @@ impl LowerContext {
                 // `PandocMonad m` parameter. Taking it ran the StateT-level
                 // helper on PandocIO's methods.
                 (Ty::Var(_), t) if transformer_headed(t) => false,
+                // The same variable is the best fit: inside `f :: (Ix i, Ix j)
+                // => …` both dictionaries fit an untyped match, and the tie
+                // went to the last registered, so `rangeSize` at `i` used
+                // `Ix j`'s (a segfault in `ixmap`). A different variable still
+                // fits: the wanted type may be an unresolved one.
+                (Ty::Var(x), Ty::Var(y)) => {
+                    if x.id == y.id {
+                        *score += 2;
+                    }
+                    true
+                }
                 (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Error, _) | (_, Ty::Error) => true,
                 (Ty::Con(x), Ty::Con(y)) => {
                     *score += 1;
@@ -2899,6 +2914,62 @@ impl LowerContext {
     #[must_use]
     pub fn lookup_dict_ty(&self, class_name: Symbol) -> Option<&Ty> {
         self.lookup_dict_args(class_name).and_then(|a| a.first())
+    }
+
+    /// The in-scope dictionary for a method occurrence of `class_name`.
+    /// With one dictionary of the class in scope, that one; with several
+    /// (`f :: (Ix i, Ix j) => …`), the one whose recorded type fits the
+    /// class parameters read off the occurrence, as for a multi-parameter
+    /// class. [`Self::lookup_dict`] alone returned the last registered, so
+    /// `rangeSize` at `i` selected from `Ix j`'s dictionary.
+    pub(crate) fn lookup_dict_at_occurrence(
+        &self,
+        class_name: Symbol,
+        method_def: DefId,
+        span: Span,
+    ) -> Option<Var> {
+        let several = self
+            .dict_scope_all
+            .iter()
+            .flat_map(|scope| scope.iter())
+            .filter(|(c, _, _)| *c == class_name)
+            .nth(1)
+            .is_some();
+        if several {
+            if let Some(want) = self.class_params_from_occurrence_any(class_name, method_def, span)
+            {
+                let want: Vec<Ty> = want.iter().map(|t| self.to_signature_vars(t)).collect();
+                if let Ok(Some(var)) = self.lookup_dict_for(class_name, &want) {
+                    return Some(var);
+                }
+            }
+        }
+        self.lookup_dict(class_name).cloned()
+    }
+
+    /// `ty` with a body's copies of its signature's type variables replaced
+    /// by the signature's own (`sig_var_origins`).
+    fn to_signature_vars(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Var(v) => match self.sig_var_origins.get(&v.id) {
+                Some(&id) => Ty::Var(bhc_types::TyVar {
+                    id,
+                    kind: v.kind.clone(),
+                }),
+                None => ty.clone(),
+            },
+            Ty::App(f, a) => Ty::App(
+                Box::new(self.to_signature_vars(f)),
+                Box::new(self.to_signature_vars(a)),
+            ),
+            Ty::Fun(a, r) => Ty::Fun(
+                Box::new(self.to_signature_vars(a)),
+                Box::new(self.to_signature_vars(r)),
+            ),
+            Ty::List(x) => Ty::List(Box::new(self.to_signature_vars(x))),
+            Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| self.to_signature_vars(x)).collect()),
+            other => other.clone(),
+        }
     }
 
     /// Look up a dictionary variable for a constraint class.

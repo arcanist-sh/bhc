@@ -91,6 +91,12 @@ All notable changes to BHC are recorded here. The format follows
   `foldlChunks`, `defaultChunkSize`, `smallChunkSize`; strict `break` and
   `span`. `Foreign` re-exports `Foreign.Ptr`, `Foreign.Storable`,
   `Foreign.Marshal.Alloc` and `Data.Bits`.
+- `Data.Array`, `Data.Array.IArray`, `Data.Array.Unboxed` and `Data.Ix`, as
+  bundled Haskell (they were stubs): arrays over any `Ix` index (integral
+  types, `Char`, `Bool`, tuples), `listArray`, `array`, `accumArray`, `(!)`,
+  `(//)`, `accum`, `ixmap`, `amap`, `Functor`/`Foldable`/`Eq`/`Ord`/`Show`.
+  Indexing is O(log n) (an `IntMap` underneath). Closure IO model only.
+- `decodeFloat` and `encodeFloat`, at `Double` and `Float`.
 - `Storable` is dictionary-passed: a `Storable a =>` function (binary's
   `getPtr`) reads and writes at whatever type it is used at, and a user
   `Storable` instance works through it; its instance bodies are checked.
@@ -149,6 +155,13 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- A `Show` instance written by hand in another module is used by `print`
+  and `show`; they printed a blank line or the value's address.
+- With two dictionaries of one class in scope (`f :: (Ix i, Ix j) => …`),
+  each method use selects from the dictionary for its own type; both used
+  the last one (wrong results, a segfault in `ixmap`).
+- `[l .. u]` at `Int32`, and `ord` of a `Char` bound by a pattern, failed
+  LLVM verification (an `i32` met a word).
 - An `undefined` argument is not evaluated before the call
   (`sizeOf (undefined :: T)` through a `Storable` dictionary raised it).
 - A strict ByteString's elements are `Word8` (`head`, `last`, `index`,

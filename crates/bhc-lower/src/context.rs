@@ -2015,6 +2015,9 @@ impl LowerContext {
             (12224, "readParen"),
             (12225, "lex"),
             (12226, "properFraction"),
+            // RealFloat's decodeFloat/encodeFloat (binary's float instances).
+            (12233, "decodeFloat"),
+            (12234, "encodeFloat"),
         ] {
             let sym = Symbol::intern(name);
             let def_id = DefId::new(id);

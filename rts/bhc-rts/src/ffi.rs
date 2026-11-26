@@ -7210,3 +7210,99 @@ pub unsafe extern "C" fn bhc_enum_tag(word: *const u8) -> i64 {
         }
     }
 }
+
+/// The mantissa and exponent of `decodeFloat`, as in base: `x = m * 2^e`
+/// with `|m|` in `[2^(d-1), 2^d)` for the type's `d` digits (53 for
+/// `Double`, 24 for `Float`, `single != 0`), and `(0, 0)` for zero. A
+/// `Float` arrives widened to `f64`; its value is exact in `f32`.
+fn decode_float_parts(x: f64, single: i64) -> (i64, i64) {
+    if x == 0.0 || !x.is_finite() {
+        // base gives an unspecified pair for NaN and infinity; zero is (0, 0).
+        return (0, 0);
+    }
+    let (bits, mant_bits, exp_bits, bias) = if single != 0 {
+        ((x as f32).to_bits() as u64, 23u32, 8u32, 127i64)
+    } else {
+        (x.to_bits(), 52u32, 11u32, 1023i64)
+    };
+    let negative = bits >> (mant_bits + exp_bits) & 1 == 1;
+    let raw_exp = ((bits >> mant_bits) & ((1u64 << exp_bits) - 1)) as i64;
+    let raw_mant = bits & ((1u64 << mant_bits) - 1);
+    let (mut m, mut e) = if raw_exp == 0 {
+        (raw_mant, 1 - bias - mant_bits as i64)
+    } else {
+        (
+            raw_mant | (1u64 << mant_bits),
+            raw_exp - bias - mant_bits as i64,
+        )
+    };
+    // A subnormal is normalised so the mantissa has the full digits.
+    while m & (1u64 << mant_bits) == 0 {
+        m <<= 1;
+        e -= 1;
+    }
+    let m = m as i64;
+    (if negative { -m } else { m }, e)
+}
+
+/// `decodeFloat`'s mantissa, as an `Integer`.
+#[no_mangle]
+pub extern "C" fn bhc_decode_float_mantissa(x: f64, single: i64) -> *mut u8 {
+    new_integer(BigInt::from(decode_float_parts(x, single).0))
+}
+
+/// `decodeFloat`'s exponent.
+#[no_mangle]
+pub extern "C" fn bhc_decode_float_exponent(x: f64, single: i64) -> i64 {
+    decode_float_parts(x, single).1
+}
+
+/// `encodeFloat m e`: `m * 2^e`, rounded to the type (`single != 0` for
+/// `Float`). The scaling is done in steps so an intermediate power of two
+/// does not overflow or underflow before the mantissa is applied.
+#[no_mangle]
+pub extern "C" fn bhc_encode_float(m: *const u8, e: i64, single: i64) -> f64 {
+    use num_traits::ToPrimitive;
+    let big = unsafe { integer(m) };
+    // Keep the mantissa's top 64 bits; the rest only matters for rounding
+    // a mantissa longer than any float, which base also rounds.
+    let shift = big.bits().saturating_sub(64) as i64;
+    let top = (big >> shift as usize).to_f64().unwrap_or(0.0);
+    let mut r = top;
+    let mut e = e + shift;
+    while e > 0 {
+        let step = e.min(1000);
+        r *= 2f64.powi(step as i32);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(1000);
+        r /= 2f64.powi(step as i32);
+        e += step;
+    }
+    if single != 0 {
+        (r as f32) as f64
+    } else {
+        r
+    }
+}
+
+#[cfg(test)]
+mod decode_float_tests {
+    use super::decode_float_parts;
+
+    #[test]
+    fn decodes_like_base() {
+        // GHC: decodeFloat (1.0 :: Double) == (4503599627370496, -52)
+        assert_eq!(decode_float_parts(1.0, 0), (4503599627370496, -52));
+        assert_eq!(decode_float_parts(-0.75, 0), (-6755399441055744, -53));
+        // GHC: decodeFloat (1.0 :: Float) == (8388608, -23)
+        assert_eq!(decode_float_parts(1.0, 1), (8388608, -23));
+        assert_eq!(decode_float_parts(0.0, 0), (0, 0));
+        // The smallest subnormal Double, 2^-1074.
+        assert_eq!(
+            decode_float_parts(f64::from_bits(1), 0),
+            (4503599627370496, -1126)
+        );
+    }
+}

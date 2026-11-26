@@ -1219,7 +1219,13 @@ pub fn register_imported_names(
         // builtins of those names (Alternative's `many`, MonadState's `get`)
         // are not Prelude names, and `many (satisfy isDigit)` ran the
         // builtin `many` on a ReadP.
-        || module_name.starts_with("Text.ParserCombinators.");
+        || module_name.starts_with("Text.ParserCombinators.")
+        // The array library's `(!)`, `elems`, `index`, `range` … are its
+        // own; the builtin table's array names were stubs.
+        || matches!(
+            module_name.as_str(),
+            "Data.Ix" | "Data.Array" | "Data.Array.IArray" | "Data.Array.Unboxed"
+        );
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

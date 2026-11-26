@@ -8202,6 +8202,30 @@ impl Builtins {
                     ),
                 ),
             );
+            // decodeFloat :: a -> (Integer, Int); encodeFloat :: Integer ->
+            // Int -> a (RealFloat; Double or Float).
+            env.register_value(
+                DefId::new(12233),
+                Symbol::intern("decodeFloat"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![self.integer_ty.clone(), self.int_ty.clone()]),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12234),
+                Symbol::intern("encodeFloat"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.integer_ty.clone(),
+                        Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                    ),
+                ),
+            );
             env.register_value(
                 DefId::new(12225),
                 Symbol::intern("lex"),

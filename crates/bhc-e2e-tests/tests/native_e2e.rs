@@ -808,6 +808,11 @@ fn test_tier2_numeric_literals_native() {
 // =============================================================================
 
 #[test]
+fn test_tier2_imported_show_instance_native() {
+    run_native_test("tier2_functions/imported_show_instance", Profile::Default);
+}
+
+#[test]
 fn test_tier2_multimodule_basic_native() {
     run_native_test("tier2_functions/multimodule_basic", Profile::Default);
 }
@@ -1551,6 +1556,20 @@ fn test_tier3_readp_readprec_native() {
 #[test]
 fn test_tier3_lazy_bytestring_internal_native() {
     run_native_test("tier3_io/lazy_bytestring_internal", Profile::Default);
+}
+
+#[test]
+fn test_tier3_decode_encode_float_native() {
+    run_native_test("tier3_io/decode_encode_float", Profile::Default);
+}
+
+/// Closure IO model only: Data.Array is bundled Haskell source.
+#[test]
+fn test_tier3_data_array_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_array", Profile::Default);
 }
 
 #[test]

@@ -1968,6 +1968,7 @@ impl Compiler {
                 .map(|(class, deps)| (*class, deps.clone()))
                 .collect(),
         );
+        bhc_hir_to_core::set_sig_var_origins(typed.sig_var_origins.clone());
         let mut core = bhc_hir_to_core::lower_module_with_imports(
             hir,
             Some(&def_map),
@@ -6954,9 +6955,7 @@ impl Compiler {
             "Text.XML.Light",
             // Emoji
             "Text.Emoji",
-            // Data.Array
-            "Data.Array",
-            "Data.Array.IArray",
+            // Data.Array's mutable arrays (the immutable ones are bundled)
             "Data.Array.MArray",
             "Data.Array.ST",
             "Data.Array.IO",
@@ -8171,6 +8170,10 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Fixed",
     "Text.ParserCombinators.ReadP",
     "Text.ParserCombinators.ReadPrec",
+    "Data.Ix",
+    "Data.Array",
+    "Data.Array.IArray",
+    "Data.Array.Unboxed",
     "Foreign.C.ConstPtr",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
@@ -8246,6 +8249,22 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Text/ParserCombinators/ReadPrec.hs",
         include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadPrec.hs"),
+    ),
+    (
+        "Data/Ix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Ix.hs"),
+    ),
+    (
+        "Data/Array.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array.hs"),
+    ),
+    (
+        "Data/Array/IArray.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/IArray.hs"),
+    ),
+    (
+        "Data/Array/Unboxed.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Unboxed.hs"),
     ),
     (
         "Foreign/C/ConstPtr.hs",

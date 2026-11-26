@@ -93,6 +93,20 @@ thread_local! {
 }
 
 thread_local! {
+    static SIG_VAR_ORIGINS: std::cell::RefCell<rustc_hash::FxHashMap<u32, u32>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// The next module's `TypedModule::sig_var_origins` (a body's copy of its
+/// signature's type variables, by id, to the signature's own), consumed by
+/// [`lower_module_with_imports`]. Choosing among several dictionaries of one
+/// class (`(Ix i, Ix j) =>`) compares a body occurrence's type, which is in
+/// the copy's variables, with the dictionaries', which are the signature's.
+pub fn set_sig_var_origins(origins: rustc_hash::FxHashMap<u32, u32>) {
+    SIG_VAR_ORIGINS.with(|o| *o.borrow_mut() = origins);
+}
+
+thread_local! {
     static LOWERING_WARNINGS: std::cell::RefCell<Vec<bhc_diagnostics::Diagnostic>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -228,6 +242,7 @@ pub fn lower_module_with_imports(
     if let Some(binders) = binder_types {
         ctx.set_binder_types(binders.clone());
     }
+    ctx.sig_var_origins = SIG_VAR_ORIGINS.with(|o| std::mem::take(&mut *o.borrow_mut()));
     ctx.class_registry_mut()
         .fundeps
         .extend(IMPORTED_CLASS_FUNDEPS.with(|f| f.borrow().clone()));

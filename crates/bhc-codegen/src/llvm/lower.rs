@@ -2064,15 +2064,24 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // only learns this module's own instances, so an imported type
             // printed its payload or its address. A local instance of the
             // same type name is registered later and wins.
+            // A hand-written instance's `show` (`$instance_show_T`, or the
+            // default from its `showsPrec`) likewise: `print` of an imported
+            // type with `instance Show` printed a blank line or an address.
             let showt = sym.name.as_str().strip_prefix("$derived_showt_");
             let show = sym.name.as_str().strip_prefix("$derived_show_");
-            let (rest, table_is_showt, arity) = match (showt, show) {
-                (Some(rest), _) => (Some(rest), true, 2),
-                (None, Some(rest)) => (Some(rest), false, 1),
+            let manual = sym.name.as_str().strip_prefix("$instance_show_");
+            let (rest, table_is_showt, arity) = match (showt, show, manual) {
+                (Some(rest), _, _) => (Some(rest), true, 2),
+                (None, Some(rest), _) => (Some(rest), false, 1),
+                (None, None, Some(rest)) => (Some(rest), false, 1),
                 _ => (None, false, 0),
             };
             if let Some(rest) = rest {
-                let type_name = Self::strip_deriving_counter_suffix(rest);
+                let type_name = if manual.is_some() {
+                    Self::instance_head_key(rest).to_string()
+                } else {
+                    Self::strip_deriving_counter_suffix(rest)
+                };
                 let known = if table_is_showt {
                     self.derived_showt_fns.contains_key(&type_name)
                 } else {
@@ -8938,6 +8947,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "$mem_alloc" | "$mem_peek" | "$mem_poke" | "$mem_free" => {
                 self.lower_builtin_foreign_memory(name, args)
             }
+            // `decodeFloat`/`encodeFloat` at Double, or Float (`_single`):
+            // the runtime's IEEE decode (`bhc_decode_float_*`,
+            // `bhc_encode_float`); chosen by type in hir-to-core.
+            "$decode_float" | "$decode_float_single" | "$encode_float" | "$encode_float_single" => {
+                self.lower_builtin_float_codec(name, args)
+            }
             // The address of a ByteString's bytes (`unsafeUseAsCString`).
             "$bs_address" => {
                 let bs = self
@@ -11584,6 +11599,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         let from = self.to_int_value(from_val)?;
         let to = self.to_int_value(to_val)?;
+        // A `Char` bound unboxes to an i32 (`ptr_to_value`); the loop counts
+        // in words (`[l .. u]` at Char in the Ix Char instance).
+        let widen = |this: &Self, v: IntValue<'ctx>| -> CodegenResult<IntValue<'ctx>> {
+            let i64_ty = this.type_mapper().i64_type();
+            if v.get_type().get_bit_width() == 64 {
+                return Ok(v);
+            }
+            this.builder()
+                .build_int_z_extend(v, i64_ty, "enum_widen")
+                .map_err(|e| CodegenError::Internal(format!("enumFromTo widen: {e:?}")))
+        };
+        let from = widen(self, from)?;
+        let to = widen(self, to)?;
 
         let tm = self.type_mapper();
         let current_fn = self
@@ -29291,7 +29319,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower `ord` - character to integer (identity in our representation).
     fn lower_builtin_ord(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        self.lower_expr(expr)
+        // The code point as a word: a `Char` bound by a pattern is unboxed
+        // to an i32 (`ptr_to_value`), and `ord i - ord l` then mixed widths.
+        match self.lower_expr(expr)? {
+            Some(BasicValueEnum::IntValue(v)) if v.get_type().get_bit_width() < 64 => {
+                let i64_ty = self.type_mapper().i64_type();
+                let wide = self
+                    .builder()
+                    .build_int_z_extend(v, i64_ty, "ord_word")
+                    .map_err(|e| CodegenError::Internal(format!("ord: {e:?}")))?;
+                Ok(Some(wide.into()))
+            }
+            other => Ok(other),
+        }
     }
 
     /// Lower `chr` - integer to character (identity in our representation).
@@ -30329,6 +30369,93 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// the integral part, truncated toward zero, as an `Int`. The fraction
     /// keeps the sign of `x`. A `Double` is a word holding its f64 bits, so
     /// the pair is two words.
+    /// `decodeFloat x` as the pair `(mantissa :: Integer, exponent :: Int)`,
+    /// and `encodeFloat m e` as the float `m * 2^e`, at Double or (the
+    /// `_single` names) Float.
+    fn lower_builtin_float_codec(
+        &mut self,
+        name: &str,
+        args: &[&Expr],
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let single = name.ends_with("_single");
+        let tm = self.type_mapper();
+        let (i64_ty, f64_ty, ptr_ty) = (tm.i64_type(), tm.f64_type(), tm.ptr_type());
+        let single_flag = i64_ty.const_int(u64::from(single), false);
+        let err =
+            |e: inkwell::builder::BuilderError| CodegenError::Internal(format!("{name}: {e:?}"));
+        let declare = |this: &Self, sym: &str, ty: inkwell::types::FunctionType<'ctx>| {
+            this.module
+                .get_function(sym)
+                .unwrap_or_else(|| this.module.add_function(sym, ty))
+        };
+        if name.starts_with("$decode") {
+            let x = self
+                .lower_expr(args[0])?
+                .ok_or_else(|| CodegenError::Internal(format!("{name}: no value")))?;
+            let x = self.coerce_to_f64(x)?;
+            let mant_fn = declare(
+                self,
+                "bhc_decode_float_mantissa",
+                ptr_ty.fn_type(&[f64_ty.into(), i64_ty.into()], false),
+            );
+            let exp_fn = declare(
+                self,
+                "bhc_decode_float_exponent",
+                i64_ty.fn_type(&[f64_ty.into(), i64_ty.into()], false),
+            );
+            let mant = self
+                .builder()
+                .build_call(mant_fn, &[x.into(), single_flag.into()], "decode_mant")
+                .map_err(err)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal(format!("{name}: no mantissa")))?
+                .into_pointer_value();
+            let exp = self
+                .builder()
+                .build_call(exp_fn, &[x.into(), single_flag.into()], "decode_exp")
+                .map_err(err)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal(format!("{name}: no exponent")))?
+                .into_int_value();
+            let mant_word = self
+                .builder()
+                .build_ptr_to_int(mant, i64_ty, "decode_mant_word")
+                .map_err(err)?;
+            return self.allocate_int_pair_tuple(mant_word, exp, "decode_float");
+        }
+        let m = self
+            .lower_expr(args[0])?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no mantissa")))?;
+        let m = match m {
+            BasicValueEnum::PointerValue(p) => p,
+            other => self.int_to_ptr(self.coerce_to_int(other)?)?,
+        };
+        let e = self
+            .lower_expr(args[1])?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no exponent")))?;
+        let e = self.coerce_to_int(e)?;
+        let enc_fn = declare(
+            self,
+            "bhc_encode_float",
+            f64_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false),
+        );
+        let r = self
+            .builder()
+            .build_call(
+                enc_fn,
+                &[m.into(), e.into(), single_flag.into()],
+                "encode_float",
+            )
+            .map_err(err)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no result")))?
+            .into_float_value();
+        Ok(Some(self.f64_to_ptr(r)?.into()))
+    }
+
     fn lower_builtin_proper_fraction(
         &mut self,
         x_expr: &Expr,
@@ -66706,20 +66833,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             Ty::Con(con) => {
                 let name = con.name.as_str();
                 match name {
-                    "Int" | "Int#" | "Int64" => {
+                    // Int32 is a word like the other sized integers (its
+                    // value kept sign-extended); as an i32 here it met i64
+                    // words in `[l .. u]`'s loop (an LLVM type mismatch).
+                    "Int" | "Int#" | "Int64" | "Int32" => {
                         // Unbox: ptr -> int
                         let int_val = self.scalar_from_word(ptr, "unbox_int")?;
                         Ok(int_val.into())
-                    }
-                    "Int32" => {
-                        let int_val = self.scalar_from_word(ptr, "unbox_int")?;
-                        let truncated = self
-                            .builder()
-                            .build_int_truncate(int_val, tm.i32_type(), "trunc_i32")
-                            .map_err(|e| {
-                                CodegenError::Internal(format!("failed to truncate: {:?}", e))
-                            })?;
-                        Ok(truncated.into())
                     }
                     "Bool" => {
                         // Bool values are always pointers (either tagged-int-as-pointer
@@ -68592,6 +68712,8 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$clz" | "$ctz" | "$popcnt" => Some(1),
         "$lshr" => Some(2),
         "$mem_alloc" | "$mem_free" => Some(1),
+        "$decode_float" | "$decode_float_single" => Some(1),
+        "$encode_float" | "$encode_float_single" => Some(2),
         "$mem_peek" => Some(3),
         "$bs_address" => Some(1),
         "$mem_poke" => Some(4),

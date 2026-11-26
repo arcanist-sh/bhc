@@ -1931,6 +1931,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_foreign_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
         }
         // `guard :: Alternative f => Bool -> f ()` — an external constrained
         // FUNCTION (not a class method), unimplemented as a builtin, so it
@@ -6956,6 +6959,178 @@ fn lower_mappend_default(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
         &ty,
         span,
     )
+}
+
+/// The size in bytes and kind (0 unsigned, 1 signed, 2 floating) of a type
+/// `Storable` handles directly (spec/BHC-BRIEF-0007).
+fn storable_layout(ty: &Ty) -> Option<(i64, i64)> {
+    match ty {
+        Ty::Con(c) => Some(match c.name.as_str() {
+            "Word8" | "CUChar" | "CBool" => (1, 0),
+            "Int8" | "CChar" | "CSChar" => (1, 1),
+            "Word16" | "CUShort" => (2, 0),
+            "Int16" | "CShort" => (2, 1),
+            "Word32" | "CUInt" | "Char" => (4, 0),
+            "Int32" | "CInt" | "Bool" => (4, 1),
+            "Word" | "Word64" | "CULong" | "CSize" | "CULLong" | "WordPtr" | "CUIntPtr" => (8, 0),
+            "Int" | "Int64" | "CLong" | "CLLong" | "IntPtr" | "CIntPtr" | "CPtrdiff" => (8, 1),
+            "Double" | "CDouble" => (8, 2),
+            "Float" | "CFloat" => (4, 2),
+            _ => return None,
+        }),
+        // Pointers are machine words.
+        Ty::App(f, _) => match f.as_ref() {
+            Ty::Con(c) if matches!(c.name.as_str(), "Ptr" | "FunPtr" | "StablePtr") => Some((8, 0)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Foreign.Ptr`, `Foreign.Storable` and `Foreign.Marshal.Alloc` over the
+/// foreign-memory primitives (spec/BHC-BRIEF-0007). A `Ptr` is its address
+/// as a word, so its arithmetic is the word's; `peek`/`poke` and friends
+/// take the element type from the occurrence, and an element type without a
+/// layout here (a user `Storable` instance) is left to class dispatch.
+fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let lam1 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let e = body(core::Expr::Var(x.clone(), span));
+        core::Expr::Lam(x, Box::new(e), span)
+    };
+    let lam2 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr, core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let y = ctx.fresh_var("$ffi_y", Ty::Error, span);
+        let e = body(
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(e), span)), span)
+    };
+    // Pointer arithmetic and conversions: no type needed.
+    match bare {
+        "nullPtr" | "nullFunPtr" => return Some(int(0)),
+        "castPtr" | "castFunPtr" | "castPtrToFunPtr" | "castFunPtrToPtr" | "ptrToIntPtr"
+        | "intPtrToPtr" | "ptrToWordPtr" | "wordPtrToPtr" => return Some(lam1(ctx, &|p| p)),
+        "plusPtr" => return Some(lam2(ctx, &|p, n| app(app(b("+"), p), n))),
+        "minusPtr" => return Some(lam2(ctx, &|p, q| app(app(b("-"), p), q))),
+        "alignPtr" => {
+            // ((p + n - 1) `div` n) * n
+            return Some(lam2(ctx, &|p, n| {
+                let up = app(app(b("-"), app(app(b("+"), p), n.clone())), int(1));
+                app(app(b("*"), app(app(b("div"), up), n.clone())), n)
+            }));
+        }
+        "free" => return Some(lam1(ctx, &|p| app(b("$mem_free"), p))),
+        "mallocBytes" | "callocBytes" => return Some(lam1(ctx, &|n| app(b("$mem_alloc"), n))),
+        "allocaBytes" => {
+            // allocaBytes n f = $mem_alloc n >>= f (never reclaimed, as nothing is)
+            return Some(lam2(ctx, &|n, f| {
+                app(app(b(">>="), app(b("$mem_alloc"), n)), f)
+            }));
+        }
+        _ => {}
+    }
+    if !matches!(
+        bare,
+        "sizeOf"
+            | "alignment"
+            | "peek"
+            | "poke"
+            | "peekByteOff"
+            | "pokeByteOff"
+            | "peekElemOff"
+            | "pokeElemOff"
+            | "malloc"
+            | "calloc"
+            | "alloca"
+    ) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let io_arg = |t: &Ty| match t {
+        Ty::App(f, x) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "IO") => {
+            Some(x.as_ref().clone())
+        }
+        _ => None,
+    };
+    let ptr_arg = |t: &Ty| match t {
+        Ty::App(f, x) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ptr") => {
+            Some(x.as_ref().clone())
+        }
+        _ => None,
+    };
+    // The element type each name is used at.
+    let elem = match bare {
+        "sizeOf" | "alignment" => fun_arg(&occ)?,
+        "peek" | "peekElemOff" | "peekByteOff" => {
+            let mut t = occ.clone();
+            while let Some(r) = fun_result(&t) {
+                t = r;
+            }
+            io_arg(&t)?
+        }
+        "poke" | "pokeElemOff" => ptr_arg(&fun_arg(&occ)?)?,
+        // Ptr b -> Int -> a -> IO ()
+        "pokeByteOff" => fun_arg(&fun_result(&fun_result(&occ)?)?)?,
+        "malloc" | "calloc" => ptr_arg(&io_arg(&occ)?)?,
+        // (Ptr a -> IO b) -> IO b
+        _ => ptr_arg(&fun_arg(&fun_arg(&occ)?)?)?,
+    };
+    let (size, kind) = storable_layout(&elem)?;
+    let code = int(size * 4 + kind);
+    Some(match bare {
+        "sizeOf" | "alignment" => lam1(ctx, &|_| int(size)),
+        "peek" => lam1(ctx, &|p| {
+            app(app(app(b("$mem_peek"), code.clone()), p), int(0))
+        }),
+        "peekByteOff" => lam2(ctx, &|p, off| {
+            app(app(app(b("$mem_peek"), code.clone()), p), off)
+        }),
+        "peekElemOff" => lam2(ctx, &|p, i| {
+            let off = app(app(b("*"), i), int(size));
+            app(app(app(b("$mem_peek"), code.clone()), p), off)
+        }),
+        "poke" => lam2(ctx, &|p, v| {
+            app(app(app(app(b("$mem_poke"), code.clone()), p), int(0)), v)
+        }),
+        "pokeByteOff" | "pokeElemOff" => {
+            let p = ctx.fresh_var("$ffi_p", Ty::Error, span);
+            let i = ctx.fresh_var("$ffi_i", Ty::Error, span);
+            let v = ctx.fresh_var("$ffi_v", Ty::Error, span);
+            let ie = core::Expr::Var(i.clone(), span);
+            let off = if bare == "pokeElemOff" {
+                app(app(b("*"), ie), int(size))
+            } else {
+                ie
+            };
+            let call = app(
+                app(
+                    app(app(b("$mem_poke"), code), core::Expr::Var(p.clone(), span)),
+                    off,
+                ),
+                core::Expr::Var(v.clone(), span),
+            );
+            core::Expr::Lam(
+                p,
+                Box::new(core::Expr::Lam(
+                    i,
+                    Box::new(core::Expr::Lam(v, Box::new(call), span)),
+                    span,
+                )),
+                span,
+            )
+        }
+        "malloc" | "calloc" => app(b("$mem_alloc"), int(size)),
+        // alloca f = $mem_alloc size >>= f
+        _ => lam1(ctx, &|f| {
+            app(app(b(">>="), app(b("$mem_alloc"), int(size))), f)
+        }),
+    })
 }
 
 /// The parameter type of a function type, looking through `forall`s.

@@ -8164,6 +8164,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Fixed",
     "Text.ParserCombinators.ReadP",
     "Text.ParserCombinators.ReadPrec",
+    "Foreign.C.ConstPtr",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
@@ -8238,6 +8239,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Text/ParserCombinators/ReadPrec.hs",
         include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadPrec.hs"),
+    ),
+    (
+        "Foreign/C/ConstPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/C/ConstPtr.hs"),
     ),
     (
         "Control/Monad/Fix.hs",

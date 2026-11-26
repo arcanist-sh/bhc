@@ -8151,6 +8151,44 @@ impl Builtins {
                     ),
                 ),
             );
+            // The foreign-memory primitives hir-to-core lowers `Foreign.*` to
+            // (spec/BHC-BRIEF-0007), with `IO` results so they are IO
+            // primitives. Never in source, so not bound by bhc-lower.
+            {
+                let io = |t: Ty| Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(t));
+                let int = || self.int_ty.clone();
+                let any = || Ty::Var(a.clone());
+                let prims = [
+                    (12227, "$mem_alloc", Ty::fun(int(), io(any()))),
+                    (12228, "$mem_free", Ty::fun(any(), io(Ty::unit()))),
+                    (
+                        12229,
+                        "$mem_peek",
+                        Ty::fun(
+                            int(),
+                            Ty::fun(any(), Ty::fun(int(), io(Ty::Var(b.clone())))),
+                        ),
+                    ),
+                    (
+                        12230,
+                        "$mem_poke",
+                        Ty::fun(
+                            int(),
+                            Ty::fun(
+                                any(),
+                                Ty::fun(int(), Ty::fun(Ty::Var(b.clone()), io(Ty::unit()))),
+                            ),
+                        ),
+                    ),
+                ];
+                for (id, name, ty) in prims {
+                    env.register_value(
+                        DefId::new(id),
+                        Symbol::intern(name),
+                        Scheme::poly(vec![a.clone(), b.clone()], ty),
+                    );
+                }
+            }
             // properFraction :: a -> (Int, a), the integral part an `Int`
             // (base's is any `Integral`; an `Integer` part is not supported).
             env.register_value(

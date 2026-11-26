@@ -74,6 +74,13 @@ All notable changes to BHC are recorded here. The format follows
   result order, `readP_to_S`, `readPrec_to_S`, `prec`/`step`/`reset`.
 - `#include "MachDeps.h"` defines GHC's machine-dependency constants
   (`SIZEOF_HSINT`, `WORD_SIZE_IN_BITS`, …) for a 64-bit target.
+- Foreign memory, step 1 of spec/BHC-BRIEF-0007: `Foreign.Ptr` (`Ptr` as an
+  address; `nullPtr`, `castPtr`, `plusPtr`, `minusPtr`, `alignPtr`,
+  `ptrToIntPtr`, …), `Foreign.Storable` (`peek`/`poke` and the
+  `ByteOff`/`ElemOff` forms, `sizeOf`, `alignment`) at the integral,
+  floating, `Char`, `Bool` and pointer types, and `Foreign.Marshal.Alloc`
+  (`malloc`, `mallocBytes`, `calloc`, `alloca`, `allocaBytes`, `free`).
+  Memory never moves and is not freed yet. `Foreign.C.ConstPtr` exists.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -116,6 +123,8 @@ All notable changes to BHC are recorded here. The format follows
 - A type a module re-exports without its constructors (`module Data.Colour
   (Colour)`) no longer brings them into importers under `-c`; `colour`'s
   `RGB` constructor shadowed another module's.
+- `print` of a sized integer (`Int8` … `Word64`) computed at run time prints
+  it; it printed an empty line or crashed (`print (fromIntegral n :: Int8)`).
 - `maxBound`/`minBound` at `Word8`, `Word16` and `Word32` are their own
   (they were `Int`'s).
 - The cached library package of `-c` builds is keyed by the compiler build

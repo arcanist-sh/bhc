@@ -8928,6 +8928,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // `read_desc`): the runtime parses against the description.
             // `Data.Bits`' counting functions on the 64-bit word (hir-to-core
             // masks narrower types first): `llvm.ctlz`/`llvm.cttz`/`llvm.ctpop`.
+            // Foreign memory (spec/BHC-BRIEF-0007): `$mem_alloc n` is zeroed
+            // memory that never moves (libc `calloc`); `$mem_peek code p off`
+            // / `$mem_poke code p off v` load / store one element at address
+            // `p + off`, its width and kind from `code` (`size * 4 + kind`,
+            // kind 0 unsigned, 1 signed, 2 float), as the word representation
+            // (a `Double` as its bits, a `Float` widened to a `Double`);
+            // `$mem_free` does nothing, as nothing is freed yet.
+            "$mem_alloc" | "$mem_peek" | "$mem_poke" | "$mem_free" => {
+                self.lower_builtin_foreign_memory(name, args)
+            }
             // `shiftR` at an unsigned type: a logical shift (`shiftR` is
             // arithmetic, right for the signed types).
             "$lshr" => {
@@ -19123,6 +19133,36 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     name: Symbol::intern("show"),
                     id: VarId::new(usize::MAX - 31),
                     ty: Ty::fun(string_ty.clone(), string_ty),
+                    checked_ty: Ty::Error,
+                };
+                let shown = Expr::App(
+                    Box::new(Expr::Var(show_var, span)),
+                    Box::new(val_expr.clone()),
+                    span,
+                );
+                return self.lower_builtin_put_str_ln(&shown);
+            }
+        }
+
+        // A sized integer (`Int8` … `Word64`) per the type checker prints
+        // through `show` typed at it: the integer printer printed an empty
+        // line for one bound by `fromIntegral` or read by `peek`, or crashed.
+        if let Ty::Fun(a, _) = &self.current_builtin_ty {
+            let sized = matches!(a.as_ref(), Ty::Con(c) if matches!(
+                c.name.as_str(),
+                "Int8" | "Int16" | "Int32" | "Int64" | "Word" | "Word8" | "Word16" | "Word32"
+                    | "Word64"
+            ));
+            if sized {
+                let span = bhc_span::Span::default();
+                let string_ty = Ty::List(Box::new(Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("Char"),
+                    bhc_types::Kind::Star,
+                ))));
+                let show_var = Var {
+                    name: Symbol::intern("show"),
+                    id: VarId::new(usize::MAX - 31),
+                    ty: Ty::fun(a.as_ref().clone(), string_ty),
                     checked_ty: Ty::Error,
                 };
                 let shown = Expr::App(
@@ -30105,6 +30145,155 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .into_int_value();
 
         self.allocate_int_pair_tuple(div_result, mod_result, "divmod")
+    }
+
+    /// The foreign-memory primitives; see the `"$mem_alloc"` arm.
+    fn lower_builtin_foreign_memory(
+        &mut self,
+        name: &str,
+        args: &[&Expr],
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let ptr_type = self.type_mapper().ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let err = |what: &str| CodegenError::Internal(format!("{name}: {what}"));
+        let word = |this: &mut Self, e: &Expr| -> CodegenResult<IntValue<'ctx>> {
+            let v = this.lower_expr(e)?.ok_or_else(|| err("no value"))?;
+            let v = this.coerce_to_int(v)?;
+            this.widen_to_i64(v)
+        };
+        if name == "$mem_free" {
+            let _ = word(self, args[0])?;
+            return Ok(Some(ptr_type.const_null().into()));
+        }
+        if name == "$mem_alloc" {
+            let size = word(self, args[0])?;
+            let calloc = match self.module.get_function("calloc") {
+                Some(f) => f,
+                None => self.module.add_function(
+                    "calloc",
+                    ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false),
+                ),
+            };
+            let memory = self
+                .builder()
+                .build_call(
+                    calloc,
+                    &[i64_type.const_int(1, false).into(), size.into()],
+                    "mem_alloc",
+                )
+                .map_err(|e| err(&format!("{e:?}")))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| err("calloc returned void"))?;
+            return Ok(Some(memory));
+        }
+        let Expr::Lit(Literal::Int(code), _, _) = args[0] else {
+            return Err(err("the element code is not a literal"));
+        };
+        let (size, kind) = (*code / 4, *code % 4);
+        let base = word(self, args[1])?;
+        let offset = word(self, args[2])?;
+        let address = self
+            .builder()
+            .build_int_add(base, offset, "mem_addr")
+            .map_err(|e| err(&format!("{e:?}")))?;
+        let address = self
+            .builder()
+            .build_int_to_ptr(address, ptr_type, "mem_ptr")
+            .map_err(|e| err(&format!("{e:?}")))?;
+        let ctx = self.llvm_context();
+        let f64_type = ctx.f64_type();
+        let f32_type = ctx.f32_type();
+        let int_of = |n: i64| ctx.custom_width_int_type(u32::try_from(n * 8).unwrap_or(64));
+        if name == "$mem_peek" {
+            let bits = match (kind, size) {
+                (2, 8) => {
+                    let v = self
+                        .builder()
+                        .build_load(f64_type, address, "mem_peek_f64")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                        .into_float_value();
+                    self.builder()
+                        .build_bit_cast(v, i64_type, "mem_f64_bits")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                        .into_int_value()
+                }
+                (2, _) => {
+                    let v = self
+                        .builder()
+                        .build_load(f32_type, address, "mem_peek_f32")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                        .into_float_value();
+                    let v = self
+                        .builder()
+                        .build_float_ext(v, f64_type, "mem_f32_ext")
+                        .map_err(|e| err(&format!("{e:?}")))?;
+                    self.builder()
+                        .build_bit_cast(v, i64_type, "mem_f32_bits")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                        .into_int_value()
+                }
+                _ => {
+                    let v = self
+                        .builder()
+                        .build_load(int_of(size), address, "mem_peek")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                        .into_int_value();
+                    if size == 8 {
+                        v
+                    } else if kind == 1 {
+                        self.builder()
+                            .build_int_s_extend(v, i64_type, "mem_sext")
+                            .map_err(|e| err(&format!("{e:?}")))?
+                    } else {
+                        self.builder()
+                            .build_int_z_extend(v, i64_type, "mem_zext")
+                            .map_err(|e| err(&format!("{e:?}")))?
+                    }
+                }
+            };
+            return Ok(Some(self.word_from_scalar(bits, "mem_peek_word")?.into()));
+        }
+        // $mem_poke
+        let value = word(self, args[3])?;
+        match (kind, size) {
+            (2, 8) => {
+                let v = self
+                    .builder()
+                    .build_bit_cast(value, f64_type, "mem_poke_f64")
+                    .map_err(|e| err(&format!("{e:?}")))?;
+                self.builder()
+                    .build_store(address, v)
+                    .map_err(|e| err(&format!("{e:?}")))?;
+            }
+            (2, _) => {
+                let v = self
+                    .builder()
+                    .build_bit_cast(value, f64_type, "mem_poke_as_f64")
+                    .map_err(|e| err(&format!("{e:?}")))?
+                    .into_float_value();
+                let v = self
+                    .builder()
+                    .build_float_trunc(v, f32_type, "mem_poke_f32")
+                    .map_err(|e| err(&format!("{e:?}")))?;
+                self.builder()
+                    .build_store(address, v)
+                    .map_err(|e| err(&format!("{e:?}")))?;
+            }
+            _ => {
+                let v = if size == 8 {
+                    value
+                } else {
+                    self.builder()
+                        .build_int_truncate(value, int_of(size), "mem_poke_trunc")
+                        .map_err(|e| err(&format!("{e:?}")))?
+                };
+                self.builder()
+                    .build_store(address, v)
+                    .map_err(|e| err(&format!("{e:?}")))?;
+            }
+        }
+        Ok(Some(ptr_type.const_null().into()))
     }
 
     /// Lower `properFraction x` for a `Double`/`Float`: `(n, x - n)` with `n`
@@ -68365,6 +68554,9 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$lex" => Some(1),
         "$clz" | "$ctz" | "$popcnt" => Some(1),
         "$lshr" => Some(2),
+        "$mem_alloc" | "$mem_free" => Some(1),
+        "$mem_peek" => Some(3),
+        "$mem_poke" => Some(4),
         "$read_radix" => Some(2),
         "$lex_expect" => Some(2),
         "$printf_pad" => Some(4),

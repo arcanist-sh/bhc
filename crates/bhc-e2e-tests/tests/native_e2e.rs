@@ -1549,6 +1549,11 @@ fn test_tier3_readp_readprec_native() {
 }
 
 #[test]
+fn test_tier3_foreign_ptr_storable_native() {
+    run_native_test("tier3_io/foreign_ptr_storable", Profile::Default);
+}
+
+#[test]
 fn test_tier3_read_precedence_native() {
     run_native_test("tier3_io/read_precedence", Profile::Default);
 }

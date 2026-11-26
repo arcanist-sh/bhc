@@ -7049,6 +7049,134 @@ impl TyCtxt {
                         Ty::fun(self.builtins.bool_ty.clone(), Ty::fun(reads.clone(), reads)),
                     )
                 }
+                // Foreign.Ptr / Foreign.Storable / Foreign.Marshal.Alloc
+                // (spec/BHC-BRIEF-0007): `Ptr a` is an address word.
+                "nullPtr" | "nullFunPtr" => Scheme::poly(vec![a.clone()], self.ptr_of(Ty::Var(a.clone()))),
+                "castPtr" | "castFunPtr" | "castPtrToFunPtr" | "castFunPtrToPtr" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.ptr_of(Ty::Var(b.clone()))),
+                ),
+                "plusPtr" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(self.builtins.int_ty.clone(), self.ptr_of(Ty::Var(b.clone()))),
+                    ),
+                ),
+                "alignPtr" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(self.builtins.int_ty.clone(), self.ptr_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+                "minusPtr" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(self.ptr_of(Ty::Var(b.clone())), self.builtins.int_ty.clone()),
+                    ),
+                ),
+                "ptrToIntPtr" | "ptrToWordPtr" => {
+                    let target = if def_info.name.as_str() == "ptrToIntPtr" { "IntPtr" } else { "WordPtr" };
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            self.ptr_of(Ty::Var(a.clone())),
+                            Ty::Con(TyCon::new(Symbol::intern(target), Kind::Star)),
+                        ),
+                    )
+                }
+                "intPtrToPtr" | "wordPtrToPtr" => {
+                    let source = if def_info.name.as_str() == "intPtrToPtr" { "IntPtr" } else { "WordPtr" };
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::Con(TyCon::new(Symbol::intern(source), Kind::Star)),
+                            self.ptr_of(Ty::Var(a.clone())),
+                        ),
+                    )
+                }
+                "sizeOf" | "alignment" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.int_ty.clone()),
+                ),
+                "peek" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(a.clone()))),
+                ),
+                "poke" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(Ty::Var(a.clone()), self.io_of(Ty::unit())),
+                    ),
+                ),
+                "peekElemOff" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(self.builtins.int_ty.clone(), self.io_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+                "pokeElemOff" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            Ty::fun(Ty::Var(a.clone()), self.io_of(Ty::unit())),
+                        ),
+                    ),
+                ),
+                "peekByteOff" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(b.clone())),
+                        Ty::fun(self.builtins.int_ty.clone(), self.io_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+                "pokeByteOff" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(b.clone())),
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            Ty::fun(Ty::Var(a.clone()), self.io_of(Ty::unit())),
+                        ),
+                    ),
+                ),
+                "malloc" | "calloc" => {
+                    Scheme::poly(vec![a.clone()], self.io_of(self.ptr_of(Ty::Var(a.clone()))))
+                }
+                "mallocBytes" | "callocBytes" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.builtins.int_ty.clone(),
+                        self.io_of(self.ptr_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+                "free" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::unit())),
+                ),
+                "alloca" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(b.clone()))),
+                        self.io_of(Ty::Var(b.clone())),
+                    ),
+                ),
+                "allocaBytes" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        self.builtins.int_ty.clone(),
+                        Ty::fun(
+                            Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(b.clone()))),
+                            self.io_of(Ty::Var(b.clone())),
+                        ),
+                    ),
+                ),
                 // readHex, readOct, readDec :: (Eq a, Num a) => ReadS a
                 "readHex" | "Numeric.readHex" | "readOct" | "Numeric.readOct" | "readDec"
                 | "Numeric.readDec" => {
@@ -11140,6 +11268,22 @@ fn is_typeck_builtin_class(name: &str) -> bool {
             | "MonadPlus"
             | "MonadFail"
     )
+}
+
+impl TyCtxt {
+    /// `Ptr t`.
+    fn ptr_of(&self, t: Ty) -> Ty {
+        let ptr = TyCon::new(
+            Symbol::intern("Ptr"),
+            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+        );
+        Ty::App(Box::new(Ty::Con(ptr)), Box::new(t))
+    }
+
+    /// `IO t`.
+    fn io_of(&self, t: Ty) -> Ty {
+        Ty::App(Box::new(Ty::Con(self.builtins.io_con.clone())), Box::new(t))
+    }
 }
 
 /// `showsPrec :: Int -> T -> ShowS` or `showList :: [T] -> ShowS` of a

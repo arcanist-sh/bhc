@@ -1,6 +1,6 @@
 # BHC-BRIEF-0007: Foreign memory (`Ptr`, `Storable`, byte arrays)
 
-**Status:** Proposed (2026-11-25)
+**Status:** Accepted (2026-11-25); step 1 implemented 2026-11-25
 **Motivation:** the compatibility index. After `colour`, `splitmix`,
 `exceptions` and `unliftio-core`, the largest remaining blockers all stop on
 raw memory:
@@ -100,3 +100,13 @@ Each step: native e2e in both IO models, the pandoc chain, WASM.
   native-only until it gets the same primitives.
 - **Unsafe code is unchecked.** As in GHC, a bad `peek` reads garbage or
   crashes. bhc adds no checking.
+
+## Implementation status (2026-11-25)
+
+Step 1 is in, with fixture `tier3_io/foreign_ptr_storable`. Codegen has four
+internal IO primitives, `$mem_alloc` (libc `calloc`), `$mem_peek`,
+`$mem_poke` (an element code `size * 4 + kind`) and `$mem_free` (a no-op);
+hir-to-core's `lower_foreign_builtin` maps the `Foreign.*` names to them
+at the element type of each occurrence (`storable_layout`). A user
+`Storable` instance is left to class dispatch. `data-default` now gets past
+`Foreign.Ptr` and stops on `GHC.Generics`' placeholder representation types.

@@ -579,7 +579,7 @@ pub fn bare_bytestring_is_lazy(imports: &[ImportDecl]) -> bool {
     let lazy = imports.iter().any(|i| {
         matches!(
             module_of(i).as_str(),
-            "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8"
+            "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
         ) && brings_bytestring(i)
     });
     let strict = imports.iter().any(|i| {

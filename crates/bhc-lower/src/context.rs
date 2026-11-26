@@ -2022,6 +2022,21 @@ impl LowerContext {
             self.bind_value(sym, def_id);
         }
 
+        // Data.ByteString.Lazy.Internal's constructors of the lazy ByteString
+        // (fixed DefIds 12231-12232, spec/BHC-BRIEF-0007): under their full
+        // names only, bound bare by importing the module, as `Empty` and
+        // `Chunk` are common constructor names.
+        for &(id, name) in &[
+            (12231, "Data.ByteString.Lazy.Internal.Empty"),
+            (12232, "Data.ByteString.Lazy.Internal.Chunk"),
+        ] {
+            let sym = Symbol::intern(name);
+            let def_id = DefId::new(id);
+            self.define(def_id, sym, DefKind::Constructor, Span::default());
+            self.bind_constructor(sym, def_id);
+            self.bind_value(sym, def_id);
+        }
+
         // GHC.Generics representation constructors (fixed DefIds 12410-12415)
         let generics_cons: &[(usize, &str)] = &[
             (12410, "U1"),

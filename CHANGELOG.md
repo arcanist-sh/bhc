@@ -86,6 +86,11 @@ All notable changes to BHC are recorded here. The format follows
   `Data.ByteString.Internal.accursedUnutterablePerformIO`, also through a
   module that re-exports them; strict `splitAt` and `concat`. `some`/`many`
   reach an `Alternative` instance's own definitions.
+- `Data.ByteString.Lazy.Internal`: the lazy ByteString's `Empty` and `Chunk`
+  constructors (in patterns and expressions), `chunk`, `foldrChunks`,
+  `foldlChunks`, `defaultChunkSize`, `smallChunkSize`; strict `break` and
+  `span`. `Foreign` re-exports `Foreign.Ptr`, `Foreign.Storable`,
+  `Foreign.Marshal.Alloc` and `Data.Bits`.
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -135,6 +140,9 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- A strict ByteString's elements are `Word8` (`head`, `last`, `index`,
+  `pack`, `unpack`, `cons`, `snoc`, `elem`, `singleton`), as in base; they
+  were `Int`.
 - A strict ByteString inside a tuple or `Just` shows as its string; it
   showed as an address.
 - `print` of a sized integer (`Int8` … `Word64`) computed at run time prints

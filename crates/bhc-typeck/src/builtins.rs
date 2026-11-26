@@ -8233,6 +8233,23 @@ impl Builtins {
             );
         }
 
+        // The lazy ByteString's constructors (fixed DefIds 12231-12232,
+        // Data.ByteString.Lazy.Internal): `Empty` and `Chunk strict lazy`.
+        {
+            let empty = Scheme::mono(self.lazy_bs_ty.clone());
+            let chunk = Scheme::mono(Ty::fun(
+                self.bytestring_ty.clone(),
+                Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
+            ));
+            for (id, name, scheme) in [
+                (12231, "Data.ByteString.Lazy.Internal.Empty", empty),
+                (12232, "Data.ByteString.Lazy.Internal.Chunk", chunk),
+            ] {
+                env.register_data_con(DefId::new(id), Symbol::intern(name), scheme.clone());
+                env.register_value(DefId::new(id), Symbol::intern(name), scheme);
+            }
+        }
+
         // GHC.Generics representation types at fixed DefIds 12400-12430
         {
             let a = TyVar::new(BUILTIN_TYVAR_A, Kind::Star);

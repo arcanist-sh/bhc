@@ -1549,6 +1549,11 @@ fn test_tier3_readp_readprec_native() {
 }
 
 #[test]
+fn test_tier3_lazy_bytestring_internal_native() {
+    run_native_test("tier3_io/lazy_bytestring_internal", Profile::Default);
+}
+
+#[test]
 fn test_tier3_bytestring_internals_native() {
     run_native_test("tier3_io/bytestring_internals", Profile::Default);
 }

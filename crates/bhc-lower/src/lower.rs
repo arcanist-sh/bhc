@@ -674,6 +674,8 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         ("Data.ByteString.Internal", "accursedUnutterablePerformIO" | "unsafeDupablePerformIO") => {
             "unsafePerformIO"
         }
+        ("Data.ByteString.Lazy.Internal", "fromChunks") => "Data.ByteString.Lazy.fromChunks",
+        ("Data.ByteString.Lazy.Internal", "toChunks") => "Data.ByteString.Lazy.toChunks",
         ("Data.ByteString.Unsafe", "unsafeTake") => "Data.ByteString.take",
         ("Data.ByteString.Unsafe", "unsafeDrop") => "Data.ByteString.drop",
         ("Data.ByteString.Unsafe", "unsafeIndex") => "Data.ByteString.index",
@@ -1848,6 +1850,20 @@ fn register_standard_module_exports(
         // The unchecked operations are the builtins of the checked ones
         // (bound in the alias table below); the CString ones are lowered in
         // hir-to-core (spec/BHC-BRIEF-0007).
+        // The lazy ByteString's constructors and chunk functions
+        // (spec/BHC-BRIEF-0007; binary's Get).
+        "Data.ByteString.Lazy.Internal" => &[
+            "ByteString",
+            "Empty",
+            "Chunk",
+            "chunk",
+            "foldrChunks",
+            "foldlChunks",
+            "fromChunks",
+            "toChunks",
+            "defaultChunkSize",
+            "smallChunkSize",
+        ],
         // `accursedUnutterablePerformIO` is `unsafePerformIO` (aliased below).
         "Data.ByteString.Internal" => &["accursedUnutterablePerformIO", "unsafeDupablePerformIO"],
         "Data.ByteString.Unsafe" => &[
@@ -2544,7 +2560,67 @@ fn register_standard_module_exports(
             "writeSTRef",
         ],
         // === Foreign modules ===
-        "Foreign" | "Foreign.Ptr" => &[
+        // `Foreign` re-exports Foreign.Ptr, Foreign.Storable, Foreign.Marshal
+        // and Data.Bits (binary's `Data.Binary.Get` takes `peek` from it).
+        "Foreign" => &[
+            "Ptr",
+            "nullPtr",
+            "castPtr",
+            "plusPtr",
+            "minusPtr",
+            "alignPtr",
+            "FunPtr",
+            "nullFunPtr",
+            "castFunPtr",
+            "castPtrToFunPtr",
+            "castFunPtrToPtr",
+            "IntPtr",
+            "WordPtr",
+            "ptrToIntPtr",
+            "intPtrToPtr",
+            "ptrToWordPtr",
+            "wordPtrToPtr",
+            "Storable",
+            "sizeOf",
+            "alignment",
+            "peek",
+            "poke",
+            "peekByteOff",
+            "pokeByteOff",
+            "peekElemOff",
+            "pokeElemOff",
+            "malloc",
+            "calloc",
+            "callocBytes",
+            "free",
+            "alloca",
+            "allocaBytes",
+            "mallocBytes",
+            "(.&.)",
+            "(.|.)",
+            "xor",
+            "complement",
+            "shift",
+            "rotate",
+            "bit",
+            "setBit",
+            "clearBit",
+            "complementBit",
+            "testBit",
+            "shiftL",
+            "shiftR",
+            "unsafeShiftL",
+            "unsafeShiftR",
+            "rotateL",
+            "rotateR",
+            "popCount",
+            "zeroBits",
+            "countLeadingZeros",
+            "countTrailingZeros",
+            "finiteBitSize",
+            "bitSize",
+        ],
+        "Foreign.Ptr" => &[
             "Ptr",
             "nullPtr",
             "castPtr",
@@ -6326,7 +6402,23 @@ fn register_standard_module_exports(
                 | "Data.Monoid"
                 | "Data.ByteString.Unsafe"
                 | "Data.ByteString.Internal"
+                | "Data.ByteString.Lazy.Internal"
         ) {
+            // The lazy ByteString's constructors, at their fixed DefIds.
+            if module_name == "Data.ByteString.Lazy.Internal" && matches!(export, "Empty" | "Chunk")
+            {
+                let full = Symbol::intern(&format!("Data.ByteString.Lazy.Internal.{export}"));
+                if let Some(def) = ctx.lookup_constructor(full) {
+                    let qualified = Symbol::intern(&format!("{qualifier}.{export}"));
+                    ctx.bind_constructor(qualified, def);
+                    ctx.bind_value(qualified, def);
+                    if !is_qualified_import {
+                        ctx.bind_constructor(unqualified, def);
+                        ctx.bind_value(unqualified, def);
+                    }
+                    continue;
+                }
+            }
             let target = match (module_name, export) {
                 (m, e) if builtin_export_alias(m, e).is_some() => builtin_export_alias(m, e),
                 (_, "fmapDefault") => Some("fmap"),
@@ -6379,6 +6471,7 @@ fn register_standard_module_exports(
                 | "Data.ByteString.Char8"
                 | "Data.ByteString.Lazy"
                 | "Data.ByteString.Lazy.Char8"
+                | "Data.ByteString.Lazy.Internal"
                 | "Data.Sequence"
                 | "Data.Foldable"
                 | "Control.Category"

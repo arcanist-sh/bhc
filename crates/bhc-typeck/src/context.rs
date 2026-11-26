@@ -7103,6 +7103,41 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // Data.ByteString.Lazy.Internal
+                "Data.ByteString.Lazy.Internal.chunk" => Scheme::mono(Ty::fun(
+                    self.builtins.bytestring_ty.clone(),
+                    Ty::fun(self.builtins.lazy_bs_ty.clone(), self.builtins.lazy_bs_ty.clone()),
+                )),
+                "Data.ByteString.Lazy.Internal.foldrChunks" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            self.builtins.bytestring_ty.clone(),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(self.builtins.lazy_bs_ty.clone(), Ty::Var(a.clone())),
+                        ),
+                    ),
+                ),
+                "Data.ByteString.Lazy.Internal.foldlChunks" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(self.builtins.bytestring_ty.clone(), Ty::Var(a.clone())),
+                        ),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(self.builtins.lazy_bs_ty.clone(), Ty::Var(a.clone())),
+                        ),
+                    ),
+                ),
+                "Data.ByteString.Lazy.Internal.defaultChunkSize"
+                | "Data.ByteString.Lazy.Internal.smallChunkSize" => {
+                    Scheme::mono(self.builtins.int_ty.clone())
+                }
                 // unsafeUseAsCString :: ByteString -> (CString -> IO a) -> IO a
                 "unsafeUseAsCString" | "unsafeUseAsCStringLen" => {
                     let cchar = Ty::Con(TyCon::new(Symbol::intern("CChar"), Kind::Star));
@@ -9066,6 +9101,8 @@ impl TyCtxt {
             } else {
                 scheme
             };
+
+            let scheme = crate::env::strict_bytestring_word8(raw_name, scheme);
 
             // Register the builtin with its DefId from the lowering pass
             self.env.insert_global(def_info.id, scheme);

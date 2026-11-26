@@ -597,6 +597,37 @@ impl LowerContext {
             },
         );
 
+        // The lazy ByteString's constructors (DefIds 12231-12232): the
+        // runtime's lazy ByteString is `Empty` (tag 0) or `Chunk strict rest`
+        // (tag 1), exactly a data type's layout.
+        let strict_bs = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let lazy_bs = Ty::Con(TyCon::new(Symbol::intern("LazyByteString"), Kind::Star));
+        for (id, name, tag, arity, field_types) in [
+            (12231, "Data.ByteString.Lazy.Internal.Empty", 0, 0, vec![]),
+            (
+                12232,
+                "Data.ByteString.Lazy.Internal.Chunk",
+                1,
+                2,
+                vec![strict_bs, lazy_bs],
+            ),
+        ] {
+            self.constructor_map.insert(
+                DefId::new(id),
+                ConstructorInfo {
+                    name: Symbol::intern(name),
+                    type_name: Symbol::intern("LazyByteString"),
+                    tag,
+                    arity,
+                    field_names: vec![],
+                    is_newtype: false,
+                    existential_dict_count: 0,
+                    existential_classes: vec![],
+                    field_types,
+                },
+            );
+        }
+
         // GHC.Generics representation constructors (DefIds 12410-12415)
         let sum_sym = Symbol::intern(":+:");
         self.constructor_map.insert(
@@ -709,6 +740,21 @@ impl LowerContext {
                 name: Symbol::intern(name),
                 id: VarId::new(id),
                 ty: Ty::Error, // Types resolved during evaluation,
+                checked_ty: Ty::Error,
+            };
+            self.var_map.insert(def_id, var);
+        }
+
+        // The lazy ByteString's constructors (fixed DefIds 12231-12232).
+        for (id, name) in [
+            (12231, "Data.ByteString.Lazy.Internal.Empty"),
+            (12232, "Data.ByteString.Lazy.Internal.Chunk"),
+        ] {
+            let def_id = DefId::new(id);
+            let var = Var {
+                name: Symbol::intern(name),
+                id: VarId::new(id),
+                ty: Ty::Error,
                 checked_ty: Ty::Error,
             };
             self.var_map.insert(def_id, var);

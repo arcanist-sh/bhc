@@ -42,7 +42,7 @@ main = do
 
     -- Head byte
     let h = Data.ByteString.head bs1
-    putStrLn (showInt h)
+    putStrLn (show h)
 
     -- Take first 3 bytes
     let bs3 = Data.ByteString.take 3 bs1
@@ -50,4 +50,4 @@ main = do
 
     -- Reverse and get head
     let bs4 = Data.ByteString.reverse bs1
-    putStrLn (showInt (Data.ByteString.head bs4))
+    putStrLn (show (Data.ByteString.head bs4))

@@ -19175,10 +19175,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // through `show` typed at it: the integer printer printed an empty
         // line for one bound by `fromIntegral` or read by `peek`, or crashed.
         if let Ty::Fun(a, _) = &self.current_builtin_ty {
+            // ByteStrings likewise: a pattern-bound one (`L.Chunk c _`)
+            // has no type in Core and printed as an address.
             let sized = matches!(a.as_ref(), Ty::Con(c) if matches!(
                 c.name.as_str(),
                 "Int8" | "Int16" | "Int32" | "Int64" | "Word" | "Word8" | "Word16" | "Word32"
-                    | "Word64"
+                    | "Word64" | "ByteString" | "LazyByteString"
             ));
             if sized {
                 let span = bhc_span::Span::default();

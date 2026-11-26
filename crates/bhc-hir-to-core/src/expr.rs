@@ -7083,6 +7083,133 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             span,
         ));
     }
+    // Data.ByteString.Lazy.Internal (spec/BHC-BRIEF-0007): `chunk c r` is
+    // `r` when `c` is empty, else `Chunk c r`; the folds go over `toChunks`;
+    // base's chunk sizes.
+    match name.as_str() {
+        "Data.ByteString.Lazy.Internal.chunk" => {
+            let chunk_con = ctx.lookup_var(DefId::new(12232))?.clone();
+            let c = ctx.fresh_var("$lbs_c", Ty::Error, span);
+            let r = ctx.fresh_var("$lbs_r", Ty::Error, span);
+            let app =
+                |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+            let var = |v: &Var| core::Expr::Var(v.clone(), span);
+            let built = app(app(core::Expr::Var(chunk_con, span), var(&c)), var(&r));
+            let is_empty = app(nullary_var("Data.ByteString.null", span), var(&c));
+            let body = make_if_expr(is_empty, var(&r), built, span);
+            return Some(core::Expr::Lam(
+                c,
+                Box::new(core::Expr::Lam(r, Box::new(body), span)),
+                span,
+            ));
+        }
+        "Data.ByteString.Lazy.Internal.foldrChunks"
+        | "Data.ByteString.Lazy.Internal.foldlChunks" => {
+            let fold = if name.as_str().ends_with("foldrChunks") {
+                "foldr"
+            } else {
+                "foldl"
+            };
+            let f = ctx.fresh_var("$lbs_f", Ty::Error, span);
+            let z = ctx.fresh_var("$lbs_z", Ty::Error, span);
+            let l = ctx.fresh_var("$lbs_l", Ty::Error, span);
+            let app =
+                |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+            let var = |v: &Var| core::Expr::Var(v.clone(), span);
+            let chunks = app(nullary_var("Data.ByteString.Lazy.toChunks", span), var(&l));
+            let body = app(app(app(nullary_var(fold, span), var(&f)), var(&z)), chunks);
+            return Some(core::Expr::Lam(
+                f,
+                Box::new(core::Expr::Lam(
+                    z,
+                    Box::new(core::Expr::Lam(l, Box::new(body), span)),
+                    span,
+                )),
+                span,
+            ));
+        }
+        "Data.ByteString.Lazy.Internal.defaultChunkSize" => {
+            return Some(core::Expr::Lit(Literal::Int(32752), Ty::Error, span));
+        }
+        "Data.ByteString.Lazy.Internal.smallChunkSize" => {
+            return Some(core::Expr::Lit(Literal::Int(4080), Ty::Error, span));
+        }
+        _ => {}
+    }
+    // `Data.ByteString.break p bs` splits at the first byte satisfying `p`
+    // (`span p` at the first one that does not): `splitAt (go 0) bs` with
+    // `go i = if i >= length bs then i else if p (index bs i) then i else go
+    // (i + 1)`, over the builtins (binary's `Get`).
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.break" | "Data.ByteString.span"
+    ) {
+        let is_span = name.as_str().ends_with("span");
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let b = |n: &str| nullary_var(n, span);
+        let p = ctx.fresh_var("$bsb_p", Ty::Error, span);
+        let bs = ctx.fresh_var("$bsb_s", bs_ty.clone(), span);
+        let go = ctx.fresh_var("$bsb_go", Ty::fun(int_ty.clone(), int_ty.clone()), span);
+        let i = ctx.fresh_var("$bsb_i", int_ty.clone(), span);
+        let len = app(b("Data.ByteString.length"), var(&bs));
+        let byte = app(app(b("Data.ByteString.index"), var(&bs)), var(&i));
+        let hit = app(var(&p), byte);
+        let hit = if is_span { app(b("not"), hit) } else { hit };
+        let next = app(
+            var(&go),
+            app(
+                app(b("+"), var(&i)),
+                core::Expr::Lit(Literal::Int(1), Ty::Error, span),
+            ),
+        );
+        let inner = make_if_expr(hit, var(&i), next, span);
+        let at_end = app(app(b(">="), var(&i)), len);
+        let go_body = core::Expr::Lam(
+            i.clone(),
+            Box::new(make_if_expr(at_end, var(&i), inner, span)),
+            span,
+        );
+        // let k = go 0 in (take k bs, drop k bs), typed so the pair shows.
+        let k = ctx.fresh_var("$bsb_k", int_ty.clone(), span);
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let half_ty = Ty::fun(int_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone()));
+        let half = |op: &str| app(app(typed(op, half_ty.clone()), var(&k)), var(&bs));
+        let pair_ty = Ty::Tuple(vec![bs_ty.clone(), bs_ty.clone()]);
+        let pair_con_ty = Ty::fun(bs_ty.clone(), Ty::fun(bs_ty.clone(), pair_ty));
+        let pair = app(
+            app(typed("(,)", pair_con_ty), half("Data.ByteString.take")),
+            half("Data.ByteString.drop"),
+        );
+        let start = app(var(&go), core::Expr::Lit(Literal::Int(0), Ty::Error, span));
+        let split = core::Expr::Let(
+            Box::new(Bind::NonRec(k, Box::new(start))),
+            Box::new(pair),
+            span,
+        );
+        let body = core::Expr::Let(
+            Box::new(Bind::Rec(vec![(go, Box::new(go_body))])),
+            Box::new(split),
+            span,
+        );
+        return Some(core::Expr::Lam(
+            p,
+            Box::new(core::Expr::Lam(bs, Box::new(body), span)),
+            span,
+        ));
+    }
     // `Data.ByteString.concat = foldr append empty`, over the builtins.
     if matches!(
         name.as_str(),

@@ -2237,6 +2237,8 @@ fn get_constructor_tag(name: &str, fallback: u32) -> u32 {
         "GT" => 2,
 
         // GHC.Generics representation constructors
+        "Data.ByteString.Lazy.Internal.Empty" => 0,
+        "Data.ByteString.Lazy.Internal.Chunk" => 1,
         "U1" => 0,
         "K1" => 0,
         "M1" => 0,

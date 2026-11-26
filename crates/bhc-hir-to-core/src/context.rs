@@ -1667,6 +1667,23 @@ impl LowerContext {
         };
         self.class_registry.register_class(monad_plus_class);
 
+        // === Register Storable class === (spec/BHC-BRIEF-0007)
+        // Dictionary-passed, so `getPtr :: Storable a => Int -> Get a`
+        // (binary) peeks at whatever type it is used at. A builtin type's
+        // dictionary is built from its layout (`storable_dict`); a user
+        // instance's as any class's.
+        let storable_class = ClassInfo {
+            name: Symbol::intern("Storable"),
+            param_count: 1,
+            methods: STORABLE_METHODS.iter().map(|m| Symbol::intern(m)).collect(),
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        self.class_registry.register_class(storable_class);
+
         // === Register MonadFail class ===
         // Method: fail. Superclass: Monad. Without it `fail` was no class's
         // method, so `Prelude.fail "…"` in a parsec parser never reached
@@ -1844,6 +1861,33 @@ impl LowerContext {
         };
 
         self.class_registry.register_instance(instance_info);
+    }
+
+    /// The `Storable` dictionary of a builtin type: its methods, in
+    /// [`STORABLE_METHODS`] order, at the type's layout. `None` for another
+    /// class or a type without a builtin layout (a user instance is built as
+    /// any instance is).
+    fn storable_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Storable" {
+            return None;
+        }
+        let elem = constraint.args.first()?.clone();
+        let mut fields = Vec::new();
+        for method in STORABLE_METHODS {
+            fields.push(crate::expr::storable_method_at(self, method, &elem, span)?);
+        }
+        let tuple = core::Expr::Var(
+            Var {
+                name: Symbol::intern(&format!("({})", ",".repeat(fields.len() - 1))),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        Some(fields.into_iter().fold(tuple, |acc, f| {
+            core::Expr::App(Box::new(acc), Box::new(f), span)
+        }))
     }
 
     /// The `MonadFail IO` dictionary, `(Monad IO dictionary, fail)` with
@@ -2971,6 +3015,9 @@ impl LowerContext {
                 return Some(dict);
             }
         }
+        if let Some(dict) = self.storable_dict(constraint, span) {
+            return Some(dict);
+        }
         // 0. A fully concrete constraint names its instance directly. The
         // in-scope lookup below matches by CLASS alone and can hand back a
         // dictionary for a DIFFERENT type: readMarkdown's `ToSources a`
@@ -4049,6 +4096,7 @@ impl LowerContext {
 
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
         self.is_user_class(c.class)
+            || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),
@@ -8125,3 +8173,15 @@ mod tests {
         assert_ne!(v1.id, v2.id);
     }
 }
+
+/// The methods of `Storable`, in its dictionary's order.
+pub(crate) const STORABLE_METHODS: &[&str] = &[
+    "sizeOf",
+    "alignment",
+    "peekElemOff",
+    "pokeElemOff",
+    "peekByteOff",
+    "pokeByteOff",
+    "peek",
+    "poke",
+];

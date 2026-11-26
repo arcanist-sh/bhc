@@ -53829,8 +53829,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         match expr {
             // Only a CAF whose body is a BOTTOM. Every CAF was too broad:
             // `runId compute` handed `runId` a thunk it pattern-matched as a
-            // value. See `detect_bottom_cafs`.
-            Expr::Var(v, _) => self.bottom_cafs.contains(&v.id),
+            // value. See `detect_bottom_cafs`. And `undefined` itself:
+            // `sizeOf (undefined :: T)`, the usual way to name a type, passed
+            // to a `Storable` method through a dictionary, raised it.
+            Expr::Var(v, _) => self.bottom_cafs.contains(&v.id) || v.name.as_str() == "undefined",
+            Expr::TyApp(inner, _, _) => self.arg_should_thunk(inner),
             Expr::App(..) => {
                 let mut head = expr;
                 while let Expr::App(f, _, _) = head {

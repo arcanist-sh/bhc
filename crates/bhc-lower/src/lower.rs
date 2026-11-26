@@ -674,6 +674,20 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         ("Data.ByteString.Internal", "accursedUnutterablePerformIO" | "unsafeDupablePerformIO") => {
             "unsafePerformIO"
         }
+        // Distinct ascending input builds the same container as `fromList`.
+        ("Data.Set" | "Data.Set.Internal", "fromDistinctAscList" | "fromAscList") => {
+            "Data.Set.fromList"
+        }
+        ("Data.Map" | "Data.Map.Strict" | "Data.Map.Lazy", "fromDistinctAscList") => {
+            "Data.Map.fromList"
+        }
+        ("Data.IntMap" | "Data.IntMap.Strict", "fromDistinctAscList" | "fromAscList") => {
+            "Data.IntMap.fromList"
+        }
+        ("Data.IntSet", "fromDistinctAscList" | "fromAscList") => "Data.IntSet.fromList",
+        // An IntSet/IntMap lists in ascending order.
+        ("Data.IntSet", "toAscList") => "Data.IntSet.toList",
+        ("Data.IntMap" | "Data.IntMap.Strict", "toAscList") => "Data.IntMap.toList",
         ("Data.ByteString.Lazy.Internal", "fromChunks") => "Data.ByteString.Lazy.fromChunks",
         ("Data.ByteString.Lazy.Internal", "toChunks") => "Data.ByteString.Lazy.toChunks",
         ("Data.ByteString.Unsafe", "unsafeTake") => "Data.ByteString.take",
@@ -699,6 +713,7 @@ fn register_standard_module_exports(
         | "Data.Map.Lazy"
         | "Data.Map.Strict.Internal"
         | "Data.Map.Internal" => &[
+            "fromDistinctAscList",
             "Map",
             "fromAscList",
             "foldMapWithKey",
@@ -751,6 +766,8 @@ fn register_standard_module_exports(
             "!",
         ],
         "Data.Set" | "Data.Set.Internal" => &[
+            "fromDistinctAscList",
+            "fromAscList",
             "Set",
             "empty",
             "singleton",
@@ -784,6 +801,8 @@ fn register_standard_module_exports(
             "deleteMax",
         ],
         "Data.IntMap" | "Data.IntMap.Strict" => &[
+            "fromDistinctAscList",
+            "fromAscList",
             "empty",
             "singleton",
             "insert",
@@ -822,6 +841,9 @@ fn register_standard_module_exports(
             "lookupLE",
         ],
         "Data.IntSet" => &[
+            "toAscList",
+            "fromDistinctAscList",
+            "fromAscList",
             "empty",
             "singleton",
             "insert",
@@ -1850,6 +1872,19 @@ fn register_standard_module_exports(
         // The unchecked operations are the builtins of the checked ones
         // (bound in the alias table below); the CString ones are lowered in
         // hir-to-core (spec/BHC-BRIEF-0007).
+        // A ShortByteString is a strict ByteString at run time (the Builder
+        // treats them alike); typed by name, lowered to the strict builtins.
+        "Data.ByteString.Short" => &[
+            "ShortByteString",
+            "toShort",
+            "fromShort",
+            "length",
+            "null",
+            "empty",
+            "pack",
+            "unpack",
+            "index",
+        ],
         // The lazy ByteString's constructors and chunk functions
         // (spec/BHC-BRIEF-0007; binary's Get).
         "Data.ByteString.Lazy.Internal" => &[
@@ -6403,7 +6438,27 @@ fn register_standard_module_exports(
                 | "Data.ByteString.Unsafe"
                 | "Data.ByteString.Internal"
                 | "Data.ByteString.Lazy.Internal"
-        ) {
+                | "Data.Set"
+                | "Data.Set.Internal"
+                | "Data.Map"
+                | "Data.Map.Strict"
+                | "Data.Map.Lazy"
+                | "Data.IntMap"
+                | "Data.IntMap.Strict"
+                | "Data.IntSet"
+        ) && builtin_export_alias(module_name, export).is_some()
+            || matches!(
+                module_name,
+                "Data.Traversable"
+                    | "Data.Containers.ListUtils"
+                    | "Data.Foldable"
+                    | "Data.Semigroup"
+                    | "Data.Monoid"
+                    | "Data.ByteString.Unsafe"
+                    | "Data.ByteString.Internal"
+                    | "Data.ByteString.Lazy.Internal"
+            )
+        {
             // The lazy ByteString's constructors, at their fixed DefIds.
             if module_name == "Data.ByteString.Lazy.Internal" && matches!(export, "Empty" | "Chunk")
             {
@@ -6472,6 +6527,7 @@ fn register_standard_module_exports(
                 | "Data.ByteString.Lazy"
                 | "Data.ByteString.Lazy.Char8"
                 | "Data.ByteString.Lazy.Internal"
+                | "Data.ByteString.Short"
                 | "Data.Sequence"
                 | "Data.Foldable"
                 | "Control.Category"

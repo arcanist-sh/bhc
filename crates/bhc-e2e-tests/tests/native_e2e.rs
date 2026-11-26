@@ -1554,6 +1554,16 @@ fn test_tier3_lazy_bytestring_internal_native() {
 }
 
 #[test]
+fn test_tier3_storable_dictionary_native() {
+    run_native_test("tier3_io/storable_dictionary", Profile::Default);
+}
+
+#[test]
+fn test_tier3_short_bytestring_containers_native() {
+    run_native_test("tier3_io/short_bytestring_containers", Profile::Default);
+}
+
+#[test]
 fn test_tier3_bytestring_internals_native() {
     run_native_test("tier3_io/bytestring_internals", Profile::Default);
 }

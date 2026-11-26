@@ -91,6 +91,15 @@ All notable changes to BHC are recorded here. The format follows
   `foldlChunks`, `defaultChunkSize`, `smallChunkSize`; strict `break` and
   `span`. `Foreign` re-exports `Foreign.Ptr`, `Foreign.Storable`,
   `Foreign.Marshal.Alloc` and `Data.Bits`.
+- `Storable` is dictionary-passed: a `Storable a =>` function (binary's
+  `getPtr`) reads and writes at whatever type it is used at, and a user
+  `Storable` instance works through it; its instance bodies are checked.
+- `Data.ByteString.Short` (`toShort`, `fromShort`, `length`, `null`,
+  `empty`, `pack`, `unpack`, `index`); `Data.Fixed`'s `Fixed` type; the
+  containers' `fromDistinctAscList`/`fromAscList` and `IntSet`/`IntMap`
+  `toAscList`; `unsafeShiftL`, and `unsafeShiftR` at the signed types.
+- A kind signature inside a type, `TypeRep (a :: k)`, parses (and is not
+  checked).
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
 
@@ -140,6 +149,8 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- An `undefined` argument is not evaluated before the call
+  (`sizeOf (undefined :: T)` through a `Storable` dictionary raised it).
 - A strict ByteString's elements are `Word8` (`head`, `last`, `index`,
   `pack`, `unpack`, `cons`, `snoc`, `elem`, `singleton`), as in base; they
   were `Int`.

@@ -490,6 +490,13 @@ impl<'src> Parser<'src> {
 
         let first = self.parse_type()?;
 
+        // A kind signature, `(a :: k)` (binary's `instance Typeable a =>
+        // Binary (TypeRep (a :: k))`): parsed and dropped, as bhc infers
+        // kinds and does not check written ones.
+        if self.eat(&TokenKind::DoubleColon) {
+            let _kind = self.parse_type()?;
+        }
+
         if self.eat(&TokenKind::Comma) {
             // Tuple type
             let mut types = vec![first];

@@ -426,6 +426,9 @@ impl ClassRegistry {
         let name = class_name.as_str();
         // `MonadFail` too: `readColourName :: MonadFail m => String -> m
         // (Colour a)` (colour) fails in whatever monad it is used at.
+        if name == "Storable" {
+            return true;
+        }
         if monad_witness_enabled() && matches!(name, "Monad" | "Applicative" | "MonadFail") {
             return true;
         }

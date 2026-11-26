@@ -7103,6 +7103,24 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // Data.ByteString.Short
+                n if n.starts_with("Data.ByteString.Short.") => {
+                    let sbs = Ty::Con(TyCon::new(Symbol::intern("ShortByteString"), Kind::Star));
+                    let bs = self.builtins.bytestring_ty.clone();
+                    let int = self.builtins.int_ty.clone();
+                    let word8 = self.builtins.word8_ty.clone();
+                    match &n["Data.ByteString.Short.".len()..] {
+                        "toShort" => Scheme::mono(Ty::fun(bs, sbs)),
+                        "fromShort" => Scheme::mono(Ty::fun(sbs, bs)),
+                        "length" => Scheme::mono(Ty::fun(sbs, int)),
+                        "null" => Scheme::mono(Ty::fun(sbs, self.builtins.bool_ty.clone())),
+                        "empty" => Scheme::mono(sbs),
+                        "pack" => Scheme::mono(Ty::fun(Ty::List(Box::new(word8)), sbs)),
+                        "unpack" => Scheme::mono(Ty::fun(sbs, Ty::List(Box::new(word8)))),
+                        "index" => Scheme::mono(Ty::fun(sbs, Ty::fun(int, word8))),
+                        _ => continue,
+                    }
+                }
                 // Data.ByteString.Lazy.Internal
                 "Data.ByteString.Lazy.Internal.chunk" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
@@ -11373,11 +11391,42 @@ impl TyCtxt {
 /// single-parameter `Show` instance at `T`, or `readsPrec :: Int -> ReadS T`
 /// / `readList :: ReadS [T]` of a `Read` instance; `None` for anything else.
 fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
-    if !matches!(instance.class.as_str(), "Show" | "Read") || instance.types.len() != 1 {
+    if !matches!(instance.class.as_str(), "Show" | "Read" | "Storable") || instance.types.len() != 1
+    {
         return None;
     }
     let t = instance.types[0].clone();
     let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
+    if instance.class.as_str() == "Storable" {
+        // sizeOf/alignment :: T -> Int; peek :: Ptr T -> IO T; poke :: Ptr T
+        // -> T -> IO (); the ElemOff/ByteOff forms with an Int offset (the
+        // ByteOff pointer is to bytes, written `Ptr b`, here `Ptr T`).
+        let int = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let ptr = Ty::App(
+            Box::new(Ty::Con(TyCon::new(
+                Symbol::intern("Ptr"),
+                Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+            ))),
+            Box::new(t.clone()),
+        );
+        let io = |x: Ty| {
+            Ty::App(
+                Box::new(Ty::Con(TyCon::new(
+                    Symbol::intern("IO"),
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                ))),
+                Box::new(x),
+            )
+        };
+        return match method.as_str() {
+            "sizeOf" | "alignment" => Some(fun(t, int)),
+            "peek" => Some(fun(ptr, io(t))),
+            "poke" => Some(fun(ptr, fun(t, io(Ty::unit())))),
+            "peekElemOff" | "peekByteOff" => Some(fun(ptr, fun(int, io(t)))),
+            "pokeElemOff" | "pokeByteOff" => Some(fun(ptr, fun(int, fun(t, io(Ty::unit()))))),
+            _ => None,
+        };
+    }
     let string = Ty::List(Box::new(Ty::Con(TyCon::new(
         Symbol::intern("Char"),
         Kind::Star,

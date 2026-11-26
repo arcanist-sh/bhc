@@ -6830,6 +6830,12 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     if bare == "zeroBits" {
         return Some(int(0));
     }
+    // The unchecked shifts are the shifts (bhc's shift amounts are not
+    // checked either); `unsafeShiftR` at an unsigned type is the logical
+    // shift below.
+    if bare == "unsafeShiftL" {
+        return Some(b("shiftL"));
+    }
     if matches!(bare, "testBit" | "setBit" | "clearBit" | "complementBit") {
         // testBit x i = x .&. bit i /= 0; setBit x i = x .|. bit i;
         // clearBit x i = x .&. complement (bit i); complementBit x i =
@@ -6891,7 +6897,7 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     });
     let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
     if matches!(bare, "shiftR" | "unsafeShiftR") && !unsigned {
-        return None;
+        return (bare == "unsafeShiftR").then(|| b("shiftR"));
     }
     // An argument of unknown type is taken as the 64-bit word (`Int`); a
     // known type that is not fixed-width (`Integer`) is left to the stub.
@@ -7082,6 +7088,24 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             Box::new(core::Expr::Lam(bs, Box::new(pair), span)),
             span,
         ));
+    }
+    // Data.ByteString.Short: a ShortByteString is a strict ByteString at run
+    // time, so the conversions are the identity and the rest are the strict
+    // builtins.
+    if let Some(op) = name.as_str().strip_prefix("Data.ByteString.Short.") {
+        let strict = match op {
+            "toShort" | "fromShort" => {
+                let x = ctx.fresh_var("$sbs_x", Ty::Error, span);
+                return Some(core::Expr::Lam(
+                    x.clone(),
+                    Box::new(core::Expr::Var(x, span)),
+                    span,
+                ));
+            }
+            "length" | "null" | "empty" | "pack" | "unpack" | "index" => op,
+            _ => return None,
+        };
+        return Some(nullary_var(&format!("Data.ByteString.{strict}"), span));
     }
     // Data.ByteString.Lazy.Internal (spec/BHC-BRIEF-0007): `chunk c r` is
     // `r` when `c` is empty, else `Chunk c r`; the folds go over `toChunks`;
@@ -7342,7 +7366,52 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
         // (Ptr a -> IO b) -> IO b
         _ => ptr_arg(&fun_arg(&fun_arg(&occ)?)?)?,
     };
-    let (size, kind) = storable_layout(&elem)?;
+    if storable_layout(&elem).is_none() && crate::context::STORABLE_METHODS.contains(&bare) {
+        // No builtin layout: the method comes from a `Storable` dictionary,
+        // the one in scope at a type variable (`getPtr :: Storable a => …`),
+        // or the type's own instance (a user record).
+        let class = Symbol::intern("Storable");
+        let method = Symbol::intern(bare);
+        if let Ty::Var(_) = elem {
+            let dict = ctx.dict_in_scope_or_via_superclass(class, span)?;
+            let core::Expr::Var(dict_var, _) = dict else {
+                return None;
+            };
+            return ctx.select_method_from_dict(&dict_var, class, method, span);
+        }
+        return ctx.resolve_method_at_concrete_type(method, class, &elem, span);
+    }
+    storable_method_at(ctx, bare, &elem, span)
+}
+
+/// A `Storable` method (or `malloc`/`calloc`/`alloca`) at element type
+/// `elem`, over the foreign-memory primitives; `None` when `elem` has no
+/// layout here. Used at a concrete occurrence and to build the `Storable`
+/// dictionary of a builtin type (`storable_dict`).
+pub(crate) fn storable_method_at(
+    ctx: &mut LowerContext,
+    bare: &str,
+    elem: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let lam1 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let e = body(core::Expr::Var(x.clone(), span));
+        core::Expr::Lam(x, Box::new(e), span)
+    };
+    let lam2 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr, core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let y = ctx.fresh_var("$ffi_y", Ty::Error, span);
+        let e = body(
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(e), span)), span)
+    };
+    let (size, kind) = storable_layout(elem)?;
     let code = int(size * 4 + kind);
     Some(match bare {
         "sizeOf" | "alignment" => lam1(ctx, &|_| int(size)),

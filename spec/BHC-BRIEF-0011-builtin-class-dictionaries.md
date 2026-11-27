@@ -1,0 +1,103 @@
+# BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
+
+**Status:** Proposed (2026-11-27)
+**Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
+instances). This is option C of -0009, which that brief set aside.
+
+## The gap
+
+bhc compiles the builtin classes (`Show`, `Eq`, `Ord`, `Alternative`, …) by
+type. A use such as `show x` is lowered from `x`'s type at the occurrence:
+the `Int` printer, the derived `$derived_show_T`, a descriptor-driven RTS
+walk, and so on. Their constraints are not passed as dictionaries. Where the
+type is a type variable, nothing says what to call:
+
+```haskell
+-- Data.Functor.Classes: showsPrec passed as a VALUE at `a`.
+showsPrec1 :: (Show1 f, Show a) => Int -> f a -> ShowS
+showsPrec1 = liftShowsPrec showsPrec showList          -- bhc: stub
+
+-- A user class's instance with a Show context (generic show).
+instance Show c => GShow (K1 i c) where
+  gshow (K1 c) = show c                                 -- bhc: `c` untyped
+
+-- An Alternative context in an instance.
+instance Alternative f => Semigroup (Alt f a) where
+  Alt a <> Alt b = Alt (a <|> b)                        -- bhc: stub
+```
+
+Measured 2026-11-27. These block `Data.Functor.Classes` (and with it
+`transformers-compat` and much of the transformer ecosystem), generic show
+and read, and `Alt`. They also cause the remaining wrong answers noted in
+BHC-BRIEF-0009 (`compare` on an imported hand-written-`Ord` type).
+
+What covers part of it today:
+
+- **Specialization** copies a local `Show a =>` function at each call's
+  type, so ordinary functions work within a module. It cannot reach a
+  library function compiled on its own (`-c`), or an instance method.
+- **Descriptors** (BHC-BRIEF-0008/0009) give hand-written and derived
+  `Show`/`Eq`/`Ord` instances their type arguments at run time. They do not
+  cover a user class's instance, or a builtin method used as a value.
+
+## Proposal
+
+Pass the builtin classes as dictionaries exactly where their argument is a
+type variable, as bhc already does for user classes, `MonadFail` and
+`Storable` (`constraint_is_dict_passed`). Every concrete-type use keeps its
+existing type-directed lowering, so the fast paths and pandoc's behaviour at
+concrete types are unchanged.
+
+1. **Which constraints.** `Show`, `Eq`, `Ord`, `Read`, `Alternative`,
+   `Num`, `Integral`, `Fractional`, `Enum`, `Bounded`, on a type variable,
+   in a binding's or an instance's context (closure IO model). A
+   constraint on a concrete type is solved statically as now.
+2. **Dictionaries for builtin types.** `resolve_dictionary` builds them, as
+   `storable_dict` does for `Storable`. Each method field is the
+   type-directed lowering at that type, eta-expanded: `Show Int` is
+   `(\d x -> showsPrec d (x :: Int), \x -> show (x :: Int), …)`. For a user
+   type, the fields are its instance's methods (derived or hand-written),
+   and its own context's dictionaries are applied.
+3. **Uses at a type variable.** A builtin method whose class argument is a
+   type variable with a dictionary in scope selects from it
+   (`select_method_from_dict`). That includes a method used as a value
+   (`liftShowsPrec showsPrec`). The occurrence typing from
+   BHC-BRIEF-0009's `lookup_dict_at_occurrence` chooses among several.
+4. **Call sites.** A call to a binding whose scheme has such a constraint
+   passes the dictionary, built at a concrete type or passed through from
+   the caller's own context. Callee and caller agree through the shared
+   predicate, as user classes do.
+5. **Interfaces.** Nothing new: schemes already carry their constraints,
+   and the predicate decides from the constraint.
+
+## Order and tests
+
+1. `Show` alone. Fixture against GHC: a library `Show a =>` function used
+   from another module, `showsPrec` as a value, a user-class instance with
+   a `Show` context. Then `Data.Functor.Classes` (parked) with
+   `showsPrec1`.
+2. `Eq`, `Ord`, then `Read`. Fixture: `eq1`, `compare1`, a generic `Eq`
+   through `Rep`.
+3. `Alternative` (`Alt f` in general), then the numeric classes.
+4. The descriptor paths of BHC-BRIEF-0008/0009 stay. Once dictionaries
+   cover their cases, they can be retired one by one, each its own change.
+
+Each step runs native e2e in both IO models, the pandoc chain, and WASM.
+
+## Risks
+
+- **Pandoc.** It has many `Show a =>`/`Eq a =>`/`Ord a =>` helpers that
+  work today through specialization. After the change they take a
+  dictionary. The behaviour should be the same or better, but every one is
+  a changed calling convention. This is the main risk, and why the classes
+  go one at a time, starting with `Show`.
+- **Specialization interplay.** Numeric/dictionary specialization copies a
+  binding at a concrete type and must then drop the dictionary parameter
+  (the copy is concrete). It already does this for user classes.
+- **Superclasses.** `Ord a` must yield `Eq a` (`Ord`'s dictionary holds
+  `Eq`'s). The builtin dictionary layout must agree with the class
+  registry's for the builtin classes, which today exist mostly by name.
+- **Performance.** Code polymorphic in these classes gets an indirect call
+  per method use. Concrete code is unaffected.
+- **Eager IO model.** Out of scope, as for the other dictionary-passed
+  classes.

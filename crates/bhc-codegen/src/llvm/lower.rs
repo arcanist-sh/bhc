@@ -8966,6 +8966,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "$eq_field" | "$compare_field" => {
                 self.lower_eq_field(name == "$eq_field", args[0], args[1], args[2])
             }
+            // Descriptor-backed builtin-class dictionaries (BHC-BRIEF-0011).
+            "$type_desc" => {
+                let desc = self.build_show_descriptor(args[0]);
+                Ok(Some(desc.into()))
+            }
+            "$desc_resolve_1" | "$desc_resolve_2" | "$desc_resolve_3" | "$desc_resolve_4" => {
+                self.lower_desc_resolve(args)
+            }
+            "$show_desc" => self.lower_show_by_desc(args[0], None, args[1]),
+            "$shows_prec_desc" => self.lower_show_by_desc(args[0], Some(args[1]), args[2]),
             "minimum" => self.lower_builtin_minimum(args[0]),
             "elem" => self.lower_builtin_elem(args[0], args[1]),
             "notElem" => self.lower_builtin_not_elem(args[0], args[1]),
@@ -33608,6 +33618,132 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("targs comparison: void".to_string()))?
             .into_int_value();
         Ok(Some(tag))
+    }
+
+    /// `$desc_resolve_N template d0 … d(N-1)`: the descriptor of `template`'s
+    /// type (its type variables marked `$targ<i>`) with the placeholders
+    /// filled from the descriptors `d0…` (BHC-BRIEF-0011).
+    fn lower_desc_resolve(
+        &mut self,
+        args: &[&Expr],
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let template = self.build_show_descriptor(args[0]);
+        let ptr_ty = self.type_mapper().ptr_type();
+        let i64_ty = self.type_mapper().i64_type();
+        let n = args.len() - 1;
+        let alloc_fn = *self
+            .functions
+            .get(&VarId::new(1000005))
+            .ok_or_else(|| CodegenError::Internal("bhc_alloc not declared".to_string()))?;
+        let err = |e: inkwell::builder::BuilderError| {
+            CodegenError::Internal(format!("desc_resolve: {e:?}"))
+        };
+        let array = self
+            .builder()
+            .build_call(
+                alloc_fn,
+                &[i64_ty.const_int(8 * (n as u64 + 1), false).into()],
+                "desc_targs",
+            )
+            .map_err(err)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("desc_resolve: alloc".to_string()))?
+            .into_pointer_value();
+        for (i, a) in args[1..].iter().enumerate() {
+            let v = self
+                .lower_expr(a)?
+                .ok_or_else(|| CodegenError::Internal("desc_resolve: no descriptor".to_string()))?;
+            let v = self.value_to_ptr(v)?;
+            let slot = unsafe {
+                self.builder()
+                    .build_gep(
+                        ptr_ty,
+                        array,
+                        &[i64_ty.const_int(i as u64, false)],
+                        "desc_slot",
+                    )
+                    .map_err(err)?
+            };
+            self.builder().build_store(slot, v).map_err(err)?;
+        }
+        let last = unsafe {
+            self.builder()
+                .build_gep(
+                    ptr_ty,
+                    array,
+                    &[i64_ty.const_int(n as u64, false)],
+                    "desc_end",
+                )
+                .map_err(err)?
+        };
+        self.builder()
+            .build_store(last, ptr_ty.const_null())
+            .map_err(err)?;
+        let f = self
+            .module
+            .get_function("bhc_desc_resolve")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "bhc_desc_resolve",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+                )
+            });
+        let r = self
+            .builder()
+            .build_call(f, &[template.into(), array.into()], "desc_resolved")
+            .map_err(err)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("desc_resolve: void".to_string()))?;
+        Ok(Some(r))
+    }
+
+    /// `$show_desc desc x` / `$shows_prec_desc desc d x`: `x` shown by a
+    /// descriptor value, at precedence `d` (0 for `show`).
+    fn lower_show_by_desc(
+        &mut self,
+        desc_expr: &Expr,
+        prec_expr: Option<&Expr>,
+        value: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let ptr_ty = self.type_mapper().ptr_type();
+        let i64_ty = self.type_mapper().i64_type();
+        let desc = self
+            .lower_expr(desc_expr)?
+            .ok_or_else(|| CodegenError::Internal("$show_desc: no descriptor".to_string()))?;
+        let desc = self.value_to_ptr(desc)?;
+        let prec = match prec_expr {
+            Some(p) => {
+                let v = self.lower_expr(p)?.ok_or_else(|| {
+                    CodegenError::Internal("$show_desc: no precedence".to_string())
+                })?;
+                self.coerce_to_int(v)?
+            }
+            None => i64_ty.const_zero(),
+        };
+        let v = self
+            .lower_expr(value)?
+            .ok_or_else(|| CodegenError::Internal("$show_desc: no value".to_string()))?;
+        let v = self.value_to_ptr(v)?;
+        let f = self
+            .module
+            .get_function("bhc_show_by_desc")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "bhc_show_by_desc",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false),
+                )
+            });
+        let cstr = self
+            .builder()
+            .build_call(f, &[v.into(), desc.into(), prec.into()], "show_by_desc")
+            .map_err(|e| CodegenError::Internal(format!("show_by_desc: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("show_by_desc: void".to_string()))?;
+        let list = self.cstring_to_char_list(cstr.into_pointer_value())?;
+        Ok(Some(list.into()))
     }
 
     /// `$eq_field targs a b` / `$compare_field targs a b`: `a == b` /
@@ -68865,6 +69001,13 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$show_field" => Some(2),
         "$show_field_prec" => Some(3),
         "$eq_field" | "$compare_field" => Some(3),
+        "$type_desc" => Some(1),
+        "$desc_resolve_1" => Some(2),
+        "$desc_resolve_2" => Some(3),
+        "$desc_resolve_3" => Some(4),
+        "$desc_resolve_4" => Some(5),
+        "$show_desc" => Some(2),
+        "$shows_prec_desc" => Some(3),
         // List operations
         "head" => Some(1),
         "tail" => Some(1),

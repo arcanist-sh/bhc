@@ -406,6 +406,24 @@ impl ClassRegistry {
         Some(known.into_iter().filter(|k| !fixed.contains(k)).collect())
     }
 
+    /// [`Self::constraint_needs_dict_param`] for a constraint of an
+    /// instance of `instance_class`'s context. `Show` there takes a
+    /// descriptor-backed dictionary (BHC-BRIEF-0011) except in the instances
+    /// of the classes bhc dispatches by type (`Show`, `Eq`, `Ord`, `Read`),
+    /// whose methods `print` and `==` call with none: those see their type
+    /// arguments through descriptors (BHC-BRIEF-0008, -0009).
+    #[must_use]
+    pub fn instance_context_needs_dict_param(
+        &self,
+        instance_class: Symbol,
+        class_name: Symbol,
+    ) -> bool {
+        if class_name.as_str() == "Show" && builtin_show_dicts_enabled() {
+            return !matches!(instance_class.as_str(), "Show" | "Eq" | "Ord" | "Read");
+        }
+        self.constraint_needs_dict_param(class_name)
+    }
+
     /// Whether an instance-declaration constraint of this class becomes a
     /// runtime dictionary parameter on the instance's methods.
     ///
@@ -947,6 +965,29 @@ impl<'a> DictContext<'a> {
         if let Some(dict) = self.generic_metadata_dict(constraint, span) {
             return Some(dict);
         }
+        // A descriptor-backed Show dictionary at a concrete type
+        // (BHC-BRIEF-0011); one with type variables comes from scope.
+        // A type with variables here has no scope to take them from: the
+        // unknown type's descriptor, never a missing dictionary.
+        let show_in_scope = self
+            .scope_dicts
+            .iter()
+            .any(|(c, _, _)| c.as_str() == "Show");
+        let concrete = constraint
+            .args
+            .first()
+            .is_some_and(|t| t.free_vars().is_empty());
+        if constraint.class.as_str() == "Show"
+            && builtin_show_dicts_enabled()
+            && (concrete || !show_in_scope)
+        {
+            let ty = match constraint.args.first() {
+                Some(t) if concrete => t.clone(),
+                _ => Ty::Error,
+            };
+            let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+            return Some(show_dict_expr(type_desc_of(ty, span), &mut fresh, span));
+        }
 
         // Try to resolve the instance using all type arguments
         // This returns both the instance and a substitution mapping type variables
@@ -1262,7 +1303,10 @@ impl<'a> DictContext<'a> {
         let constraint_dicts: Vec<core::Expr> = instance
             .instance_constraints
             .iter()
-            .filter(|c| self.registry.constraint_needs_dict_param(c.class))
+            .filter(|c| {
+                self.registry
+                    .instance_context_needs_dict_param(instance.class, c.class)
+            })
             .map(|c| {
                 let concrete = Constraint {
                     class: c.class,
@@ -2573,4 +2617,162 @@ fn substitute_vars(ty: &Ty, binds: &FxHashMap<u32, Ty>) -> Ty {
         Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| substitute_vars(x, binds)).collect()),
         other => other.clone(),
     }
+}
+
+/// Whether `Show` is dictionary-passed at type variables (BHC-BRIEF-0011):
+/// under the closure IO model.
+pub(crate) fn builtin_show_dicts_enabled() -> bool {
+    bhc_types::io_closure_mode()
+}
+
+/// The fields of a descriptor-backed `Show` dictionary (BHC-BRIEF-0011), in
+/// order: the class's methods, then the descriptor itself.
+pub(crate) const SHOW_DICT_METHODS: &[&str] = &["showsPrec", "show", "showList", "$desc"];
+
+fn named_var(name: &str, span: Span) -> core::Expr {
+    core::Expr::Var(
+        Var {
+            name: Symbol::intern(name),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        },
+        span,
+    )
+}
+
+/// A value of type `ty` for codegen's descriptor building: unit, cast.
+fn type_carrier(ty: Ty, span: Span) -> core::Expr {
+    core::Expr::Cast(
+        Box::new(named_var("()", span)),
+        core::Coercion {
+            source_ty: Ty::unit(),
+            result_ty: ty,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    )
+}
+
+/// `ty`'s static descriptor as a value (`ty` has no type variables).
+pub(crate) fn type_desc_of(ty: Ty, span: Span) -> core::Expr {
+    core::Expr::App(
+        Box::new(named_var("$type_desc", span)),
+        Box::new(type_carrier(ty, span)),
+        span,
+    )
+}
+
+/// `ty` with each of `vars` replaced by `$targ<position>`.
+pub(crate) fn mark_vars(ty: &Ty, vars: &[TyVar]) -> Ty {
+    match ty {
+        Ty::Var(v) => match vars.iter().position(|w| w.id == v.id) {
+            Some(i) => Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern(&format!("$targ{i}")),
+                bhc_types::Kind::Star,
+            )),
+            None => ty.clone(),
+        },
+        Ty::App(f, a) => Ty::App(Box::new(mark_vars(f, vars)), Box::new(mark_vars(a, vars))),
+        Ty::Fun(a, b) => Ty::Fun(Box::new(mark_vars(a, vars)), Box::new(mark_vars(b, vars))),
+        Ty::List(x) => Ty::List(Box::new(mark_vars(x, vars))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| mark_vars(x, vars)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The descriptor of a template type (its variables marked `$targ<i>`)
+/// filled at run time from `descs` (at most four).
+pub(crate) fn desc_resolve(marked: Ty, descs: Vec<core::Expr>, span: Span) -> core::Expr {
+    let prim = format!("$desc_resolve_{}", descs.len());
+    let mut e = core::Expr::App(
+        Box::new(named_var(&prim, span)),
+        Box::new(type_carrier(marked, span)),
+        span,
+    );
+    for d in descs {
+        e = core::Expr::App(Box::new(e), Box::new(d), span);
+    }
+    e
+}
+
+/// A descriptor-backed `Show` dictionary (BHC-BRIEF-0011) for the type
+/// `desc` describes: `showsPrec`, `show` and `showList` show by the
+/// descriptor through the RTS; `$desc` is the descriptor.
+pub(crate) fn show_dict_expr(
+    desc: core::Expr,
+    fresh: &mut dyn FnMut(&str) -> Var,
+    span: Span,
+) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+    let dv = fresh("$show_desc");
+    let list_desc = desc_resolve(
+        Ty::List(Box::new(Ty::Con(bhc_types::TyCon::new(
+            Symbol::intern("$targ0"),
+            bhc_types::Kind::Star,
+        )))),
+        vec![v(&dv)],
+        span,
+    );
+    // showsPrec d x s = $shows_prec_desc desc d x ++ s
+    let (d, x, s1) = (fresh("$sp_d"), fresh("$sp_x"), fresh("$sp_s"));
+    let shows_prec = core::Expr::Lam(
+        d.clone(),
+        Box::new(core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(
+                s1.clone(),
+                Box::new(app(
+                    app(
+                        named_var("++", span),
+                        app(
+                            app(app(named_var("$shows_prec_desc", span), v(&dv)), v(&d)),
+                            v(&x),
+                        ),
+                    ),
+                    v(&s1),
+                )),
+                span,
+            )),
+            span,
+        )),
+        span,
+    );
+    // show x = $show_desc desc x
+    let y = fresh("$sh_x");
+    let show = core::Expr::Lam(
+        y.clone(),
+        Box::new(app(app(named_var("$show_desc", span), v(&dv)), v(&y))),
+        span,
+    );
+    // showList xs s = $show_desc [desc] xs ++ s
+    let (xs, s2) = (fresh("$sl_xs"), fresh("$sl_s"));
+    let show_list = core::Expr::Lam(
+        xs.clone(),
+        Box::new(core::Expr::Lam(
+            s2.clone(),
+            Box::new(app(
+                app(
+                    named_var("++", span),
+                    app(app(named_var("$show_desc", span), list_desc), v(&xs)),
+                ),
+                v(&s2),
+            )),
+            span,
+        )),
+        span,
+    );
+    let tuple = app(
+        app(
+            app(app(named_var("(,,,)", span), shows_prec), show),
+            show_list,
+        ),
+        v(&dv),
+    );
+    core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(desc))),
+        Box::new(tuple),
+        span,
+    )
 }

@@ -3284,6 +3284,30 @@ pub extern "C" fn bhc_show_with_targs(
     bhc_show_with_desc(ptr, desc)
 }
 
+/// A descriptor TEMPLATE (its `$targ<i>` placeholders) filled from a
+/// null-terminated array of descriptors: a builtin-class dictionary at a type
+/// with type variables (`Show (Maybe a)`, BHC-BRIEF-0011) is built from the
+/// variables' dictionaries' descriptors at run time.
+#[no_mangle]
+pub extern "C" fn bhc_desc_resolve(
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> *const ShowTypeDesc {
+    unsafe { resolve_show_desc(template, targs) }
+}
+
+/// `show x` by a descriptor (a builtin `Show` dictionary's method).
+#[no_mangle]
+pub extern "C" fn bhc_show_by_desc(
+    ptr: *const u8,
+    desc: *const ShowTypeDesc,
+    prec: i64,
+) -> *mut c_char {
+    let prec = i32::try_from(prec).unwrap_or(i32::MAX);
+    let result = unsafe { show_any_prec(ptr, &*desc, prec) };
+    CString::new(result).unwrap().into_raw()
+}
+
 /// [`bhc_show_with_targs`] at a precedence: `showsPrec d e` in a
 /// hand-written instance over a parameterized type (BHC-BRIEF-0008), where
 /// `e`'s type mentions the type's parameters.

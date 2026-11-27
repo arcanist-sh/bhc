@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Proposed (2026-11-27)
+**Status:** Accepted (2026-11-27); step 1 (Show) implemented 2026-11-27
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -101,3 +101,32 @@ Each step runs native e2e in both IO models, the pandoc chain, and WASM.
   per method use. Concrete code is unaffected.
 - **Eager IO model.** Out of scope, as for the other dictionary-passed
   classes.
+
+## Implementation status (2026-11-27)
+
+Step 1 (`Show`) is in, with fixtures `tier2_functions/show_dict` and
+`tier3_io/data_functor_classes` (closure IO model).
+
+The dictionaries are descriptor-backed rather than per-type method tables.
+A `Show` dictionary is `(showsPrec, show, showList, $desc)`: the methods
+show through the RTS by the descriptor `$desc`
+(`bhc_show_by_desc`), which is static at a concrete type (`$type_desc`)
+and, at a type with variables, a template filled at run time from the
+variables' dictionaries' descriptors (`$desc_resolve_N`,
+`bhc_desc_resolve`). That covers `Show (Maybe a)` and user types (whose
+descriptors call their derived or hand-written show) with no instance
+lookup. Builder: `dictionary::show_dict_expr`. Hooks:
+`LowerContext::show_desc_dict` (resolution with scope) and
+`DictContext::get_dictionary` (concrete types).
+
+A `Show` constraint is dictionary-passed when its argument is a type
+variable (`constraint_is_dict_passed`, typeck's `instantiate`). In an
+instance context it is, except in `Show`/`Eq`/`Ord`/`Read` instances
+(`instance_context_needs_dict_param`), which keep the descriptor `targs`
+of BHC-BRIEF-0008/0009: `print` calls their methods with no dictionary.
+`show`/`showsPrec`/`showList`/`shows`/`print` at a type with variables
+select from the dictionary (`lower_show_at_type_var`).
+
+Also fixed: dispatch read an imported constructor application's type from
+the constructor's scheme with its variables open (`Box t` for `Box True`);
+the resolved type now wins (`try_infer_arg_type`).

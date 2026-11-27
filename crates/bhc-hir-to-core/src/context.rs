@@ -1107,10 +1107,21 @@ impl LowerContext {
         // === Register Show class ===
         // Methods: show
         // DefIds: show is 92
+        // Under the closure IO model a Show dictionary is descriptor-backed
+        // (BHC-BRIEF-0011): `showsPrec`, `show`, `showList` over a descriptor,
+        // which it carries as `$desc` for the dictionaries built from it.
+        let show_methods: Vec<Symbol> = if crate::dictionary::builtin_show_dicts_enabled() {
+            crate::dictionary::SHOW_DICT_METHODS
+                .iter()
+                .map(|m| Symbol::intern(m))
+                .collect()
+        } else {
+            vec![Symbol::intern("show")]
+        };
         let show_class = ClassInfo {
             name: Symbol::intern("Show"),
             param_count: 1,
-            methods: vec![Symbol::intern("show")],
+            methods: show_methods,
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
@@ -1873,6 +1884,64 @@ impl LowerContext {
         };
 
         self.class_registry.register_instance(instance_info);
+    }
+
+    /// A descriptor-backed `Show` dictionary (BHC-BRIEF-0011) at a type that
+    /// is not a bare type variable: concrete, from its static descriptor, or
+    /// with type variables, from their in-scope dictionaries' descriptors.
+    /// `None` for another class, or when a variable's dictionary is missing.
+    fn show_desc_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Show" || !crate::dictionary::builtin_show_dicts_enabled() {
+            return None;
+        }
+        let ty = constraint.args.first()?.clone();
+        // A bare variable: its dictionary in scope, or else the unknown
+        // type's. A Show dictionary must always be there: a caller that
+        // could not build one passed a null placeholder, and parsec's `eof`
+        // (`Show t =>`) crashed on it in pandoc.
+        if let Ty::Var(_) = ty {
+            let show = Symbol::intern("Show");
+            let want = [self.to_signature_vars(&ty)];
+            if let Ok(Some(d)) = self.lookup_dict_for(show, &want) {
+                return Some(core::Expr::Var(d, span));
+            }
+            if self.lookup_dict(show).is_some() {
+                return None;
+            }
+        }
+        let desc = self.type_desc_expr(&ty, span)?;
+        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+        Some(crate::dictionary::show_dict_expr(desc, &mut fresh, span))
+    }
+
+    /// The descriptor of `ty` as a Core value: its static descriptor when it
+    /// has no type variables, else a template filled at run time from the
+    /// in-scope `Show` dictionaries' descriptors of its variables.
+    pub(crate) fn type_desc_expr(&mut self, ty: &Ty, span: Span) -> Option<core::Expr> {
+        let vars = ty.free_vars();
+        if vars.is_empty() {
+            return Some(crate::dictionary::type_desc_of(ty.clone(), span));
+        }
+        // More variables than the resolve primitives take, or no dictionary
+        // for one of them: the unknown type's descriptor stands in.
+        if vars.len() > 4 {
+            return Some(crate::dictionary::type_desc_of(Ty::Error, span));
+        }
+        let show = Symbol::intern("Show");
+        let mut descs = Vec::new();
+        for v in &vars {
+            let want = [self.to_signature_vars(&Ty::Var(v.clone()))];
+            let dict = match self.lookup_dict_for(show, &want) {
+                Ok(Some(d)) => Some(d),
+                _ => self.lookup_dict(show).cloned(),
+            };
+            let desc = dict
+                .and_then(|d| self.select_method_from_dict(&d, show, Symbol::intern("$desc"), span))
+                .unwrap_or_else(|| crate::dictionary::type_desc_of(Ty::Error, span));
+            descs.push(desc);
+        }
+        let marked = crate::dictionary::mark_vars(ty, &vars);
+        Some(crate::dictionary::desc_resolve(marked, descs, span))
     }
 
     /// The `Storable` dictionary of a builtin type: its methods, in
@@ -3015,6 +3084,11 @@ impl LowerContext {
         self.lookup_dict(class_name).cloned()
     }
 
+    /// [`Self::to_signature_vars`] for other modules of the crate.
+    pub(crate) fn to_signature_vars_pub(&self, ty: &Ty) -> Ty {
+        self.to_signature_vars(ty)
+    }
+
     /// `ty` with a body's copies of its signature's type variables replaced
     /// by the signature's own (`sig_var_origins`).
     fn to_signature_vars(&self, ty: &Ty) -> Ty {
@@ -3170,6 +3244,9 @@ impl LowerContext {
             }
         }
         if let Some(dict) = self.storable_dict(constraint, span) {
+            return Some(dict);
+        }
+        if let Some(dict) = self.show_desc_dict(constraint, span) {
             return Some(dict);
         }
         // 0. A fully concrete constraint names its instance directly. The
@@ -4250,6 +4327,9 @@ impl LowerContext {
 
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
         self.is_user_class(c.class)
+            || (c.class.as_str() == "Show"
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
             || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
@@ -5361,7 +5441,10 @@ impl LowerContext {
             let cs: Vec<Constraint> = instance
                 .instance_constraints
                 .iter()
-                .filter(|c| self.class_registry.constraint_needs_dict_param(c.class))
+                .filter(|c| {
+                    self.class_registry
+                        .instance_context_needs_dict_param(class_name, c.class)
+                })
                 .map(|c| {
                     Constraint::new_multi(
                         c.class,
@@ -6299,7 +6382,10 @@ impl LowerContext {
                     let inst_constraints: Vec<Constraint> =
                         crate::dictionary::with_functor_from_traversable(&instance_def.constraints)
                             .into_iter()
-                            .filter(|c| self.class_registry.constraint_needs_dict_param(c.class))
+                            .filter(|c| {
+                                self.class_registry
+                                    .instance_context_needs_dict_param(instance_def.class, c.class)
+                            })
                             .collect();
 
                     // Lower instance method bodies to Core bindings.

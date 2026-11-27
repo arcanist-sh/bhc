@@ -8262,6 +8262,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.Generics",
     "Foreign.C.Types",
     "Data.Tree",
+    "Data.Functor.Classes",
     "Data.Ix",
     "Data.Array",
     "Data.Array.IArray",
@@ -8341,6 +8342,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Text/ParserCombinators/ReadPrec.hs",
         include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadPrec.hs"),
+    ),
+    (
+        "Data/Functor/Classes.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Classes.hs"),
     ),
     (
         "Data/Tree.hs",

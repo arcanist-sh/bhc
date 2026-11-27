@@ -1231,7 +1231,8 @@ pub fn register_imported_names(
         || module_name == "GHC.Generics"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
-        || module_name == "Data.Tree";
+        || module_name == "Data.Tree"
+        || module_name == "Data.Functor.Classes";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

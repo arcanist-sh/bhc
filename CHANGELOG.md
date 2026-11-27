@@ -155,6 +155,17 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- `Show` at a type variable is passed as a dictionary (spec/BHC-BRIEF-0011,
+  closure IO model): a `Show a =>` function in a library, `showsPrec` used
+  as a value, and a user class's instance with a `Show` context
+  (`instance Show c => GShow (K1 i c)`) show at the right type. The
+  dictionary carries the type's descriptor; at a concrete type nothing
+  changes.
+- `Data.Functor.Classes` (closure IO model): `Eq1`, `Ord1`, `Show1`,
+  `Read1` and their binary forms, with the instances for `Maybe`, lists,
+  `Either`, pairs and `Identity`.
+- An imported constructor's application (`Box True`) is typed at its
+  resolved type when the constructor's own leaves a variable open.
 - `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
   `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
 - Under `-c` (package builds) `Data.Monoid` and `Data.Semigroup` are the

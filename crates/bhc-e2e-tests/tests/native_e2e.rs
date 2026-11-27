@@ -1567,6 +1567,24 @@ fn test_tier2_generic_default_imported_native() {
     run_native_test("tier2_functions/generic_default_imported", Profile::Default);
 }
 
+/// Closure IO model only: Show dictionaries are closure-model.
+#[test]
+fn test_tier2_show_dict_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/show_dict", Profile::Default);
+}
+
+/// Closure IO model only: Data.Functor.Classes is bundled Haskell.
+#[test]
+fn test_tier3_data_functor_classes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_functor_classes", Profile::Default);
+}
+
 /// Closure IO model only: Alt and Arg come from the bundled modules.
 #[test]
 fn test_tier3_monoid_alt_arg_native() {

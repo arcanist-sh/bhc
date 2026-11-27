@@ -1924,6 +1924,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_show_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -2913,17 +2916,27 @@ fn try_infer_arg_type(ctx: &LowerContext, expr: &hir::Expr) -> Option<Ty> {
                     // Try to determine the result type using the constructor's type
                     // signature. If the type checker has the constructor's type, use it.
                     let con_ty = ctx.lookup_type(def_ref.def_id);
+                    // Typeck's recorded type for this application, when it
+                    // is fully concrete.
+                    let resolved = ctx
+                        .resolved_expr_ty_opt(*app_span)
+                        .filter(|ty| !has_type_variables(ty) && !matches!(ty, Ty::Error));
                     if let Some(result_ty) =
                         extract_constructor_result_type(&con_ty, &con_args, ctx)
                     {
+                        // The constructor's result with its variables still
+                        // open (`Box t` for an imported `Box True`) loses to
+                        // the application's resolved type: a dictionary built
+                        // at `Box t` had no `Show t` (BHC-BRIEF-0011).
+                        if has_type_variables(&result_ty) {
+                            if let Some(ty) = resolved {
+                                return Some(ty);
+                            }
+                        }
                         return Some(result_ty);
                     }
-                    // Typeck's recorded type for this application, when it
-                    // is fully concrete.
-                    if let Some(ty) = ctx.resolved_expr_ty_opt(*app_span) {
-                        if !has_type_variables(&ty) && !matches!(ty, Ty::Error) {
-                            return Some(ty);
-                        }
+                    if let Some(ty) = resolved {
+                        return Some(ty);
                     }
                     // A bare head is only the type of a constructor whose type
                     // takes no arguments. For `Many [1] :: Many Int` it bound
@@ -4587,8 +4600,13 @@ fn resolve_user_dicts(
     span: Span,
 ) -> Option<Vec<core::Expr>> {
     let mut dicts = Vec::with_capacity(user_constraints.len());
+    // What completing one constraint learns (`Stream s m t` fixes `t` by its
+    // functional dependency) applies to the later ones: `Show t` in parsec's
+    // `eof :: (Stream s m t, Show t) => …` is then `Show Char`.
+    let mut subst = subst.clone();
     for c in user_constraints {
         let mut concrete_args: Vec<Ty> = c.args.iter().map(|t| subst.apply(t)).collect();
+        let before = concrete_args.clone();
         // A constraint with NOTHING pinned can still be satisfied by a
         // dictionary in scope for that very variable. pandoc's `anyChar ::
         // (Monad m, Stream s m Char, UpdateSourcePos s Char) => …` used inside
@@ -4671,8 +4689,17 @@ fn resolve_user_dicts(
                             _ => None,
                         }
                     });
-            // Leave it to other paths (bare lowering) if still not concrete.
-            concrete_args = completed?;
+            // Leave it to other paths (bare lowering) if still not concrete;
+            // a Show dictionary resolves at an open type too (its fallback,
+            // BHC-BRIEF-0011), so it never blocks the others.
+            match completed {
+                Some(args) => concrete_args = args,
+                None if c.class.as_str() == "Show" => {}
+                None => return None,
+            }
+            for (b, a) in before.iter().zip(&concrete_args) {
+                match_ty(b, a, &mut subst);
+            }
         }
         let concrete = Constraint::new_multi(c.class, concrete_args, span);
         let dict = ctx.resolve_dictionary(&concrete, span)?;
@@ -13388,4 +13415,78 @@ pub(crate) fn is_generic_family_app(ty: &Ty) -> bool {
     }
     matches!(head, Ty::Con(c) if matches!(c.name.as_str(), "Rep" | "Rep1"))
         && !matches!(ty, Ty::Con(_))
+}
+
+/// `show`, `showsPrec`, `showList`, `shows` or `print` at a type with type
+/// variables, under a `Show` dictionary in scope (BHC-BRIEF-0011): the method
+/// selected from it (for a bare variable) or from a dictionary built from
+/// the variables' descriptors. Typed lowering could not show a value whose
+/// type is a variable. `None` when no dictionary is in scope.
+fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "show" | "showsPrec" | "showList" | "shows" | "print") {
+        return None;
+    }
+    let show = Symbol::intern("Show");
+    ctx.lookup_dict(show)?;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let shown = match bare {
+        "showsPrec" => fun_arg(&fun_result(&occ)?)?,
+        "showList" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&occ)?,
+    };
+    if shown.free_vars().is_empty() {
+        return None;
+    }
+    let dict = match &shown {
+        Ty::Var(_) => {
+            let want = [ctx.to_signature_vars_pub(&shown)];
+            let var = match ctx.lookup_dict_for(show, &want) {
+                Ok(Some(d)) => d,
+                _ => ctx.lookup_dict(show)?.clone(),
+            };
+            core::Expr::Var(var, span)
+        }
+        _ => {
+            let desc = ctx.type_desc_expr(&shown, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::show_dict_expr(desc, &mut fresh, span)
+        }
+    };
+    // Bind the dictionary so a method is selected from a variable.
+    let dv = ctx.fresh_var("$show_dict", Ty::Error, span);
+    let method = |m: &str| Symbol::intern(m);
+    let pick = match bare {
+        "show" | "print" => method("show"),
+        "showList" => method("showList"),
+        _ => method("showsPrec"),
+    };
+    let selected = ctx.select_method_from_dict(&dv, show, pick, span)?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = match bare {
+        "shows" => app(selected, core::Expr::Lit(Literal::Int(0), Ty::Error, span)),
+        "print" => {
+            let x = ctx.fresh_var("$print_x", Ty::Error, span);
+            core::Expr::Lam(
+                x.clone(),
+                Box::new(app(
+                    nullary_var("putStrLn", span),
+                    app(selected, core::Expr::Var(x, span)),
+                )),
+                span,
+            )
+        }
+        _ => selected,
+    };
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(dict))),
+        Box::new(body),
+        span,
+    ))
 }

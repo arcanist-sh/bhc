@@ -329,6 +329,11 @@ pub struct LowerContext {
     /// improve constraints on imported classes (`MonadState ?s (StateT Int
     /// IO)` gives `?s := Int`).
     pub interface_class_fundeps: FxHashMap<Symbol, Vec<ClassFunDep>>,
+    /// The own constraints of imported classes' default implementations
+    /// (DefaultSignatures), by (class, method), with the class's parameter
+    /// variables they are written in (BHC-BRIEF-0010).
+    pub interface_default_constraints:
+        FxHashMap<(Symbol, Symbol), (Vec<bhc_types::TyVar>, Vec<bhc_types::Constraint>)>,
     /// The declared type of each field of a parameterless record loaded from
     /// an interface, with the record's type name — consulted by the type
     /// checker for record updates only (closure IO model).
@@ -390,6 +395,7 @@ impl LowerContext {
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),
             interface_instances: Vec::new(),
+            interface_default_constraints: FxHashMap::default(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),

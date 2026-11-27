@@ -10,8 +10,12 @@
 -- Bundled with the compiler and compiled with the program (#52).
 module Data.Semigroup
   ( Semigroup(..), Monoid(..)
+    -- The builtin classes' methods by name too, for `-c` importers (parsec's
+    -- `Semigroup.<>`, `Semigroup.sconcat`): see Data.Monoid.
+  , (<>), sconcat, stimes, mempty, mappend, mconcat
   , Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..)
   , Min(..), Max(..), First(..), Last(..)
+  , Arg(..), ArgMin, ArgMax
   ) where
 
 import Data.Semigroup.Internal (Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..))
@@ -39,3 +43,20 @@ newtype Last a = Last { getLast :: a } deriving (Eq, Ord, Show)
 
 instance Semigroup (Last a) where
   _ <> b = b
+
+-- | A value with a payload, compared by the value alone ('Min'/'Max' of an
+-- 'Arg' finds the payload of the least or greatest).
+data Arg a b = Arg a b
+  deriving (Show)
+
+instance Eq a => Eq (Arg a b) where
+  Arg a _ == Arg b _ = a == b
+
+instance Ord a => Ord (Arg a b) where
+  compare (Arg a _) (Arg b _) = compare a b
+
+-- | The least value's 'Arg'.
+type ArgMin a b = Min (Arg a b)
+
+-- | The greatest value's 'Arg'.
+type ArgMax a b = Max (Arg a b)

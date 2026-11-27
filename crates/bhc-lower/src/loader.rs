@@ -1230,12 +1230,29 @@ pub fn register_imported_names(
         // are its own; the builtin table's were placeholders.
         || module_name == "GHC.Generics"
         // The C types are newtypes with numeric instances there.
-        || module_name == "Foreign.C.Types";
+        || module_name == "Foreign.C.Types"
+        || module_name == "Data.Tree";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 
     // Register values
     for (&name, &def_id) in &exports.values {
+        // Data.Monoid / Data.Semigroup re-export the builtin Semigroup and
+        // Monoid classes' methods. They are the Prelude's: as the module's
+        // own imported names they were not class methods, and parsec's
+        // `Semigroup.sconcat` reached codegen unimplemented (`-c` builds read
+        // these modules from the library package).
+        let def_id = if matches!(
+            module_name.as_str(),
+            "Data.Monoid" | "Data.Semigroup" | "Data.Semigroup.Internal"
+        ) && matches!(
+            name.as_str(),
+            "<>" | "sconcat" | "stimes" | "mempty" | "mappend" | "mconcat"
+        ) {
+            ctx.lookup_value(name).unwrap_or(def_id)
+        } else {
+            def_id
+        };
         // Register qualified name: Module.name -> name
         let qualified = Symbol::intern(&format!("{}.{}", qualifier, name.as_str()));
         ctx.register_qualified_name(qualified, name);

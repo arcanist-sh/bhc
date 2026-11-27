@@ -1406,8 +1406,13 @@ impl<'a> DictContext<'a> {
                                 reduce_generic_rep(self.registry, &subst.apply(&at_instance))
                             })
                             .collect();
-                        let dict =
-                            self.get_dictionary(&Constraint::new_multi(c.class, args, span), span)?;
+                        // Unresolvable: the default is applied without it,
+                        // as before default signatures were kept.
+                        let Some(dict) =
+                            self.get_dictionary(&Constraint::new_multi(c.class, args, span), span)
+                        else {
+                            continue;
+                        };
                         applied = core::Expr::App(Box::new(applied), Box::new(dict), span);
                     }
                     final_fields.push(applied);

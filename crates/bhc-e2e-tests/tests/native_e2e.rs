@@ -1560,6 +1560,33 @@ fn test_tier3_lazy_bytestring_internal_native() {
 
 /// Closure IO model only: GHC.Generics is bundled Haskell.
 #[test]
+fn test_tier2_generic_default_imported_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/generic_default_imported", Profile::Default);
+}
+
+/// Closure IO model only: Alt and Arg come from the bundled modules.
+#[test]
+fn test_tier3_monoid_alt_arg_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monoid_alt_arg", Profile::Default);
+}
+
+/// Closure IO model only: Data.Tree is bundled Haskell.
+#[test]
+fn test_tier3_data_tree_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_tree", Profile::Default);
+}
+
+/// Closure IO model only: GHC.Generics is bundled Haskell.
+#[test]
 fn test_tier3_generics_rep_native() {
     if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
         return;

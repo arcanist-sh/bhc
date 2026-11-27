@@ -107,6 +107,25 @@ pub fn set_sig_var_origins(origins: rustc_hash::FxHashMap<u32, u32>) {
 }
 
 thread_local! {
+    static IMPORTED_DEFAULT_CONSTRAINTS: std::cell::RefCell<ImportedDefaultConstraints> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// Imported classes' default-signature constraints, by (class, method), with
+/// the class parameters they are written in.
+pub type ImportedDefaultConstraints = rustc_hash::FxHashMap<
+    (bhc_intern::Symbol, bhc_intern::Symbol),
+    (Vec<bhc_types::TyVar>, Vec<bhc_types::Constraint>),
+>;
+
+/// The next module's imported default-signature constraints (DefaultSignatures,
+/// BHC-BRIEF-0010), consumed by [`lower_module_with_imports`]: an instance of
+/// an imported class that uses a default supplies them.
+pub fn set_imported_default_constraints(map: ImportedDefaultConstraints) {
+    IMPORTED_DEFAULT_CONSTRAINTS.with(|m| *m.borrow_mut() = map);
+}
+
+thread_local! {
     static LOWERING_WARNINGS: std::cell::RefCell<Vec<bhc_diagnostics::Diagnostic>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -266,6 +285,9 @@ pub fn lower_module_with_imports(
     if let Some((classes, instances)) = imported_instances {
         ctx.register_imported_instances(classes, instances);
     }
+    let imported_defaults =
+        IMPORTED_DEFAULT_CONSTRAINTS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    ctx.register_imported_default_constraints(imported_defaults);
 
     // If we have type schemes from the type checker, use them
     if let Some(schemes) = type_schemes {

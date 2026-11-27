@@ -155,6 +155,18 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
+  `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
+- Under `-c` (package builds) `Data.Monoid` and `Data.Semigroup` are the
+  bundled modules, compiled into the library package: `mempty :: Any` was
+  unimplemented. data-default builds.
+- `Data.Monoid` and `Data.Semigroup` name the builtin classes' methods in
+  their exports (`Mon.mappend`, `Semigroup.sconcat`), bound to the
+  Prelude's; `Data.Monoid` has `Alt` (at `Maybe` and lists) and
+  `Data.Semigroup` has `Arg`, `ArgMin`, `ArgMax`.
+- A default signature's constraints reach other modules through the
+  interface, so `instance Def Cfg` in one module uses a generic default
+  declared in another.
 - `GHC.Generics` is real (spec/BHC-BRIEF-0010, closure IO model): the
   representation types (`V1`, `U1`, `K1`, `M1`, `:+:`, `:*:`, `Par1`,
   `Rec1`, `:.:`), `Generic`/`Generic1` with `Rep`/`Rep1`, and the metadata

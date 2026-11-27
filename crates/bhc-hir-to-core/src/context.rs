@@ -2164,6 +2164,41 @@ impl LowerContext {
         bindings.extend(derived.bindings);
     }
 
+    /// Imported classes' default-signature constraints (BHC-BRIEF-0010),
+    /// rewritten into the parameters the registry knows the class by (or
+    /// recording these as its parameters when it knows none).
+    pub(crate) fn register_imported_default_constraints(
+        &mut self,
+        map: crate::ImportedDefaultConstraints,
+    ) {
+        for ((class, method), (params, constraints)) in map {
+            let known = self.class_registry.class_params.get(&class).cloned();
+            let constraints = match known {
+                Some(own) if own.len() == params.len() => {
+                    let mut s = bhc_types::Subst::new();
+                    for (p, q) in params.iter().zip(&own) {
+                        s.insert(p, Ty::Var(q.clone()));
+                    }
+                    constraints
+                        .iter()
+                        .map(|c| Constraint {
+                            args: c.args.iter().map(|a| s.apply(a)).collect(),
+                            ..c.clone()
+                        })
+                        .collect()
+                }
+                _ => {
+                    self.class_registry.class_params.insert(class, params);
+                    constraints
+                }
+            };
+            self.class_registry
+                .default_constraints
+                .entry((class, method))
+                .or_insert(constraints);
+        }
+    }
+
     /// A derived `Generic` instance's `Rep` (BHC-BRIEF-0010), as typeck
     /// gives it (`bhc_hir::generic_rep`), so a dictionary wanted at `Rep T`
     /// can be resolved at the representation (`reduce_generic_rep`). Under

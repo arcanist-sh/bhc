@@ -284,6 +284,20 @@ pub fn generate_interface(
                                         ty: expand_synonyms(convert_ast_type(&sig.ty), aliases, 0),
                                     },
                                     has_default: default_names.contains(name.name.as_str()),
+                                    default_constraints: cls
+                                        .default_sigs
+                                        .iter()
+                                        .filter_map(|d| match d {
+                                            bhc_ast::Decl::TypeSig(ds)
+                                                if ds.names.iter().any(|n| n.name == name.name) =>
+                                            {
+                                                Some(method_own_context(&ds.ty))
+                                            }
+                                            _ => None,
+                                        })
+                                        .flatten()
+                                        .filter(|c| c.class != *class_name)
+                                        .collect(),
                                 }
                             }))
                         } else {

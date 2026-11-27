@@ -254,6 +254,12 @@ pub struct ClassMethod {
     pub signature: TypeSignature,
     /// Whether a default implementation exists.
     pub has_default: bool,
+    /// The default's own constraints from a `default m :: ctx => t`
+    /// signature (DefaultSignatures), in the class's parameter names: an
+    /// instance in another module that uses the default supplies their
+    /// dictionaries (BHC-BRIEF-0010).
+    #[serde(default)]
+    pub default_constraints: Vec<Constraint>,
 }
 
 /// An exported instance.

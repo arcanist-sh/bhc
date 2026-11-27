@@ -1969,6 +1969,9 @@ impl Compiler {
                 .collect(),
         );
         bhc_hir_to_core::set_sig_var_origins(typed.sig_var_origins.clone());
+        bhc_hir_to_core::set_imported_default_constraints(
+            lower_ctx.interface_default_constraints.clone(),
+        );
         let mut core = bhc_hir_to_core::lower_module_with_imports(
             hir,
             Some(&def_map),
@@ -4408,6 +4411,7 @@ impl Compiler {
                     defaulted_names.push(name);
                 }
             }
+            record_default_constraints(ctx, class, &mut converter);
             let superclass_names: Vec<Symbol> = class
                 .superclasses
                 .iter()
@@ -5232,6 +5236,7 @@ impl Compiler {
                 .filter(|m| m.has_default)
                 .map(|m| Symbol::intern(&m.name))
                 .collect();
+            record_default_constraints(ctx, class, &mut converter);
             // See the flat-dir loader: instance heads split by this count.
             ctx.register_class_param_count(class_name, class.params.len().max(1));
             if !class.fundeps.is_empty() {
@@ -6659,7 +6664,11 @@ impl Compiler {
     /// provides as source, when it is on.
     fn effective_builtin_modules(&self) -> rustc_hash::FxHashSet<&'static str> {
         let mut set = Self::builtin_module_set();
-        if self.bundled_library_active() {
+        // Under `-c` with the closure IO model they are in the library
+        // package (`build_library_package`), and while it is built they are
+        // its sources.
+        let in_library_package = self.session.options.compile_only && bhc_types::io_closure_mode();
+        if self.bundled_library_active() || in_library_package {
             for (module, _, _) in BUNDLED_LIBRARY {
                 set.remove(module);
             }
@@ -7835,6 +7844,41 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
     ))
 }
 
+/// Record an imported class's default-signature constraints (BHC-BRIEF-0010)
+/// for hir-to-core, with the class's parameters converted by the same
+/// converter so the constraints are written in them.
+fn record_default_constraints(
+    ctx: &mut LowerContext,
+    class: &bhc_interface::ExportedClass,
+    converter: &mut bhc_interface::convert::TypeConverter,
+) {
+    let class_name = Symbol::intern(&class.name);
+    for method in &class.methods {
+        if method.default_constraints.is_empty() {
+            continue;
+        }
+        let params: Vec<bhc_types::TyVar> = class
+            .params
+            .iter()
+            .filter_map(
+                |p| match converter.convert_type(&bhc_interface::Type::Var(p.clone())) {
+                    bhc_types::Ty::Var(v) => Some(v),
+                    _ => None,
+                },
+            )
+            .collect();
+        let constraints = method
+            .default_constraints
+            .iter()
+            .map(|c| converter.convert_constraint(c))
+            .collect();
+        ctx.interface_default_constraints.insert(
+            (class_name, Symbol::intern(&method.name)),
+            (params, constraints),
+        );
+    }
+}
+
 /// An ordinary data constructor's type, `forall params. fields -> T params`,
 /// for its export to modules compiled in the same build. Without it the
 /// importer synthesized one variable per field, unrelated to the result's:
@@ -8217,6 +8261,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Text.ParserCombinators.ReadPrec",
     "GHC.Generics",
     "Foreign.C.Types",
+    "Data.Tree",
     "Data.Ix",
     "Data.Array",
     "Data.Array.IArray",
@@ -8296,6 +8341,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Text/ParserCombinators/ReadPrec.hs",
         include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadPrec.hs"),
+    ),
+    (
+        "Data/Tree.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Tree.hs"),
     ),
     (
         "Foreign/C/Types.hs",
@@ -8444,6 +8493,7 @@ fn build_library_package() -> Result<Utf8PathBuf, String> {
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     TRANSFORMER_LIBRARY.hash(&mut hasher);
     SOURCE_LIBRARY.hash(&mut hasher);
+    BUNDLED_LIBRARY.hash(&mut hasher);
     // The compiler build too: a rebuilt compiler of the same version can
     // compile the same sources differently, and must not reuse a package an
     // older build made.
@@ -8463,6 +8513,12 @@ fn build_library_package() -> Result<Utf8PathBuf, String> {
 
     let mut sources: Vec<Utf8PathBuf> = Vec::new();
     for lib in source_library_dirs() {
+        collect_haskell_sources(&lib, &lib, &mut sources);
+    }
+    // Data.Monoid / Data.Semigroup too: outside the package a `-c` build
+    // treated them as builtins, whose `mempty :: Any` had nothing behind it
+    // (data-default).
+    if let Ok(lib) = bundled_library_dir() {
         collect_haskell_sources(&lib, &lib, &mut sources);
     }
     if sources.is_empty() {

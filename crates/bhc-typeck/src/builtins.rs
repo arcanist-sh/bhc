@@ -8274,8 +8274,11 @@ impl Builtins {
             }
         }
 
-        // GHC.Generics representation types at fixed DefIds 12400-12430
-        {
+        // GHC.Generics representation types at fixed DefIds 12400-12430:
+        // placeholders for the eager IO model only. Under the closure model
+        // GHC.Generics is bundled Haskell with the real types
+        // (BHC-BRIEF-0010).
+        if !crate::io_closure_mode() {
             let a = TyVar::new(BUILTIN_TYVAR_A, Kind::Star);
 
             // Type constructors for representation types

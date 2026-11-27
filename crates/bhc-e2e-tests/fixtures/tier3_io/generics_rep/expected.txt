@@ -1,0 +1,7 @@
+Color.Blue()
+Pt.Pt{px=_,py=_)
+Shape.Rect(=_,=_)
+Name.Name(=_)
+Pt {px = 0, py = 0.5}
+(Circle 0.5,Red)
+(Circle 2.5,Green)

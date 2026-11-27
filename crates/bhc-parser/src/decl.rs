@@ -2702,11 +2702,13 @@ impl<'src> Parser<'src> {
 
         // The `where` clause is optional in Haskell
         // e.g., `class Foo a` with no methods
+        let outer_default_sigs = std::mem::take(&mut self.default_sigs);
         let (methods, assoc_types) = if self.eat(&TokenKind::Where) {
             self.parse_class_body()?
         } else {
             (vec![], vec![])
         };
+        let default_sigs = std::mem::replace(&mut self.default_sigs, outer_default_sigs);
 
         let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
         Ok(Decl::ClassDecl(ClassDecl {
@@ -2717,6 +2719,7 @@ impl<'src> Parser<'src> {
             fundeps,
             methods,
             assoc_types,
+            default_sigs,
             span,
         }))
     }
@@ -2962,9 +2965,11 @@ impl<'src> Parser<'src> {
             // DefaultSignatures: `default methodName :: ConstrainedType`
             // Parse and discard — BHC handles default method bodies via FunBind.
             // The `default` keyword before a type sig is purely informational.
+            // Kept: the default implementation is checked and compiled at
+            // it, taking its constraints' dictionaries (BHC-BRIEF-0010).
             self.advance(); // eat 'default'
-            let _decl = self.parse_value_decl()?;
-            // Discard: it's just a more-constrained type sig for the default
+            let decl = self.parse_value_decl()?;
+            self.default_sigs.push(decl);
         } else {
             let decl = self.parse_value_decl()?;
             methods.push(decl);

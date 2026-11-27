@@ -1,7 +1,7 @@
 {-# LANGUAGE DeriveGeneric #-}
 module Main where
 
-import GHC.Generics (Generic, from, to, M1, L1, R1)
+import GHC.Generics (Generic, from, to, M1 (..), (:+:) (..))
 
 data Dir = N | S | E | W
   deriving (Show, Generic)

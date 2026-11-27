@@ -110,6 +110,9 @@ pub struct Parser<'src> {
     /// VirtualRBrace later, at the dedent; those are consumed as leftovers
     /// rather than read as the end of an enclosing block.
     pub(crate) phantom_rbraces: usize,
+    /// The `default m :: …` signatures of the class body being parsed
+    /// (DefaultSignatures), taken into its `ClassDecl`.
+    pub(crate) default_sigs: Vec<bhc_ast::Decl>,
 }
 
 /// Maximum nesting depth for expressions, types, and patterns.
@@ -134,6 +137,7 @@ impl<'src> Parser<'src> {
             depth: 0,
             declared_fixities,
             phantom_rbraces: 0,
+            default_sigs: Vec::new(),
         }
     }
 

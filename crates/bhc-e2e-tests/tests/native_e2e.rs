@@ -1558,6 +1558,24 @@ fn test_tier3_lazy_bytestring_internal_native() {
     run_native_test("tier3_io/lazy_bytestring_internal", Profile::Default);
 }
 
+/// Closure IO model only: GHC.Generics is bundled Haskell.
+#[test]
+fn test_tier3_generics_rep_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/generics_rep", Profile::Default);
+}
+
+/// Closure IO model only: Foreign.C.Types is bundled Haskell.
+#[test]
+fn test_tier3_foreign_c_types_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foreign_c_types", Profile::Default);
+}
+
 #[test]
 fn test_tier3_eq_ord_local_native() {
     run_native_test("tier3_io/eq_ord_local", Profile::Default);

@@ -211,6 +211,12 @@ pub struct ClassRegistry {
     /// `method_types` are written in. Instantiating a method's declared type
     /// at an instance head needs them.
     pub class_params: FxHashMap<Symbol, Vec<TyVar>>,
+    /// A default implementation's own constraints, from its `default m ::
+    /// ctx => t` signature (DefaultSignatures, BHC-BRIEF-0010), written in
+    /// the class's parameter variables: `(Generic a, GDefault (Rep a))` for
+    /// data-default's `def`. The default takes their dictionaries after the
+    /// class's, and an instance using it supplies them at its type.
+    pub default_constraints: FxHashMap<(Symbol, Symbol), Vec<Constraint>>,
     /// Functional dependencies by class, as (determining, determined)
     /// parameter indices: `MonadError e m | m -> e` is `[([1], [0])]`.
     /// A class absent here has no recorded dependencies.
@@ -317,6 +323,11 @@ pub(crate) const BUILTIN_CLASS_NAMES: &[&str] = &[
 /// model the mtl classes (`MonadState`, `MonadIO`, ...) are library classes and
 /// get ordinary dictionary passing (spec/BHC-BRIEF-0005).
 pub(crate) fn is_builtin_class_name(name: &str) -> bool {
+    // Under the closure IO model GHC.Generics is bundled Haskell
+    // (BHC-BRIEF-0010): `Generic` is a class like any other.
+    if name == "Generic" && bhc_types::io_closure_mode() {
+        return false;
+    }
     BUILTIN_CLASS_NAMES.contains(&name) && !bhc_types::is_library_transformer_name(name)
 }
 
@@ -933,6 +944,9 @@ impl<'a> DictContext<'a> {
         if let Some(var) = self.dict_cache.get(&cache_key) {
             return Some(core::Expr::Var(var.clone(), span));
         }
+        if let Some(dict) = self.generic_metadata_dict(constraint, span) {
+            return Some(dict);
+        }
 
         // Try to resolve the instance using all type arguments
         // This returns both the instance and a substitution mapping type variables
@@ -978,6 +992,90 @@ impl<'a> DictContext<'a> {
 
         self.dict_cache.insert(cache_key, dict_var.clone());
         Some(core::Expr::Var(dict_var, span))
+    }
+
+    /// `ty`, written in the class's parameter variables, at `instance`'s
+    /// types.
+    fn at_instance_args(&self, class: Symbol, instance: &InstanceInfo, ty: &Ty) -> Ty {
+        let Some(params) = self.registry.class_params.get(&class) else {
+            return ty.clone();
+        };
+        let mut s = Subst::new();
+        for (p, t) in params.iter().zip(&instance.instance_types) {
+            s.insert(p, t.clone());
+        }
+        s.apply(ty)
+    }
+
+    /// The `Datatype` / `Constructor` / `Selector` dictionary of a derived
+    /// `Rep`'s metadata type (BHC-BRIEF-0010). The type's name carries the
+    /// metadata (`$MD|T|Module|newtype`, `$MC|Con|infix|record`,
+    /// `$MS|field`, `bhc_hir::generic_rep`); every method is `\_ -> value`,
+    /// the ones the name does not give at base's defaults. `None` for any
+    /// other constraint.
+    fn generic_metadata_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        let class = constraint.class.as_str();
+        if !matches!(class, "Datatype" | "Constructor" | "Selector") {
+            return None;
+        }
+        let Some(Ty::Con(meta)) = constraint.args.first() else {
+            return None;
+        };
+        let parts: Vec<&str> = meta.name.as_str().split('|').collect();
+        let methods = self
+            .registry
+            .lookup_class(constraint.class)?
+            .methods
+            .clone();
+        let named = |n: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(n),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let string =
+            |s: &str| core::Expr::Lit(core::Literal::String(Symbol::intern(s)), Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let flag = |i: usize| parts.get(i).is_some_and(|p| *p == "1");
+        let bool_of = |b: bool| named(if b { "True" } else { "False" });
+        let value = |method: &str| -> Option<core::Expr> {
+            Some(match (parts.first().copied()?, method) {
+                ("$MD", "datatypeName") => string(parts.get(1)?),
+                ("$MD", "moduleName") => string(parts.get(2)?),
+                ("$MD", "packageName") => string("main"),
+                ("$MD", "isNewtype") => bool_of(flag(3)),
+                ("$MC", "conName") => string(parts.get(1)?),
+                // An operator constructor without a fixity declaration is
+                // `infixl 9`, as GHC reports it.
+                ("$MC", "conFixity") if flag(2) => app(
+                    app(named("Infix"), named("LeftAssociative")),
+                    core::Expr::Lit(core::Literal::Int(9), Ty::Error, span),
+                ),
+                ("$MC", "conFixity") => named("Prefix"),
+                ("$MC", "conIsRecord") => bool_of(flag(3)),
+                ("$MS", "selName") => string(parts.get(1)?),
+                ("$MS", "selSourceUnpackedness") => named("NoSourceUnpackedness"),
+                ("$MS", "selSourceStrictness") => named("NoSourceStrictness"),
+                ("$MS", "selDecidedStrictness") => named("DecidedLazy"),
+                _ => return None,
+            })
+        };
+        let mut fields = Vec::new();
+        for m in &methods {
+            let body = value(m.as_str())?;
+            let proxy = self.fresh_var("$meta_proxy", Ty::Error, span);
+            fields.push(core::Expr::Lam(proxy, Box::new(body), span));
+        }
+        if fields.len() == 1 {
+            return fields.pop();
+        }
+        let tuple = named(&format!("({})", ",".repeat(fields.len() - 1)));
+        Some(fields.into_iter().fold(tuple, app))
     }
 
     /// Construct a dictionary expression for an instance.
@@ -1286,11 +1384,33 @@ impl<'a> DictContext<'a> {
                         *method_name,
                         subst,
                     );
-                    final_fields.push(core::Expr::App(
+                    let mut applied = core::Expr::App(
                         Box::new(default_ref),
                         Box::new(core::Expr::Var(partial_dict_var.clone(), span)),
                         span,
-                    ));
+                    );
+                    // A default signature's own constraints, at this
+                    // instance's type.
+                    let extra = self
+                        .registry
+                        .default_constraints
+                        .get(&(class.name, *method_name))
+                        .cloned()
+                        .unwrap_or_default();
+                    for c in extra {
+                        let args: Vec<Ty> = c
+                            .args
+                            .iter()
+                            .map(|a| {
+                                let at_instance = self.at_instance_args(class.name, instance, a);
+                                reduce_generic_rep(self.registry, &subst.apply(&at_instance))
+                            })
+                            .collect();
+                        let dict =
+                            self.get_dictionary(&Constraint::new_multi(c.class, args, span), span)?;
+                        applied = core::Expr::App(Box::new(applied), Box::new(dict), span);
+                    }
+                    final_fields.push(applied);
                 } else {
                     let error_msg = format!(
                         "No implementation for method '{}' in instance {} {}",
@@ -2361,5 +2481,91 @@ mod tests {
             no_match.is_none(),
             "Convert Int [Bool] should NOT match Convert a [a]"
         );
+    }
+}
+
+/// `ty` with each `Rep T …` replaced by `T`'s generic representation: its
+/// `Generic` instance's `Rep`, the instance head's variables replaced by
+/// `T`'s arguments (BHC-BRIEF-0010). A dictionary at `GDefault (Rep T)` is
+/// then resolved structurally.
+pub(crate) fn reduce_generic_rep(registry: &ClassRegistry, ty: &Ty) -> Ty {
+    match ty {
+        Ty::App(f, a) => {
+            if let Ty::Con(c) = f.as_ref() {
+                if c.name.as_str() == "Rep" {
+                    if let Some(rep) = generic_rep_of(registry, a) {
+                        return rep;
+                    }
+                }
+            }
+            Ty::App(
+                Box::new(reduce_generic_rep(registry, f)),
+                Box::new(reduce_generic_rep(registry, a)),
+            )
+        }
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(reduce_generic_rep(registry, a)),
+            Box::new(reduce_generic_rep(registry, b)),
+        ),
+        Ty::List(x) => Ty::List(Box::new(reduce_generic_rep(registry, x))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| reduce_generic_rep(registry, x)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The `Rep` of `t` from its `Generic` instance.
+fn generic_rep_of(registry: &ClassRegistry, t: &Ty) -> Option<Ty> {
+    let rep = Symbol::intern("Rep");
+    for inst in registry.instances.get(&Symbol::intern("Generic"))? {
+        let (Some(rhs), Some(head)) =
+            (inst.assoc_type_impls.get(&rep), inst.instance_types.first())
+        else {
+            continue;
+        };
+        let mut binds: FxHashMap<u32, Ty> = FxHashMap::default();
+        if match_head(head, t, &mut binds) {
+            return Some(substitute_vars(rhs, &binds));
+        }
+    }
+    None
+}
+
+/// Whether `pattern` (an instance head, its variables binding) matches `ty`.
+fn match_head(pattern: &Ty, ty: &Ty, binds: &mut FxHashMap<u32, Ty>) -> bool {
+    match (pattern, ty) {
+        (Ty::Var(v), t) => {
+            if let Some(bound) = binds.get(&v.id) {
+                return bound == t;
+            }
+            binds.insert(v.id, t.clone());
+            true
+        }
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+            match_head(f1, f2, binds) && match_head(a1, a2, binds)
+        }
+        (Ty::List(a), Ty::List(b)) => match_head(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| match_head(x, y, binds))
+        }
+        _ => false,
+    }
+}
+
+/// `ty` with variables replaced by their bindings.
+fn substitute_vars(ty: &Ty, binds: &FxHashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Var(v) => binds.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(substitute_vars(f, binds)),
+            Box::new(substitute_vars(a, binds)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(substitute_vars(a, binds)),
+            Box::new(substitute_vars(b, binds)),
+        ),
+        Ty::List(x) => Ty::List(Box::new(substitute_vars(x, binds))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| substitute_vars(x, binds)).collect()),
+        other => other.clone(),
     }
 }

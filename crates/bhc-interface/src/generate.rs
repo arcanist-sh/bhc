@@ -175,7 +175,7 @@ pub fn generate_interface(
                 // applied to the rest — pandoc's `Future` was invisible to
                 // importing modules, so `liftA2 (<>)` in its `Semigroup`
                 // instance had no `>>=` to build from.
-                if !nt.params.is_empty() && bhc_types::io_closure_mode() {
+                if bhc_types::io_closure_mode() {
                     record_newtype_derived_instances(&mut iface, nt, ast, imported_class_methods);
                 } else if !nt.params.is_empty() {
                     for clause in &nt.deriving {
@@ -896,20 +896,46 @@ fn record_newtype_derived_instances(
             _ => None,
         })
     };
-    let head = nt.params[..nt.params.len() - 1].iter().fold(
-        Type::Con(nt.name.name.as_str().to_string()),
-        |acc, p| {
-            Type::App(
-                Box::new(acc),
-                Box::new(Type::Var(p.name.name.as_str().to_string())),
-            )
-        },
-    );
+    // Classes over a type of kind `*` (`Num CInt`, `Num (Sum a)`), derived
+    // through the wrapped type: the newtype is erased at run time, so there
+    // are no methods to carry, but an importer must know the instance exists
+    // (Foreign.C.Types' `CInt`, BHC-BRIEF-0010).
+    const VALUE_CLASSES: &[&str] = &[
+        "Num",
+        "Real",
+        "Integral",
+        "Fractional",
+        "Floating",
+        "RealFrac",
+        "RealFloat",
+        "Bits",
+        "FiniteBits",
+    ];
+    let applied = |params: &[bhc_ast::TyVar]| {
+        params
+            .iter()
+            .fold(Type::Con(nt.name.name.as_str().to_string()), |acc, p| {
+                Type::App(
+                    Box::new(acc),
+                    Box::new(Type::Var(p.name.name.as_str().to_string())),
+                )
+            })
+    };
     for clause in &nt.deriving {
         let class = clause.class.name.as_str();
-        if STOCK.contains(&class) {
+        if VALUE_CLASSES.contains(&class) {
+            iface.add_instance(ExportedInstance {
+                class: class.to_string(),
+                types: vec![applied(&nt.params)],
+                methods: Vec::new(),
+                constraints: Vec::new(),
+            });
             continue;
         }
+        if STOCK.contains(&class) || nt.params.is_empty() {
+            continue;
+        }
+        let head = applied(&nt.params[..nt.params.len() - 1]);
         let methods: Vec<String> = match class {
             "Functor" => vec!["fmap".into(), "<$".into()],
             "Applicative" => vec!["pure".into(), "<*>".into(), "*>".into(), "<*".into()],

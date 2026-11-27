@@ -413,6 +413,69 @@ fn try_invert_type_family(ctx: &mut TyCtxt, family_side: &Ty, concrete: &Ty, spa
     true
 }
 
+/// `fam_side` an application of an associated type family, possibly to more
+/// arguments than the family takes (`Rep a x`: `Rep` takes `a` and returns a
+/// type of kind `* -> *`), unified with `other`. It is never decomposed
+/// structurally: `Rep a x ~ M1 D md f x` decomposed bound `a` to the inner
+/// sum (BHC-BRIEF-0010). Reduced if it can be; otherwise the extra
+/// arguments are matched against `other`'s, and the family against what is
+/// left by inversion (injectivity), or left alone while its arguments are
+/// still open (GHC would defer it). `false` when `fam_side` is no such
+/// application, or the mismatch is a real one.
+fn unify_family_application(ctx: &mut TyCtxt, fam_side: &Ty, other: &Ty, span: Span) -> bool {
+    let Some((name, args)) = extract_type_family_app(fam_side) else {
+        return false;
+    };
+    let Some(arity) = ctx.env.assoc_type_arity(name) else {
+        return false;
+    };
+    if args.len() < arity || matches!(other, Ty::Var(_) | Ty::Error) {
+        return false;
+    }
+    let (fam_args, extra) = args.split_at(arity);
+    let rebuild = |head: Ty, rest: &[Ty]| {
+        rest.iter()
+            .fold(head, |acc, a| Ty::App(Box::new(acc), Box::new(a.clone())))
+    };
+    let con = |n: Symbol| Ty::Con(TyCon::new(n, Kind::Star));
+    if let Some(reduced) = ctx.env.reduce_type_family(name, fam_args) {
+        let reduced = rebuild(reduced, extra);
+        unify_inner(ctx, &reduced, other, span);
+        return true;
+    }
+    // Peel the extra arguments off the other side.
+    let mut other_head = other.clone();
+    let mut other_extra = Vec::new();
+    for _ in 0..extra.len() {
+        match other_head {
+            Ty::App(f, a) => {
+                other_extra.push(*a);
+                other_head = *f;
+            }
+            _ => return false,
+        }
+    }
+    other_extra.reverse();
+    for (e, o) in extra.iter().zip(&other_extra) {
+        unify_inner(ctx, e, o, span);
+    }
+    let family = rebuild(con(name), fam_args);
+    if let Ty::Var(v) = &other_head {
+        bind_var(ctx, v, &family, span);
+        return true;
+    }
+    if extract_type_family_app(&other_head).is_some_and(|(n, _)| ctx.env.is_assoc_type_name(n)) {
+        return false;
+    }
+    if try_invert_type_family(ctx, &family, &other_head, span) {
+        return true;
+    }
+    // Stuck on open arguments: no structural decomposition.
+    fam_args
+        .iter()
+        .any(|a| !ctx.apply_subst(a).free_vars().is_empty())
+}
+
 /// Extract the type constructor name and arguments from a potential type family application.
 ///
 /// Returns `Some((name, args))` if the type is of the form `Con(name) arg1 arg2 ...`.
@@ -498,6 +561,10 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
         let t1_exp = t1_alias.as_ref().unwrap_or(t1);
         let t2_exp = t2_alias.as_ref().unwrap_or(t2);
         unify_inner(ctx, t1_exp, t2_exp, span);
+        return;
+    }
+
+    if unify_family_application(ctx, t1, t2, span) || unify_family_application(ctx, t2, t1, span) {
         return;
     }
 

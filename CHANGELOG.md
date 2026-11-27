@@ -155,6 +155,19 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
+- `GHC.Generics` is real (spec/BHC-BRIEF-0010, closure IO model): the
+  representation types (`V1`, `U1`, `K1`, `M1`, `:+:`, `:*:`, `Par1`,
+  `Rec1`, `:.:`), `Generic`/`Generic1` with `Rep`/`Rep1`, and the metadata
+  classes. `deriving Generic` gives `Rep` with `datatypeName`, `conName`,
+  `conIsRecord` and `selName`; sums and products are split as GHC splits
+  them. A generic default through `DefaultSignatures` works (`default def ::
+  (Generic a, GDefault (Rep a)) => a`).
+- Default method signatures (`DefaultSignatures`) are kept: the default is
+  checked at its signature and takes its constraints' dictionaries.
+- `Foreign.C.Types` (closure IO model): the C types are newtypes with the
+  numeric classes of their size, shown as numbers; `nullFunPtr` is a
+  `FunPtr`.
+- `Ordering`, `IntMap`, `IntSet`, `Seq` and `Proxy` have `mempty`/`<>`.
 - `==`, `compare` and the orderings at a parameterized type compare its
   parameters at their types (spec/BHC-BRIEF-0009), for derived and
   hand-written instances, local or imported: `P "ab" == P "ab"` with
@@ -171,6 +184,18 @@ All notable changes to BHC are recorded here. The format follows
   `Mk (1 :: Double) (2 :: Int)` was accepted.
 - A `Show` instance written by hand in another module is used by `print`
   and `show`; they printed a blank line or the value's address.
+- An instance with two context dictionaries of one class (`instance (G f,
+  G h) => G (f :*: h)`) selects each method from the right one; both used
+  the last, and a generic instance crashed.
+- A type family applied to more arguments than it takes (`Rep a x`) is not
+  decomposed in unification: `to (from x)` bound `a` to the representation.
+- At a ground instance (`instance Default Int8`) a method is checked at its
+  expected type: `def = 0` was an `Int`.
+- Instances a newtype derives through its wrapped type (`Num`, `Integral`,
+  …) are visible to importing modules, and an imported hand-written
+  `Bounded` is used.
+- Constant folding of `negate` wraps instead of panicking the compiler
+  (`-9223372036854775808`).
 - With two dictionaries of one class in scope (`f :: (Ix i, Ix j) => …`),
   each method use selects from the dictionary for its own type; both used
   the last one (wrong results, a segfault in `ixmap`).

@@ -1,6 +1,6 @@
 # BHC-BRIEF-0010: GHC.Generics
 
-**Status:** Proposed (2026-11-26)
+**Status:** Accepted (2026-11-26); steps 1–2 implemented 2026-11-26
 **Motivation:** the compatibility index. `data-default` (blocks 4) stops at
 `instance GDefault U1` ("expected `U1 a`, found `U1`"), and
 `transformers-compat` (a dependency of much of the transformer ecosystem)
@@ -105,3 +105,28 @@ is where it can regress.
 - **Type-family reduction depth.** A large `Rep` is a deep type. If
   reduction or unification is slow on it, sums and products may need to
   stay balanced (as above) rather than right-nested.
+
+## Implementation status (2026-11-26)
+
+Steps 1 and 2 are in, with fixture `tier3_io/generics_rep` (closure IO
+model).
+
+- **Module.** `GHC.Generics` is bundled Haskell. Under the closure model
+  the placeholders are no longer bound; the eager model keeps them.
+- **Rep.** The metadata is carried in type names (`$MD|T|Module|newtype`,
+  `$MC|Con|infix|record`, `$MS|field`), not in generated declarations.
+  `bhc_hir::generic_rep` builds `Rep T`, shared by typeck (the derived
+  instance's associated type) and hir-to-core (`reduce_generic_rep` before
+  dictionary resolution). The `Datatype`/`Constructor`/`Selector`
+  dictionaries are built from the names (`generic_metadata_dict`).
+- **Dispatch.** `Generic` is dictionary-passed. Unification no longer
+  decomposes an over-applied family (`Rep a x`), the lenient method matcher
+  skips `Rep`, and instance contexts with two dictionaries of one class map
+  their occurrences to the head's variables.
+- **DefaultSignatures** were needed for the generic default and are
+  implemented (parser → `ValueDef.sig` → `default_constraints`).
+- **Not yet.** `Generic1` (step 3). A `Show c` context inside a user-class
+  instance (`instance Show c => GShow (K1 i c)`) has no evidence of `c`, as
+  BHC-BRIEF-0008 noted for helpers. Under `-c`, a bundled module's builtin-class
+  instances (`Monoid Any`) are not found; that blocks `data-default`, and
+  predates this work.

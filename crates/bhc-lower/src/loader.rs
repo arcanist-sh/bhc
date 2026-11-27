@@ -1225,7 +1225,12 @@ pub fn register_imported_names(
         || matches!(
             module_name.as_str(),
             "Data.Ix" | "Data.Array" | "Data.Array.IArray" | "Data.Array.Unboxed"
-        );
+        )
+        // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
+        // are its own; the builtin table's were placeholders.
+        || module_name == "GHC.Generics"
+        // The C types are newtypes with numeric instances there.
+        || module_name == "Foreign.C.Types";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

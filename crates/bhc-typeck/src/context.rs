@@ -7057,7 +7057,19 @@ impl TyCtxt {
                 }
                 // Foreign.Ptr / Foreign.Storable / Foreign.Marshal.Alloc
                 // (spec/BHC-BRIEF-0007): `Ptr a` is an address word.
-                "nullPtr" | "nullFunPtr" => Scheme::poly(vec![a.clone()], self.ptr_of(Ty::Var(a.clone()))),
+                "nullPtr" => Scheme::poly(vec![a.clone()], self.ptr_of(Ty::Var(a.clone()))),
+                // A function pointer is its own type (data-default's
+                // `instance Default (FunPtr a) where def = nullFunPtr`).
+                "nullFunPtr" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::App(
+                        Box::new(Ty::Con(TyCon::new(
+                            Symbol::intern("FunPtr"),
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ))),
+                        Box::new(Ty::Var(a.clone())),
+                    ),
+                ),
                 "castPtr" | "castFunPtr" | "castPtrToFunPtr" | "castFunPtrToPtr" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.ptr_of(Ty::Var(b.clone()))),
@@ -9747,14 +9759,13 @@ impl TyCtxt {
             for v in t.free_vars() {
                 if own.get(&v).is_none() {
                     let fresh = self.fresh_ty();
-                    // A Show/Eq/Ord instance's copy, back to the head's
-                    // variable (BHC-BRIEF-0008, -0009): lowering marks the
-                    // head's parameters in the body's types to show and
-                    // compare them through `targs`.
-                    if matches!(instance.class.as_str(), "Show" | "Eq" | "Ord") {
-                        if let Ty::Var(w) = &fresh {
-                            self.sig_var_origins.insert(w.id, v.id);
-                        }
+                    // The copy, back to the head's variable: lowering marks
+                    // a Show/Eq/Ord instance's parameters in the body's
+                    // types (BHC-BRIEF-0008, -0009), and tells apart two
+                    // context dictionaries of one class (`instance (G f, G
+                    // h) => G (f :*: h)`: `g a` took `G h`'s and crashed).
+                    if let Ty::Var(w) = &fresh {
+                        self.sig_var_origins.insert(w.id, v.id);
                     }
                     own.insert(&v, fresh);
                 }
@@ -9785,7 +9796,37 @@ impl TyCtxt {
         let outer = std::mem::replace(&mut self.checking_instance_methods, true);
         for method in &instance.methods {
             if class_known {
-                self.check_value_def(method);
+                // At a ground instance (`instance Default Int8`) a method with
+                // no variables of its own has a fully known type: checked
+                // against it, so `def = 0` is an `Int8`. Checked bare and
+                // unified afterwards, the literal had already defaulted to
+                // `Int` (data-default).
+                // A body that does not have that type is checked bare after
+                // all, so the mismatch is reported as the instance's (E0045,
+                // `guide_instance_method_type`) rather than as a plain one.
+                match self.ground_instance_method_type(instance, method) {
+                    Some(expected) => {
+                        let earlier = self.diag.take_diagnostics();
+                        let mut typed = method.clone();
+                        typed.sig = Some(Scheme::mono(expected));
+                        self.check_value_def(&typed);
+                        let here = self.diag.take_diagnostics();
+                        let failed = here
+                            .iter()
+                            .any(|d| matches!(d.severity, bhc_diagnostics::Severity::Error));
+                        for d in earlier {
+                            self.diag.emit(d);
+                        }
+                        if failed {
+                            self.check_value_def(method);
+                        } else {
+                            for d in here {
+                                self.diag.emit(d);
+                            }
+                        }
+                    }
+                    None => self.check_value_def(method),
+                }
                 self.guide_instance_method_type(instance, method);
             } else if let Some(scheme) = self.traversable_method_scheme(instance, method.name) {
                 // A hand-written `Traversable` instance's `traverse`: checked
@@ -10056,6 +10097,32 @@ impl TyCtxt {
     /// recorded occurrence types say `ParsecT s st m`. A mismatch was
     /// dropped at first; on the e2e corpus and all of pandoc none occurs in
     /// a correct program, so it is reported (#97).
+    /// The type a method of `instance` must have, when the instance head is
+    /// ground and the class method has no variables beyond the class's: the
+    /// class's method type at the instance. `None` otherwise (and when
+    /// either is unknown or the method has its own signature).
+    fn ground_instance_method_type(&self, instance: &InstanceDef, method: &ValueDef) -> Option<Ty> {
+        if method.sig.is_some() || instance.types.iter().any(|t| !t.free_vars().is_empty()) {
+            return None;
+        }
+        let class = self.env.lookup_class(instance.class)?;
+        let scheme = class.methods.get(&method.name)?;
+        if class.params.len() != instance.types.len()
+            || scheme
+                .vars
+                .iter()
+                .any(|v| !class.params.iter().any(|p| p.id == v.id))
+        {
+            return None;
+        }
+        let mut subst = Subst::new();
+        for (p, t) in class.params.iter().zip(&instance.types) {
+            subst.insert(p, t.clone());
+        }
+        let ty = subst.apply(&scheme.ty);
+        ty.free_vars().is_empty().then_some(ty)
+    }
+
     fn guide_instance_method_type(&mut self, instance: &InstanceDef, method: &ValueDef) {
         let Some(class) = self.env.lookup_class(instance.class).cloned() else {
             return;
@@ -10097,6 +10164,23 @@ impl TyCtxt {
         let expected = subst.apply(&method_scheme.ty);
         let saved = self.diag.take_diagnostics();
         self.unify(&expected, &inferred, method.span);
+        // The body was inferred with its own variables, now unified with
+        // this instance's copies of the head's: each copy's image stands for
+        // the head variable, so lowering can tell two context dictionaries
+        // of one class apart (`instance (G f, G h) => G (f :*: h)`).
+        for t in &instance.types {
+            for v in t.free_vars() {
+                if let Some(copy) = own.get(&v) {
+                    for image in [copy.clone(), self.subst.apply_resolved(copy)] {
+                        if let Ty::Var(w) = image {
+                            if w.id != v.id {
+                                self.sig_var_origins.insert(w.id, v.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mismatches = self.diag.take_diagnostics();
         for d in saved {
             self.diag.emit(d);

@@ -996,6 +996,9 @@ pub struct ClassDecl {
     pub assoc_types: Vec<AssocType>,
     /// Method signatures and default implementations.
     pub methods: Vec<Decl>,
+    /// `default m :: ctx => t` signatures (DefaultSignatures): the type a
+    /// method's default implementation has, with its own constraints.
+    pub default_sigs: Vec<Decl>,
     /// The span.
     pub span: Span,
 }

@@ -2087,6 +2087,33 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 (None, None, None, Some(rest)) => (Some(rest), true, 2),
                 _ => (None, false, 0),
             };
+            // A hand-written `Bounded` instance's bounds, imported
+            // (Foreign.C.Types' `maxBound :: CInt` gave `Int`'s).
+            for (prefix, is_max) in [
+                ("$instance_minBound_", false),
+                ("$instance_maxBound_", true),
+            ] {
+                let Some(rest) = sym.name.as_str().strip_prefix(prefix) else {
+                    continue;
+                };
+                let type_name = Self::instance_head_key(rest).to_string();
+                let known = if is_max {
+                    self.derived_max_bound_fns.contains_key(&type_name)
+                } else {
+                    self.derived_min_bound_fns.contains_key(&type_name)
+                };
+                if !known {
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static NEXT_BOUND_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 7_000_000);
+                    let id = VarId::new(NEXT_BOUND_ID.fetch_sub(1, Ordering::Relaxed));
+                    self.functions.insert(id, fn_val);
+                    if is_max {
+                        self.derived_max_bound_fns.insert(type_name, id);
+                    } else {
+                        self.derived_min_bound_fns.insert(type_name, id);
+                    }
+                }
+            }
             // `==` / `compare` taking type-argument descriptors, imported
             // (BHC-BRIEF-0009).
             let eqt_like = [

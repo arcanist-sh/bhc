@@ -557,8 +557,8 @@ impl DerivingContext {
         if leaves.len() == 1 {
             return leaves[0].clone();
         }
-        // Split at midpoint: left-biased ((n+1)/2)
-        let mid = leaves.len().div_ceil(2);
+        // Split as GHC does: the left half has n / 2 (BHC-BRIEF-0010)
+        let mid = leaves.len() / 2;
         let left = self.build_product_tree(&leaves[..mid], span);
         let right = self.build_product_tree(&leaves[mid..], span);
         self.wrap_product(left, right, span)
@@ -599,7 +599,7 @@ impl DerivingContext {
     /// Uses balanced binary tree encoding:
     /// 1 constructor:  no wrapping
     /// 2 constructors: L1 / R1
-    /// 3 constructors: L1(L1) / L1(R1) / R1 — left-biased split at (n+1)/2
+    /// 3 constructors: L1 / R1(L1) / R1(R1) — the left half has n / 2, as in GHC
     /// N constructors: recursive balanced tree
     fn wrap_in_sum_path(
         &self,
@@ -611,7 +611,7 @@ impl DerivingContext {
         if total <= 1 {
             return inner;
         }
-        let mid = total.div_ceil(2);
+        let mid = total / 2;
         if index < mid {
             // Left branch
             let wrapped = self.wrap_in_sum_path(inner, index, mid, span);
@@ -640,7 +640,7 @@ impl DerivingContext {
             return self.build_to_constructor(data_def, start, scrutinee, span);
         }
 
-        let mid = count.div_ceil(2);
+        let mid = count / 2;
 
         // Left branch: L1 contains constructors [start, start+mid)
         let left_var = self.fresh_var("left", Ty::Error);
@@ -794,7 +794,7 @@ impl DerivingContext {
         }
 
         // Multiple fields: case scrutinee of { :*: left right -> ... }
-        let mid = fields.len().div_ceil(2);
+        let mid = fields.len() / 2;
         let left_var = self.fresh_var("pl", Ty::Error);
         let right_var = self.fresh_var("pr", Ty::Error);
 

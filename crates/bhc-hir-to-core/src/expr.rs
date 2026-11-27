@@ -1936,6 +1936,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_ordering_monoid(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_instance_some_many(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -3084,6 +3087,13 @@ fn peel_app_chain(expr: &hir::Expr) -> Option<(&DefRef, Vec<&hir::Expr>)> {
 /// inferred concrete type, recording type-variable bindings in `subst`.
 /// Only the first binding for each variable is kept.
 pub(crate) fn match_ty(param: &Ty, concrete: &Ty, subst: &mut bhc_types::Subst) {
+    // A type family application (`Rep a x` in `to :: Rep a x -> a`) matches
+    // nothing structurally: the occurrence has it reduced to the
+    // representation, and descending bound `a` to the inner sum
+    // (BHC-BRIEF-0010). The family's argument is read off elsewhere.
+    if is_generic_family_app(param) {
+        return;
+    }
     match (param, concrete) {
         (Ty::Var(tv), c) => {
             // Concrete wins over an earlier var-to-var binding: typeck can
@@ -7024,6 +7034,111 @@ fn lower_mappend_default(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
         &ty,
         span,
     )
+}
+
+/// `Ordering`'s `Monoid` (base's): `mempty` is `EQ`, and `a <> b` is `a`
+/// unless `a` is `EQ` (data-default's `instance Default Ordering where def =
+/// mempty` had no instance to use). Likewise `IntMap`'s, `IntSet`'s and
+/// `Proxy`'s. By the occurrence's type.
+fn lower_ordering_monoid(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "mempty" | "<>" | "mappend" | "mconcat") {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let ordering_ty = match bare {
+        "mempty" => occ.clone(),
+        "mconcat" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&occ)?,
+    };
+    // The containers' and Proxy's, which have no instance to resolve:
+    // `IntMap`/`IntSet` are a union with `empty`, `Proxy` has one value.
+    let head = {
+        let mut h = &ordering_ty;
+        while let Ty::App(f, _) = h {
+            h = f;
+        }
+        match h {
+            Ty::Con(c) => c.name.as_str().to_string(),
+            _ => return None,
+        }
+    };
+    if let Some(module) = match head.as_str() {
+        "IntMap" => Some("Data.IntMap"),
+        "IntSet" => Some("Data.IntSet"),
+        _ => None,
+    } {
+        return match bare {
+            "mempty" => Some(nullary_var(&format!("{module}.empty"), span)),
+            "<>" | "mappend" => Some(nullary_var(&format!("{module}.union"), span)),
+            _ => Some(nullary_var(&format!("{module}.unions"), span)),
+        };
+    }
+    if head == "Seq" {
+        return match bare {
+            "mempty" => Some(nullary_var("Data.Sequence.empty", span)),
+            "<>" | "mappend" => Some(nullary_var("Data.Sequence.><", span)),
+            _ => None,
+        };
+    }
+    // `Proxy` is a name without a constructor in bhc; its one value is
+    // never inspected, so the unit value stands for it.
+    if head == "Proxy" && bare == "mempty" {
+        return Some(nullary_var("()", span));
+    }
+    if head != "Ordering" {
+        return None;
+    }
+    let ty_con = TyCon::new(Symbol::intern("Ordering"), Kind::Star);
+    let con = |n: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: ordering_ty.clone(),
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    if bare == "mempty" {
+        return Some(con("EQ"));
+    }
+    let a = ctx.fresh_var("$ord_a", ordering_ty.clone(), span);
+    let b = ctx.fresh_var("$ord_b", ordering_ty.clone(), span);
+    let eq = DataCon {
+        name: Symbol::intern("EQ"),
+        ty_con,
+        tag: 1,
+        arity: 0,
+    };
+    let case = core::Expr::Case(
+        Box::new(core::Expr::Var(a.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(eq),
+                binders: vec![],
+                rhs: core::Expr::Var(b.clone(), span),
+            },
+            Alt {
+                con: AltCon::Default,
+                binders: vec![],
+                rhs: core::Expr::Var(a.clone(), span),
+            },
+        ],
+        ordering_ty.clone(),
+        span,
+    );
+    let append = core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(case), span)), span);
+    if bare == "mconcat" {
+        // mconcat = foldr (<>) EQ
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        return Some(app(app(nullary_var("foldr", span), append), con("EQ")));
+    }
+    Some(append)
 }
 
 /// The size in bytes and kind (0 unsigned, 1 signed, 2 floating) of a type
@@ -13263,4 +13378,14 @@ fn lower_compare_with_targs(
         result = app(result, arg_core);
     }
     Ok(Some(result))
+}
+
+/// Whether `ty` is an application of GHC.Generics' `Rep` or `Rep1`.
+pub(crate) fn is_generic_family_app(ty: &Ty) -> bool {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f;
+    }
+    matches!(head, Ty::Con(c) if matches!(c.name.as_str(), "Rep" | "Rep1"))
+        && !matches!(ty, Ty::Con(_))
 }

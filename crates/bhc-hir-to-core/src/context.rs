@@ -105,6 +105,8 @@ pub struct LowerContext {
     /// (BHC-BRIEF-0008): its `targs` parameter, and the position among the
     /// head type's arguments of each head variable (by id).
     pub(crate) show_targs: Option<(Var, FxHashMap<u32, usize>)>,
+    /// The module being lowered (the metadata of a derived `Rep`).
+    module_name: Symbol,
 
     /// The type of each pattern-bound variable, from the checker
     /// (`TypedModule::binder_types`). Read only to give a binder its
@@ -341,6 +343,7 @@ impl LowerContext {
             resolved_expr_types: FxHashMap::default(),
             sig_var_origins: FxHashMap::default(),
             show_targs: None,
+            module_name: Symbol::intern("Main"),
             binder_types: FxHashMap::default(),
             expected_arg_tys: FxHashMap::default(),
             method_level_active: FxHashSet::default(),
@@ -2161,6 +2164,31 @@ impl LowerContext {
         bindings.extend(derived.bindings);
     }
 
+    /// A derived `Generic` instance's `Rep` (BHC-BRIEF-0010), as typeck
+    /// gives it (`bhc_hir::generic_rep`), so a dictionary wanted at `Rep T`
+    /// can be resolved at the representation (`reduce_generic_rep`). Under
+    /// the closure IO model only, where GHC.Generics is real.
+    fn give_generic_rep(
+        &self,
+        derived: &mut crate::deriving::DerivedInstance,
+        type_name: Symbol,
+        cons: &[bhc_hir::ConDef],
+        is_newtype: bool,
+    ) {
+        if derived.instance.class.as_str() == "Generic" && bhc_types::io_closure_mode() {
+            derived.instance.assoc_type_impls.insert(
+                Symbol::intern("Rep"),
+                bhc_hir::generic_rep(self.module_name, type_name, cons, is_newtype),
+            );
+        }
+    }
+
+    /// `ty` with each `Rep T …` replaced by `T`'s generic representation
+    /// (`dictionary::reduce_generic_rep`).
+    pub(crate) fn reduce_generic_rep(&self, ty: &Ty) -> Ty {
+        crate::dictionary::reduce_generic_rep(&self.class_registry, ty)
+    }
+
     /// Register a HIR definition with a Core variable.
     ///
     /// The variable takes the type the checker gave the definition, where it
@@ -3081,6 +3109,21 @@ impl LowerContext {
         constraint: &Constraint,
         span: Span,
     ) -> Option<core::Expr> {
+        // `GDefault (Rep T)`: at T's representation (BHC-BRIEF-0010).
+        let reduced;
+        let constraint = if constraint.args.iter().any(mentions_generic_rep) {
+            reduced = Constraint {
+                args: constraint
+                    .args
+                    .iter()
+                    .map(|a| self.reduce_generic_rep(a))
+                    .collect(),
+                ..constraint.clone()
+            };
+            &reduced
+        } else {
+            constraint
+        };
         // The builtin value monads (`Maybe`, lists) have no instances to
         // build a monad-family dictionary from; it is written out instead.
         if crate::dictionary::monad_witness_enabled() {
@@ -4427,6 +4470,24 @@ impl LowerContext {
 
     /// Register a type class definition in the class registry.
     fn register_class_def(&mut self, class_def: &bhc_hir::ClassDef) {
+        // A default signature's own constraints (DefaultSignatures,
+        // BHC-BRIEF-0010): those other than the class's on its parameter.
+        for d in &class_def.defaults {
+            let Some(sig) = &d.sig else {
+                continue;
+            };
+            let own: Vec<Constraint> = sig
+                .constraints
+                .iter()
+                .filter(|c| c.class != class_def.name)
+                .cloned()
+                .collect();
+            if !own.is_empty() {
+                self.class_registry
+                    .default_constraints
+                    .insert((class_def.name, d.name), own);
+            }
+        }
         use crate::dictionary::AssocTypeInfo;
 
         let mut method_types = FxHashMap::default();
@@ -5860,6 +5921,7 @@ impl LowerContext {
 
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
+        self.module_name = module.name;
         // Propagate extension flags
         self.generalized_newtype_deriving = module.generalized_newtype_deriving;
 
@@ -6057,7 +6119,13 @@ impl LowerContext {
                                 }
                             })
                             .collect();
-                        for derived in derived_instances {
+                        for mut derived in derived_instances {
+                            self.give_generic_rep(
+                                &mut derived,
+                                data_def.name,
+                                &data_def.cons,
+                                false,
+                            );
                             self.register_derived_instance(derived, &mut bindings);
                         }
                     }
@@ -6155,7 +6223,13 @@ impl LowerContext {
                                 }
                             })
                             .collect();
-                        for derived in derived_instances {
+                        for mut derived in derived_instances {
+                            self.give_generic_rep(
+                                &mut derived,
+                                newtype_def.name,
+                                std::slice::from_ref(&newtype_def.con),
+                                true,
+                            );
                             self.register_derived_instance(derived, &mut bindings);
                         }
                     }
@@ -7394,11 +7468,30 @@ impl LowerContext {
             .map(|c| (c.class, self.make_dict_var(c)))
             .collect();
 
+        // A default signature's own constraints (`(Generic a, GDefault
+        // (Rep a)) =>`), after the method's: dictionary construction applies
+        // them in this order (`default_constraints`).
+        let signature_level: Vec<(Constraint, Var)> = self
+            .class_registry
+            .default_constraints
+            .get(&(class_def.name, default_def.name))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let var = self.make_dict_var(&c);
+                (c, var)
+            })
+            .collect();
+
         // Push dictionary scope and register the class dictionary
         self.push_dict_scope();
         self.register_dict(class_def.name, dict_var.clone());
         for (class, var) in &method_level {
             self.register_dict(*class, var.clone());
+        }
+        for (c, var) in &signature_level {
+            self.register_dict_at(c.class, c.args.clone(), var.clone());
         }
 
         // Compile the default method body (now with class dictionary in scope)
@@ -7408,6 +7501,9 @@ impl LowerContext {
         self.pop_dict_scope();
 
         // Wrap body in dictionary lambdas: class dictionary outermost.
+        for (_, var) in signature_level.into_iter().rev() {
+            body = core::Expr::Lam(var, Box::new(body), default_def.span);
+        }
         for (_, var) in method_level.into_iter().rev() {
             body = core::Expr::Lam(var, Box::new(body), default_def.span);
         }
@@ -8388,3 +8484,14 @@ pub(crate) const STORABLE_METHODS: &[&str] = &[
     "peek",
     "poke",
 ];
+
+/// Whether `ty` mentions GHC.Generics' `Rep` (as a type constructor).
+fn mentions_generic_rep(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(c) => c.name.as_str() == "Rep",
+        Ty::App(f, a) | Ty::Fun(f, a) => mentions_generic_rep(f) || mentions_generic_rep(a),
+        Ty::List(x) => mentions_generic_rep(x),
+        Ty::Tuple(xs) => xs.iter().any(mentions_generic_rep),
+        _ => false,
+    }
+}

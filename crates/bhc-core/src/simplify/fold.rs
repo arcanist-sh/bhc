@@ -94,7 +94,12 @@ fn try_fold_binary(op: &str, arg1: &Expr, arg2: &Expr, span: bhc_span::Span) -> 
 fn try_fold_unary(op: &str, arg: &Expr, span: bhc_span::Span) -> Option<Expr> {
     match arg {
         Expr::Lit(Literal::Int(n), ty, _) => match op {
-            "negate" | "GHC.Num.negate" => Some(Expr::Lit(Literal::Int(-n), ty.clone(), span)),
+            // Wrapping, as the machine (and GHC's `Int`) does: the literal
+            // `-9223372036854775808` is `negate` of a value already at
+            // `i64::MIN`, and `-n` overflowed (a compiler panic).
+            "negate" | "GHC.Num.negate" => {
+                Some(Expr::Lit(Literal::Int(n.wrapping_neg()), ty.clone(), span))
+            }
             _ => None,
         },
         Expr::Lit(Literal::Double(n), ty, _) => match op {

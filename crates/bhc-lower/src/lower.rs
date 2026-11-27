@@ -10561,13 +10561,28 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         }
     }
 
-    // Extract default implementations
+    // Extract default implementations. A `default m :: ctx => t` signature
+    // (DefaultSignatures) becomes the default's own signature: it is checked
+    // at it and takes its constraints' dictionaries (BHC-BRIEF-0010).
+    let mut default_sigs: FxHashMap<Symbol, bhc_types::Scheme> = FxHashMap::default();
+    for d in &class.default_sigs {
+        if let ast::Decl::TypeSig(sig) = d {
+            let scheme = lower_type_to_scheme(ctx, &sig.ty);
+            for n in &sig.names {
+                default_sigs.insert(n.name, scheme.clone());
+            }
+        }
+    }
     let defaults: Vec<hir::ValueDef> = class
         .methods
         .iter()
         .filter_map(|m| {
             if let ast::Decl::FunBind(fb) = m {
-                lower_fun_bind(ctx, fb).ok()
+                let mut def = lower_fun_bind(ctx, fb).ok()?;
+                if let Some(scheme) = default_sigs.get(&def.name) {
+                    def.sig = Some(scheme.clone());
+                }
+                Some(def)
             } else {
                 None
             }

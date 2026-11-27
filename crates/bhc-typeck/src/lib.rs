@@ -273,8 +273,25 @@ fn register_imported_fundep_classes(ctx: &mut TyCtxt, imported: &ImportedClasses
         "Alternative",
         "MonadPlus",
     ];
+    // The numeric classes a newtype derives through its wrapped type
+    // (`newtype CInt = CInt Int32 deriving Num`): the importer must know the
+    // instance exists (Foreign.C.Types, BHC-BRIEF-0010).
+    const NUMERIC: &[&str] = &[
+        "Num",
+        "Real",
+        "Integral",
+        "Fractional",
+        "Floating",
+        "RealFrac",
+        "RealFloat",
+        "Bits",
+        "FiniteBits",
+    ];
     for (class, types, _methods, context) in imported.instances {
-        if !fundeps.contains_key(class) && !MONAD_FAMILY.contains(&class.as_str()) {
+        if !fundeps.contains_key(class)
+            && !MONAD_FAMILY.contains(&class.as_str())
+            && !NUMERIC.contains(&class.as_str())
+        {
             continue;
         }
         let info = expand_instance_aliases(
@@ -801,12 +818,24 @@ pub fn type_check_module_with_imports(
                 for clause in &data.deriving {
                     let instance_type =
                         context::TyCtxt::build_applied_type(data.name, &data.params);
+                    // `deriving Generic` gives `Rep` (BHC-BRIEF-0010), under
+                    // the closure IO model, where GHC.Generics is real.
+                    let assoc_type_impls =
+                        if clause.class.as_str() == "Generic" && io_closure_mode() {
+                            vec![env::AssocTypeImpl {
+                                name: bhc_intern::Symbol::intern("Rep"),
+                                args: vec![instance_type.clone()],
+                                rhs: bhc_hir::generic_rep(hir.name, data.name, &data.cons, false),
+                            }]
+                        } else {
+                            vec![]
+                        };
                     let info = env::InstanceInfo {
                         class: clause.class,
                         types: vec![instance_type],
                         context: vec![],
                         methods: rustc_hash::FxHashMap::default(),
-                        assoc_type_impls: vec![],
+                        assoc_type_impls,
                     };
                     ctx.env.register_instance(info);
                 }
@@ -820,12 +849,27 @@ pub fn type_check_module_with_imports(
                     }
                     let instance_type =
                         context::TyCtxt::build_applied_type(newtype.name, &newtype.params);
+                    let assoc_type_impls =
+                        if clause.class.as_str() == "Generic" && io_closure_mode() {
+                            vec![env::AssocTypeImpl {
+                                name: bhc_intern::Symbol::intern("Rep"),
+                                args: vec![instance_type.clone()],
+                                rhs: bhc_hir::generic_rep(
+                                    hir.name,
+                                    newtype.name,
+                                    std::slice::from_ref(&newtype.con),
+                                    true,
+                                ),
+                            }]
+                        } else {
+                            vec![]
+                        };
                     let info = env::InstanceInfo {
                         class: clause.class,
                         types: vec![instance_type],
                         context: vec![],
                         methods: rustc_hash::FxHashMap::default(),
-                        assoc_type_impls: vec![],
+                        assoc_type_impls,
                     };
                     ctx.env.register_instance(info);
                 }

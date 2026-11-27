@@ -2049,11 +2049,16 @@ impl LowerContext {
             (12414, "R1"),
             (12415, ":*:"),
         ];
+        // Under the closure IO model GHC.Generics is bundled Haskell
+        // (BHC-BRIEF-0010) and these names come from importing it; the
+        // DefIds are still defined, for the derived `from`/`to`.
         for &(id, name) in generics_cons {
             let sym = Symbol::intern(name);
             let def_id = DefId::new(id);
             self.define(def_id, sym, DefKind::Constructor, Span::default());
-            self.bind_constructor(sym, def_id);
+            if !bhc_types::io_closure_mode() {
+                self.bind_constructor(sym, def_id);
+            }
         }
 
         // Data.ByteString.Builder at fixed DefIds 11450-11510

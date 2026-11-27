@@ -620,6 +620,24 @@ impl TypeEnv {
         })
     }
 
+    /// How many arguments an associated type takes: its class's parameters
+    /// and its own, or, for a family whose class this module does not know
+    /// (`Rep` of an imported `Generic`), as many as an instance's equation.
+    #[must_use]
+    pub fn assoc_type_arity(&self, name: Symbol) -> Option<usize> {
+        if let Some((class, assoc)) = self.lookup_assoc_type(name) {
+            return Some(class.params.len() + assoc.params.len());
+        }
+        self.instances.values().find_map(|instances| {
+            instances.iter().find_map(|i| {
+                i.assoc_type_impls
+                    .iter()
+                    .find(|a| a.name == name)
+                    .map(|a| a.args.len())
+            })
+        })
+    }
+
     /// Try to reduce a standalone type family application.
     fn reduce_standalone_family(&self, family_name: Symbol, args: &[Ty]) -> Option<Ty> {
         if let Some(family_info) = self.type_families.get(&family_name) {

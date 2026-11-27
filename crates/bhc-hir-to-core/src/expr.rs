@@ -1927,6 +1927,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_show_at_type_var(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_eq_ord_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -4694,7 +4697,7 @@ fn resolve_user_dicts(
             // BHC-BRIEF-0011), so it never blocks the others.
             match completed {
                 Some(args) => concrete_args = args,
-                None if c.class.as_str() == "Show" => {}
+                None if crate::dictionary::is_desc_dict_class(c.class.as_str()) => {}
                 None => return None,
             }
             for (b, a) in before.iter().zip(&concrete_args) {
@@ -13487,6 +13490,59 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
     Some(core::Expr::Let(
         Box::new(Bind::NonRec(dv, Box::new(dict))),
         Box::new(body),
+        span,
+    ))
+}
+
+/// An `Eq` or `Ord` method at a type with type variables, under a dictionary
+/// in scope (BHC-BRIEF-0011): selected from it (for a bare variable; an `Eq`
+/// method through an `Ord` dictionary's superclass), or from a dictionary
+/// built from the variables' descriptors. `None` when none is in scope.
+fn lower_eq_ord_at_type_var(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    let class = match bare {
+        "==" | "/=" => Symbol::intern("Eq"),
+        "compare" | "<" | "<=" | ">" | ">=" | "min" | "max" => Symbol::intern("Ord"),
+        _ => return None,
+    };
+    let ord = Symbol::intern("Ord");
+    if ctx.lookup_dict(class).is_none() && ctx.lookup_dict(ord).is_none() {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let operand = fun_arg(&occ)?;
+    if operand.free_vars().is_empty() {
+        return None;
+    }
+    let dict = match &operand {
+        Ty::Var(_) => {
+            let want = [ctx.to_signature_vars_pub(&operand)];
+            match ctx.lookup_dict_for(class, &want) {
+                Ok(Some(d)) => core::Expr::Var(d, span),
+                _ => match ctx.lookup_dict(class).cloned() {
+                    Some(d) => core::Expr::Var(d, span),
+                    None => ctx.dict_in_scope_or_via_superclass(class, span)?,
+                },
+            }
+        }
+        _ => {
+            let desc = ctx.type_desc_expr(&operand, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::desc_dict_expr(class.as_str(), desc, &mut fresh, span)?
+        }
+    };
+    let dv = ctx.fresh_var("$cmp_dict", Ty::Error, span);
+    let selected = ctx.select_method_from_dict(&dv, class, Symbol::intern(bare), span)?;
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(dict))),
+        Box::new(selected),
         span,
     ))
 }

@@ -8975,6 +8975,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.lower_desc_resolve(args)
             }
             "$show_desc" => self.lower_show_by_desc(args[0], None, args[1]),
+            "$eq_desc" | "$compare_desc" | "$lt_desc" | "$le_desc" | "$gt_desc" | "$ge_desc" => {
+                self.lower_compare_by_desc(name, args[0], args[1], args[2])
+            }
             "$shows_prec_desc" => self.lower_show_by_desc(args[0], Some(args[1]), args[2]),
             "minimum" => self.lower_builtin_minimum(args[0]),
             "elem" => self.lower_builtin_elem(args[0], args[1]),
@@ -33697,6 +33700,68 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .basic()
             .ok_or_else(|| CodegenError::Internal("desc_resolve: void".to_string()))?;
         Ok(Some(r))
+    }
+
+    /// `$eq_desc desc a b` (a `Bool`), `$compare_desc desc a b` (an
+    /// `Ordering`) and `$lt_desc`/`$le_desc`/`$gt_desc`/`$ge_desc` (`Bool`s):
+    /// two values compared by a descriptor value, the methods of a
+    /// descriptor-backed `Eq`/`Ord` dictionary (BHC-BRIEF-0011).
+    fn lower_compare_by_desc(
+        &mut self,
+        name: &str,
+        desc_expr: &Expr,
+        a_expr: &Expr,
+        b_expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let desc = self
+            .lower_expr(desc_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no descriptor")))?;
+        let desc = self.value_to_ptr(desc)?;
+        let a = self
+            .lower_expr(a_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no left value")))?;
+        let a = self.value_to_ptr(a)?;
+        let b = self
+            .lower_expr(b_expr)?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no right value")))?;
+        let b = self.value_to_ptr(b)?;
+        let is_eq = name == "$eq_desc";
+        let id = if is_eq { 1000514 } else { 1000515 };
+        let rts_fn = *self
+            .functions
+            .get(&VarId::new(id))
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: RTS not declared")))?;
+        let null = self.type_mapper().ptr_type().const_null();
+        let tag = self
+            .builder()
+            .build_call(
+                rts_fn,
+                &[a.into(), b.into(), desc.into(), null.into()],
+                "cmp_desc",
+            )
+            .map_err(|e| CodegenError::Internal(format!("{name}: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: void")))?
+            .into_int_value();
+        let op = match name {
+            "$eq_desc" => return self.allocate_bool_adt(tag, "eq_desc"),
+            "$compare_desc" => return self.allocate_ordering_adt(tag, "compare_desc"),
+            "$lt_desc" => PrimOp::Lt,
+            "$le_desc" => PrimOp::Le,
+            "$gt_desc" => PrimOp::Gt,
+            _ => PrimOp::Ge,
+        };
+        let flag = self.ordering_satisfies(op, tag)?;
+        let i64_ty = self.type_mapper().i64_type();
+        let flag = if flag.get_type().get_bit_width() == 64 {
+            flag
+        } else {
+            self.builder()
+                .build_int_z_extend(flag, i64_ty, "ord_flag")
+                .map_err(|e| CodegenError::Internal(format!("{name}: {e:?}")))?
+        };
+        self.allocate_bool_adt(flag, "ord_desc")
     }
 
     /// `$show_desc desc x` / `$shows_prec_desc desc d x`: `x` shown by a
@@ -69007,6 +69072,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$desc_resolve_3" => Some(4),
         "$desc_resolve_4" => Some(5),
         "$show_desc" => Some(2),
+        "$eq_desc" | "$compare_desc" | "$lt_desc" | "$le_desc" | "$gt_desc" | "$ge_desc" => Some(3),
         "$shows_prec_desc" => Some(3),
         // List operations
         "head" => Some(1),

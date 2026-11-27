@@ -1030,7 +1030,15 @@ impl LowerContext {
         let eq_class = ClassInfo {
             name: Symbol::intern("Eq"),
             param_count: 1,
-            methods: vec![Symbol::intern("=="), Symbol::intern("/=")],
+            // With the descriptor (BHC-BRIEF-0011) under the closure IO model.
+            methods: if crate::dictionary::builtin_show_dicts_enabled() {
+                crate::dictionary::EQ_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect()
+            } else {
+                vec![Symbol::intern("=="), Symbol::intern("/=")]
+            },
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
@@ -1045,15 +1053,22 @@ impl LowerContext {
         let ord_class = ClassInfo {
             name: Symbol::intern("Ord"),
             param_count: 1,
-            methods: vec![
-                Symbol::intern("compare"),
-                Symbol::intern("<"),
-                Symbol::intern("<="),
-                Symbol::intern(">"),
-                Symbol::intern(">="),
-                Symbol::intern("min"),
-                Symbol::intern("max"),
-            ],
+            methods: if crate::dictionary::builtin_show_dicts_enabled() {
+                crate::dictionary::ORD_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect()
+            } else {
+                vec![
+                    Symbol::intern("compare"),
+                    Symbol::intern("<"),
+                    Symbol::intern("<="),
+                    Symbol::intern(">"),
+                    Symbol::intern(">="),
+                    Symbol::intern("min"),
+                    Symbol::intern("max"),
+                ]
+            },
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Eq")],
             superclass_params: vec![],
@@ -1891,7 +1906,9 @@ impl LowerContext {
     /// with type variables, from their in-scope dictionaries' descriptors.
     /// `None` for another class, or when a variable's dictionary is missing.
     fn show_desc_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
-        if constraint.class.as_str() != "Show" || !crate::dictionary::builtin_show_dicts_enabled() {
+        if !crate::dictionary::is_desc_dict_class(constraint.class.as_str())
+            || !crate::dictionary::builtin_show_dicts_enabled()
+        {
             return None;
         }
         let ty = constraint.args.first()?.clone();
@@ -1900,18 +1917,23 @@ impl LowerContext {
         // could not build one passed a null placeholder, and parsec's `eof`
         // (`Show t =>`) crashed on it in pandoc.
         if let Ty::Var(_) = ty {
-            let show = Symbol::intern("Show");
             let want = [self.to_signature_vars(&ty)];
-            if let Ok(Some(d)) = self.lookup_dict_for(show, &want) {
+            if let Ok(Some(d)) = self.lookup_dict_for(constraint.class, &want) {
                 return Some(core::Expr::Var(d, span));
             }
-            if self.lookup_dict(show).is_some() {
+            if self.lookup_dict(constraint.class).is_some() {
                 return None;
+            }
+            // `Eq a` from an `Ord a` in scope.
+            if constraint.class.as_str() == "Eq" {
+                if let Some(d) = self.dict_in_scope_or_via_superclass(constraint.class, span) {
+                    return Some(d);
+                }
             }
         }
         let desc = self.type_desc_expr(&ty, span)?;
         let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
-        Some(crate::dictionary::show_dict_expr(desc, &mut fresh, span))
+        crate::dictionary::desc_dict_expr(constraint.class.as_str(), desc, &mut fresh, span)
     }
 
     /// The descriptor of `ty` as a Core value: its static descriptor when it
@@ -1927,18 +1949,26 @@ impl LowerContext {
         if vars.len() > 4 {
             return Some(crate::dictionary::type_desc_of(Ty::Error, span));
         }
-        let show = Symbol::intern("Show");
         let mut descs = Vec::new();
         for v in &vars {
             let want = [self.to_signature_vars(&Ty::Var(v.clone()))];
-            let dict = match self.lookup_dict_for(show, &want) {
-                Ok(Some(d)) => Some(d),
-                _ => self.lookup_dict(show).cloned(),
-            };
-            let desc = dict
-                .and_then(|d| self.select_method_from_dict(&d, show, Symbol::intern("$desc"), span))
-                .unwrap_or_else(|| crate::dictionary::type_desc_of(Ty::Error, span));
-            descs.push(desc);
+            // Any of the descriptor-backed classes' dictionaries describes
+            // the variable.
+            let mut desc = None;
+            for class in ["Show", "Ord", "Eq"] {
+                let class = Symbol::intern(class);
+                let dict = match self.lookup_dict_for(class, &want) {
+                    Ok(Some(d)) => Some(d),
+                    _ => self.lookup_dict(class).cloned(),
+                };
+                if let Some(d) = dict {
+                    desc = self.select_method_from_dict(&d, class, Symbol::intern("$desc"), span);
+                    if desc.is_some() {
+                        break;
+                    }
+                }
+            }
+            descs.push(desc.unwrap_or_else(|| crate::dictionary::type_desc_of(Ty::Error, span)));
         }
         let marked = crate::dictionary::mark_vars(ty, &vars);
         Some(crate::dictionary::desc_resolve(marked, descs, span))
@@ -4327,7 +4357,7 @@ impl LowerContext {
 
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
         self.is_user_class(c.class)
-            || (c.class.as_str() == "Show"
+            || (crate::dictionary::is_desc_dict_class(c.class.as_str())
                 && crate::dictionary::builtin_show_dicts_enabled()
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))

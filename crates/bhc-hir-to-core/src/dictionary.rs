@@ -418,7 +418,7 @@ impl ClassRegistry {
         instance_class: Symbol,
         class_name: Symbol,
     ) -> bool {
-        if class_name.as_str() == "Show" && builtin_show_dicts_enabled() {
+        if is_desc_dict_class(class_name.as_str()) && builtin_show_dicts_enabled() {
             return !matches!(instance_class.as_str(), "Show" | "Eq" | "Ord" | "Read");
         }
         self.constraint_needs_dict_param(class_name)
@@ -969,24 +969,29 @@ impl<'a> DictContext<'a> {
         // (BHC-BRIEF-0011); one with type variables comes from scope.
         // A type with variables here has no scope to take them from: the
         // unknown type's descriptor, never a missing dictionary.
-        let show_in_scope = self
+        let class_in_scope = self
             .scope_dicts
             .iter()
-            .any(|(c, _, _)| c.as_str() == "Show");
+            .any(|(c, _, _)| *c == constraint.class);
         let concrete = constraint
             .args
             .first()
             .is_some_and(|t| t.free_vars().is_empty());
-        if constraint.class.as_str() == "Show"
+        if is_desc_dict_class(constraint.class.as_str())
             && builtin_show_dicts_enabled()
-            && (concrete || !show_in_scope)
+            && (concrete || !class_in_scope)
         {
             let ty = match constraint.args.first() {
                 Some(t) if concrete => t.clone(),
                 _ => Ty::Error,
             };
             let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
-            return Some(show_dict_expr(type_desc_of(ty, span), &mut fresh, span));
+            return desc_dict_expr(
+                constraint.class.as_str(),
+                type_desc_of(ty, span),
+                &mut fresh,
+                span,
+            );
         }
 
         // Try to resolve the instance using all type arguments
@@ -2775,4 +2780,149 @@ pub(crate) fn show_dict_expr(
         Box::new(tuple),
         span,
     )
+}
+
+/// The classes whose dictionaries are descriptor-backed (BHC-BRIEF-0011).
+pub(crate) fn is_desc_dict_class(class: &str) -> bool {
+    matches!(class, "Show" | "Eq" | "Ord")
+}
+
+/// The fields of a descriptor-backed `Eq` dictionary: its methods, then the
+/// descriptor.
+pub(crate) const EQ_DICT_METHODS: &[&str] = &["==", "/=", "$desc"];
+
+/// The methods of a descriptor-backed `Ord` dictionary (after its `Eq`
+/// superclass dictionary), then the descriptor.
+pub(crate) const ORD_DICT_METHODS: &[&str] =
+    &["compare", "<", "<=", ">", ">=", "min", "max", "$desc"];
+
+/// The descriptor-backed dictionary of `class` (`Show`, `Eq`, `Ord`) for the
+/// type `desc` describes.
+pub(crate) fn desc_dict_expr(
+    class: &str,
+    desc: core::Expr,
+    fresh: &mut dyn FnMut(&str) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    match class {
+        "Show" => Some(show_dict_expr(desc, fresh, span)),
+        "Eq" => {
+            let dv = fresh("$eq_desc");
+            let body = eq_dict_fields(&dv, fresh, span);
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(desc))),
+                Box::new(body),
+                span,
+            ))
+        }
+        "Ord" => {
+            let dv = fresh("$ord_desc");
+            let eq = eq_dict_fields(&dv, fresh, span);
+            let v = |x: &Var| core::Expr::Var(x.clone(), span);
+            let binary = |fresh: &mut dyn FnMut(&str) -> Var, prim: &str| {
+                let (a, b) = (fresh("$o_a"), fresh("$o_b"));
+                core::Expr::Lam(
+                    a.clone(),
+                    Box::new(core::Expr::Lam(
+                        b.clone(),
+                        Box::new(app(app(app(named_var(prim, span), v(&dv)), v(&a)), v(&b))),
+                        span,
+                    )),
+                    span,
+                )
+            };
+            // min a b = if a <= b then a else b; max a b = if a <= b then b else a
+            let pick = |fresh: &mut dyn FnMut(&str) -> Var, first_if_le: bool| {
+                let (a, b) = (fresh("$m_a"), fresh("$m_b"));
+                let cond = app(app(app(named_var("$le_desc", span), v(&dv)), v(&a)), v(&b));
+                let (yes, no) = if first_if_le {
+                    (v(&a), v(&b))
+                } else {
+                    (v(&b), v(&a))
+                };
+                let bool_con = |name: &str, tag: u32| {
+                    core::AltCon::DataCon(core::DataCon {
+                        name: Symbol::intern(name),
+                        ty_con: bhc_types::TyCon::new(
+                            Symbol::intern("Bool"),
+                            bhc_types::Kind::Star,
+                        ),
+                        tag,
+                        arity: 0,
+                    })
+                };
+                let case = core::Expr::Case(
+                    Box::new(cond),
+                    vec![
+                        core::Alt {
+                            con: bool_con("True", 1),
+                            binders: vec![],
+                            rhs: yes,
+                        },
+                        core::Alt {
+                            con: bool_con("False", 0),
+                            binders: vec![],
+                            rhs: no,
+                        },
+                    ],
+                    Ty::Error,
+                    span,
+                );
+                core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(case), span)), span)
+            };
+            let fields = vec![
+                eq,
+                binary(fresh, "$compare_desc"),
+                binary(fresh, "$lt_desc"),
+                binary(fresh, "$le_desc"),
+                binary(fresh, "$gt_desc"),
+                binary(fresh, "$ge_desc"),
+                pick(fresh, true),
+                pick(fresh, false),
+                v(&dv),
+            ];
+            let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+            let body = fields.into_iter().fold(tuple, app);
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(desc))),
+                Box::new(body),
+                span,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `(==, /=, $desc)` over the descriptor bound to `dv`.
+fn eq_dict_fields(dv: &Var, fresh: &mut dyn FnMut(&str) -> Var, span: Span) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+    let (a, b) = (fresh("$e_a"), fresh("$e_b"));
+    let eq = core::Expr::Lam(
+        a.clone(),
+        Box::new(core::Expr::Lam(
+            b.clone(),
+            Box::new(app(
+                app(app(named_var("$eq_desc", span), v(dv)), v(&a)),
+                v(&b),
+            )),
+            span,
+        )),
+        span,
+    );
+    let (c, d) = (fresh("$e_c"), fresh("$e_d"));
+    let ne = core::Expr::Lam(
+        c.clone(),
+        Box::new(core::Expr::Lam(
+            d.clone(),
+            Box::new(app(
+                named_var("not", span),
+                app(app(app(named_var("$eq_desc", span), v(dv)), v(&c)), v(&d)),
+            )),
+            span,
+        )),
+        span,
+    );
+    app(app(app(named_var("(,,)", span), eq), ne), v(dv))
 }

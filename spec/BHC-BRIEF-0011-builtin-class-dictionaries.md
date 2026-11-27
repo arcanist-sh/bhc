@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); step 1 (Show) implemented 2026-11-27
+**Status:** Accepted (2026-11-27); step 1 (Show) and step 2 (Eq, Ord) implemented 2026-11-27
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -130,3 +130,17 @@ select from the dictionary (`lower_show_at_type_var`).
 Also fixed: dispatch read an imported constructor application's type from
 the constructor's scheme with its variables open (`Box t` for `Box True`);
 the resolved type now wins (`try_infer_arg_type`).
+
+### Step 2: `Eq` and `Ord`
+
+The same scheme, fixture `tier2_functions/eq_ord_dict`. An `Eq` dictionary
+is `(==, /=, $desc)`; an `Ord` dictionary is `(EqDict, compare, <, <=, >,
+>=, min, max, $desc)`, its `Eq` superclass first as the class registry lays
+superclasses out. The methods compare through the RTS descriptor
+comparison of BHC-BRIEF-0009 (`bhc_eq_with_targs`/`bhc_compare_with_targs`, as
+the codegen builtins `$eq_desc`, `$compare_desc`, `$lt_desc`, …); `min` and
+`max` are built from `$le_desc`. Builder: `dictionary::desc_dict_expr`, shared
+with `Show`. An `Eq a` with only an `Ord a` in scope comes from the
+superclass. A variable's descriptor is taken from whichever of its
+`Show`/`Ord`/`Eq` dictionaries is in scope. Uses at a type with variables:
+`lower_eq_ord_at_type_var`. `Read` is not done.

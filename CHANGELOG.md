@@ -161,6 +161,11 @@ All notable changes to BHC are recorded here. The format follows
   (`instance Show c => GShow (K1 i c)`) show at the right type. The
   dictionary carries the type's descriptor; at a concrete type nothing
   changes.
+- `Eq` and `Ord` at a type variable are passed as dictionaries too
+  (spec/BHC-BRIEF-0011 step 2, closure IO model): an `Eq a =>`/`Ord a =>`
+  function in a library, `compare` at a type such as `[Maybe a]`, `==`
+  under only an `Ord a` context, and a user class's instance with an `Eq`
+  context.
 - `Data.Functor.Classes` (closure IO model): `Eq1`, `Ord1`, `Show1`,
   `Read1` and their binary forms, with the instances for `Maybe`, lists,
   `Either`, pairs and `Identity`.

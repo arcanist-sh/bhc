@@ -1924,6 +1924,11 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
                 return Ok(e);
             }
+            if ctx.show_targs.is_some() {
+                if let Some(e) = lower_show_value_with_targs(ctx, name, def_ref.span) {
+                    return Ok(e);
+                }
+            }
             if let Some(e) = lower_show_at_type_var(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -1942,6 +1947,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 return Ok(e);
             }
             if let Some(e) = lower_bits_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_sconcat_stimes(ctx, name, def_ref.span) {
                 return Ok(e);
             }
             if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
@@ -7081,6 +7089,91 @@ fn lower_instance_some_many(
     let id = *inst.methods.get(&Symbol::intern(bare))?;
     let method = ctx.lookup_var(id)?.clone();
     Some(core::Expr::Var(method, span))
+}
+
+/// `sconcat` or `stimes` at a concrete type: the type's `Semigroup`
+/// instance's own definition (bhc's `Semigroup` class has only `<>`, so they
+/// are not dispatched as methods), or for `sconcat` base's default, `foldr1
+/// (<>)` over the non-empty list. primitive's `PrimArray` uses `sconcat` and
+/// `stimes` at `ByteArray`.
+fn lower_sconcat_stimes(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "sconcat" | "stimes") {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    // From the arguments: the builtin schemes leave the result open.
+    let arg_is_list = matches!(fun_arg(&occ), Some(Ty::List(_)));
+    let ty = match bare {
+        "sconcat" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            Ty::App(_, e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&fun_result(&occ)?)?,
+    };
+    if matches!(applied_head_ty(&ty), Ty::Var(_) | Ty::Error) {
+        return None;
+    }
+    let semigroup = Symbol::intern("Semigroup");
+    let own = ctx
+        .class_registry()
+        .resolve_instance(semigroup, &ty)
+        .and_then(|(inst, _)| inst.methods.get(&Symbol::intern(bare)).copied())
+        .and_then(|id| ctx.lookup_var(id).cloned());
+    if let Some(method) = own {
+        return Some(core::Expr::Var(method, span));
+    }
+    if bare != "sconcat" {
+        return None;
+    }
+    let op = ctx.resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, &ty, span)?;
+    let ne = ctx.fresh_var("$sconcat_ne", Ty::Error, span);
+    // bhc's builtin `sconcat` takes the elements as a list: fold it.
+    if arg_is_list {
+        let body = core::Expr::App(
+            Box::new(core::Expr::App(
+                Box::new(nullary_var("foldr1", span)),
+                Box::new(op),
+                span,
+            )),
+            Box::new(core::Expr::Var(ne.clone(), span)),
+            span,
+        );
+        return Some(core::Expr::Lam(ne, Box::new(body), span));
+    }
+    let x = ctx.fresh_var("$sconcat_x", ty.clone(), span);
+    let xs = ctx.fresh_var("$sconcat_xs", Ty::List(Box::new(ty)), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let list = app(
+        app(nullary_var(":", span), core::Expr::Var(x.clone(), span)),
+        core::Expr::Var(xs.clone(), span),
+    );
+    let folded = app(app(nullary_var("foldr1", span), op), list);
+    let ne_con = core::DataCon {
+        name: Symbol::intern(":|"),
+        ty_con: TyCon::new(Symbol::intern("NonEmpty"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let body = core::Expr::Case(
+        Box::new(core::Expr::Var(ne.clone(), span)),
+        vec![core::Alt {
+            con: core::AltCon::DataCon(ne_con),
+            binders: vec![x, xs],
+            rhs: folded,
+        }],
+        Ty::Error,
+        span,
+    );
+    Some(core::Expr::Lam(ne, Box::new(body), span))
+}
+
+fn applied_head_ty(t: &Ty) -> &Ty {
+    match t {
+        Ty::App(f, _) => applied_head_ty(f),
+        other => other,
+    }
 }
 
 /// `mappend` at a type whose `Monoid` instance does not define it is the
@@ -13296,6 +13389,84 @@ mod tests {
     }
 }
 
+/// `showsPrec`, `showList`, `shows` or `show` used as a VALUE inside a
+/// hand-written Show instance's targs form (`showsPrec p a =
+/// arrayLiftShowsPrec showsPrec showList p a`, primitive), at a type that
+/// mentions the instance head's variables: eta-expanded over the descriptor
+/// show of [`lower_show_with_targs`].
+fn lower_show_value_with_targs(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "showsPrec" | "showList" | "shows" | "show") {
+        return None;
+    }
+    let (targs, positions) = ctx.show_targs.clone()?;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let shown = match bare {
+        "showsPrec" => fun_arg(&fun_result(&occ)?)?,
+        _ => fun_arg(&occ)?,
+    };
+    let mut marked = mark_show_head_vars(ctx, &shown, &positions);
+    // An element type inference left unlinked to the instance head (the
+    // `a` of `liftSP showsPrec showList` is the callee's own): with one head
+    // variable to show, it is that one.
+    if !mentions_targ(&marked) && positions.len() == 1 && !marked.free_vars().is_empty() {
+        let i = *positions.values().next()?;
+        let one: rustc_hash::FxHashMap<u32, usize> =
+            marked.free_vars().iter().map(|v| (v.id, i)).collect();
+        marked = mark_show_head_vars(ctx, &marked, &one);
+    }
+    if !mentions_targ(&marked) {
+        return None;
+    }
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let x = ctx.fresh_var("$sv_x", shown.clone(), span);
+    let typed_value = core::Expr::Cast(
+        Box::new(core::Expr::Var(x.clone(), span)),
+        core::Coercion {
+            source_ty: shown,
+            result_ty: marked,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    );
+    let targs_e = core::Expr::Var(targs, span);
+    let d = ctx.fresh_var("$sv_d", Ty::Error, span);
+    let shown_str = if bare == "showsPrec" {
+        app(
+            app(
+                app(nullary_var("$show_field_prec", span), targs_e),
+                core::Expr::Var(d.clone(), span),
+            ),
+            typed_value,
+        )
+    } else {
+        app(app(nullary_var("$show_field", span), targs_e), typed_value)
+    };
+    let lam = |v: Var, b: core::Expr| core::Expr::Lam(v, Box::new(b), span);
+    let body = if bare == "show" {
+        shown_str
+    } else {
+        let s = ctx.fresh_var("$sv_s", Ty::Error, span);
+        lam(
+            s.clone(),
+            app(
+                app(nullary_var("++", span), shown_str),
+                core::Expr::Var(s, span),
+            ),
+        )
+    };
+    let with_x = lam(x, body);
+    Some(if bare == "showsPrec" {
+        lam(d, with_x)
+    } else {
+        with_x
+    })
+}
+
 /// Inside a hand-written Show instance's `$instance_showt_T`
 /// (BHC-BRIEF-0008, `ctx.show_targs`): `show e`, `shows e` and
 /// `showsPrec d e` where `e`'s type mentions the instance head's variables,
@@ -13537,10 +13708,23 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
     // `instance Show1 V where liftShowsPrec _ _ = showsPrec` at `V a`
     // (base-orphans) was otherwise left to an unimplemented stub.
     // `show` and `print` keep their own paths, which see more of the type.
-    if !dict_in_scope && (matches!(shown, Ty::Var(_)) || matches!(bare, "show" | "print")) {
+    // A bare variable too when the method is a VALUE (not an application's
+    // head): `liftSP showsPrec showList` in a hand-written Show instance's
+    // plain form shows through the unknown type's descriptor; it was a stub.
+    let value_use =
+        !ctx.app_head_spans.contains(&span) && matches!(bare, "showsPrec" | "showList" | "shows");
+    if !dict_in_scope
+        && ((matches!(shown, Ty::Var(_)) && !value_use) || matches!(bare, "show" | "print"))
+    {
         return None;
     }
     let dict = match &shown {
+        Ty::Var(_) if !dict_in_scope => {
+            // A value use with no dictionary (see above): the unknown type.
+            let desc = crate::dictionary::type_desc_of(Ty::Error, span);
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::show_dict_expr(desc, &mut fresh, span)
+        }
         Ty::Var(_) => {
             let want = [ctx.to_signature_vars_pub(&shown)];
             let var = match ctx.lookup_dict_for(show, &want) {

@@ -277,6 +277,22 @@ pub struct ExportedInstance {
     /// package, but `$instance_def_WriterOptions` is compiled right here).
     #[serde(default)]
     pub methods: Vec<String>,
+    /// The instance's associated type equations (`type PrimState IO =
+    /// RealWorld`), so an importer reduces the family as the defining module
+    /// does.
+    #[serde(default)]
+    pub assoc_types: Vec<AssocTypeEquation>,
+}
+
+/// An associated type equation of an instance: `name args = rhs`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssocTypeEquation {
+    /// The family's name.
+    pub name: String,
+    /// Its arguments (the instance head's types).
+    pub args: Vec<Type>,
+    /// The right-hand side.
+    pub rhs: Type,
 }
 
 /// A compiled instance-method implementation: the Core binding name

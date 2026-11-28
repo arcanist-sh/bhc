@@ -554,6 +554,43 @@ impl<'src> Parser<'src> {
                     self.advance();
                     break;
                 }
+                // A kinded binder `(m :: Type -> Type)` or an inferred one
+                // `{k}`: the variable, its kind skipped (kinds are not
+                // tracked).
+                TokenKind::LParen | TokenKind::LBrace => {
+                    let close = if tok.node.kind == TokenKind::LParen {
+                        TokenKind::RParen
+                    } else {
+                        TokenKind::RBrace
+                    };
+                    let saved = self.pos;
+                    self.advance();
+                    let Some(TokenKind::Ident(sym)) = self.current_kind().cloned() else {
+                        self.pos = saved;
+                        break;
+                    };
+                    let span = self.current_span();
+                    self.advance();
+                    let mut depth = 0usize;
+                    while let Some(kind) = self.current_kind().cloned() {
+                        if kind == close && depth == 0 {
+                            break;
+                        }
+                        match kind {
+                            TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                            TokenKind::RParen | TokenKind::RBrace => {
+                                depth = depth.saturating_sub(1)
+                            }
+                            _ => {}
+                        }
+                        self.advance();
+                    }
+                    self.expect(&close)?;
+                    vars.push(TyVar {
+                        name: Ident::new(sym),
+                        span,
+                    });
+                }
                 _ => break,
             }
         }

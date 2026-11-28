@@ -230,7 +230,11 @@ fn newtype_derived_instance(
 /// Register the imported classes that have functional dependencies, with all
 /// their imported instances, so `apply_fundep_improvement` can use them, and
 /// the imported instances of the builtin monad-family classes.
-fn register_imported_fundep_classes(ctx: &mut TyCtxt, imported: &ImportedClasses<'_>) {
+fn register_imported_fundep_classes(
+    ctx: &mut TyCtxt,
+    imported: &ImportedClasses<'_>,
+    alias_names: &rustc_hash::FxHashSet<Symbol>,
+) {
     let Some(fundeps) = imported.fundeps else {
         return;
     };
@@ -287,6 +291,31 @@ fn register_imported_fundep_classes(ctx: &mut TyCtxt, imported: &ImportedClasses
         "Bits",
         "FiniteBits",
     ];
+    // Imported associated type equations reduce their families here as in
+    // the defining module (`PrimState (ST s)` is `s`). They are held by an
+    // instance of no class, which `TypeEnv::reduce_type_family` consults
+    // when it cannot see the family's class.
+    if !imported.assoc_type_eqs.is_empty() {
+        ctx.env.register_instance(env::InstanceInfo {
+            class: Symbol::intern("$imported_assoc_types"),
+            types: Vec::new(),
+            context: Vec::new(),
+            methods: rustc_hash::FxHashMap::default(),
+            // Not a family whose name a type synonym in scope also has:
+            // pandoc's roff lexers' `State`/`Token` families would rewrite
+            // mtl's `State s` and skylighting's `Token` everywhere.
+            assoc_type_impls: imported
+                .assoc_type_eqs
+                .iter()
+                .filter(|(name, _, _)| !alias_names.contains(name))
+                .map(|(name, args, rhs)| env::AssocTypeImpl {
+                    name: *name,
+                    args: args.clone(),
+                    rhs: rhs.clone(),
+                })
+                .collect(),
+        });
+    }
     for (class, types, _methods, context) in imported.instances {
         if !fundeps.contains_key(class)
             && !MONAD_FAMILY.contains(&class.as_str())
@@ -413,6 +442,9 @@ pub struct ImportedClasses<'a> {
     /// Declared field types of imported parameterless records, for record
     /// updates (see `LowerContext::interface_record_field_types`).
     pub record_field_types: Option<&'a rustc_hash::FxHashMap<Symbol, (Symbol, Ty)>>,
+    /// Associated type equations of imported instances (see
+    /// `LowerContext::interface_assoc_type_eqs`).
+    pub assoc_type_eqs: &'a [(Symbol, Vec<Ty>, Ty)],
 }
 
 /// Type check a HIR module, additionally knowing imported classes.
@@ -437,7 +469,15 @@ pub fn type_check_module_with_imports(
     ctx.register_builtins();
 
     if io_closure_mode() {
-        register_imported_fundep_classes(&mut ctx, imported_classes);
+        let alias_names: rustc_hash::FxHashSet<Symbol> = imported_aliases
+            .iter()
+            .map(|(n, _, _)| *n)
+            .chain(hir.items.iter().filter_map(|item| match item {
+                bhc_hir::Item::TypeAlias(a) => Some(a.name),
+                _ => None,
+            }))
+            .collect();
+        register_imported_fundep_classes(&mut ctx, imported_classes, &alias_names);
         if let Some(fields) = imported_classes.record_field_types {
             // A record this module declares itself shadows an imported one of
             // the same name (pandoc's Powerpoint writers each have a

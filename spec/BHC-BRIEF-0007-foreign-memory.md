@@ -1,6 +1,6 @@
 # BHC-BRIEF-0007: Foreign memory (`Ptr`, `Storable`, byte arrays)
 
-**Status:** Accepted (2026-11-25); step 1 implemented 2026-11-25
+**Status:** Accepted (2026-11-25); step 1 implemented 2026-11-25, step 3 2026-11-28
 **Motivation:** the compatibility index. After `colour`, `splitmix`,
 `exceptions` and `unliftio-core`, the largest remaining blockers all stop on
 raw memory:
@@ -110,3 +110,23 @@ hir-to-core's `lower_foreign_builtin` maps the `Foreign.*` names to them
 at the element type of each occurrence (`storable_layout`). A user
 `Storable` instance is left to class dispatch. `data-default` now gets past
 `Foreign.Ptr` and stops on `GHC.Generics`' placeholder representation types.
+
+## Step 3 (2026-11-28)
+
+`ByteArray#` and the rest of GHC's state-token primops are bundled Haskell,
+`GHC.PrimState`, a companion of `GHC.Exts`, `GHC.Base` and `GHC.Prim`
+(closure IO model). `State# s` is a token (`data State# s =
+StateToken#`): every primop forces the token it is given before its effect
+(run with `unsafePerformIO`) and answers a fresh token after it, so a chain
+of primops runs in the order the tokens thread, under lazy evaluation as
+under GHC's strict unlifted types. A byte array is the address of its bytes
+with the size in the word before them; a boxed array is a block of `IORef`
+addresses, so writing an element never forces it; `MutVar#` is an `IORef`.
+bhc's `IO` and `ST` stay what they are: GHC's `IO`/`ST` constructors and
+patterns are lowered to conversions (`ioFromState#`, `ioToState#`,
+`stFromState#`, `stToState#`; bhc-lower's `state_view_con`), and bhc's own
+`ST` constructor is `MkST`. `Addr#` is `Ptr ()`, which meets a pointer to
+any type, and `Ptr`/`FunPtr`/`StablePtr` are the identity on it.
+`primitive` builds (fixture `tier3_io/ghc_primops`). The byte copies go a
+byte at a time; `reallyUnsafePtrEquality#` answers 0 and the compare-and-swap
+primops always swap, both allowed by GHC's contracts for one thread.

@@ -1837,6 +1837,7 @@ impl Compiler {
                 fundeps: Some(&lower_ctx.interface_class_fundeps),
                 instances: &lower_ctx.interface_instances,
                 record_field_types: Some(&lower_ctx.interface_record_field_types),
+                assoc_type_eqs: &lower_ctx.interface_assoc_type_eqs,
             },
         ) {
             Ok(typed) => {
@@ -4553,6 +4554,12 @@ impl Compiler {
                 .collect();
             ctx.interface_instances
                 .push((class_sym, types, methods, constraints));
+            for eq in &inst.assoc_types {
+                let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+                let rhs = converter.convert_type(&eq.rhs);
+                ctx.interface_assoc_type_eqs
+                    .push((Symbol::intern(&eq.name), args, rhs));
+            }
         }
     }
 
@@ -5371,6 +5378,12 @@ impl Compiler {
                 methods,
                 constraints,
             ));
+            for eq in &inst.assoc_types {
+                let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+                let rhs = converter.convert_type(&eq.rhs);
+                ctx.interface_assoc_type_eqs
+                    .push((Symbol::intern(&eq.name), args, rhs));
+            }
         }
 
         // Pattern synonyms travel with their right-hand side, so a use here
@@ -8132,6 +8145,10 @@ const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.Trans.State.Lazy",
     "Control.Monad.Trans.RWS.Lazy",
     "Control.Monad.Trans.Writer.Lazy",
+    "Control.Monad.Trans.RWS",
+    "Control.Monad.Trans.Writer.CPS",
+    "Control.Monad.Trans.RWS.CPS",
+    "Control.Monad.Trans.Select",
 ];
 
 /// Library modules bundled into the compiler as Haskell source:
@@ -8317,6 +8334,22 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS/Lazy.hs"),
     ),
     (
+        "Control/Monad/Trans/RWS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Writer/CPS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Writer/CPS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/RWS/CPS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS/CPS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Select.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Select.hs"),
+    ),
+    (
         "Control/Monad/Trans/Writer/Lazy.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Writer/Lazy.hs"),
     ),
@@ -8347,6 +8380,18 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.Read.Prec",
     "GHC.Show.Prec",
     "GHC.PrimOps",
+    "GHC.IsList",
+    "Data.Data.Rep",
+    "Data.Proxy",
+    "Foreign.StablePtr",
+    "GHC.PrimState",
+    "GHC.ST",
+    "GHC.IO",
+    "GHC.ForeignPtr",
+    "Foreign.ForeignPtr",
+    "Foreign.ForeignPtr.Unsafe",
+    "Data.Array.Byte",
+    "Foreign.Marshal.Utils",
     "GHC.Generics",
     "Foreign.C.Types",
     "Data.Tree",
@@ -8360,6 +8405,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
     "Control.Monad.ST.Strict",
+    "Control.Monad.ST.Lazy",
     "Control.Monad.ST.Unsafe",
     "Data.STRef",
     "GHC.RuntimeRep",
@@ -8482,6 +8528,54 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/GHC/PrimOps.hs"),
     ),
     (
+        "GHC/IsList.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IsList.hs"),
+    ),
+    (
+        "Data/Data/Rep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Data/Rep.hs"),
+    ),
+    (
+        "Data/Proxy.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Proxy.hs"),
+    ),
+    (
+        "Foreign/StablePtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/StablePtr.hs"),
+    ),
+    (
+        "GHC/PrimState.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/PrimState.hs"),
+    ),
+    (
+        "GHC/ST.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/ST.hs"),
+    ),
+    (
+        "GHC/IO.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO.hs"),
+    ),
+    (
+        "GHC/ForeignPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/ForeignPtr.hs"),
+    ),
+    (
+        "Foreign/ForeignPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/ForeignPtr.hs"),
+    ),
+    (
+        "Foreign/ForeignPtr/Unsafe.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/ForeignPtr/Unsafe.hs"),
+    ),
+    (
+        "Foreign/Marshal/Utils.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/Marshal/Utils.hs"),
+    ),
+    (
+        "Data/Array/Byte.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Byte.hs"),
+    ),
+    (
         "Data/Tree.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Tree.hs"),
     ),
@@ -8528,6 +8622,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Monad/ST/Strict.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Strict.hs"),
+    ),
+    (
+        "Control/Monad/ST/Lazy.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Lazy.hs"),
     ),
     (
         "Control/Monad/ST/Unsafe.hs",

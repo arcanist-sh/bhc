@@ -83,20 +83,52 @@ impl CppPreprocessor {
         let lines: Vec<&str> = source.lines().collect();
         let had_trailing_newline = source.ends_with('\n');
 
-        for (line_idx, line) in lines.iter().enumerate() {
+        let mut line_idx = 0;
+        while line_idx < lines.len() {
+            let line = lines[line_idx];
             let line_num = line_idx + 1;
             let trimmed = line.trim_start();
+            line_idx += 1;
 
             if trimmed.starts_with('#') {
+                // A directive continues onto the next line after a trailing
+                // `\` (a multi-line `#define`, as primitive's `derivePrim`).
+                let mut directive = trimmed.to_string();
+                let mut joined = 0;
+                while directive.trim_end().ends_with('\\') && line_idx < lines.len() {
+                    let cut = directive.trim_end().len() - 1;
+                    directive.truncate(cut);
+                    directive.push(' ');
+                    directive.push_str(lines[line_idx]);
+                    line_idx += 1;
+                    joined += 1;
+                }
                 // Parse as CPP directive
-                self.process_directive(trimmed, line_num)?;
-                // Emit empty line to preserve line count
-                output.push('\n');
+                self.process_directive(&directive, line_num)?;
+                // Emit empty lines to preserve line count
+                for _ in 0..=joined {
+                    output.push('\n');
+                }
             } else if self.is_active() {
+                // A call of a function-like macro may continue onto the next
+                // lines (primitive's `derivePrim(Word, W#, …,` over three
+                // lines): join them until its parentheses close, so the call
+                // expands whole.
+                let mut text = line.to_string();
+                let mut joined = 0;
+                while joined < 64 && line_idx < lines.len() && self.has_open_macro_call(&text) {
+                    text.push(' ');
+                    text.push_str(lines[line_idx].trim());
+                    line_idx += 1;
+                    joined += 1;
+                }
                 // Active: expand macros and emit
-                let expanded = self.expand_macros(line);
+                let expanded = self.expand_macros(&text);
                 output.push_str(&expanded);
                 output.push('\n');
+                for _ in 0..joined {
+                    output.push('\n');
+                }
             } else {
                 // Inactive: emit empty line
                 output.push('\n');
@@ -120,6 +152,45 @@ impl CppPreprocessor {
         }
 
         Ok(output)
+    }
+
+    /// Whether `text` calls a function-like macro whose argument list does
+    /// not close within it.
+    fn has_open_macro_call(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_ident(bytes[i]) && (i == 0 || !is_ident(bytes[i - 1])) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let name = &text[start..i];
+                if i < bytes.len()
+                    && bytes[i] == b'('
+                    && matches!(self.config.defines.get(name), Some(MacroDef::Function(..)))
+                {
+                    let mut depth = 0i32;
+                    for &b in &bytes[i..] {
+                        match b {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if depth > 0 {
+                        return true;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
     }
 
     /// Process a CPP directive line.

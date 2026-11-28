@@ -104,6 +104,9 @@ pub struct Lexer<'src> {
     /// `{-# LANGUAGE MagicHash #-}` pragma is lexed). When on, identifiers and
     /// constructors may end in `#` (`I#`, `chr#`).
     magic_hash: bool,
+    /// How many Template Haskell quote brackets (`[| … |]`, `[|| … ||]`)
+    /// are open, so `||]` closes one instead of being the operator `||`.
+    quote_depth: usize,
 }
 
 impl<'src> Lexer<'src> {
@@ -133,6 +136,7 @@ impl<'src> Lexer<'src> {
             eof_returned: false,
             prev_token_kind: None,
             magic_hash: false,
+            quote_depth: 0,
         }
     }
 
@@ -655,6 +659,10 @@ impl<'src> Lexer<'src> {
                     } else if c.is_uppercase() {
                         // Could be more qualification or a constructor
                         self.advance_while(Self::is_ident_continue);
+                        // `GHC.Exts.I#`: the MagicHash suffix of the last part.
+                        if self.magic_hash && self.peek() == Some('#') {
+                            self.advance_while(|c| c == '#');
+                        }
                         let second_part = &self.src[name_start..self.pos];
 
                         // Check for more dots
@@ -673,6 +681,10 @@ impl<'src> Lexer<'src> {
                                         full_qualifier.push_str(current_part);
                                         let next_start = self.pos;
                                         self.advance_while(Self::is_ident_continue);
+                                        // `GHC.Exts.setByteArray#`
+                                        if self.magic_hash && self.peek() == Some('#') {
+                                            self.advance_while(|c| c == '#');
+                                        }
                                         current_part = &self.src[next_start..self.pos];
                                     } else if Self::is_operator_char(c) && c != ':' {
                                         full_qualifier.push('.');
@@ -713,6 +725,9 @@ impl<'src> Lexer<'src> {
                     } else {
                         // Lowercase identifier after dot
                         self.advance_while(Self::is_ident_continue);
+                        if self.magic_hash && self.peek() == Some('#') {
+                            self.advance_while(|c| c == '#');
+                        }
                         let name_text = &self.src[name_start..self.pos];
 
                         // Check if the name is a keyword (keywords can't be qualified)
@@ -1243,11 +1258,13 @@ impl<'src> Lexer<'src> {
             }
             // `#)` closes an unboxed tuple when a space precedes it
             // (`(# a, b #)`); in `(#)` it is the operator `#` then `)`.
+            // `(##)`, the empty unboxed tuple written without a space.
             ('#', Some(')'))
                 if self.src[..self.pos]
                     .chars()
                     .next_back()
-                    .is_some_and(char::is_whitespace) =>
+                    .is_some_and(char::is_whitespace)
+                    || self.src[..self.pos].ends_with("(#") =>
             {
                 self.advance();
                 self.advance();
@@ -1343,6 +1360,15 @@ impl<'src> Lexer<'src> {
                         self.advance();
                     }
                     return Token::new(TokenKind::Ident(Symbol::intern("?callStack")));
+                }
+                // `?` alone is an operator (primitive's `(?) = flip`, in
+                // infix declarations and sections too); `?x` an implicit
+                // parameter.
+                if !self
+                    .peek()
+                    .is_some_and(|c| Self::is_operator_char(c) || c.is_alphanumeric() || c == '_')
+                {
+                    return Token::new(TokenKind::Operator(Symbol::intern("?")));
                 }
                 if !self.peek().is_some_and(Self::is_operator_char) {
                     return Token::new(TokenKind::Question);
@@ -1533,10 +1559,10 @@ impl<'src> Lexer<'src> {
         }
 
         // Handle explicit open brace/paren/bracket - push explicit context.
-        // Layout is suspended inside (), [], and {}.
+        // Layout is suspended inside (), (# #), [], and {}.
         if matches!(
             token.kind,
-            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LParenHash | TokenKind::LBracket
         ) {
             self.layout_stack.push((0, true, false)); // Explicit context
         }
@@ -1544,7 +1570,7 @@ impl<'src> Lexer<'src> {
         // Handle explicit close brace/paren/bracket
         if matches!(
             token.kind,
-            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::HashRParen | TokenKind::RBracket
         ) {
             // Close any implicit contexts until we find explicit one
             while let Some(&(_, is_explicit, _)) = self.layout_stack.last() {
@@ -1655,7 +1681,8 @@ impl<'src> Lexer<'src> {
             // (`(# a, b #)`, `(# #)`); otherwise `(` starts an operator
             // section such as `(#)` or `(#.)`.
             '(' if self.peek2() == Some('#')
-                && self.peek3().is_some_and(|c| c.is_whitespace() || c == ')') =>
+                && (self.peek3().is_some_and(|c| c.is_whitespace() || c == ')')
+                    || self.src[self.pos..].starts_with("(##)")) =>
             {
                 self.advance();
                 self.advance();
@@ -1668,6 +1695,31 @@ impl<'src> Lexer<'src> {
             ')' => {
                 self.advance();
                 Token::new(TokenKind::RParen)
+            }
+            // A Template Haskell quote, `[| e |]` or typed `[|| e ||]`.
+            '[' if self.peek2() == Some('|') => {
+                self.advance();
+                self.advance();
+                if self.peek() == Some('|') {
+                    self.advance();
+                }
+                self.quote_depth += 1;
+                Token::new(TokenKind::LBracketPipe)
+            }
+            '|' if self.quote_depth > 0
+                && (self.src[self.pos..].starts_with("|]")
+                    || self.src[self.pos..].starts_with("||]")) =>
+            {
+                let width = if self.src[self.pos..].starts_with("||]") {
+                    3
+                } else {
+                    2
+                };
+                for _ in 0..width {
+                    self.advance();
+                }
+                self.quote_depth -= 1;
+                Token::new(TokenKind::PipeRBracket)
             }
             '[' if self.peek2() != Some('|') => {
                 self.advance();

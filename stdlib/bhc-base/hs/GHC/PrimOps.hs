@@ -1,4 +1,4 @@
-{-# LANGUAGE MagicHash #-}
+{-# LANGUAGE MagicHash, RankNTypes #-}
 -- |
 -- Module      : GHC.PrimOps
 -- Description : GHC's comparison primops under bhc's boxed approximation
@@ -17,6 +17,9 @@ module GHC.PrimOps
   , eqWord#, neWord#, ltWord#, leWord#, gtWord#, geWord#
   , eqFloat#, neFloat#, ltFloat#, leFloat#, gtFloat#, geFloat#
   , eqAddr#, neAddr#, ltAddr#, leAddr#, gtAddr#, geAddr#
+    -- * List building (GHC.Exts, GHC.Base)
+  , build
+  , augment
   ) where
 
 import Foreign.Ptr (Ptr)
@@ -78,3 +81,11 @@ ltAddr# a b = bit (a < b)
 leAddr# a b = bit (a <= b)
 gtAddr# a b = bit (a > b)
 geAddr# a b = bit (a >= b)
+
+-- | A list from its fold: @build g = g (:) []@ (no fusion in bhc).
+build :: (forall b. (a -> b -> b) -> b -> b) -> [a]
+build g = g (:) []
+
+-- | A list from its fold, in front of another: @augment g xs = g (:) xs@.
+augment :: (forall b. (a -> b -> b) -> b -> b) -> [a] -> [a]
+augment g xs = g (:) xs

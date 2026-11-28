@@ -5449,14 +5449,14 @@ impl<'a> WasmLowering<'a> {
             // series.
             Some(n)
                 if args.len() == 1
-                    && matches!(strip_qualifier(n), "sqrt" | "c_sqrt" | "GHC.Float.sqrt") =>
+                    && matches!(strip_ffi(n), "sqrt" | "c_sqrt" | "GHC.Float.sqrt") =>
             {
                 self.emit_math_builtin("sqrt", args[0], instrs, locals, local_count)?;
             }
-            Some(n) if args.len() == 1 && matches!(strip_qualifier(n), "sin" | "c_sin") => {
+            Some(n) if args.len() == 1 && matches!(strip_ffi(n), "sin" | "c_sin") => {
                 self.emit_math_builtin("sin", args[0], instrs, locals, local_count)?;
             }
-            Some(n) if args.len() == 1 && matches!(strip_qualifier(n), "cos" | "c_cos") => {
+            Some(n) if args.len() == 1 && matches!(strip_ffi(n), "cos" | "c_cos") => {
                 self.emit_math_builtin("cos", args[0], instrs, locals, local_count)?;
             }
             // showBool b = if b then "True" else "False"
@@ -11225,6 +11225,14 @@ fn strip_counter_suffix(s: &str) -> &str {
 /// Drop a module qualifier from a name (`GHC.Enum.succ` -> `succ`), leaving the
 /// final dotted segment. Operators (which may legitimately contain `.`) are
 /// returned unchanged.
+/// The name without its qualifier or the `$ffi$` prefix of the raw call a
+/// `foreign import` wrapper makes: `c_sin` is compiled as `c_sin x =
+/// $ffi$c_sin x`, and the backend implements the C function itself.
+fn strip_ffi(name: &str) -> &str {
+    let name = strip_qualifier(name);
+    name.strip_prefix("$ffi$").unwrap_or(name)
+}
+
 fn strip_qualifier(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((_, last))

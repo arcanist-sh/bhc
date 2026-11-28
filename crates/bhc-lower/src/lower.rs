@@ -6496,6 +6496,13 @@ fn register_standard_module_exports(
                     "for_" | "traverse_" | "foldl'" | "foldMap" | "mapM_" | "forM_" | "sequence_"
                     | "sequenceA_",
                 ) => Some(export),
+                // `length` and `null` are the Prelude's builtins:
+                // `Data.Foldable.length` had no implementation, and
+                // primitive's `length ary` (under `import Data.Foldable as
+                // Foldable`) failed to compile. (Not `foldr`: the Prelude's is
+                // typed at lists, pandoc's `F.foldr (>>>) Cat.id` at any
+                // Foldable.)
+                ("Data.Foldable", "null" | "length") => Some(export),
                 // The class methods these modules re-export are Prelude's;
                 // a stub `Semi.<>` had no type, and `(Semi.<>) (Foo 3)
                 // (Foo 4)` printed the newtype's bare `7`.
@@ -8399,6 +8406,14 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
 
         ast::Expr::Con(ident, span) => {
             let name = ident.name;
+            // GHC's `IO`/`ST` constructor over a state transformer: a
+            // conversion (`GHC.PrimState`), bhc's IO being its own.
+            if let Some((from, _)) = state_view_con(ctx, name) {
+                return lower_expr(
+                    ctx,
+                    &ast::Expr::Var(Ident::new(Symbol::intern(from)), *span),
+                );
+            }
             // Check if this is a bidirectional pattern synonym in expression position
             if let Some((syn_args, syn_pat)) = ctx.lookup_pattern_synonym(name).cloned() {
                 if syn_args.is_empty() {
@@ -8433,6 +8448,15 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             // Qualified constructor like M.Just or Data.Maybe.Just
             let qualifier = Symbol::intern(&module_name.to_string());
             let name = ident.name;
+            // `GHCST.ST $ \s -> …`: GHC's `ST` constructor, qualified.
+            if ctx.resolve_qualified_constructor(qualifier, name).is_none() {
+                if let Some((from, _)) = state_view_con(ctx, name) {
+                    return lower_expr(
+                        ctx,
+                        &ast::Expr::Var(Ident::new(Symbol::intern(from)), *span),
+                    );
+                }
+            }
 
             // Use the qualified constructor resolution which handles aliases
             if let Some(def_id) = ctx.resolve_qualified_constructor(qualifier, name) {
@@ -9142,6 +9166,14 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
             let con_name = ident.name;
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
+            if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| pats.len() == 1) {
+                let view = ast::Pat::View(
+                    Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
+                    Box::new(pats[0].clone()),
+                    *span,
+                );
+                return lower_pat(ctx, &view);
+            }
             if (is_magic_hash_box_con(con_name.as_str()) || is_addr_box_con(ctx, con_name))
                 && pats.len() == 1
             {
@@ -9273,6 +9305,16 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
         }
 
         ast::Pat::QualCon(module_name, ident, pats, span) => {
+            // `GHCST.ST m`: GHC's `ST` constructor, qualified (see
+            // `state_view_con`).
+            if let Some((_, to)) = state_view_con(ctx, ident.name).filter(|_| pats.len() == 1) {
+                let view = ast::Pat::View(
+                    Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
+                    Box::new(pats[0].clone()),
+                    *span,
+                );
+                return lower_pat(ctx, &view);
+            }
             // Qualified constructor like W.StackSet x y
             let qualifier = Symbol::intern(&module_name.to_string());
             let con_name = ident.name;
@@ -9418,10 +9460,12 @@ fn operator_is_builtin(ctx: &LowerContext, name: Symbol) -> bool {
 /// - `traceM s`       is `trace s (pure ())`
 /// - `traceShowM a`   is `trace (show a) (pure ())`
 ///
-/// and two `Data.Function`/`Data.Ord` combinators:
+/// two `Data.Function`/`Data.Ord` combinators:
 ///
 /// - `on op f a b`    is `op (f a) (f b)`
 /// - `comparing f a b` is `compare (f a) (f b)`
+///
+/// and `liftA2 f a b`, which is `fmap f a <*> b`.
 ///
 /// Desugared here rather than given codegen of their own so `show` and
 /// `compare` resolve through the usual class machinery, user types with
@@ -9437,8 +9481,14 @@ fn desugar_base_helper(
     let helper = name.as_str();
     if !matches!(
         helper,
-        "traceShow" | "traceShowId" | "traceM" | "traceShowM" | "comparing" | "on"
+        "traceShow" | "traceShowId" | "traceM" | "traceShowM" | "comparing" | "on" | "liftA2"
     ) {
+        return None;
+    }
+    // `liftA2` through the class's `fmap`/`<*>` needs their dictionaries at a
+    // type variable, which only the closure IO model passes; the eager
+    // model keeps its own `liftA2`.
+    if helper == "liftA2" && !bhc_types::io_closure_mode() {
         return None;
     }
     let def_id = match qualifier {
@@ -9446,7 +9496,7 @@ fn desugar_base_helper(
         None => ctx.lookup_value(name)?,
     };
     let info = ctx.lookup_def(def_id)?;
-    if matches!(helper, "comparing" | "on") {
+    if matches!(helper, "comparing" | "on" | "liftA2") {
         // `comparing` is a real builtin, but its codegen compared the keys as
         // machine integers (and its scheme fixed them to `Int`): `sortBy
         // (comparing area)` with a `Double` key was a type error. As in base,
@@ -9504,6 +9554,25 @@ fn desugar_base_helper(
                 ),
             ),
         ),
+        // `liftA2 f a b = fmap f a <*> b`, Applicative's default: with a
+        // dictionary at a type variable, the class's `fmap` and `<*>`
+        // (bhc's Applicative dictionary has no `liftA2` slot).
+        "liftA2" => lam(
+            "liftA2$f",
+            lam(
+                "liftA2$a",
+                lam(
+                    "liftA2$b",
+                    app(
+                        app(
+                            var("builtin$<*>"),
+                            app(app(var("builtin$fmap"), var("liftA2$f")), var("liftA2$a")),
+                        ),
+                        var("liftA2$b"),
+                    ),
+                ),
+            ),
+        ),
         "comparing" => lam(
             "comparing$key",
             lam(
@@ -9529,28 +9598,45 @@ fn desugar_base_helper(
 /// `W#`). Under the boxed approximation these are identity wrappers: `I# x` is
 /// `x` and the pattern `I# n` binds `n` to the scrutinee.
 fn is_magic_hash_box_con(name: &str) -> bool {
-    matches!(name, "I#" | "C#" | "D#" | "F#" | "W#")
+    matches!(
+        name,
+        "I#" | "C#"
+            | "D#"
+            | "F#"
+            | "W#"
+            | "I8#"
+            | "I16#"
+            | "I32#"
+            | "I64#"
+            | "W8#"
+            | "W16#"
+            | "W32#"
+            | "W64#"
+    )
 }
 
-/// Whether `name` is GHC's `Ptr` constructor (`Ptr :: Addr# -> Ptr a`),
-/// which bhc does not define: with `Addr#` approximated by `Ptr ()`
-/// (`lower_type`), `Ptr a` is the identity like `I#`. A constructor named
+/// Whether `name` is GHC's `Ptr` constructor (`Ptr :: Addr# -> Ptr a`), or
+/// `FunPtr`'s or `StablePtr`'s, which bhc does not define: with `Addr#`
+/// approximated by `Ptr ()` (`lower_type`), `Ptr a` is the identity like
+/// `I#` (a `FunPtr` and a `StablePtr` are addresses too). A constructor named
 /// `Ptr` that is in scope is the program's own and is left alone.
 fn is_addr_box_con(ctx: &LowerContext, name: Symbol) -> bool {
-    name.as_str() == "Ptr" && ctx.lookup_constructor(name).is_none()
+    matches!(name.as_str(), "Ptr" | "FunPtr" | "StablePtr")
+        && ctx.lookup_constructor(name).is_none()
 }
 
-/// The boxed type a MagicHash unboxed type stands for under the boxed
-/// approximation of `is_magic_hash_box_con`: `Int#` is `Int`, and so on.
-fn boxed_approximation_type(name: &str) -> Option<&'static str> {
-    match name {
-        "Int#" => Some("Int"),
-        "Char#" => Some("Char"),
-        "Double#" => Some("Double"),
-        "Float#" => Some("Float"),
-        "Word#" => Some("Word"),
-        _ => None,
-    }
+/// GHC's `IO` and `ST` constructors, which wrap a state transformer
+/// (`State# s -> (# State# s, a #)`): the conversions `GHC.PrimState`
+/// defines for them, `(to the action, to the transformer)`. bhc's `IO` and
+/// `ST` are not such wrappers (`ST`'s own constructor is `MkST`), so a
+/// constructor of that name that is in scope is the program's own.
+fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'static str)> {
+    let names = match name.as_str() {
+        "IO" => ("ioFromState#", "ioToState#"),
+        "ST" => ("stFromState#", "stToState#"),
+        _ => return None,
+    };
+    ctx.lookup_constructor(name).is_none().then_some(names)
 }
 
 /// Lower a literal.
@@ -9670,7 +9756,7 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
                     ))),
                     Box::new(bhc_types::Ty::Tuple(Vec::new())),
                 );
-            } else if let Some(boxed) = boxed_approximation_type(ident.name.as_str()) {
+            } else if let Some(boxed) = bhc_types::boxed_approximation_type(ident.name.as_str()) {
                 // `C# c` binds `c` at `Char` (`is_magic_hash_box_con`), so a
                 // field or signature written `Char#` must mean `Char` too.
                 Symbol::intern(boxed)
@@ -9902,6 +9988,18 @@ fn lower_export(exp: &ast::Export) -> hir::Export {
             span: *span,
         },
     }
+}
+
+/// The C symbol of a `foreign import ccall` entity string, which GHC writes
+/// `[static] [header.h] [&]name`: `"stdlib.h labs"` is `labs`. `None` for
+/// an entity that names no symbol (`""`, `"dynamic"`, `"wrapper"`), when the
+/// Haskell name is used.
+fn c_entity_name(entity: &str) -> Option<String> {
+    let name = entity
+        .split_whitespace()
+        .rfind(|w| *w != "static" && !w.ends_with(".h"))?
+        .trim_start_matches('&');
+    (!name.is_empty() && name != "dynamic" && name != "wrapper").then(|| name.to_string())
 }
 
 /// Lower a data declaration and generate field accessor functions for records.
@@ -10868,7 +10966,8 @@ fn lower_foreign_decl(
         foreign_name: foreign
             .external_name
             .as_ref()
-            .map_or_else(|| foreign.name.name, |s| Symbol::intern(s)),
+            .and_then(|s| c_entity_name(s))
+            .map_or(foreign.name.name, |s| Symbol::intern(&s)),
         convention,
         safety,
         ty,

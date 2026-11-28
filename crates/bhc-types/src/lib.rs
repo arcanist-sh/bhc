@@ -1380,3 +1380,27 @@ mod tests {
         assert!(types_match_multi(std::slice::from_ref(&int_ty), &[]).is_none());
     }
 }
+
+/// The boxed type a MagicHash unboxed type stands for: bhc approximates an
+/// unboxed value by its boxed type (and its boxing constructor `I#` by the
+/// identity), so `Int#` is `Int`, and so on.
+#[must_use]
+pub fn boxed_approximation_type(name: &str) -> Option<&'static str> {
+    match name {
+        "Int#" => Some("Int"),
+        "Char#" => Some("Char"),
+        "Double#" => Some("Double"),
+        "Float#" => Some("Float"),
+        "Word#" => Some("Word"),
+        "Int8#" => Some("Int8"),
+        "Int16#" => Some("Int16"),
+        "Int32#" => Some("Int32"),
+        "Int64#" => Some("Int64"),
+        "Word8#" => Some("Word8"),
+        "Word16#" => Some("Word16"),
+        "Word32#" => Some("Word32"),
+        "Word64#" => Some("Word64"),
+        "StablePtr#" => Some("StablePtr"),
+        _ => None,
+    }
+}

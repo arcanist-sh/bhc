@@ -133,6 +133,20 @@ pub fn generate_interface(
                     });
                 }
             }
+            // A foreign import is a function of its declared type, whose
+            // Haskell wrapper the module defines (bhc-hir-to-core).
+            bhc_ast::Decl::Foreign(fd) if matches!(fd.kind, bhc_ast::ForeignKind::Import) => {
+                iface.add_value(ExportedValue {
+                    name: fd.name.name.as_str().to_string(),
+                    signature: TypeSignature {
+                        type_vars: Vec::new(),
+                        constraints: Vec::new(),
+                        ty: expand_synonyms(convert_ast_type(&fd.ty), &aliases, 0),
+                    },
+                    inline: crate::InlineInfo::None,
+                    arity: None,
+                });
+            }
             bhc_ast::Decl::DataDecl(data) => {
                 let params: Vec<String> = data
                     .params
@@ -209,6 +223,7 @@ pub fn generate_interface(
                             types: vec![head],
                             constraints: Vec::new(),
                             methods,
+                            assoc_types: Vec::new(),
                         });
                     }
                 }
@@ -355,11 +370,21 @@ pub fn generate_interface(
                         }
                     })
                     .collect();
+                let assoc_types = inst
+                    .assoc_type_defs
+                    .iter()
+                    .map(|d| crate::AssocTypeEquation {
+                        name: d.name.name.as_str().to_string(),
+                        args: d.args.iter().map(convert_ast_type).collect(),
+                        rhs: convert_ast_type(&d.rhs),
+                    })
+                    .collect();
                 iface.add_instance(ExportedInstance {
                     class: inst.class.name.as_str().to_string(),
                     types,
                     constraints,
                     methods,
+                    assoc_types,
                 });
             }
             // `deriving instance Monoid Blocks`: HIR->Core emits the methods
@@ -386,6 +411,7 @@ pub fn generate_interface(
                     types: vec![convert_ast_type(&sd.ty)],
                     constraints: Vec::new(),
                     methods,
+                    assoc_types: Vec::new(),
                 });
             }
             // Other declarations (fixity, foreign, etc.); a FunBind without a
@@ -1030,6 +1056,7 @@ fn record_newtype_derived_instances(
                 types: vec![applied(&nt.params)],
                 methods: Vec::new(),
                 constraints: Vec::new(),
+                assoc_types: Vec::new(),
             });
             continue;
         }
@@ -1062,6 +1089,7 @@ fn record_newtype_derived_instances(
             types,
             constraints: Vec::new(),
             methods,
+            assoc_types: Vec::new(),
         });
     }
 }
@@ -1108,7 +1136,17 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
         {
             Type::Con("LazyByteString".to_string())
         }
-        bhc_ast::Type::Con(ident, _) => Type::Con(ident.name.as_str().to_string()),
+        // bhc's boxed approximation of the unboxed types, as bhc-lower's
+        // `lower_type` reads them.
+        bhc_ast::Type::Con(ident, _) if ident.name.as_str() == "Addr#" => Type::App(
+            Box::new(Type::Con("Ptr".to_string())),
+            Box::new(Type::Tuple(Vec::new())),
+        ),
+        bhc_ast::Type::Con(ident, _) => Type::Con(
+            bhc_types::boxed_approximation_type(ident.name.as_str())
+                .unwrap_or(ident.name.as_str())
+                .to_string(),
+        ),
         bhc_ast::Type::QualCon(_module, ident, _) => Type::Con(ident.name.as_str().to_string()),
         bhc_ast::Type::App(f, x, _) => {
             Type::App(Box::new(convert_ast_type(f)), Box::new(convert_ast_type(x)))

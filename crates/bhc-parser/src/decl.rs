@@ -74,12 +74,19 @@ impl<'src> Parser<'src> {
         while !self.at_eof() {
             // Skip any virtual tokens, pragmas, and explicit semicolons between declarations
             // Note: We do NOT skip doc comments here, since parse_top_decl collects them
-            self.skip_virtual_tokens();
-            self.skip_standalone_pragmas();
             // A pragma can be the module's last item (blaze-html's
-            // `{-# INLINE wbr #-}`); the layout tokens after it close the
+            // `{-# INLINE wbr #-}`), or several are, one per line with layout
+            // tokens between them (primitive's `{-# INLINE … #-}` then
+            // `{-# NOINLINE … #-}`); the layout tokens after them close the
             // module, they do not start a declaration.
-            self.skip_virtual_tokens();
+            loop {
+                let before = self.pos;
+                self.skip_virtual_tokens();
+                self.skip_standalone_pragmas();
+                if self.pos == before {
+                    break;
+                }
+            }
             while self.eat(&TokenKind::Semi) || self.eat(&TokenKind::VirtualSemi) {
                 self.skip_virtual_tokens();
                 self.skip_standalone_pragmas();
@@ -812,6 +819,29 @@ impl<'src> Parser<'src> {
 
         match &tok.node.kind {
             TokenKind::Data => self.parse_data_decl_with_doc(doc),
+            // `type role T nominal …` (RoleAnnotations): roles are not
+            // tracked, so the declaration is skipped.
+            TokenKind::Type
+                if self.peek_nth(1).is_some_and(
+                    |t| matches!(&t.node.kind, TokenKind::Ident(s) if s.as_str() == "role"),
+                ) =>
+            {
+                let span = self.current_span();
+                self.advance();
+                self.advance();
+                while !self.at_eof()
+                    && !matches!(
+                        self.current_kind(),
+                        Some(TokenKind::VirtualSemi | TokenKind::Semi | TokenKind::VirtualRBrace)
+                    )
+                {
+                    self.advance();
+                }
+                Ok(Decl::PragmaDecl(Pragma {
+                    kind: PragmaKind::Other("role annotation".to_string()),
+                    span,
+                }))
+            }
             TokenKind::Type => self.parse_type_decl_with_doc(doc),
             TokenKind::Newtype => self.parse_newtype_decl_with_doc(doc),
             TokenKind::Class => self.parse_class_decl_with_doc(doc),
@@ -1417,11 +1447,48 @@ impl<'src> Parser<'src> {
     /// - A boolean guard: `expr`
     fn parse_guards(&mut self) -> ParseResult<Vec<Guard>> {
         let mut guards = Vec::new();
-        guards.push(self.parse_single_guard()?);
+        self.parse_guard_qualifier(&mut guards)?;
         while self.eat(&TokenKind::Comma) {
-            guards.push(self.parse_single_guard()?);
+            self.parse_guard_qualifier(&mut guards)?;
         }
         Ok(guards)
+    }
+
+    /// One qualifier of a guard: a pattern guard, a boolean guard, or `let`
+    /// bindings. A `let` of plain variable bindings (`, let sb = f x`, as
+    /// primitive writes) is the pattern guards `sb <- f x`, which bind
+    /// the same names for the later qualifiers and the body.
+    fn parse_guard_qualifier(&mut self, guards: &mut Vec<Guard>) -> ParseResult<()> {
+        if !self.check(&TokenKind::Let) {
+            guards.push(self.parse_single_guard()?);
+            return Ok(());
+        }
+        let start = self.current_span();
+        self.advance();
+        for decl in self.parse_local_decls()? {
+            match decl {
+                Decl::TypeSig(_) => {}
+                Decl::FunBind(fb)
+                    if fb.clauses.len() == 1
+                        && fb.clauses[0].pats.is_empty()
+                        && fb.clauses[0].wheres.is_empty()
+                        && matches!(fb.clauses[0].rhs, Rhs::Simple(..)) =>
+                {
+                    let Rhs::Simple(expr, span) = fb.clauses[0].rhs.clone() else {
+                        unreachable!("checked above");
+                    };
+                    guards.push(Guard::Pattern(Pat::Var(fb.name, fb.span), expr, span));
+                }
+                _ => {
+                    return Err(ParseError::Unexpected {
+                        found: "a function binding".to_string(),
+                        expected: "plain variable bindings in a guard's `let`".to_string(),
+                        span: start,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Parse a single guard.
@@ -2306,7 +2373,17 @@ impl<'src> Parser<'src> {
     fn parse_standalone_deriving(&mut self) -> ParseResult<Decl> {
         let start = self.current_span();
         self.expect(&TokenKind::Deriving)?;
+        // A deriving strategy (`deriving newtype instance …`) is not tracked.
+        if matches!(self.current_kind(), Some(TokenKind::Ident(s)) if matches!(s.as_str(), "stock" | "anyclass"))
+            || self.check(&TokenKind::Newtype)
+        {
+            self.advance();
+        }
         self.expect(&TokenKind::Instance)?;
+
+        // An instance context (`deriving instance Prim a => Prim (Const a
+        // b)`, primitive) is not kept: deriving works it out.
+        let _context = self.parse_optional_context()?;
 
         // Parse class name
         let class = self.parse_conid()?;

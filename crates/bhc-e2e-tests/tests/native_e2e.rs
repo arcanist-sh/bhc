@@ -1633,6 +1633,16 @@ fn test_tier3_type_reflection_native() {
     run_native_test("tier3_io/type_reflection", Profile::Default);
 }
 
+/// Closure IO model only: GHC's state-token primops (GHC.PrimState), the
+/// IO/ST constructors, byte and boxed arrays, ForeignPtr, IsList.
+#[test]
+fn test_tier3_ghc_primops_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ghc_primops", Profile::Default);
+}
+
 /// Closure IO model only: the ReadPrec stack, Read dictionaries at type
 /// variables, showList as a ShowS, coerce and the comparison primops.
 #[test]

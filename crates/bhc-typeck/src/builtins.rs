@@ -905,6 +905,22 @@ impl Builtins {
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 Scheme::poly(vec![a.clone()], Ty::fun(list_a, Ty::Var(a.clone())))
             }),
+            ("sconcat", {
+                // sconcat :: Semigroup a => NonEmpty a -> a (a NonEmpty is
+                // typed as its list here)
+                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                Scheme::poly(vec![a.clone()], Ty::fun(list_a, Ty::Var(a.clone())))
+            }),
+            ("stimes", {
+                // stimes :: (Semigroup a, Integral b) => b -> a -> a
+                Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::Var(b.clone()),
+                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                    ),
+                )
+            }),
             // Monadic operations
             // return and pure are polymorphic - work with any monad/applicative
             ("return", {

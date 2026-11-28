@@ -284,6 +284,11 @@ pub struct TyCtxt {
     /// class's, specialised by the checker, not ones the program wrote, so
     /// they are not held to [`Self::check_signature_variables_rigid`].
     checking_instance_methods: bool,
+    /// While a binding is inferred: equalities between an irreducible type
+    /// family application whose arguments are not solved yet and another
+    /// type, retried once the binding's signature is unified (see
+    /// `unify::defer_family_equality`). `None` outside a binding.
+    pub(crate) deferred_family_eqs: Option<Vec<(Ty, Ty, Span)>>,
 
     /// DefIds that have explicit type signatures — their schemes should not
     /// be modified by the finalization substitution step (the type variables
@@ -426,6 +431,7 @@ impl TyCtxt {
             reported_instance_methods: rustc_hash::FxHashSet::default(),
             saw_error_expr: false,
             checking_instance_methods: false,
+            deferred_family_eqs: None,
             dict_constraint_args: Vec::new(),
             explicit_sig_defs: std::collections::HashSet::new(),
             con_field_defs: FxHashMap::default(),
@@ -10676,7 +10682,11 @@ impl TyCtxt {
             }
         }
 
-        // Infer the type from equations
+        // Infer the type from equations. An argument a type family needs can
+        // be known only from the signature (`unsafeInlineIO m = case internal
+        // m realWorld# …` learns `m :: IO a` from `IO a -> a`), so equalities
+        // that wait on one are retried after the signature is unified.
+        let outer_deferred = self.deferred_family_eqs.replace(Vec::new());
         let inferred_ty = self.infer_equations(&value_def.equations, value_def.span);
 
         // Pop scoped type variables after inference
@@ -10684,10 +10694,18 @@ impl TyCtxt {
             self.pop_scoped_type_vars(&scoped_var_ids);
         }
 
-        // If there's a declared type, unify with inferred type
+        // If there's a declared type, unify with inferred type. Still within
+        // the binding: a family equality the signature does not settle yet
+        // waits until it has been unified whole.
+        let errors_before = self.diag.error_count();
         if let Some(declared) = &declared_ty {
-            let errors_before = self.diag.error_count();
             self.unify(declared, &inferred_ty, value_def.span);
+        }
+        let deferred = std::mem::replace(&mut self.deferred_family_eqs, outer_deferred);
+        for (t1, t2, span) in deferred.into_iter().flatten() {
+            self.unify(&t1, &t2, span);
+        }
+        if let Some(declared) = &declared_ty {
             if self.diag.error_count() == errors_before && !self.checking_instance_methods {
                 self.check_signature_variables_rigid(value_def, declared);
             }
@@ -11617,9 +11635,26 @@ fn builtin_value_method_shape(instance: &InstanceDef, method: Symbol) -> Option<
         "mempty" => Some(t),
         "<>" | "mappend" => Some(fun(t.clone(), fun(t.clone(), t))),
         "mconcat" => Some(fun(Ty::List(Box::new(t.clone())), t)),
+        "sconcat" => Some(fun(
+            Ty::App(
+                Box::new(Ty::Con(TyCon::new(Symbol::intern("NonEmpty"), Kind::Star))),
+                Box::new(t.clone()),
+            ),
+            t,
+        )),
+        // `stimes :: Integral b => b -> a -> a`: the count's type is the
+        // method's own variable. Checked, the `empty` of primitive's `EQ ->
+        // empty` has the instance's type to dispatch on.
+        "stimes" => Some(fun(
+            Ty::Var(TyVar::new_star(STIMES_COUNT_TYVAR)),
+            fun(t.clone(), t),
+        )),
         _ => None,
     }
 }
+
+/// The variable of `stimes`'s count in `builtin_value_method_shape`.
+const STIMES_COUNT_TYVAR: u32 = 0x7fff_5317;
 #[cfg(test)]
 mod tests {
     use super::*;

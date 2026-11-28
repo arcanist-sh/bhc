@@ -1271,6 +1271,14 @@ pub fn register_imported_names(
         || module_name == "Control.Monad.Lift"
         // readPrec, a stub in the GHC.Read and Text.Read tables.
         || module_name == "GHC.Read.Prec"
+        // Data.Data's representations, Data.Proxy's `Proxy`.
+        || module_name == "Data.Data.Rep"
+        // IsList, a stub class in the GHC.Exts table.
+        || module_name == "GHC.IsList"
+        // The foreign-pointer modules: stubs in the builtin tables.
+        || module_name == "GHC.ForeignPtr"
+        || module_name.starts_with("Foreign.ForeignPtr")
+        || module_name == "Data.Proxy"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
         || module_name == "Data.Tree"

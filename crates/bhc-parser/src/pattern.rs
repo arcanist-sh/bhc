@@ -22,6 +22,7 @@ impl<'src> Parser<'src> {
                     | TokenKind::CharLit(_)
                     | TokenKind::StringLit(_)
                     | TokenKind::LParen
+                    | TokenKind::LParenHash
                     | TokenKind::LBracket
                     | TokenKind::Underscore
                     | TokenKind::Tilde

@@ -169,6 +169,38 @@ All notable changes to BHC are recorded here. The format follows
   `P` bring (`import Data.Functor.Classes as P`).
 - `newtype (:.:) f g p = …`: a newtype named by an operator parses.
 - With these, `base-orphans` and `transformers-compat` build through hx.
+- GHC's state-token primops (closure IO model, BHC-BRIEF-0007 step 3):
+  `GHC.PrimState` gives `State#`, `MutVar#`, `MVar#`, `ByteArray#`,
+  `MutableByteArray#`, `Array#`, `SmallArray#` and their primops
+  (`newByteArray#`, `readIntArray#`, `copyByteArray#`, `newArray#`, …, per
+  element type) under bhc's boxed approximation, through `GHC.Exts`,
+  `GHC.Base` and `GHC.Prim`. The `IO` and `ST` constructors and patterns
+  convert to and from state transformers (`IO (\s -> …)`, `internal (IO
+  p) = p`). New modules: `GHC.ST`, `GHC.IO`, `GHC.ForeignPtr`,
+  `Foreign.ForeignPtr` (and `.Unsafe`), `Foreign.StablePtr`,
+  `Foreign.Marshal.Utils`, `Data.Array.Byte`, `Data.Proxy`, `GHC.IsList`
+  (`IsList` is a real class), `Control.Monad.ST.Lazy`,
+  `Control.Monad.Trans.Select`, `.Writer.CPS`, `.RWS` and `.RWS.CPS`;
+  `Data.Data`'s `DataType`/`Constr` and their functions; `build`,
+  `augment`, `oneShot`, `errorWithoutStackTrace`, `liftA2` at a type
+  variable, `sconcat`/`stimes` at a user type.
+- Type families: an associated type of an imported instance reduces
+  (interfaces carry the equations); a family application waits for its
+  argument when the binding's signature fixes it later; `m ~ ST
+  (PrimState m)` is solved as GHC flattens; two applications of one family
+  no longer make their arguments equal (families are not injective).
+- Parsing: kinded `forall` binders (`forall (m :: Type -> Type).`),
+  `deriving instance C a => C (T a)` and deriving strategies, `type role`,
+  a pattern signature in a `do` bind, `let` in a guard (plain bindings),
+  `(##)`, unboxed tuples in nested layouts, a lone `?` operator, a
+  qualified name with a MagicHash suffix (`GHC.Exts.setByteArray#`),
+  Template Haskell quotes (`[| … |]`, `[|| … ||]`, a value that fails if
+  used), a `#define` continued with `\`, and a macro call over several
+  lines.
+- A `foreign import` is a function other modules can import (interfaces
+  export it; it compiles to a wrapper of the C call), and its entity string
+  may name a header (`"stdlib.h labs"`).
+- With these, `primitive` builds through hx.
 
 ### Changed
 
@@ -176,6 +208,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `case e of () -> x` evaluated to 0 when `e` came from the runtime
+  (`unsafePerformIO (putStrLn s)`): `()`'s one alternative now matches
+  without a tag test.
+- A method name two classes declare (`lift`: transformers' `MonadTrans` and
+  Template Haskell's `Lift`) is resolved by the reference's own scheme.
+- `showsPrec`/`showList` used as values inside a `Show a => Show (T a)`
+  instance were stubs.
 - A name a module re-exports, defined by two modules (`prec` in ReadPrec
   and in `GHC.Generics`), named the wrong one in a whole-program build when
   the re-exporter was compiled before the second definer.

@@ -314,6 +314,9 @@ pub struct LowerContext {
     /// method names let instances of externally-defined classes (Default)
     /// dispatch without the class's own interface.
     pub interface_instances: Vec<InterfaceInstanceEntry>,
+    /// Associated type equations of imported instances, `(family, args,
+    /// rhs)`: `type PrimState (ST s) = s` from primitive's interface.
+    pub interface_assoc_type_eqs: Vec<(Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
     /// Classes loaded from `.bhi` interfaces: (class name, method names,
     /// superclass names). Needed alongside `interface_instances` so hir-to-core
     /// knows which method names belong to an imported class. The superclass
@@ -400,6 +403,7 @@ impl LowerContext {
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),
             interface_instances: Vec::new(),
+            interface_assoc_type_eqs: Vec::new(),
             interface_default_constraints: FxHashMap::default(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
@@ -1394,7 +1398,7 @@ impl LowerContext {
         // The builtins that desugarings refer to, under names no source can
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
-        for name in ["show", "pure", "trace", "compare"] {
+        for name in ["show", "pure", "trace", "compare", "fmap", "<*>"] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -2739,6 +2743,9 @@ impl LowerContext {
                         | "isIllegalOperation"
                         | "unsafeCoerce"
                         | "coerce"
+                        | "oneShot"
+                        | "lazy"
+                        | "inline"
                 );
             if info.kind.is_stub() && !implemented {
                 let kind = match info.kind {

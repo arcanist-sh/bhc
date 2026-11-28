@@ -324,6 +324,8 @@ impl<'src> Parser<'src> {
                 | TokenKind::CharLit(_)
                 | TokenKind::StringLit(_)
                 | TokenKind::LParen
+                | TokenKind::LParenHash
+                | TokenKind::LBracketPipe
                 | TokenKind::LBracket
                 | TokenKind::Backslash
                 | TokenKind::Let
@@ -456,6 +458,38 @@ impl<'src> Parser<'src> {
             }
 
             TokenKind::LBracket => self.parse_list_expr(),
+
+            // A Template Haskell quote (`[| e |]`, a `Lift` instance's body):
+            // bhc runs no Template Haskell, so the quote is skipped and stands
+            // for a value that fails if it is ever used.
+            TokenKind::LBracketPipe => {
+                let start = self.current_span();
+                self.advance();
+                let mut depth = 1usize;
+                while let Some(kind) = self.current_kind() {
+                    match kind {
+                        TokenKind::LBracketPipe => depth += 1,
+                        TokenKind::PipeRBracket => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.advance();
+                }
+                let end = self.expect(&TokenKind::PipeRBracket)?;
+                let span = start.to(end.span);
+                Ok(Expr::App(
+                    Box::new(Expr::Var(Ident::from_str("error"), span)),
+                    Box::new(Expr::Lit(
+                        Lit::String("Template Haskell quotes are not supported by bhc".to_string()),
+                        span,
+                    )),
+                    span,
+                ))
+            }
 
             TokenKind::Backslash => self.parse_lambda(),
 
@@ -1050,6 +1084,23 @@ impl<'src> Parser<'src> {
         // Try pattern first - if it fails or isn't followed by `<-`, backtrack
         if self.is_pattern_start() {
             if let Ok(pat) = self.parse_pattern() {
+                // A pattern signature: `ar :: MutablePrimArray s a <- new`.
+                let pat = if self.check(&TokenKind::DoubleColon) {
+                    let sig_start = self.pos;
+                    self.advance();
+                    match self.parse_type() {
+                        Ok(ty) if self.check(&TokenKind::LeftArrow) => {
+                            let span = pat.span().to(ty.span());
+                            Pat::Ann(Box::new(pat), ty, span)
+                        }
+                        _ => {
+                            self.pos = sig_start;
+                            pat
+                        }
+                    }
+                } else {
+                    pat
+                };
                 if self.eat(&TokenKind::LeftArrow) {
                     let expr = self.parse_expr()?;
                     let span = start.to(expr.span());

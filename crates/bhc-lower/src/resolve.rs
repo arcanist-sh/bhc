@@ -35,6 +35,9 @@ fn magic_hash_primop_alias(name: &str) -> Option<&'static str> {
         "quotInt#" => "quot",
         "remInt#" => "rem",
         "negateInt#" => "negate",
+        // Not a primop, but the same kind of alias: base's
+        // `errorWithoutStackTrace` is `error` (bhc keeps no call stacks).
+        "errorWithoutStackTrace" => "error",
         _ => return None,
     })
 }

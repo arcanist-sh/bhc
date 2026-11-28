@@ -3893,7 +3893,24 @@ impl LowerContext {
     /// never mention the class, mark a homonym.
     #[must_use]
     pub fn class_method_of_def(&self, def_id: DefId, method_name: Symbol) -> Option<Symbol> {
-        let class = self.is_class_method(method_name)?;
+        let mut class = self.is_class_method(method_name)?;
+        // Several classes declare the name (`lift`: transformers'
+        // `MonadTrans` and Template Haskell's `Lift`): the one the
+        // reference's own scheme is constrained by is its class.
+        if let Some(scheme) = self.lookup_scheme(def_id) {
+            if !scheme.constraints.iter().any(|c| c.class == class) {
+                if let Some(other) = self
+                    .class_registry
+                    .classes
+                    .iter()
+                    .filter(|(_, info)| info.methods.contains(&method_name))
+                    .map(|(name, _)| *name)
+                    .find(|name| scheme.constraints.iter().any(|c| c.class == *name))
+                {
+                    class = other;
+                }
+            }
+        }
         if self.local_method_defs.contains(&def_id) {
             return Some(class);
         }
@@ -6642,11 +6659,38 @@ impl LowerContext {
                     // Fixity declarations are only used during parsing
                 }
                 Item::Foreign(foreign) => {
-                    // Use the var pre-registered in the first pass
-                    let var = self.lookup_var(foreign.id).cloned().unwrap_or_else(|| {
+                    // The Haskell name is a wrapper around the C call, so the
+                    // import is an ordinary top-level function: another
+                    // module that imports it (primitive's `setWordArray#`
+                    // from Data.Primitive.Internal.Operations) links against
+                    // the wrapper. The C call itself is `$ffi$<name>`.
+                    let wrapper = self.lookup_var(foreign.id).cloned().unwrap_or_else(|| {
                         let ty = foreign.ty.ty.clone();
                         self.named_var(foreign.name, ty)
                     });
+                    let ty = foreign.ty.ty.clone();
+                    let var = self.named_var(
+                        Symbol::intern(&format!("$ffi${}", foreign.name.as_str())),
+                        ty.clone(),
+                    );
+                    let mut params = Vec::new();
+                    let mut cur = &ty;
+                    while let Ty::Fun(arg, rest) = cur {
+                        params.push(self.fresh_var("$ffi_arg", arg.as_ref().clone(), foreign.span));
+                        cur = rest.as_ref();
+                    }
+                    let mut body = core::Expr::Var(var.clone(), foreign.span);
+                    for p in &params {
+                        body = core::Expr::App(
+                            Box::new(body),
+                            Box::new(core::Expr::Var(p.clone(), foreign.span)),
+                            foreign.span,
+                        );
+                    }
+                    for p in params.into_iter().rev() {
+                        body = core::Expr::Lam(p, Box::new(body), foreign.span);
+                    }
+                    bindings.push(Bind::NonRec(wrapper, Box::new(body)));
 
                     // Map calling convention
                     let convention = match foreign.convention {

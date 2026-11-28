@@ -8183,7 +8183,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "seq" => self.lower_builtin_seq(args[0], args[1]),
             // `unsafeCoerce` and `coerce` (newtypes are erased) are the
             // identity on the value word.
-            "id" | "unsafeCoerce" | "coerce" => self.lower_expr(args[0]),
+            "id" | "unsafeCoerce" | "coerce" | "oneShot" | "lazy" | "inline" => {
+                self.lower_expr(args[0])
+            }
             "const" => self.lower_expr(args[0]),
             "not" => self.lower_builtin_not(args[0]),
             // E.63: DeepSeq stubs (no-ops in strict runtime)
@@ -58298,7 +58300,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 Ok(Some(args[0]))
             }
-            "id" | "unsafeCoerce" | "coerce" => {
+            "id" | "unsafeCoerce" | "coerce" | "oneShot" | "lazy" | "inline" => {
                 // id :: a -> a
                 Ok(Some(args[0]))
             }
@@ -65890,6 +65892,24 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // is available) so the string-case paths use `bhc_text_eq_cstr` instead.
         let scrut_is_text = self.is_text_expr(scrut);
 
+        // `()` has one constructor, so its alternative always matches once
+        // the scrutinee is evaluated: no tag to test. An action's result
+        // from the runtime (`unsafePerformIO (putStrLn s)`) need not carry
+        // unit's tag, and the switch fell through to a 0 result.
+        if let Some(unit_alt) = alts.iter().find(|alt| {
+            matches!(&alt.con, AltCon::DataCon(con) if con.name.as_str() == "()" && con.arity == 0)
+        }) {
+            if alts.iter().all(|alt| {
+                matches!(&alt.con, AltCon::Default)
+                    || matches!(&alt.con, AltCon::DataCon(con) if con.name.as_str() == "()")
+            }) {
+                if let BasicValueEnum::PointerValue(p) = scrut_val {
+                    self.build_force(p.into())?;
+                }
+                return self.lower_expr(&unit_alt.rhs);
+            }
+        }
+
         if has_datacon {
             // A `String` case can mix both: `case takeExtension p of { ".md" ->
             // ..; ['.',d] -> ..; _ -> .. }` has string literals AND cons
@@ -69269,7 +69289,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
 
         // Misc
         "seq" => Some(2),
-        "id" | "unsafeCoerce" | "coerce" => Some(1),
+        "id" | "unsafeCoerce" | "coerce" | "oneShot" | "lazy" | "inline" => Some(1),
         "const" => Some(2),
         "not" => Some(1),
         "otherwise" => Some(0),

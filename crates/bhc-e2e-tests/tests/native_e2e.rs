@@ -1585,6 +1585,15 @@ fn test_tier2_eq_ord_dict_native() {
     run_native_test("tier2_functions/eq_ord_dict", Profile::Default);
 }
 
+/// Closure IO model only: Alternative in instance contexts is closure-model.
+#[test]
+fn test_tier3_alternative_dict_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/alternative_dict", Profile::Default);
+}
+
 /// Closure IO model only: Data.Functor.Classes is bundled Haskell.
 #[test]
 fn test_tier3_data_functor_classes_native() {

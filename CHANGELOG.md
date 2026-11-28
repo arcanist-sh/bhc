@@ -108,6 +108,27 @@ All notable changes to BHC are recorded here. The format follows
   checked).
 - A `default (…)` declaration is accepted, with a warning that bhc still
   defaults to `Integer` and `Double`; it failed to parse.
+- `Show` at a type variable is passed as a dictionary (spec/BHC-BRIEF-0011,
+  closure IO model): a `Show a =>` function in a library, `showsPrec` used
+  as a value, and a user class's instance with a `Show` context
+  (`instance Show c => GShow (K1 i c)`) show at the right type. The
+  dictionary carries the type's descriptor; at a concrete type nothing
+  changes.
+- `Eq` and `Ord` at a type variable are passed as dictionaries too
+  (spec/BHC-BRIEF-0011 step 2, closure IO model): an `Eq a =>`/`Ord a =>`
+  function in a library, `compare` at a type such as `[Maybe a]`, `==`
+  under only an `Ord a` context, and a user class's instance with an `Eq`
+  context.
+- An `Alternative` context in an instance is passed as a dictionary
+  (spec/BHC-BRIEF-0011 step 3, closure IO model), so `Data.Monoid`'s `Alt`
+  is base's `Alternative f =>` instance and works at any `Alternative`, a
+  user parser included, not only `Maybe` and lists. The preprocessor
+  defines `__BHC_IO_CLOSURE__` under the closure IO model.
+- `Data.Functor.Classes` (closure IO model): `Eq1`, `Ord1`, `Show1`,
+  `Read1` and their binary forms, with the instances for `Maybe`, lists,
+  `Either`, pairs and `Identity`.
+- `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
+  `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
 
 ### Fixed
 
@@ -155,24 +176,11 @@ All notable changes to BHC are recorded here. The format follows
   lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
   `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
   ByteStrings, as the runtime implements them.
-- `Show` at a type variable is passed as a dictionary (spec/BHC-BRIEF-0011,
-  closure IO model): a `Show a =>` function in a library, `showsPrec` used
-  as a value, and a user class's instance with a `Show` context
-  (`instance Show c => GShow (K1 i c)`) show at the right type. The
-  dictionary carries the type's descriptor; at a concrete type nothing
-  changes.
-- `Eq` and `Ord` at a type variable are passed as dictionaries too
-  (spec/BHC-BRIEF-0011 step 2, closure IO model): an `Eq a =>`/`Ord a =>`
-  function in a library, `compare` at a type such as `[Maybe a]`, `==`
-  under only an `Ord a` context, and a user class's instance with an `Eq`
-  context.
-- `Data.Functor.Classes` (closure IO model): `Eq1`, `Ord1`, `Show1`,
-  `Read1` and their binary forms, with the instances for `Maybe`, lists,
-  `Either`, pairs and `Identity`.
+- A program of several source files that imports a bundled module
+  (`Data.Monoid`) compiles that module; it was treated as a builtin, and
+  `getAlt` stopped compilation as unimplemented.
 - An imported constructor's application (`Box True`) is typed at its
   resolved type when the constructor's own leaves a variable open.
-- `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
-  `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
 - Under `-c` (package builds) `Data.Monoid` and `Data.Semigroup` are the
   bundled modules, compiled into the library package: `mempty :: Any` was
   unimplemented. data-default builds.

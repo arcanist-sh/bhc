@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); step 1 (Show) and step 2 (Eq, Ord) implemented 2026-11-27
+**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -144,3 +144,24 @@ with `Show`. An `Eq a` with only an `Ord a` in scope comes from the
 superclass. A variable's descriptor is taken from whichever of its
 `Show`/`Ord`/`Eq` dictionaries is in scope. Uses at a type with variables:
 `lower_eq_ord_at_type_var`. `Read` is not done.
+
+### Step 3: `Alternative`
+
+`Alternative f =>` functions were already dictionary-passed (the monad
+witness). What was missing was the instance context: `instance Alternative
+f => Semigroup (Alt f a)` had no dictionary parameter, so its `<|>` was a
+stub. `constraint_needs_dict_param` now counts `Alternative` under the
+closure IO model, as it counts `Functor`. At `Maybe` and lists, which have
+no instance declarations, `construct_dictionary` falls back to the written-out
+dictionaries of `builtin_dicts` (`value_monad_dict_with`) before a null
+placeholder. `Data.Monoid`'s `Alt` is now base's single `Alternative f =>`
+instance pair instead of one per type, under the closure IO model; the
+eager model, which passes no such dictionary, keeps the per-type instances
+(the bundled source chooses by the predefined CPP macro `__BHC_IO_CLOSURE__`).
+Fixture `tier3_io/alternative_dict`.
+
+Also fixed: a multi-file program importing a bundled module (`Data.Monoid`)
+compiled it as a builtin, so `getAlt` was a stub; the bundled directory is
+now searched (`imported_library_modules`).
+
+The numeric classes are not done.

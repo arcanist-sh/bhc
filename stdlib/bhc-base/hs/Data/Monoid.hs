@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE FlexibleInstances #-}
 -- |
 -- Module      : Data.Monoid
@@ -20,6 +21,9 @@ module Data.Monoid
   , Alt(..)
   ) where
 
+#ifdef __BHC_IO_CLOSURE__
+import Control.Applicative (Alternative(..))
+#endif
 import Data.Semigroup.Internal (Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..))
 
 -- | The leftmost 'Just'.
@@ -43,11 +47,17 @@ instance Monoid (Last a) where
   mempty = Last Nothing
 
 -- | The monoid of an 'Alternative' under '<|>' (pandoc's ODT reader:
--- @FirstMatch . Alt . Just@). Instances at 'Maybe' and lists, base's
--- general @Alternative f =>@ one is not yet expressible here: '<|>' at a
--- type variable has no dictionary to select from.
+-- @FirstMatch . Alt . Just@).
 newtype Alt f a = Alt { getAlt :: f a }
 
+#ifdef __BHC_IO_CLOSURE__
+instance Alternative f => Semigroup (Alt f a) where
+  Alt a <> Alt b = Alt (a <|> b)
+
+instance Alternative f => Monoid (Alt f a) where
+  mempty = Alt empty
+#else
+-- The eager IO model passes no dictionary for an Alternative context.
 instance Semigroup (Alt Maybe a) where
   Alt Nothing <> b = b
   a <> _ = a
@@ -60,3 +70,4 @@ instance Semigroup (Alt [] a) where
 
 instance Monoid (Alt [] a) where
   mempty = Alt []
+#endif

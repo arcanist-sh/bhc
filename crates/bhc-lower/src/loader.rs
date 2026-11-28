@@ -1375,6 +1375,10 @@ fn preprocess_cpp(source: &str) -> String {
     let mut defines: FxHashSet<String> = FxHashSet::default();
     // Pre-define some common macros
     defines.insert("__GLASGOW_HASKELL__".to_string());
+    // As the driver's preprocessor defines it (`cpp::default_cpp_config`).
+    if bhc_types::io_closure_mode() {
+        defines.insert("__BHC_IO_CLOSURE__".to_string());
+    }
 
     // Stack of (active, seen_true_branch) for nested #if
     let mut condition_stack: Vec<(bool, bool)> = Vec::new();

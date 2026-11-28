@@ -1161,6 +1161,17 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
         MacroDef::Object("910".to_string()),
     );
 
+    // The closure IO model (spec/BHC-BRIEF-0005), for bundled library source
+    // that differs between the models: `Data.Monoid`'s `Alternative f =>`
+    // instances need dictionaries for builtin classes, which only this model
+    // passes (spec/BHC-BRIEF-0011).
+    if bhc_types::io_closure_mode() {
+        defines.insert(
+            "__BHC_IO_CLOSURE__".to_string(),
+            MacroDef::Object("1".to_string()),
+        );
+    }
+
     // Platform detection
     #[cfg(target_os = "macos")]
     {

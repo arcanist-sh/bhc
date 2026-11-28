@@ -467,6 +467,11 @@ impl ClassRegistry {
         if bhc_types::io_closure_mode() && name == "Functor" {
             return true;
         }
+        // And `Alternative` (spec/BHC-BRIEF-0011 step 3): `instance
+        // Alternative f => Semigroup (Alt f a)` chooses with the inner `<|>`.
+        if bhc_types::io_closure_mode() && name == "Alternative" {
+            return true;
+        }
         matches!(name, "Semigroup" | "Monoid")
             || (!is_builtin_class_name(name) && self.lookup_class(class_name).is_some())
     }
@@ -1364,6 +1369,16 @@ impl<'a> DictContext<'a> {
                     })
                     .or_else(|| self.get_dictionary(&concrete, span))
                     .or_else(|| self.dict_in_scope_by_head(&concrete, span))
+                    // `Maybe` and lists have no instance declarations of the
+                    // monad family: `Alternative Maybe` for `Semigroup (Alt
+                    // Maybe a)` is written out (BHC-BRIEF-0011 step 3).
+                    .or_else(|| {
+                        if !monad_witness_enabled() {
+                            return None;
+                        }
+                        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+                        crate::builtin_dicts::value_monad_dict_with(&mut fresh, &concrete, span)
+                    })
                     .unwrap_or_else(|| {
                         crate::context::null_dict_placeholder(concrete.class, &concrete.args, span)
                     })

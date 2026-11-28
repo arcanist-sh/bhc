@@ -44,8 +44,20 @@ pub(crate) fn value_monad_dict(
     constraint: &Constraint,
     span: Span,
 ) -> Option<core::Expr> {
+    let mut fresh = |base: &str| ctx.fresh_var(base, Ty::Error, span);
+    value_monad_dict_with(&mut fresh, constraint, span)
+}
+
+/// [`value_monad_dict`] with fresh variables from `fresh`, for building
+/// outside a `LowerContext` (an instance context's dictionary built in
+/// `DictContext`: `Alternative Maybe` for `Semigroup (Alt Maybe a)`).
+pub(crate) fn value_monad_dict_with(
+    fresh: &mut dyn FnMut(&str) -> Var,
+    constraint: &Constraint,
+    span: Span,
+) -> Option<core::Expr> {
     let monad = value_monad_of(constraint.args.first()?)?;
-    let mut b = Builder { ctx, span, monad };
+    let mut b = Builder { fresh, span, monad };
     match constraint.class.as_str() {
         "Functor" => Some(b.functor()),
         "Applicative" => Some(b.applicative()),
@@ -58,7 +70,7 @@ pub(crate) fn value_monad_dict(
 }
 
 struct Builder<'a> {
-    ctx: &'a mut LowerContext,
+    fresh: &'a mut dyn FnMut(&str) -> Var,
     span: Span,
     monad: ValueMonad,
 }
@@ -77,7 +89,7 @@ impl Builder<'_> {
     }
 
     fn fresh(&mut self, base: &str) -> Var {
-        self.ctx.fresh_var(base, Ty::Error, self.span)
+        (self.fresh)(base)
     }
 
     fn var(&self, v: &Var) -> core::Expr {

@@ -6007,7 +6007,14 @@ impl Compiler {
         if self.session.options.compile_only {
             return Ok(found);
         }
-        let lib_dirs = source_library_dirs();
+        let mut lib_dirs = source_library_dirs();
+        // The bundled modules (Data.Monoid, …) too: a multi-file program
+        // importing one left it a builtin, whose `getAlt` was a stub.
+        if self.bundled_library_active() {
+            if let Ok(dir) = bundled_library_dir() {
+                lib_dirs.push(dir);
+            }
+        }
         if lib_dirs.is_empty() {
             return Ok(found);
         }

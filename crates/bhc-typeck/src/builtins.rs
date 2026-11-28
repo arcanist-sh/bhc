@@ -6190,12 +6190,16 @@ impl Builtins {
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
+            // `showList :: [a] -> ShowS`, as in base.
             env.register_value(
                 DefId::new(10106),
                 Symbol::intern("showList"),
                 Scheme::poly(
                     vec![a.clone()],
-                    Ty::fun(Ty::list(Ty::Var(a.clone())), self.string_ty.clone()),
+                    Ty::fun(
+                        Ty::list(Ty::Var(a.clone())),
+                        Ty::fun(self.string_ty.clone(), self.string_ty.clone()),
+                    ),
                 ),
             );
             env.register_value(

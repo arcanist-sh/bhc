@@ -25,6 +25,8 @@ module Text.ParserCombinators.ReadPrec
   , readS_to_Prec
   ) where
 
+import Control.Applicative (Alternative (empty, (<|>)))
+import Control.Monad (MonadPlus)
 import qualified Text.ParserCombinators.ReadP as P
 import Text.ParserCombinators.ReadP (ReadP)
 
@@ -52,6 +54,12 @@ instance Monad ReadPrec where
 
 instance MonadFail ReadPrec where
   fail _ = pfail
+
+instance Alternative ReadPrec where
+  empty = pfail
+  (<|>) = (+++)
+
+instance MonadPlus ReadPrec
 
 -- | A 'ReadP' parser, at any precedence.
 lift :: ReadP a -> ReadPrec a

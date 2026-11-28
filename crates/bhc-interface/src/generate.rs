@@ -549,8 +549,67 @@ pub fn generate_interface(
                         .map(|s| s.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
-                    if name != module_name {
+                    if name == module_name {
+                        continue;
+                    }
+                    // `module P` naming an import ALIAS (`import
+                    // Data.Functor.Classes as P`): what each unqualified
+                    // import under it brings, by the modules' real names.
+                    let aliased: Vec<&bhc_ast::ImportDecl> = ast
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.qualified
+                                && i.alias.as_ref().is_some_and(|a| {
+                                    a.parts
+                                        .iter()
+                                        .map(|s| s.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(".")
+                                        == name
+                                })
+                        })
+                        .collect();
+                    if aliased.is_empty() {
                         iface.reexports.insert(name, "*".to_string());
+                        continue;
+                    }
+                    for import in aliased {
+                        let origin = import
+                            .module
+                            .parts
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        match &import.spec {
+                            Some(bhc_ast::ImportSpec::Only(items)) => {
+                                for item in items {
+                                    match item {
+                                        bhc_ast::Import::Var(ident, _) => {
+                                            iface.reexports.insert(
+                                                ident.name.as_str().to_string(),
+                                                origin.clone(),
+                                            );
+                                        }
+                                        bhc_ast::Import::Type(ident, children, _) => {
+                                            let key =
+                                                if children.is_none() { "type0" } else { "type" };
+                                            iface.reexports.insert(
+                                                format!("{key}:{}", ident.name.as_str()),
+                                                origin.clone(),
+                                            );
+                                        }
+                                        bhc_ast::Import::Pattern(_, _) => {}
+                                    }
+                                }
+                            }
+                            // An open or hiding import: the whole module (a
+                            // hiding list is not subtracted).
+                            _ => {
+                                iface.reexports.insert(origin, "*".to_string());
+                            }
+                        }
                     }
                 }
                 bhc_ast::Export::Var(ident, _) => {
@@ -670,13 +729,11 @@ fn convert_pat(pat: &bhc_ast::Pat) -> Option<InterfacePat> {
 /// any `forall` and context.
 fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
     let mut ty = &con.ty;
-    loop {
-        match ty {
-            bhc_ast::Type::Forall(_, inner, _)
-            | bhc_ast::Type::Constrained(_, inner, _)
-            | bhc_ast::Type::Paren(inner, _) => ty = inner,
-            _ => break,
-        }
+    while let bhc_ast::Type::Forall(_, inner, _)
+    | bhc_ast::Type::Constrained(_, inner, _)
+    | bhc_ast::Type::Paren(inner, _) = ty
+    {
+        ty = inner;
     }
     let mut fields = Vec::new();
     while let bhc_ast::Type::Fun(arg, rest, _) = ty {

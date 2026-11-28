@@ -144,9 +144,48 @@ All notable changes to BHC are recorded here. The format follows
 - `unsafeCoerce` is implemented (the identity).
 - The preprocessor rescans a macro's expansion for further macros
   (`#define PUTSUM(W) GUARD(W) = …`).
+- `ReadPrec`-based `Read` (closure IO model): `Text.Read.Lex` (`Lexeme`,
+  `lex`, `expect`, `readIntP` …); `GHC.Read`'s `lexP`, `expectP`,
+  `parens`, `paren`, `list`, `choose`, `readField`, `readNumber`,
+  `readListDefault` and `readListPrecDefault`, also through `Text.Read`;
+  `readPrec` and `readListPrec` as functions over `readsPrec`.
+  `Data.Functor.Classes`' `Read1`/`Read2` have `liftReadPrec` and
+  `liftReadListPrec`, with `readPrec1`, `readData`, `readUnaryWith`,
+  `readBinaryWith` and the `…Default`s. `ReadP` and `ReadPrec` are
+  `Alternative` and `MonadPlus`. `GHC.Show`'s `appPrec`, `appPrec1`,
+  `showSpace`, `showCommaSpace` and `showList__`.
+- `Read` at a type variable is dictionary-passed (BHC-BRIEF-0011):
+  `readsPrec` in a `Read a =>` function, in another module too, reads at
+  the caller's type. It read every type as `Int`.
+- `GHC.Generics`' `V1` and `URec` (`UAddr`, `UChar`, `UDouble`, `UFloat`,
+  `UInt`, `UWord`); `M1`, `K1`, `Par1`, `Rec1` and `Comp1` are newtypes, as
+  in base.
+- `coerce` is implemented (the identity: newtypes are erased).
+- GHC's comparison primops (`==#`, `eqChar#`, `<=##`, … and `isTrue#`)
+  answer an `Int#` as in GHC; `Char#`, `Int#`, `Double#`, `Float#` and
+  `Word#` in a type mean their boxed types, `Addr#` is `Ptr ()`, and
+  `Ptr`'s constructor is the identity on it.
+- `module P` in an export list re-exports what the imports under the alias
+  `P` bring (`import Data.Functor.Classes as P`).
+- `newtype (:.:) f g p = …`: a newtype named by an operator parses.
+- With these, `base-orphans` and `transformers-compat` build through hx.
+
+### Changed
+
+- `showList` is `[a] -> ShowS`, as in base (it gave a `String`).
 
 ### Fixed
 
+- A name a module re-exports, defined by two modules (`prec` in ReadPrec
+  and in `GHC.Generics`), named the wrong one in a whole-program build when
+  the re-exporter was compiled before the second definer.
+- A library's own `lex` (or any of its definitions named like the builtin
+  `lex`) was compiled as the Prelude's lexer.
+- A constrained value passed as an operand (`lexP >> (readPrec :: ReadPrec
+  Bool)`) takes its dictionary at its own type, not the operand position's.
+- `showsPrec` used as a value at a type with variables
+  (`liftShowsPrec _ _ = showsPrec`) shows by the type's descriptor; it was
+  an unimplemented stub.
 - `==`, `compare` and the derived `Enum`/`Bounded` methods of a type from
   another module: `==` compared addresses (False for equal values with
   fields), and `[minBound .. maxBound]` at an imported enumeration never

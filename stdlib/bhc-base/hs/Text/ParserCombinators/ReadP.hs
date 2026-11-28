@@ -47,6 +47,8 @@ module Text.ParserCombinators.ReadP
   , readS_to_P
   ) where
 
+import Control.Applicative (Alternative (empty, (<|>)))
+import Control.Monad (MonadPlus)
 import Data.Char (isSpace)
 import Data.List (sortOn)
 
@@ -70,6 +72,12 @@ instance Monad ReadP where
 
 instance MonadFail ReadP where
   fail _ = pfail
+
+instance Alternative ReadP where
+  empty = pfail
+  (<|>) = (+++)
+
+instance MonadPlus ReadP
 
 -- | Consume one character; fails at the end of the input.
 get :: ReadP Char

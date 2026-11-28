@@ -429,6 +429,15 @@ mod tests {
     }
 }
 
+/// GHC's comparison primops, which bhc's boxed approximation answers as an
+/// `Int` (`GHC.PrimOps`).
+const PRIM_COMPARISONS: &[&str] = &[
+    "isTrue#", "==#", "/=#", "<#", "<=#", ">#", ">=#", "==##", "/=##", "<##", "<=##", ">##",
+    ">=##", "eqChar#", "neChar#", "ltChar#", "leChar#", "gtChar#", "geChar#", "eqWord#", "neWord#",
+    "ltWord#", "leWord#", "gtWord#", "geWord#", "eqFloat#", "neFloat#", "ltFloat#", "leFloat#",
+    "gtFloat#", "geFloat#", "eqAddr#", "neAddr#", "ltAddr#", "leAddr#", "gtAddr#", "geAddr#",
+];
+
 /// The bundled modules an import of a builtin module also brings in, for
 /// the names the builtin's table lacks: `(builtin, companion, its types)`.
 const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
@@ -437,12 +446,74 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
         "GHC.RuntimeRep",
         &["RuntimeRep", "VecCount", "VecElem", "Levity"],
     ),
+    ("GHC.Exts", "GHC.PrimOps", PRIM_COMPARISONS),
+    ("GHC.Base", "GHC.PrimOps", PRIM_COMPARISONS),
+    ("GHC.Prim", "GHC.PrimOps", PRIM_COMPARISONS),
     (
         "Control.Monad",
         "Control.Monad.Lift",
         &["liftM3", "liftM4", "liftM5"],
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    (
+        "GHC.Read",
+        "GHC.Read.Prec",
+        &[
+            "readPrec",
+            "readListPrec",
+            "lexP",
+            "expectP",
+            "paren",
+            "parens",
+            "list",
+            "choose",
+            "readListDefault",
+            "readListPrecDefault",
+            "readNumber",
+            "readField",
+        ],
+    ),
+    (
+        "Text.Read",
+        "GHC.Read.Prec",
+        &[
+            "Lexeme",
+            "ReadPrec",
+            "Prec",
+            "readPrec",
+            "readListPrec",
+            "lexP",
+            "parens",
+            "readListDefault",
+            "readListPrecDefault",
+            "minPrec",
+            "lift",
+            "prec",
+            "step",
+            "reset",
+            "get",
+            "look",
+            "+++",
+            "<++",
+            "pfail",
+            "choice",
+            "readPrec_to_P",
+            "readP_to_Prec",
+            "readPrec_to_S",
+            "readS_to_Prec",
+        ],
+    ),
+    (
+        "GHC.Show",
+        "GHC.Show.Prec",
+        &[
+            "appPrec",
+            "appPrec1",
+            "showSpace",
+            "showCommaSpace",
+            "showList__",
+        ],
+    ),
 ];
 
 /// Add, after each import of a builtin module with a companion, an import
@@ -460,59 +531,83 @@ pub fn add_companion_imports(module: &mut ast::Module) {
     let mut added = Vec::new();
     for import in &module.imports {
         let name = import.module.to_string();
-        let Some((_, companion, names)) = COMPANION_IMPORTS.iter().find(|(b, _, _)| *b == name)
-        else {
-            continue;
-        };
-        let keep = |item: &ast::Import| match item {
-            ast::Import::Type(ident, _, _) | ast::Import::Var(ident, _) => {
-                names.contains(&ident.name.as_str())
-            }
-            ast::Import::Pattern(_, _) => false,
-        };
-        let spec = match &import.spec {
-            Some(ast::ImportSpec::Only(items)) => {
-                let items: Vec<_> = items.iter().filter(|i| keep(i)).cloned().collect();
-                if items.is_empty() {
-                    continue;
+        for (_, companion, names) in COMPANION_IMPORTS.iter().filter(|(b, _, _)| *b == name) {
+            let keep = |item: &ast::Import| match item {
+                ast::Import::Type(ident, _, _) | ast::Import::Var(ident, _) => {
+                    names.contains(&ident.name.as_str())
                 }
-                Some(ast::ImportSpec::Only(items))
-            }
-            Some(ast::ImportSpec::Hiding(items)) => Some(ast::ImportSpec::Hiding(
-                items.iter().filter(|i| keep(i)).cloned().collect(),
-            )),
-            // Only this builtin's functions when the companion serves
-            // several (`Control.Monad.Lift`); a companion of types
-            // (`GHC.RuntimeRep`) exports just those, with their constructors.
-            None if names.iter().all(|n| n.starts_with(char::is_lowercase)) => {
-                Some(ast::ImportSpec::Only(
+                ast::Import::Pattern(_, _) => false,
+            };
+            let spec = match &import.spec {
+                Some(ast::ImportSpec::Only(items)) => {
+                    let mut items: Vec<_> = items.iter().filter(|i| keep(i)).cloned().collect();
+                    // `Read(..)` brings `readPrec` and `readListPrec`, methods in
+                    // base and the companion's functions here.
+                    for item in import.spec.iter().flat_map(|s| match s {
+                        ast::ImportSpec::Only(items) => items.as_slice(),
+                        ast::ImportSpec::Hiding(_) => &[],
+                    }) {
+                        let ast::Import::Type(ident, Some(children), span) = item else {
+                            continue;
+                        };
+                        if ident.name.as_str() != "Read" {
+                            continue;
+                        }
+                        for method in ["readPrec", "readListPrec"] {
+                            if names.contains(&method)
+                                && (children.is_empty()
+                                    || children.iter().any(|c| c.name.as_str() == method))
+                            {
+                                items.push(ast::Import::Var(
+                                    bhc_intern::Ident::new(Symbol::intern(method)),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                    if items.is_empty() {
+                        continue;
+                    }
+                    Some(ast::ImportSpec::Only(items))
+                }
+                Some(ast::ImportSpec::Hiding(items)) => Some(ast::ImportSpec::Hiding(
+                    items.iter().filter(|i| keep(i)).cloned().collect(),
+                )),
+                // Only this builtin's names when the companion serves several
+                // builtins (`Control.Monad.Lift`, `GHC.Read.Prec`); a type comes
+                // with its constructors.
+                None => Some(ast::ImportSpec::Only(
                     names
                         .iter()
                         .map(|n| {
-                            ast::Import::Var(bhc_intern::Ident::new(Symbol::intern(n)), import.span)
+                            let ident = bhc_intern::Ident::new(Symbol::intern(n));
+                            if n.starts_with(char::is_uppercase) {
+                                ast::Import::Type(ident, Some(Vec::new()), import.span)
+                            } else {
+                                ast::Import::Var(ident, import.span)
+                            }
                         })
                         .collect(),
-                ))
-            }
-            None => None,
-        };
-        let span = import.module.span;
-        let companion_name = ast::ModuleName {
-            parts: companion.split('.').map(Symbol::intern).collect(),
-            span,
-        };
-        added.push(ast::ImportDecl {
-            module: companion_name,
-            qualified: import.qualified,
-            alias: Some(
-                import
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| import.module.clone()),
-            ),
-            spec,
-            span: import.span,
-        });
+                )),
+            };
+            let span = import.module.span;
+            let companion_name = ast::ModuleName {
+                parts: companion.split('.').map(Symbol::intern).collect(),
+                span,
+            };
+            added.push(ast::ImportDecl {
+                module: companion_name,
+                qualified: import.qualified,
+                alias: Some(
+                    import
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| import.module.clone()),
+                ),
+                spec,
+                span: import.span,
+            });
+        }
     }
     module.imports.extend(added);
 }

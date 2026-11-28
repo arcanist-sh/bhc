@@ -1,6 +1,7 @@
 {-# LANGUAGE MagicHash #-}
 -- Boxed approximation of MagicHash unboxed semantics: I# is an identity
--- wrapper, the primops (+#/-#/*#/<#) map to their boxed Int operations, and
+-- wrapper, the primops (+#/-#/*#) map to their boxed Int operations, a
+-- comparison (<#) answers 1 or 0 as GHC's does (read by isTrue#), and
 -- `1#`/`2#` literals are ordinary Int literals. The program should typecheck,
 -- lower, and run identically on both backends — no real unboxing, just
 -- semantics-preserving desugaring in bhc-lower.
@@ -18,7 +19,7 @@ diff :: Int -> Int -> Int
 diff (I# a) (I# b) = I# (a -# b)
 
 lessThan :: Int -> Int -> Bool
-lessThan (I# a) (I# b) = a <# b
+lessThan (I# a) (I# b) = isTrue# (a <# b)
 
 main :: IO ()
 main = do

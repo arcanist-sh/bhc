@@ -418,7 +418,9 @@ impl ClassRegistry {
         instance_class: Symbol,
         class_name: Symbol,
     ) -> bool {
-        if is_desc_dict_class(class_name.as_str()) && builtin_show_dicts_enabled() {
+        if (is_desc_dict_class(class_name.as_str()) || class_name.as_str() == "Read")
+            && builtin_show_dicts_enabled()
+        {
             return !matches!(instance_class.as_str(), "Show" | "Eq" | "Ord" | "Read");
         }
         self.constraint_needs_dict_param(class_name)
@@ -2795,6 +2797,15 @@ pub(crate) fn show_dict_expr(
         Box::new(tuple),
         span,
     )
+}
+
+/// The fields of a `Read` dictionary (BHC-BRIEF-0011): `readsPrec` at the
+/// dictionary's type, padded to a pair as every one-method dictionary is.
+pub(crate) const READ_DICT_METHODS: &[&str] = &["readsPrec"];
+
+/// A `Read` dictionary whose `readsPrec` is `reads_prec`.
+pub(crate) fn read_dict_expr(reads_prec: core::Expr, span: Span) -> core::Expr {
+    make_dict(vec![reads_prec], span)
 }
 
 /// The classes whose dictionaries are descriptor-backed (BHC-BRIEF-0011).

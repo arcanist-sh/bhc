@@ -1633,6 +1633,16 @@ fn test_tier3_type_reflection_native() {
     run_native_test("tier3_io/type_reflection", Profile::Default);
 }
 
+/// Closure IO model only: the ReadPrec stack, Read dictionaries at type
+/// variables, showList as a ShowS, coerce and the comparison primops.
+#[test]
+fn test_tier3_read_prec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/read_prec", Profile::Default);
+}
+
 /// Closure IO model only: liftM3.., Data.Void and other bundled base functions.
 #[test]
 fn test_tier3_base_gaps_native() {

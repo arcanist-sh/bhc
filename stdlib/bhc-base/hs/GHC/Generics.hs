@@ -1,4 +1,4 @@
-{-# LANGUAGE TypeOperators, KindSignatures, TypeFamilies #-}
+{-# LANGUAGE TypeOperators, KindSignatures, TypeFamilies, MagicHash #-}
 -- |
 -- Module      : GHC.Generics
 -- Description : Datatype-generic representations
@@ -19,6 +19,10 @@
 --   where base is poly-kinded).
 -- * 'M1', 'K1' and the other wrappers are data types (the derived @from@
 --   and @to@ build them as such), not newtypes.
+-- * 'URec' is a type family whose instances are the data types 'UAddr',
+--   'UChar', 'UDouble', 'UFloat', 'UInt' and 'UWord' (in base, a data
+--   family with those instances). Their fields hold boxed values, as bhc
+--   approximates @Char#@ by 'Char' and @Addr#@ by @Ptr ()@.
 module GHC.Generics
   ( -- * Representation types
     V1
@@ -30,6 +34,14 @@ module GHC.Generics
   , (:+:) (..)
   , (:*:) (..)
   , (:.:) (..)
+    -- * Unboxed fields
+  , URec
+  , UAddr (..)
+  , UChar (..)
+  , UDouble (..)
+  , UFloat (..)
+  , UInt (..)
+  , UWord (..)
     -- * Synonyms
   , Rec0
   , D1
@@ -58,6 +70,7 @@ module GHC.Generics
   ) where
 
 import Data.Kind (Type)
+import Foreign.Ptr (Ptr)
 
 infixr 5 :+:
 infixr 6 :*:
@@ -71,18 +84,18 @@ data U1 (p :: Type) = U1
   deriving (Eq, Ord, Show)
 
 -- | The parameter (in 'Rep1').
-data Par1 p = Par1 { unPar1 :: p }
+newtype Par1 p = Par1 { unPar1 :: p }
   deriving (Eq, Ord, Show)
 
 -- | A recursive occurrence of the parameter's functor (in 'Rep1').
-data Rec1 f (p :: Type) = Rec1 { unRec1 :: f p }
+newtype Rec1 f (p :: Type) = Rec1 { unRec1 :: f p }
 
 -- | A constant: a field of type @c@.
-data K1 i c (p :: Type) = K1 { unK1 :: c }
+newtype K1 i c (p :: Type) = K1 { unK1 :: c }
   deriving (Eq, Ord, Show)
 
 -- | Metadata: a datatype, constructor or field, described by @c@.
-data M1 i c f (p :: Type) = M1 { unM1 :: f p }
+newtype M1 i c f (p :: Type) = M1 { unM1 :: f p }
 
 -- | Sums: a choice between constructors.
 data (:+:) f g (p :: Type) = L1 (f p) | R1 (g p)
@@ -91,7 +104,42 @@ data (:+:) f g (p :: Type) = L1 (f p) | R1 (g p)
 data (:*:) f g (p :: Type) = f p :*: g p
 
 -- | Composition (in 'Rep1').
-data (:.:) f g (p :: Type) = Comp1 { unComp1 :: f (g p) }
+newtype (:.:) f g (p :: Type) = Comp1 { unComp1 :: f (g p) }
+
+-- | A field of an unboxed type (in a generic representation of a type with
+-- one): @URec Char@ is 'UChar', and so on.
+type family URec (a :: Type) :: Type -> Type
+
+type instance URec (Ptr ()) = UAddr
+type instance URec Char = UChar
+type instance URec Double = UDouble
+type instance URec Float = UFloat
+type instance URec Int = UInt
+type instance URec Word = UWord
+
+-- | A field of type @Addr#@.
+data UAddr (p :: Type) = UAddr { uAddr# :: Addr# }
+  deriving (Eq, Ord)
+
+-- | A field of type @Char#@.
+data UChar (p :: Type) = UChar { uChar# :: Char# }
+  deriving (Eq, Ord, Show)
+
+-- | A field of type @Double#@.
+data UDouble (p :: Type) = UDouble { uDouble# :: Double# }
+  deriving (Eq, Ord, Show)
+
+-- | A field of type @Float#@.
+data UFloat (p :: Type) = UFloat { uFloat# :: Float# }
+  deriving (Eq, Ord, Show)
+
+-- | A field of type @Int#@.
+data UInt (p :: Type) = UInt { uInt# :: Int# }
+  deriving (Eq, Ord, Show)
+
+-- | A field of type @Word#@.
+data UWord (p :: Type) = UWord { uWord# :: Word# }
+  deriving (Eq, Ord, Show)
 
 -- | Tag for 'K1': a field.
 data R

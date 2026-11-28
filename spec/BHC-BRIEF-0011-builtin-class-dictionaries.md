@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27
+**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -143,7 +143,21 @@ the codegen builtins `$eq_desc`, `$compare_desc`, `$lt_desc`, …); `min` and
 with `Show`. An `Eq a` with only an `Ord a` in scope comes from the
 superclass. A variable's descriptor is taken from whichever of its
 `Show`/`Ord`/`Eq` dictionaries is in scope. Uses at a type with variables:
-`lower_eq_ord_at_type_var`. `Read` is not done.
+`lower_eq_ord_at_type_var`.
+
+### `Read` (2026-11-28)
+
+A `Read` dictionary is `readsPrec` at its type (padded to a pair, as every
+one-method dictionary is): at a concrete type, the type-directed
+`readsPrec` (`expr::reads_prec_at`: a hand-written instance's method, or
+the runtime reader by type description). There are no descriptors to read
+by, so a type with variables and no dictionary of its own reads by the
+`Read` dictionary in scope (`LowerContext::read_dict`). `readsPrec` and
+`reads` at a type variable select from the dictionary
+(`lower_read_at_type_var`). `Read` instances keep their `targs`, as `Show`'s
+do. `readPrec`/`readListPrec` are functions over `readsPrec`
+(`GHC.Read.Prec`), so `ReadPrec` parsers written as base's work at any type
+(fixture `tier3_io/read_prec`).
 
 ### Step 3: `Alternative`
 

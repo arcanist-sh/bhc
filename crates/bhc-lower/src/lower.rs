@@ -8348,7 +8348,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
                 && name.as_str() != ":"
                 && ctx.lookup_constructor(name).is_some()
             {
-                return lower_expr(ctx, &ast::Expr::Con(ident.clone(), *span));
+                return lower_expr(ctx, &ast::Expr::Con(*ident, *span));
             }
             if let Some(def_id) = resolve_var(ctx, name, *span) {
                 hir::Expr::Var(ctx.def_ref(def_id, *span))
@@ -8464,7 +8464,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             // `e` (boxed approximation of unboxed values) — lower the argument
             // directly so the `#` constructor never needs to resolve.
             if let ast::Expr::Con(ident, _) = fun.as_ref() {
-                if is_magic_hash_box_con(ident.name.as_str()) {
+                if is_magic_hash_box_con(ident.name.as_str()) || is_addr_box_con(ctx, ident.name) {
                     return lower_expr(ctx, arg);
                 }
             }
@@ -9142,7 +9142,9 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
             let con_name = ident.name;
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
-            if is_magic_hash_box_con(con_name.as_str()) && pats.len() == 1 {
+            if (is_magic_hash_box_con(con_name.as_str()) || is_addr_box_con(ctx, con_name))
+                && pats.len() == 1
+            {
                 return lower_pat(ctx, &pats[0]);
             }
             // Check if this is a pattern synonym and expand it
@@ -9530,6 +9532,27 @@ fn is_magic_hash_box_con(name: &str) -> bool {
     matches!(name, "I#" | "C#" | "D#" | "F#" | "W#")
 }
 
+/// Whether `name` is GHC's `Ptr` constructor (`Ptr :: Addr# -> Ptr a`),
+/// which bhc does not define: with `Addr#` approximated by `Ptr ()`
+/// (`lower_type`), `Ptr a` is the identity like `I#`. A constructor named
+/// `Ptr` that is in scope is the program's own and is left alone.
+fn is_addr_box_con(ctx: &LowerContext, name: Symbol) -> bool {
+    name.as_str() == "Ptr" && ctx.lookup_constructor(name).is_none()
+}
+
+/// The boxed type a MagicHash unboxed type stands for under the boxed
+/// approximation of `is_magic_hash_box_con`: `Int#` is `Int`, and so on.
+fn boxed_approximation_type(name: &str) -> Option<&'static str> {
+    match name {
+        "Int#" => Some("Int"),
+        "Char#" => Some("Char"),
+        "Double#" => Some("Double"),
+        "Float#" => Some("Float"),
+        "Word#" => Some("Word"),
+        _ => None,
+    }
+}
+
 /// Lower a literal.
 fn lower_lit(lit: &ast::Lit) -> hir::Lit {
     match lit {
@@ -9638,6 +9661,19 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
         ast::Type::Con(ident, _) => {
             let name = if ident.name.as_str() == "ByteString" && ctx.bare_bytestring_lazy {
                 Symbol::intern("LazyByteString")
+            } else if ident.name.as_str() == "Addr#" {
+                // An address is a `Ptr ()` (see `is_addr_box_con`).
+                return bhc_types::Ty::App(
+                    Box::new(bhc_types::Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Ptr"),
+                        bhc_types::Kind::Star,
+                    ))),
+                    Box::new(bhc_types::Ty::Tuple(Vec::new())),
+                );
+            } else if let Some(boxed) = boxed_approximation_type(ident.name.as_str()) {
+                // `C# c` binds `c` at `Char` (`is_magic_hash_box_con`), so a
+                // field or signature written `Char#` must mean `Char` too.
+                Symbol::intern(boxed)
             } else {
                 ident.name
             };

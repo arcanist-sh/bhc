@@ -1145,6 +1145,26 @@ impl LowerContext {
         };
         self.class_registry.register_class(show_class);
 
+        // === Register Read class ===
+        // Under the closure IO model a `Read` constraint on a type variable
+        // is dictionary-passed (BHC-BRIEF-0011): the dictionary holds
+        // `readsPrec` at its type.
+        if crate::dictionary::builtin_show_dicts_enabled() {
+            self.class_registry.register_class(ClassInfo {
+                name: Symbol::intern("Read"),
+                param_count: 1,
+                methods: crate::dictionary::READ_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect(),
+                method_types: FxHashMap::default(),
+                superclasses: vec![],
+                superclass_params: vec![],
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            });
+        }
+
         // === Register instances for Int ===
         let int_ty = make_ty("Int");
         self.register_builtin_instance("Eq", &int_ty, &[(27, "=="), (28, "/=")]);
@@ -1934,6 +1954,34 @@ impl LowerContext {
         let desc = self.type_desc_expr(&ty, span)?;
         let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
         crate::dictionary::desc_dict_expr(constraint.class.as_str(), desc, &mut fresh, span)
+    }
+
+    /// A `Read` dictionary (BHC-BRIEF-0011): for a bare variable, its
+    /// dictionary in scope; for any other type, `readsPrec` at the type.
+    /// `None` leaves a variable with some other `Read` dictionary in scope to
+    /// the general lookup.
+    fn read_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Read" || !crate::dictionary::builtin_show_dicts_enabled() {
+            return None;
+        }
+        let ty = constraint.args.first()?.clone();
+        if let Ty::Var(_) = ty {
+            let want = [self.to_signature_vars(&ty)];
+            if let Ok(Some(d)) = self.lookup_dict_for(constraint.class, &want) {
+                return Some(core::Expr::Var(d, span));
+            }
+        }
+        // A variable with no dictionary of its own, or a type the
+        // occurrence left unknown (`x <- step readPrec` in a `Read a =>`
+        // parser, whose `x` only a later constructor pins), reads by the
+        // dictionary in scope: the unknown type has no reader of its own.
+        if matches!(ty, Ty::Var(_) | Ty::Error) {
+            if let Some(d) = self.lookup_dict(constraint.class) {
+                return Some(core::Expr::Var(d.clone(), span));
+            }
+        }
+        let reads_prec = crate::expr::reads_prec_at(self, ty, span)?;
+        Some(crate::dictionary::read_dict_expr(reads_prec, span))
     }
 
     /// The descriptor of `ty` as a Core value: its static descriptor when it
@@ -3315,6 +3363,9 @@ impl LowerContext {
         if let Some(dict) = self.show_desc_dict(constraint, span) {
             return Some(dict);
         }
+        if let Some(dict) = self.read_dict(constraint, span) {
+            return Some(dict);
+        }
         // 0. A fully concrete constraint names its instance directly. The
         // in-scope lookup below matches by CLASS alone and can hand back a
         // dictionary for a DIFFERENT type: readMarkdown's `ToSources a`
@@ -4394,6 +4445,9 @@ impl LowerContext {
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
         self.is_user_class(c.class)
             || (crate::dictionary::is_desc_dict_class(c.class.as_str())
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (c.class.as_str() == "Read"
                 && crate::dictionary::builtin_show_dicts_enabled()
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))

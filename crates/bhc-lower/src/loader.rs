@@ -1269,6 +1269,8 @@ pub fn register_imported_names(
         || module_name == "Data.Void"
         // liftM3.. and liftA3, stubs in the builtin tables.
         || module_name == "Control.Monad.Lift"
+        // readPrec, a stub in the GHC.Read and Text.Read tables.
+        || module_name == "GHC.Read.Prec"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
         || module_name == "Data.Tree"

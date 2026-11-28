@@ -2653,7 +2653,8 @@ impl<'src> Parser<'src> {
         let start = self.current_span();
         self.expect(&TokenKind::Newtype)?;
 
-        let name = self.parse_conid()?;
+        // `newtype (f :.: g) p` is written prefix as `newtype (:.:) f g p`.
+        let name = self.parse_conid_or_op()?;
         let params = self.parse_ty_var_list()?;
 
         self.expect(&TokenKind::Eq)?;

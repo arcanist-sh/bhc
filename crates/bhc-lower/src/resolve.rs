@@ -25,7 +25,8 @@ use crate::LowerError;
 /// If the resolved definition is a stub, emits a warning.
 /// MagicHash Int# primop -> the boxed operation it desugars to (boxed
 /// approximation: an `Int#` is just a boxed `Int`). Returns `None` for
-/// non-primop names.
+/// non-primop names. The comparisons, which answer an `Int#`, are bundled
+/// Haskell (`GHC.PrimOps`).
 fn magic_hash_primop_alias(name: &str) -> Option<&'static str> {
     Some(match name {
         "+#" => "+",
@@ -33,12 +34,6 @@ fn magic_hash_primop_alias(name: &str) -> Option<&'static str> {
         "*#" => "*",
         "quotInt#" => "quot",
         "remInt#" => "rem",
-        "==#" => "==",
-        "/=#" => "/=",
-        "<#" => "<",
-        ">#" => ">",
-        "<=#" => "<=",
-        ">=#" => ">=",
         "negateInt#" => "negate",
         _ => return None,
     })

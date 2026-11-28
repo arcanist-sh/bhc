@@ -8181,8 +8181,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
             // Misc
             "seq" => self.lower_builtin_seq(args[0], args[1]),
-            // `unsafeCoerce` is the identity on the value word.
-            "id" | "unsafeCoerce" => self.lower_expr(args[0]),
+            // `unsafeCoerce` and `coerce` (newtypes are erased) are the
+            // identity on the value word.
+            "id" | "unsafeCoerce" | "coerce" => self.lower_expr(args[0]),
             "const" => self.lower_expr(args[0]),
             "not" => self.lower_builtin_not(args[0]),
             // E.63: DeepSeq stubs (no-ops in strict runtime)
@@ -58297,7 +58298,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 Ok(Some(args[0]))
             }
-            "id" | "unsafeCoerce" => {
+            "id" | "unsafeCoerce" | "coerce" => {
                 // id :: a -> a
                 Ok(Some(args[0]))
             }
@@ -69268,7 +69269,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
 
         // Misc
         "seq" => Some(2),
-        "id" | "unsafeCoerce" => Some(1),
+        "id" | "unsafeCoerce" | "coerce" => Some(1),
         "const" => Some(2),
         "not" => Some(1),
         "otherwise" => Some(0),

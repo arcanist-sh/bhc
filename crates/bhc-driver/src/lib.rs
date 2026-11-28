@@ -318,6 +318,13 @@ pub struct CompiledModuleInfo {
     /// `Control.Monad.State.Class.modify`, because another module defines a
     /// `modify` too. An importer must refer to that same definition.
     pub reexport_core_names: FxHashMap<bhc_intern::Symbol, bhc_intern::Symbol>,
+    /// The module that defines each RE-exported value, where known. A
+    /// re-exporter compiled before a second module defining the same name
+    /// (bhc's `GHC.Read.Prec` re-exports ReadPrec's `prec` and is compiled
+    /// before `GHC.Generics` defines its own) records no qualified Core name;
+    /// an importer that sees the name defined twice qualifies it by this
+    /// module instead of leaving the bare name to the wrong definition.
+    pub reexport_origins: FxHashMap<bhc_intern::Symbol, String>,
 }
 
 /// Accumulates compilation artifacts across modules during multi-module compilation.
@@ -2819,6 +2826,17 @@ impl Compiler {
                     .then_some((name, info.name))
             })
             .collect();
+        let reexport_origins = exports
+            .values
+            .iter()
+            .filter_map(|(&name, def_id)| {
+                let info = lower_ctx.defs.get(def_id)?;
+                (info.kind == bhc_lower::DefKind::ImportedValue)
+                    .then(|| lower_ctx.imported_value_origins.get(def_id).cloned())
+                    .flatten()
+                    .map(|origin| (name, origin))
+            })
+            .collect();
         let compiled_info = CompiledModuleInfo {
             module_name: module_name.to_string(),
             symbols: compiled_symbols,
@@ -2838,6 +2856,7 @@ impl Compiler {
                 &lower_ctx.interface_class_method_names(),
             ))),
             reexport_core_names,
+            reexport_origins,
         };
 
         Ok((object_path, compiled_info))
@@ -2952,6 +2971,41 @@ impl Compiler {
                                     }
                                     for &name in compiled.exports.constructors.keys() {
                                         con_names.insert(name);
+                                    }
+                                }
+                                // `module P` naming an import ALIAS
+                                // (`import Data.Functor.Classes as P`, as
+                                // base-orphans' prelude does): what each
+                                // unqualified import under it brings.
+                                for import in &hir.imports {
+                                    if import.qualified || import.alias != Some(export.name) {
+                                        continue;
+                                    }
+                                    let Some(compiled) = reg.modules.get(import.module.as_str())
+                                    else {
+                                        continue;
+                                    };
+                                    is_module_reexport = true;
+                                    let listed = |name: Symbol| match &import.items {
+                                        None => true,
+                                        Some(items) => {
+                                            items.iter().any(|i| i.name == name) != import.hiding
+                                        }
+                                    };
+                                    for &name in compiled.exports.values.keys() {
+                                        if listed(name) {
+                                            names.insert(name);
+                                        }
+                                    }
+                                    for &name in compiled.exports.types.keys() {
+                                        if listed(name) {
+                                            names.insert(name);
+                                        }
+                                    }
+                                    for (&name, info) in &compiled.exports.constructors {
+                                        if listed(name) || listed(info.type_con_name) {
+                                            con_names.insert(name);
+                                        }
                                     }
                                 }
                             }
@@ -3705,6 +3759,7 @@ impl Compiler {
                     con_field_types,
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
+                    reexport_origins: FxHashMap::default(),
                 },
             });
         }
@@ -3718,6 +3773,7 @@ impl Compiler {
             con_field_types,
             interface: None,
             reexport_core_names: FxHashMap::default(),
+            reexport_origins: FxHashMap::default(),
         })
     }
 
@@ -3927,14 +3983,29 @@ impl Compiler {
                     && defined_in
                         .get(name.as_str())
                         .is_some_and(|own| own.contains(&val_name));
+                let defines = defined_in
+                    .get(name.as_str())
+                    .is_some_and(|own| own.contains(&val_name));
+                let origin = if defines {
+                    Some(name.clone())
+                } else {
+                    info.reexport_origins.get(&val_name).cloned()
+                };
                 let core_name = if ambiguous {
                     Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
+                } else if let Some(core) = info.reexport_core_names.get(&val_name) {
+                    *core
+                } else if let Some(origin) = origin
+                    .as_ref()
+                    .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
+                {
+                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
                 } else {
-                    info.reexport_core_names
-                        .get(&val_name)
-                        .copied()
-                        .unwrap_or(val_name)
+                    val_name
                 };
+                if let Some(origin) = origin {
+                    ctx.imported_value_origins.insert(fresh_id, origin);
+                }
                 // The exporter's inferred scheme, as an interface file would
                 // carry it in separate compilation. Without it typeck typed
                 // the import fresh, and Core lowering could not tell a class
@@ -6133,6 +6204,7 @@ impl Compiler {
                         con_field_types: FxHashMap::default(),
                         interface: None,
                         reexport_core_names: FxHashMap::default(),
+                        reexport_origins: FxHashMap::default(),
                     },
                 );
             }
@@ -6333,6 +6405,7 @@ impl Compiler {
                     con_field_types: FxHashMap::default(),
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
+                    reexport_origins: FxHashMap::default(),
                 },
             );
 
@@ -7287,6 +7360,7 @@ impl Compiler {
                                     con_field_types: FxHashMap::default(),
                                     interface: None,
                                     reexport_core_names: FxHashMap::default(),
+                                    reexport_origins: FxHashMap::default(),
                                 },
                             );
                         }
@@ -8269,6 +8343,10 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Fixed",
     "Text.ParserCombinators.ReadP",
     "Text.ParserCombinators.ReadPrec",
+    "Text.Read.Lex",
+    "GHC.Read.Prec",
+    "GHC.Show.Prec",
+    "GHC.PrimOps",
     "GHC.Generics",
     "Foreign.C.Types",
     "Data.Tree",
@@ -8386,6 +8464,22 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Monad/Lift.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Lift.hs"),
+    ),
+    (
+        "Text/Read/Lex.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Text/Read/Lex.hs"),
+    ),
+    (
+        "GHC/Read/Prec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Read/Prec.hs"),
+    ),
+    (
+        "GHC/Show/Prec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Show/Prec.hs"),
+    ),
+    (
+        "GHC/PrimOps.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/PrimOps.hs"),
     ),
     (
         "Data/Tree.hs",

@@ -287,6 +287,10 @@ pub struct LowerContext {
     /// function with the wrong arity. The interface loader consults this to
     /// give the SECOND claimant a module-qualified Core name.
     pub interface_value_modules: FxHashMap<Symbol, String>,
+    /// The defining module of each value imported from an already-compiled
+    /// module in a whole-program build, so a module that re-exports it can
+    /// say where it comes from (`CompiledModuleInfo::reexport_origins`).
+    pub imported_value_origins: FxHashMap<DefId, String>,
     /// Bare names bound only because a QUALIFIED import of a stub module needed
     /// something for its alias to resolve through. Such a name is not really in
     /// scope, so an import that genuinely exports it may take it back.
@@ -390,6 +394,7 @@ impl LowerContext {
             interface_type_aliases: Vec::new(),
             interface_symbols: Vec::new(),
             interface_value_modules: FxHashMap::default(),
+            imported_value_origins: FxHashMap::default(),
             qualified_leak_names: FxHashSet::default(),
             builtin_values: FxHashMap::default(),
             interface_constructors: Vec::new(),
@@ -2720,7 +2725,7 @@ impl LowerContext {
         if let Some(info) = self.defs.get(&def_id) {
             // Declared with the stubs of its module, but code generation
             // implements it by name: the `System.IO.Error` predicates, and
-            // `unsafeCoerce` (the identity).
+            // `unsafeCoerce` and `coerce` (the identity: newtypes are erased).
             let implemented = info.kind == DefKind::StubValue
                 && matches!(
                     name.rsplit('.').next().unwrap_or(name),
@@ -2733,6 +2738,7 @@ impl LowerContext {
                         | "isAlreadyInUseError"
                         | "isIllegalOperation"
                         | "unsafeCoerce"
+                        | "coerce"
                 );
             if info.kind.is_stub() && !implemented {
                 let kind = match info.kind {

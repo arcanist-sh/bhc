@@ -1933,6 +1933,11 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            // Only the builtins: a library's own `lex` (Text.Read.Lex's,
+            // a `ReadP Lexeme`) is an ordinary definition.
+            if let Some(e) = lower_read_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -4581,6 +4586,18 @@ fn lower_constrained_fn_value(
     // `Parsec` synonym on both sides so a `ParsecT` scheme aligns with a
     // `Parsec` expected type (see `normalize_parsec`).
     let mut subst = bhc_types::Subst::new();
+    // The occurrence's own resolved type first: the expected type can leave
+    // the constrained variable open (a monadic operand is expected at
+    // `m Error`), and `lexP >> (readPrec :: ReadPrec Bool)` then built its
+    // `Read` dictionary at no type.
+    if let Some(occ_ty) = ctx.resolved_expr_ty_opt(def_ref.span) {
+        let occ_ty = crate::context::canonical_list_spelling(&ctx.expand_type_aliases(&occ_ty));
+        match_ty(
+            &normalize_parsec(&scheme_ty),
+            &normalize_parsec(&occ_ty),
+            &mut subst,
+        );
+    }
     match_ty(
         &normalize_parsec(&scheme_ty),
         &normalize_parsec(expected_ty),
@@ -6636,6 +6653,18 @@ fn lower_read_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     if !matches!(bare, "lex" | "readParen" | "readsPrec") {
         return None;
     }
+    // Prelude's `lex` is a `ReadS String`; a library's own `lex` of
+    // another type (Text.Read.Lex's `ReadP Lexeme`) is an ordinary
+    // definition.
+    if bare == "lex"
+        && ctx.expr_ty_opt(span).is_some_and(|t| match t {
+            Ty::Fun(_, result) => !matches!(*result, Ty::List(_) | Ty::Var(_) | Ty::Error),
+            Ty::Var(_) | Ty::Error => false,
+            _ => true,
+        })
+    {
+        return None;
+    }
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
     let var = |v: &Var| core::Expr::Var(v.clone(), span);
     let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
@@ -6735,46 +6764,54 @@ fn lower_read_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
                 },
                 _ => return None,
             };
-            let read_class = Symbol::intern("Read");
-            let reads_prec = Symbol::intern("readsPrec");
-            let hand_written = !matches!(target, Ty::Var(_) | Ty::Error)
-                && ctx
-                    .class_registry()
-                    .resolve_instance(read_class, &target)
-                    .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
-                    .and_then(|id| ctx.lookup_var(id))
-                    .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
-            if hand_written {
-                return ctx.resolve_method_at_concrete_type(reads_prec, read_class, &target, span);
-            }
-            let d = ctx.fresh_var("$rp_d", Ty::Error, span);
-            let reads = match generic_read_at(ctx, "reads", &target, span, true) {
-                Some(e) => e,
-                None => {
-                    // `Int`/`Double`/`Float` (and an unknown type): the builtin
-                    // `reads`, typed so codegen reads that type.
-                    let string = Ty::List(Box::new(Ty::Con(TyCon::new(
-                        Symbol::intern("Char"),
-                        Kind::Star,
-                    ))));
-                    let ty = Ty::Fun(
-                        Box::new(string.clone()),
-                        Box::new(Ty::List(Box::new(Ty::Tuple(vec![target, string])))),
-                    );
-                    core::Expr::Var(
-                        Var {
-                            name: Symbol::intern("reads"),
-                            id: VarId::new(0),
-                            ty: ty.clone(),
-                            checked_ty: ty,
-                        },
-                        span,
-                    )
-                }
-            };
-            Some(lam(d, reads))
+            reads_prec_at(ctx, target, span)
         }
     }
+}
+
+/// `readsPrec` at the type `target`: that type's hand-written `readsPrec`,
+/// or else `reads` at the type (builtin and derived instances), ignoring the
+/// precedence, as `reads` accepts a value in parentheses or not.
+pub(crate) fn reads_prec_at(ctx: &mut LowerContext, target: Ty, span: Span) -> Option<core::Expr> {
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let read_class = Symbol::intern("Read");
+    let reads_prec = Symbol::intern("readsPrec");
+    let hand_written = !matches!(target, Ty::Var(_) | Ty::Error)
+        && ctx
+            .class_registry()
+            .resolve_instance(read_class, &target)
+            .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
+            .and_then(|id| ctx.lookup_var(id))
+            .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
+    if hand_written {
+        return ctx.resolve_method_at_concrete_type(reads_prec, read_class, &target, span);
+    }
+    let d = ctx.fresh_var("$rp_d", Ty::Error, span);
+    let reads = match generic_read_at(ctx, "reads", &target, span, true) {
+        Some(e) => e,
+        None => {
+            // `Int`/`Double`/`Float` (and an unknown type): the builtin
+            // `reads`, typed so codegen reads that type.
+            let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+                Symbol::intern("Char"),
+                Kind::Star,
+            ))));
+            let ty = Ty::Fun(
+                Box::new(string.clone()),
+                Box::new(Ty::List(Box::new(Ty::Tuple(vec![target, string])))),
+            );
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern("reads"),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        }
+    };
+    Some(lam(d, reads))
 }
 
 /// The width in bits of a fixed-size integral type, for `Data.Bits`.
@@ -9701,8 +9738,48 @@ enum PlusMonad {
 /// `showsPrec` built from them did not compile or crashed.
 fn lower_show_combinator(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
     let bare = name.as_str().rsplit('.').next().unwrap_or("");
-    if !matches!(bare, "showString" | "showChar" | "showSpace" | "showParen") {
+    if !matches!(
+        bare,
+        "showString" | "showChar" | "showSpace" | "showParen" | "showList"
+    ) {
         return None;
+    }
+    // `showList xs s`: the runtime's list printer (`showList`, one argument,
+    // typed at the elements so codegen prints them) followed by `s`.
+    if bare == "showList" {
+        let list_ty = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|t| fun_arg(&t))
+            .filter(|t| matches!(t, Ty::List(_)))?;
+        let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+            Symbol::intern("Char"),
+            Kind::Star,
+        ))));
+        let printer_ty = Ty::Fun(Box::new(list_ty.clone()), Box::new(string));
+        let printer = core::Expr::Var(
+            Var {
+                name: Symbol::intern("showList"),
+                id: VarId::new(0),
+                ty: printer_ty.clone(),
+                checked_ty: printer_ty,
+            },
+            span,
+        );
+        let xs = ctx.fresh_var("$show_list_xs", list_ty, span);
+        let rest = ctx.fresh_var("$show_list_rest", Ty::Error, span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let body = app(
+            app(
+                nullary_var("++", span),
+                app(printer, core::Expr::Var(xs.clone(), span)),
+            ),
+            core::Expr::Var(rest.clone(), span),
+        );
+        return Some(core::Expr::Lam(
+            xs,
+            Box::new(core::Expr::Lam(rest, Box::new(body), span)),
+            span,
+        ));
     }
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
     let var = |v: &Var| core::Expr::Var(v.clone(), span);
@@ -13442,7 +13519,7 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
         return None;
     }
     let show = Symbol::intern("Show");
-    ctx.lookup_dict(show)?;
+    let dict_in_scope = ctx.lookup_dict(show).is_some();
     let occ = ctx.resolved_expr_ty_opt(span)?;
     let shown = match bare {
         "showsPrec" => fun_arg(&fun_result(&occ)?)?,
@@ -13453,6 +13530,14 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
         _ => fun_arg(&occ)?,
     };
     if shown.free_vars().is_empty() {
+        return None;
+    }
+    // With no Show dictionary in scope, only a type with a constructor
+    // head: its descriptor (variables as the unknown type) shows it.
+    // `instance Show1 V where liftShowsPrec _ _ = showsPrec` at `V a`
+    // (base-orphans) was otherwise left to an unimplemented stub.
+    // `show` and `print` keep their own paths, which see more of the type.
+    if !dict_in_scope && (matches!(shown, Ty::Var(_)) || matches!(bare, "show" | "print")) {
         return None;
     }
     let dict = match &shown {
@@ -13500,6 +13585,50 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
         Box::new(body),
         span,
     ))
+}
+
+/// `readsPrec` or `reads` at a type variable with a `Read` dictionary in
+/// scope (BHC-BRIEF-0011): `readsPrec` selected from it. `None` when none
+/// is in scope, and the occurrence is lowered as before.
+fn lower_read_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "readsPrec" | "reads") {
+        return None;
+    }
+    let read = Symbol::intern("Read");
+    ctx.lookup_dict(read)?;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let results = match bare {
+        "readsPrec" => fun_result(&fun_result(&occ)?)?,
+        _ => fun_result(&occ)?,
+    };
+    let target = match results {
+        Ty::List(pair) => match *pair {
+            Ty::Tuple(parts) if parts.len() == 2 => parts[0].clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(target, Ty::Var(_)) {
+        return None;
+    }
+    let want = [ctx.to_signature_vars_pub(&target)];
+    let dict = match ctx.lookup_dict_for(read, &want) {
+        Ok(Some(d)) => d,
+        _ => ctx.lookup_dict(read)?.clone(),
+    };
+    let selected = ctx.select_method_from_dict(&dict, read, Symbol::intern("readsPrec"), span)?;
+    Some(match bare {
+        "reads" => core::Expr::App(
+            Box::new(selected),
+            Box::new(core::Expr::Lit(Literal::Int(0), Ty::Error, span)),
+            span,
+        ),
+        _ => selected,
+    })
 }
 
 /// An `Eq` or `Ord` method at a type with type variables, under a dictionary

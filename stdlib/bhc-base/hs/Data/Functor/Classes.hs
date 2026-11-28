@@ -9,10 +9,9 @@
 --
 -- = Differences from base
 --
--- 'Read1' and 'Read2' have only the @ReadS@-based methods
--- ('liftReadsPrec', 'liftReadList'), not the @ReadPrec@ ones. The element
--- list printers and readers are built from 'showsPrec' and 'readsPrec'
--- (bhc's 'showList' is typed as a @String@, and it has no 'readList').
+-- The element list printers and readers are built from 'showsPrec' and
+-- 'readsPrec' (bhc's 'showList' is typed as a @String@, and it has no
+-- 'readList'). 'Read1' and 'Read2' have no quantified superclass.
 module Data.Functor.Classes
   ( -- * Liftings of the prelude classes
     Eq1 (..)
@@ -23,6 +22,9 @@ module Data.Functor.Classes
   , showsPrec1
   , Read1 (..)
   , readsPrec1
+  , readPrec1
+  , liftReadListDefault
+  , liftReadListPrecDefault
     -- * Binary liftings
   , Eq2 (..)
   , eq2
@@ -32,15 +34,34 @@ module Data.Functor.Classes
   , showsPrec2
   , Read2 (..)
   , readsPrec2
+  , readPrec2
+  , liftReadList2Default
+  , liftReadListPrec2Default
     -- * Helpers for writing instances
   , showsUnaryWith
   , showsBinaryWith
   , readsData
+  , readData
   , readsUnaryWith
+  , readUnaryWith
   , readsBinaryWith
+  , readBinaryWith
   ) where
 
 import Data.Functor.Identity (Identity (..))
+import GHC.Read.Prec
+  ( Lexeme (..)
+  , ReadPrec
+  , expectP
+  , list
+  , parens
+  , prec
+  , readPrec
+  , readListPrec
+  , readPrec_to_S
+  , readS_to_Prec
+  , step
+  )
 
 -- | Lifting of 'Eq' to unary type constructors.
 class Eq1 f where
@@ -72,17 +93,39 @@ class Show1 f where
 showsPrec1 :: (Show1 f, Show a) => Int -> f a -> ShowS
 showsPrec1 = liftShowsPrec showsPrec (showListWith (showsPrec 0))
 
--- | Lifting of 'Read' to unary type constructors.
+-- | Lifting of 'Read' to unary type constructors. An instance defines
+-- 'liftReadsPrec' or 'liftReadPrec'.
 class Read1 f where
   -- | 'readsPrec', given 'readsPrec' and 'readList' for the elements.
   liftReadsPrec :: (Int -> ReadS a) -> ReadS [a] -> Int -> ReadS (f a)
+  liftReadsPrec rp rl = readPrec_to_S (liftReadPrec (readS_to_Prec rp) (readS_to_Prec (const rl)))
   -- | 'readList', given the same.
   liftReadList :: (Int -> ReadS a) -> ReadS [a] -> ReadS [f a]
   liftReadList rp rl = readListWith (liftReadsPrec rp rl 0)
+  -- | 'readPrec', given 'readPrec' and 'readListPrec' for the elements.
+  liftReadPrec :: ReadPrec a -> ReadPrec [a] -> ReadPrec (f a)
+  liftReadPrec rp rl = readS_to_Prec (liftReadsPrec (readPrec_to_S rp) (readPrec_to_S rl 0))
+  -- | 'readListPrec', given the same.
+  liftReadListPrec :: ReadPrec a -> ReadPrec [a] -> ReadPrec [f a]
+  liftReadListPrec rp rl =
+    readS_to_Prec (\_ -> liftReadList (readPrec_to_S rp) (readPrec_to_S rl 0))
 
 -- | 'liftReadsPrec' with the elements' own 'readsPrec' and 'readList'.
 readsPrec1 :: (Read1 f, Read a) => Int -> ReadS (f a)
 readsPrec1 = liftReadsPrec readsPrec (readListWith (readsPrec 0))
+
+-- | 'liftReadPrec' with the elements' own 'readPrec' and 'readListPrec'.
+readPrec1 :: (Read1 f, Read a) => ReadPrec (f a)
+readPrec1 = liftReadPrec readPrec readListPrec
+
+-- | 'liftReadList' for an instance that defines 'liftReadListPrec'.
+liftReadListDefault :: Read1 f => (Int -> ReadS a) -> ReadS [a] -> ReadS [f a]
+liftReadListDefault rp rl =
+  readPrec_to_S (liftReadListPrec (readS_to_Prec rp) (readS_to_Prec (const rl))) 0
+
+-- | 'liftReadListPrec' as a bracketed, comma-separated list.
+liftReadListPrecDefault :: Read1 f => ReadPrec a -> ReadPrec [a] -> ReadPrec [f a]
+liftReadListPrecDefault rp rl = list (liftReadPrec rp rl)
 
 -- | Lifting of 'Eq' to binary type constructors.
 class Eq2 f where
@@ -113,16 +156,71 @@ class Show2 f where
 showsPrec2 :: (Show2 f, Show a, Show b) => Int -> f a b -> ShowS
 showsPrec2 = liftShowsPrec2 showsPrec (showListWith (showsPrec 0)) showsPrec (showListWith (showsPrec 0))
 
--- | Lifting of 'Read' to binary type constructors.
+-- | Lifting of 'Read' to binary type constructors. An instance defines
+-- 'liftReadsPrec2' or 'liftReadPrec2'.
 class Read2 f where
   -- | 'readsPrec', given 'readsPrec' and 'readList' for both arguments.
   liftReadsPrec2
     :: (Int -> ReadS a) -> ReadS [a] -> (Int -> ReadS b) -> ReadS [b] -> Int -> ReadS (f a b)
+  liftReadsPrec2 rp1 rl1 rp2 rl2 =
+    readPrec_to_S
+      ( liftReadPrec2
+          (readS_to_Prec rp1)
+          (readS_to_Prec (const rl1))
+          (readS_to_Prec rp2)
+          (readS_to_Prec (const rl2))
+      )
+  -- | 'readList', given the same.
+  liftReadList2 :: (Int -> ReadS a) -> ReadS [a] -> (Int -> ReadS b) -> ReadS [b] -> ReadS [f a b]
+  liftReadList2 rp1 rl1 rp2 rl2 = readListWith (liftReadsPrec2 rp1 rl1 rp2 rl2 0)
+  -- | 'readPrec', given 'readPrec' and 'readListPrec' for both arguments.
+  liftReadPrec2 :: ReadPrec a -> ReadPrec [a] -> ReadPrec b -> ReadPrec [b] -> ReadPrec (f a b)
+  liftReadPrec2 rp1 rl1 rp2 rl2 =
+    readS_to_Prec
+      ( liftReadsPrec2
+          (readPrec_to_S rp1)
+          (readPrec_to_S rl1 0)
+          (readPrec_to_S rp2)
+          (readPrec_to_S rl2 0)
+      )
+  -- | 'readListPrec', given the same.
+  liftReadListPrec2 :: ReadPrec a -> ReadPrec [a] -> ReadPrec b -> ReadPrec [b] -> ReadPrec [f a b]
+  liftReadListPrec2 rp1 rl1 rp2 rl2 =
+    readS_to_Prec
+      ( \_ ->
+          liftReadList2
+            (readPrec_to_S rp1)
+            (readPrec_to_S rl1 0)
+            (readPrec_to_S rp2)
+            (readPrec_to_S rl2 0)
+      )
 
 -- | 'liftReadsPrec2' with the arguments' own 'readsPrec' and 'readList'.
 readsPrec2 :: (Read2 f, Read a, Read b) => Int -> ReadS (f a b)
 readsPrec2 =
   liftReadsPrec2 readsPrec (readListWith (readsPrec 0)) readsPrec (readListWith (readsPrec 0))
+
+-- | 'liftReadPrec2' with the arguments' own 'readPrec' and 'readListPrec'.
+readPrec2 :: (Read2 f, Read a, Read b) => ReadPrec (f a b)
+readPrec2 = liftReadPrec2 readPrec readListPrec readPrec readListPrec
+
+-- | 'liftReadList2' for an instance that defines 'liftReadListPrec2'.
+liftReadList2Default
+  :: Read2 f => (Int -> ReadS a) -> ReadS [a] -> (Int -> ReadS b) -> ReadS [b] -> ReadS [f a b]
+liftReadList2Default rp1 rl1 rp2 rl2 =
+  readPrec_to_S
+    ( liftReadListPrec2
+        (readS_to_Prec rp1)
+        (readS_to_Prec (const rl1))
+        (readS_to_Prec rp2)
+        (readS_to_Prec (const rl2))
+    )
+    0
+
+-- | 'liftReadListPrec2' as a bracketed, comma-separated list.
+liftReadListPrec2Default
+  :: Read2 f => ReadPrec a -> ReadPrec [a] -> ReadPrec b -> ReadPrec [b] -> ReadPrec [f a b]
+liftReadListPrec2Default rp1 rl1 rp2 rl2 = list (liftReadPrec2 rp1 rl1 rp2 rl2)
 
 -- | @showsUnaryWith sp name d x@: a constructor @name@ applied to one
 -- argument shown with @sp@.
@@ -138,6 +236,27 @@ showsBinaryWith sp1 sp2 name d x y =
 -- | Read a constructor application, parenthesized above precedence 10.
 readsData :: (String -> ReadS a) -> Int -> ReadS a
 readsData reader d = readParen (d > 10) (\r -> [res | (s, t) <- lex r, res <- reader s t])
+
+-- | 'readsData' for 'ReadPrec': a constructor application, parenthesized
+-- above precedence 10.
+readData :: ReadPrec a -> ReadPrec a
+readData reader = parens (prec 10 reader)
+
+-- | The reader of a constructor @name@ applied to one argument, for
+-- 'readData'.
+readUnaryWith :: ReadPrec a -> String -> (a -> t) -> ReadPrec t
+readUnaryWith rp name cons = do
+  expectP (Ident name)
+  x <- step rp
+  return (cons x)
+
+-- | The reader of a constructor applied to two arguments, for 'readData'.
+readBinaryWith :: ReadPrec a -> ReadPrec b -> String -> (a -> b -> t) -> ReadPrec t
+readBinaryWith rp1 rp2 name cons = do
+  expectP (Ident name)
+  x <- step rp1
+  y <- step rp2
+  return (cons x y)
 
 -- | The reader of a constructor @name@ applied to one argument.
 readsUnaryWith :: (Int -> ReadS a) -> String -> (a -> t) -> String -> ReadS t

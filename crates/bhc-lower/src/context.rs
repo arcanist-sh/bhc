@@ -1354,6 +1354,10 @@ impl LowerContext {
             "logBase",
             "isNaN",
             "isInfinite",
+            // Strict ByteString handle input, typed by name likewise; bound
+            // here so the closure IO model knows them as IO primitives.
+            "Data.ByteString.hGetContents",
+            "Data.ByteString.hGet",
         ];
 
         for name in builtin_funcs {
@@ -2715,7 +2719,8 @@ impl LowerContext {
     pub fn warn_if_stub(&mut self, def_id: DefId, name: &str, span: Span) -> bool {
         if let Some(info) = self.defs.get(&def_id) {
             // Declared with the stubs of its module, but code generation
-            // implements it by name: the `System.IO.Error` predicates.
+            // implements it by name: the `System.IO.Error` predicates, and
+            // `unsafeCoerce` (the identity).
             let implemented = info.kind == DefKind::StubValue
                 && matches!(
                     name.rsplit('.').next().unwrap_or(name),
@@ -2727,6 +2732,7 @@ impl LowerContext {
                         | "isFullError"
                         | "isAlreadyInUseError"
                         | "isIllegalOperation"
+                        | "unsafeCoerce"
                 );
             if info.kind.is_stub() && !implemented {
                 let kind = match info.kind {

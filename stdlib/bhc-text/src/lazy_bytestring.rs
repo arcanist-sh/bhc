@@ -610,6 +610,39 @@ pub extern "C" fn bhc_lazy_bs_h_get_contents(handle: *mut u8) -> *mut u8 {
     }
 }
 
+/// Read the rest of a handle into a strict ByteString
+/// (`Data.ByteString.hGetContents`).
+#[no_mangle]
+pub extern "C" fn bhc_bs_h_get_contents(handle: *mut u8) -> *mut u8 {
+    bhc_bs_h_get(i64::MAX, handle)
+}
+
+/// Read up to `n` bytes from a handle into a strict ByteString
+/// (`Data.ByteString.hGet h n`): fewer only at end of input. The count comes
+/// first, as the codegen helper for an `Int` and a pointer passes them.
+#[no_mangle]
+pub extern "C" fn bhc_bs_h_get(n: i64, handle: *mut u8) -> *mut u8 {
+    if handle.is_null() || n <= 0 {
+        return alloc_bs_from_bytes(&[]);
+    }
+    let limit = u64::try_from(n).unwrap_or(0);
+    let mut buf = Vec::new();
+    unsafe {
+        if is_sentinel(handle) {
+            if handle_stream(handle) == HANDLE_STDIN {
+                let stdin = std::io::stdin();
+                let _ = stdin.lock().take(limit).read_to_end(&mut buf);
+            }
+        } else {
+            let bhc_handle = &mut *(handle as *mut BhcHandle);
+            if let Some(ref mut file) = bhc_handle.file {
+                let _ = Read::by_ref(file).take(limit).read_to_end(&mut buf);
+            }
+        }
+    }
+    alloc_bs_from_bytes(&buf)
+}
+
 // ============================================================
 // Data.ByteString.Lazy.Char8
 // ============================================================

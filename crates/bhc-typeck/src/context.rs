@@ -5512,13 +5512,24 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.ByteString.hGetContents" | "Data.ByteString.hGet" => {
+                "Data.ByteString.hGetContents" => {
                     // hGetContents :: Handle -> IO ByteString (Handle polymorphic)
                     let io_bs = Ty::App(
                         Box::new(Ty::Con(self.builtins.io_con.clone())),
                         Box::new(self.builtins.bytestring_ty.clone()),
                     );
                     Scheme::poly(vec![a.clone()], Ty::fun(Ty::Var(a.clone()), io_bs))
+                }
+                "Data.ByteString.hGet" => {
+                    // hGet :: Handle -> Int -> IO ByteString (Handle polymorphic)
+                    let io_bs = Ty::App(
+                        Box::new(Ty::Con(self.builtins.io_con.clone())),
+                        Box::new(self.builtins.bytestring_ty.clone()),
+                    );
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(self.builtins.int_ty.clone(), io_bs)),
+                    )
                 }
                 // Data.ByteString: (a -> b -> a) -> a -> ByteString -> a (b polymorphic for Char8)
                 "Data.ByteString.foldl'" | "Data.ByteString.foldl" => Scheme::poly(
@@ -9710,10 +9721,18 @@ impl TyCtxt {
             // its class. An importer then took the method for a plain
             // function of the same name and called it with no dictionary.
             // The method's scheme is the one that stands.
+            // So is the environment's entry for it: checking a default at its
+            // `default` signature (DefaultSignatures) left that signature's
+            // constraints there, and every use of the method then demanded
+            // them (`describe (3 :: Int)` asked for `GDescribe (Rep Int)`).
             let method_scheme = self.def_schemes.get(&default.id).cloned();
+            let global_scheme = self.env.lookup_global(default.id).cloned();
             self.check_value_def(default);
             if let Some(scheme) = method_scheme {
                 self.def_schemes.insert(default.id, scheme);
+            }
+            if let Some(scheme) = global_scheme {
+                self.env.insert_global(default.id, scheme);
             }
         }
     }
@@ -9804,7 +9823,10 @@ impl TyCtxt {
                 // A body that does not have that type is checked bare after
                 // all, so the mismatch is reported as the instance's (E0045,
                 // `guide_instance_method_type`) rather than as a plain one.
-                match self.ground_instance_method_type(instance, method) {
+                match self
+                    .ground_instance_method_type(instance, method)
+                    .map(|t| own.apply(&t))
+                {
                     Some(expected) => {
                         let earlier = self.diag.take_diagnostics();
                         let mut typed = method.clone();
@@ -10102,7 +10124,7 @@ impl TyCtxt {
     /// class's method type at the instance. `None` otherwise (and when
     /// either is unknown or the method has its own signature).
     fn ground_instance_method_type(&self, instance: &InstanceDef, method: &ValueDef) -> Option<Ty> {
-        if method.sig.is_some() || instance.types.iter().any(|t| !t.free_vars().is_empty()) {
+        if method.sig.is_some() {
             return None;
         }
         let class = self.env.lookup_class(instance.class)?;
@@ -10119,8 +10141,15 @@ impl TyCtxt {
         for (p, t) in class.params.iter().zip(&instance.types) {
             subst.insert(p, t.clone());
         }
+        // Only the head's own variables may remain (`instance SumSize (C1 c
+        // a)` gives `Tagged (C1 c a) Word64`, binary): the caller renames
+        // them to this instance's copies.
         let ty = subst.apply(&scheme.ty);
-        ty.free_vars().is_empty().then_some(ty)
+        let head_vars: Vec<TyVar> = instance.types.iter().flat_map(|t| t.free_vars()).collect();
+        ty.free_vars()
+            .iter()
+            .all(|v| head_vars.iter().any(|h| h.id == v.id))
+            .then_some(ty)
     }
 
     fn guide_instance_method_type(&mut self, instance: &InstanceDef, method: &ValueDef) {

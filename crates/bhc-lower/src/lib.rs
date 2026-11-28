@@ -58,6 +58,8 @@ pub use context::{
 pub use loader::{ConstructorInfo, LoadError, ModuleCache, ModuleExports};
 pub use lower::{builtin_export_alias, lower_module, lower_module_with_cache, LowerConfig};
 
+use bhc_ast as ast;
+use bhc_intern::Symbol;
 use bhc_span::Span;
 use thiserror::Error;
 
@@ -425,4 +427,102 @@ mod tests {
         };
         assert!(err.to_string().contains("unbound variable"));
     }
+}
+
+/// The bundled modules an import of a builtin module also brings in, for
+/// the names the builtin's table lacks: `(builtin, companion, its types)`.
+const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
+    (
+        "GHC.Exts",
+        "GHC.RuntimeRep",
+        &["RuntimeRep", "VecCount", "VecElem", "Levity"],
+    ),
+    (
+        "Control.Monad",
+        "Control.Monad.Lift",
+        &["liftM3", "liftM4", "liftM5"],
+    ),
+    ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+];
+
+/// Add, after each import of a builtin module with a companion, an import
+/// of the companion with the same qualification and alias and the import
+/// list restricted to the companion's names: `import GHC.Exts
+/// (RuntimeRep(..))` also imports `GHC.RuntimeRep (RuntimeRep(..))`.
+/// Closure IO model only (the companions are bundled source).
+///
+/// Run on every parsed module, before its imports are read, so dependency
+/// discovery, ordering and lowering all see the companion.
+pub fn add_companion_imports(module: &mut ast::Module) {
+    if !bhc_types::io_closure_mode() {
+        return;
+    }
+    let mut added = Vec::new();
+    for import in &module.imports {
+        let name = import.module.to_string();
+        let Some((_, companion, names)) = COMPANION_IMPORTS.iter().find(|(b, _, _)| *b == name)
+        else {
+            continue;
+        };
+        let keep = |item: &ast::Import| match item {
+            ast::Import::Type(ident, _, _) | ast::Import::Var(ident, _) => {
+                names.contains(&ident.name.as_str())
+            }
+            ast::Import::Pattern(_, _) => false,
+        };
+        let spec = match &import.spec {
+            Some(ast::ImportSpec::Only(items)) => {
+                let items: Vec<_> = items.iter().filter(|i| keep(i)).cloned().collect();
+                if items.is_empty() {
+                    continue;
+                }
+                Some(ast::ImportSpec::Only(items))
+            }
+            Some(ast::ImportSpec::Hiding(items)) => Some(ast::ImportSpec::Hiding(
+                items.iter().filter(|i| keep(i)).cloned().collect(),
+            )),
+            // Only this builtin's functions when the companion serves
+            // several (`Control.Monad.Lift`); a companion of types
+            // (`GHC.RuntimeRep`) exports just those, with their constructors.
+            None if names.iter().all(|n| n.starts_with(char::is_lowercase)) => {
+                Some(ast::ImportSpec::Only(
+                    names
+                        .iter()
+                        .map(|n| {
+                            ast::Import::Var(bhc_intern::Ident::new(Symbol::intern(n)), import.span)
+                        })
+                        .collect(),
+                ))
+            }
+            None => None,
+        };
+        let span = import.module.span;
+        let companion_name = ast::ModuleName {
+            parts: companion.split('.').map(Symbol::intern).collect(),
+            span,
+        };
+        added.push(ast::ImportDecl {
+            module: companion_name,
+            qualified: import.qualified,
+            alias: Some(
+                import
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| import.module.clone()),
+            ),
+            spec,
+            span: import.span,
+        });
+    }
+    module.imports.extend(added);
+}
+
+/// Whether `name` of the builtin `module` comes from its bundled companion
+/// (see [`add_companion_imports`]) under the closure IO model.
+#[must_use]
+pub fn companion_provides(module: &str, name: &str) -> bool {
+    bhc_types::io_closure_mode()
+        && COMPANION_IMPORTS
+            .iter()
+            .any(|(builtin, _, names)| *builtin == module && names.contains(&name))
 }

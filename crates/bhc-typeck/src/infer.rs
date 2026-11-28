@@ -265,6 +265,16 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 crate::binding_groups::collect_escaping_references(body, ctx.dollar_def, &mut r);
                 r
             };
+            // Every reference to a local in the block and its body, with
+            // repeats: a local used once gains nothing from generalizing.
+            let all_references: Vec<DefId> = {
+                let mut r = Vec::new();
+                for b in bindings.iter() {
+                    crate::binding_groups::collect_expr_references(&b.rhs, &mut r);
+                }
+                crate::binding_groups::collect_expr_references(body, &mut r);
+                r
+            };
 
             for group in &group_order {
                 // Step 2: Check each binding's RHS and unify with pre-registered type
@@ -409,6 +419,19 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                             let mut scheme = ctx.generalize(&var_ty);
                             let mut fixed = Vec::new();
                             value_class_constrained_vars(ctx, &mut fixed);
+                            // Used only once (binary's `get = getWord8 >>=
+                            // toBool where toBool c = fail …`), it is not run
+                            // at two monads, and generalized, its `fail` had
+                            // no dictionary: keep its monad and any variable
+                            // a dictionary-passed class constrains, as a local
+                            // function that does not escape keeps them.
+                            if all_references.iter().filter(|r| *r == def_id).count() <= 1 {
+                                // Its monad too, as a local function that does
+                                // not escape keeps it (`fail` is typed with no
+                                // constraint, so only the applied head shows it).
+                                applied_head_vars(&var_ty, &mut fixed);
+                                constrained_local_vars(ctx, &mut fixed);
+                            }
                             scheme.vars.retain(|v| !fixed.iter().any(|a| a.id == v.id));
                             scheme
                         } else {

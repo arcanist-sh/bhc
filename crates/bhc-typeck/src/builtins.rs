@@ -5938,18 +5938,69 @@ impl Builtins {
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
             // ---- Phase 4: Control.* PrimOps (genuinely new) ----
-            (
-                "liftM3",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "liftM4",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "liftM5",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("liftM3", {
+                // liftM3 :: Monad m => (a1 -> … -> a3 -> r) -> m a1 -> … -> m a3 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..3)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
+            ("liftM4", {
+                // liftM4 :: Monad m => (a1 -> … -> a4 -> r) -> m a1 -> … -> m a4 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..4)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
+            ("liftM5", {
+                // liftM5 :: Monad m => (a1 -> … -> a5 -> r) -> m a1 -> … -> m a5 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..5)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
             (
                 "mzero",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),

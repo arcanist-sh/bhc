@@ -139,8 +139,14 @@ pub fn generate_interface(
                     .iter()
                     .map(|p| p.name.name.as_str().to_string())
                     .collect();
-                let constructors: Vec<DataConstructor> =
-                    data.constrs.iter().map(convert_con_decl).collect();
+                // GADT constructors too (`data T a where C :: Int -> T a`):
+                // left out, an importer found none of them under `-c`.
+                let constructors: Vec<DataConstructor> = data
+                    .constrs
+                    .iter()
+                    .map(convert_con_decl)
+                    .chain(data.gadt_constrs.iter().map(convert_gadt_con_decl))
+                    .collect();
                 let kind = params_to_kind(params.len());
                 iface.add_type(ExportedType {
                     name: data.name.name.as_str().to_string(),
@@ -660,6 +666,30 @@ fn convert_pat(pat: &bhc_ast::Pat) -> Option<InterfacePat> {
 }
 
 /// Convert an AST constructor declaration to an interface DataConstructor.
+/// A GADT constructor's fields: the argument types of its signature, under
+/// any `forall` and context.
+fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
+    let mut ty = &con.ty;
+    loop {
+        match ty {
+            bhc_ast::Type::Forall(_, inner, _)
+            | bhc_ast::Type::Constrained(_, inner, _)
+            | bhc_ast::Type::Paren(inner, _) => ty = inner,
+            _ => break,
+        }
+    }
+    let mut fields = Vec::new();
+    while let bhc_ast::Type::Fun(arg, rest, _) = ty {
+        fields.push(convert_ast_type(arg));
+        ty = rest;
+    }
+    DataConstructor {
+        name: con.name.name.as_str().to_string(),
+        fields,
+        field_names: None,
+    }
+}
+
 fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
     match &con.fields {
         bhc_ast::ConFields::Positional(types) => DataConstructor {

@@ -537,6 +537,36 @@ fn collect_decl_exports(
                             }
                         }
                     }
+                    // GADT constructors (`C :: Int -> T a`): left out, a
+                    // module importing this one from source found none.
+                    for (offset, con) in data_decl.gadt_constrs.iter().enumerate() {
+                        let con_name = con.name.name;
+                        let con_def_id = ctx.fresh_def_id();
+                        let arity = gadt_con_arity(&con.ty);
+                        ctx.define_constructor_with_type(
+                            con_def_id,
+                            con_name,
+                            con.span,
+                            arity,
+                            type_name,
+                            type_param_count,
+                            None,
+                            None,
+                        );
+                        exports.constructors.insert(
+                            con_name,
+                            ConstructorInfo {
+                                def_id: con_def_id,
+                                arity,
+                                type_con_name: type_name,
+                                type_param_count,
+                                tag: (data_decl.constrs.len() + offset) as u32,
+                                field_names: None,
+                                is_newtype: false,
+                                type_scheme: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -872,7 +902,10 @@ pub fn load_module(
     // Parse the module
     // Use a fresh FileId - in a real implementation we'd track these
     let file_id = FileId::new(0);
-    let (module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+    let (mut module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+    if let Some(m) = module.as_mut() {
+        crate::add_companion_imports(m);
+    }
 
     // Only fail if module couldn't be parsed at all (match driver behavior —
     // diagnostics may include non-fatal warnings that don't prevent parsing)
@@ -1229,6 +1262,13 @@ pub fn register_imported_names(
         // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
         // are its own; the builtin table's were placeholders.
         || module_name == "GHC.Generics"
+        // Type.Reflection's `TypeRep` is its own type-indexed one; the
+        // builtin `TypeRep` (Data.Typeable's) is another type.
+        || module_name.starts_with("Type.Reflection")
+        // Data.Void's `absurd` was a stub in the builtin table.
+        || module_name == "Data.Void"
+        // liftM3.. and liftA3, stubs in the builtin tables.
+        || module_name == "Control.Monad.Lift"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
         || module_name == "Data.Tree"
@@ -1300,10 +1340,14 @@ pub fn register_imported_names(
                 bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
             })
             && !crate::lower::is_prelude_export(name.as_str());
+        // A stub too (a builtin module's table entry with no implementation,
+        // `import Control.Monad (liftM3)`): the bundled definition is the
+        // real one. Left bound to the stub, `liftM3` type-checked as anything
+        // and `print` of its result showed an address.
         let bundled_over_builtin = from_bundled_library
-            && ctx
-                .lookup_value(name)
-                .is_some_and(|existing| is_builtin_def(existing) && existing != def_id);
+            && ctx.lookup_value(name).is_some_and(|existing| {
+                (is_builtin_def(existing) || ctx.is_stub(existing)) && existing != def_id
+            });
         if !import.qualified
             && (ctx.lookup_value(name).is_none()
                 || imported_methods.contains(&name)
@@ -1325,7 +1369,14 @@ pub fn register_imported_names(
         ctx.register_qualified_name(qualified, name);
         ctx.bind_type(qualified, def_id);
 
-        if !import.qualified && ctx.lookup_type(name).is_none() {
+        // Type.Reflection's type-indexed `TypeRep` is not the builtin
+        // `TypeRep` (Data.Typeable's), so it must win; the other bundled
+        // modules keep the builtin types they have always resolved to.
+        let bundled_over_builtin = module_name.starts_with("Type.Reflection")
+            && ctx
+                .lookup_type(name)
+                .is_some_and(|existing| is_builtin_def(existing) && existing != def_id);
+        if !import.qualified && (ctx.lookup_type(name).is_none() || bundled_over_builtin) {
             ctx.bind_type(name, def_id);
         }
     }
@@ -1674,5 +1725,17 @@ mod tests {
 
         exports.values.insert(Symbol::intern("foo"), DefId::new(0));
         assert!(!exports.is_empty());
+    }
+}
+
+/// The number of fields of a GADT constructor: the arguments of its
+/// signature, under any `forall` and context.
+fn gadt_con_arity(ty: &ast::Type) -> usize {
+    match ty {
+        ast::Type::Forall(_, inner, _)
+        | ast::Type::Constrained(_, inner, _)
+        | ast::Type::Paren(inner, _) => gadt_con_arity(inner),
+        ast::Type::Fun(_, rest, _) => 1 + gadt_con_arity(rest),
+        _ => 0,
     }
 }

@@ -403,6 +403,14 @@ impl CppPreprocessor {
     /// Performs whole-word replacement only, skipping inside string literals
     /// and Haskell comments.
     fn expand_macros(&self, line: &str) -> String {
+        self.expand_macros_at(line, 0)
+    }
+
+    /// [`Self::expand_macros`], `depth` expansions deep. An expansion is
+    /// rescanned for further macros (`#define PUTSUM(W) GUARD(W) = …` in
+    /// binary uses `GUARD`), up to [`MAX_MACRO_DEPTH`]: CPP does not expand a
+    /// macro inside its own expansion, and the limit stands in for that.
+    fn expand_macros_at(&self, line: &str, depth: usize) -> String {
         if self.config.defines.is_empty() {
             return line.to_string();
         }
@@ -504,14 +512,23 @@ impl CppPreprocessor {
                             result.push('1');
                         }
                         MacroDef::Object(value) => {
-                            result.push_str(value);
+                            if depth < MAX_MACRO_DEPTH {
+                                result.push_str(&self.expand_macros_at(value, depth + 1));
+                            } else {
+                                result.push_str(value);
+                            }
                         }
                         MacroDef::Function(params, body) => {
                             // Check if followed by '('
                             if i < len && chars[i] == '(' {
                                 if let Some((args, end)) = parse_macro_args(&chars, i, len) {
                                     let expanded = expand_function_macro(params, body, &args);
-                                    result.push_str(&expanded);
+                                    if depth < MAX_MACRO_DEPTH {
+                                        result
+                                            .push_str(&self.expand_macros_at(&expanded, depth + 1));
+                                    } else {
+                                        result.push_str(&expanded);
+                                    }
                                     i = end;
                                 } else {
                                     // No matching ')' — emit as-is
@@ -1113,6 +1130,9 @@ fn parse_macro_args(chars: &[char], start: usize, len: usize) -> Option<(Vec<Str
 }
 
 /// Expand a function-like macro by substituting parameters.
+/// How deep macro expansions are rescanned (see `expand_macros_at`).
+const MAX_MACRO_DEPTH: usize = 16;
+
 fn expand_function_macro(params: &[String], body: &str, args: &[String]) -> String {
     let mut result = body.to_string();
     for (i, param) in params.iter().enumerate() {
@@ -1397,6 +1417,25 @@ mod tests {
         let config = CppConfig { defines: map };
         let mut cpp = CppPreprocessor::new(config);
         cpp.preprocess(source).unwrap()
+    }
+
+    #[test]
+    fn nested_function_macros_expand() {
+        // binary's Data.Binary.Generic: one macro's body calls another.
+        let source = "#define GUARD(W) (n - 1) <= maxBound @W\n\
+                      #define PUTSUM(W) GUARD(W) = put (0 :: W)\n\
+                      f n | PUTSUM(Word8)\n";
+        let out = preprocess(source);
+        assert!(
+            out.contains("f n | (n - 1) <= maxBound @Word8 = put (0 :: Word8)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn self_referential_macro_terminates() {
+        let out = preprocess("#define LOOP LOOP + 1\nx = LOOP\n");
+        assert!(out.contains("x = LOOP"), "{out}");
     }
 
     fn preprocess_err(source: &str) -> CppError {

@@ -16,6 +16,7 @@ module Data.Semigroup
   , Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..)
   , Min(..), Max(..), First(..), Last(..)
   , Arg(..), ArgMin, ArgMax
+  , WrappedMonoid(..)
   ) where
 
 import Data.Semigroup.Internal (Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..))
@@ -60,3 +61,12 @@ type ArgMin a b = Min (Arg a b)
 
 -- | The greatest value's 'Arg'.
 type ArgMax a b = Max (Arg a b)
+
+-- | A 'Monoid' used as a 'Semigroup' (base's adapter).
+newtype WrappedMonoid m = WrapMonoid { unwrapMonoid :: m } deriving (Eq, Ord, Show)
+
+instance Monoid m => Semigroup (WrappedMonoid m) where
+  WrapMonoid a <> WrapMonoid b = WrapMonoid (a `mappend` b)
+
+instance Monoid m => Monoid (WrappedMonoid m) where
+  mempty = WrapMonoid mempty

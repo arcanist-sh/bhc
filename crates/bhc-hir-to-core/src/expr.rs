@@ -2210,9 +2210,17 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             }
             // This is a class method - we need to select it from a dictionary
             // Look for an in-scope dictionary for this class
-            let dict_matches = in_scope_dict_matches(ctx, class_name, def_ref.span);
-            let occurrence_dict = ctx
-                .lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span)
+            // A dictionary registered for exactly the occurrence's type
+            // variables is its, whatever the most recent dictionary is:
+            // `in_scope_dict_matches` looks only at that one, so in
+            // `instance (SumSize a, SumSize b) => SumSize (a :+: b)` (binary)
+            // `sumSize :: Tagged a Word64` took `b`'s.
+            let exact =
+                ctx.lookup_dict_exact_at_occurrence(class_name, def_ref.def_id, def_ref.span);
+            let dict_matches =
+                exact.is_some() || in_scope_dict_matches(ctx, class_name, def_ref.span);
+            let occurrence_dict = exact
+                .or_else(|| ctx.lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span))
                 .filter(|_| dict_matches);
             if let Some(dict_var) = occurrence_dict.as_ref() {
                 // Select the method from the dictionary. `<$>` is `fmap`: the

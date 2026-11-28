@@ -130,8 +130,44 @@ All notable changes to BHC are recorded here. The format follows
 - `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
   `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
 
+- `Type.Reflection` and `Type.Reflection.Unsafe` (closure IO model):
+  type-indexed `TypeRep` with `Con'`/`App`/`Fun`, `SomeTypeRep`,
+  `eqTypeRep`/`HRefl`, `splitApps`, `TyCon` and `KindRep`. `typeRep` is
+  an error (bhc has no `Typeable` evidence). With `GHC.Fingerprint`'s
+  `Fingerprint`, and `GHC.Exts`' `RuntimeRep`, `VecCount`, `VecElem` and
+  `Levity`, binary builds.
+- `Data.Void`, `liftM3`, `liftM4`, `liftM5` and `liftA3` are implemented
+  (they were stubs), and `Data.Semigroup` has `WrappedMonoid`.
+- `Data.ByteString.hGet` and `hGetContents` (strict) read from a handle;
+  `openBinaryFile` and `withBinaryFile` open files as `openFile` and
+  `withFile` do.
+- `unsafeCoerce` is implemented (the identity).
+- The preprocessor rescans a macro's expansion for further macros
+  (`#define PUTSUM(W) GUARD(W) = …`).
+
 ### Fixed
 
+- `==`, `compare` and the derived `Enum`/`Bounded` methods of a type from
+  another module: `==` compared addresses (False for equal values with
+  fields), and `[minBound .. maxBound]` at an imported enumeration never
+  ended.
+- GADT constructors are in a module's interface, and visible to a module
+  that imports it from source; under `-c` none were.
+- A guard that falls through to the next equation sees its clause's
+  `where` bindings.
+- A class method with a default signature (`DefaultSignatures`) no longer
+  demands the default's constraints at every use.
+- A local function used once as a value (`get = getWord8 >>= toBool
+  where toBool …`) keeps its monad, so its `fail` resolves.
+- Two dictionaries of one class in an instance context, told apart by
+  scoped type annotations, are no longer confused.
+- An instance method is checked at the type the class gives it when its
+  head has variables too: `sumSize = Tagged 1` is a `Word64`.
+- A constructor operator in parentheses (`(:&:)`, `(:*:)`) is a
+  constructor; `NE.:|` resolves through a qualified import.
+- A bundled module's names win over a builtin table's stubs.
+- `Data.Foldable`'s `mapM_`, `forM_`, `sequence_` and `sequenceA_` through
+  a qualified import.
 - Class-polymorphic numeric code at `Double`, `Float` and `Integer`:
   `sum`/`product` in a specialized copy added machine ints (the copy spells
   the list type `[] a`), and `divMod`, `quotRem`, `gcd` and `lcm` did not

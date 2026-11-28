@@ -3114,6 +3114,42 @@ impl LowerContext {
         self.lookup_dict(class_name).cloned()
     }
 
+    /// The in-scope dictionary of `class_name` registered for exactly the
+    /// type variables the occurrence of `method_def` at `span` is at, when
+    /// several of that class are in scope. `None` when the occurrence is not
+    /// at bare type variables or no registered dictionary has them.
+    pub(crate) fn lookup_dict_exact_at_occurrence(
+        &self,
+        class_name: Symbol,
+        method_def: DefId,
+        span: Span,
+    ) -> Option<Var> {
+        let mut entries = self
+            .dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .filter(|(c, _, _)| *c == class_name);
+        entries.clone().nth(1)?;
+        let want: Vec<Ty> = self
+            .class_params_from_occurrence_any(class_name, method_def, span)?
+            .iter()
+            .map(|t| self.to_signature_vars(t))
+            .collect();
+        if want.is_empty() || !want.iter().all(|t| matches!(t, Ty::Var(_))) {
+            return None;
+        }
+        entries
+            .find(|(_, args, _)| {
+                args.len() == want.len()
+                    && args.iter().zip(&want).all(|(a, w)| match (a, w) {
+                        (Ty::Var(x), Ty::Var(y)) => x.id == y.id,
+                        _ => false,
+                    })
+            })
+            .map(|(_, _, var)| var.clone())
+    }
+
     /// [`Self::to_signature_vars`] for other modules of the crate.
     pub(crate) fn to_signature_vars_pub(&self, ty: &Ty) -> Ty {
         self.to_signature_vars(ty)

@@ -695,6 +695,10 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         ("Data.ByteString.Unsafe", "unsafeIndex") => "Data.ByteString.index",
         ("Data.ByteString.Unsafe", "unsafeHead") => "Data.ByteString.head",
         ("Data.ByteString.Unsafe", "unsafeTail") => "Data.ByteString.tail",
+        // Binary mode only changes newline translation, which bhc's handles
+        // (POSIX) never do.
+        ("System.IO", "openBinaryFile") => "openFile",
+        ("System.IO", "withBinaryFile") => "withFile",
         ("Data.ByteString.Unsafe", "unsafeLast") => "Data.ByteString.last",
         ("Data.ByteString.Unsafe", "unsafeInit") => "Data.ByteString.init",
         _ => return None,
@@ -1190,6 +1194,7 @@ fn register_standard_module_exports(
             "traverse_",
             "for_",
             "sequenceA_",
+            "sequence_",
             "mapM_",
             "forM_",
         ],
@@ -2161,9 +2166,9 @@ fn register_standard_module_exports(
             "modifySTRef'",
         ],
         "Data.List.NonEmpty" => &[
-            "NonEmpty", "head", "tail", "last", "init", "toList", "nonEmpty", "fromList", "(<>)",
-            "sconcat", "stimes", "map", "cons", "uncons", "unfoldr", "sort", "reverse", "length",
-            "take", "drop", "filter", "group", "groupBy", "zip", "zipWith",
+            "NonEmpty", ":|", "head", "tail", "last", "init", "toList", "nonEmpty", "fromList",
+            "(<>)", "sconcat", "stimes", "map", "cons", "uncons", "unfoldr", "sort", "reverse",
+            "length", "take", "drop", "filter", "group", "groupBy", "zip", "zipWith",
         ],
         "Data.Complex" => &[
             "Complex",
@@ -6414,6 +6419,12 @@ fn register_standard_module_exports(
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .unwrap_or(raw_export);
+        // A name the module's bundled companion defines (`liftM3` from
+        // Control.Monad.Lift, crate::add_companion_imports) is the
+        // companion's; a stub here would shadow it.
+        if crate::companion_provides(module_name, export) {
+            continue;
+        }
         let unqualified = Symbol::intern(export);
 
         // `fmapDefault`/`foldMapDefault` ARE `fmap`/`foldMap` for every lawful
@@ -6446,6 +6457,7 @@ fn register_standard_module_exports(
                 | "Data.IntMap"
                 | "Data.IntMap.Strict"
                 | "Data.IntSet"
+                | "System.IO"
         ) && builtin_export_alias(module_name, export).is_some()
             || matches!(
                 module_name,
@@ -6479,7 +6491,11 @@ fn register_standard_module_exports(
                 (_, "fmapDefault") => Some("fmap"),
                 (_, "foldMapDefault") => Some("foldMap"),
                 (_, "nubOrd" | "nubInt") => Some("nub"),
-                ("Data.Foldable", "for_" | "traverse_" | "foldl'" | "foldMap") => Some(export),
+                (
+                    "Data.Foldable",
+                    "for_" | "traverse_" | "foldl'" | "foldMap" | "mapM_" | "forM_" | "sequence_"
+                    | "sequenceA_",
+                ) => Some(export),
                 // The class methods these modules re-export are Prelude's;
                 // a stub `Semi.<>` had no type, and `(Semi.<>) (Foo 3)
                 // (Foo 4)` printed the newtype's bare `7`.
@@ -6912,6 +6928,27 @@ fn register_standard_module_exports(
                     let full_qual_sym = Symbol::intern(&format!("{module_name}.{export}"));
                     if ctx.lookup_constructor(full_qual_sym).is_none() {
                         ctx.bind_constructor(full_qual_sym, def_id);
+                    }
+                }
+            }
+        } else if is_constructor
+            && ctx.lookup_constructor(unqualified).is_some_and(|d| {
+                bhc_index::Idx::index(d) < crate::context::BUILTIN_DEF_LIMIT && !ctx.is_stub(d)
+            })
+        {
+            // The bare name is the builtin constructor this builtin module
+            // provides (`:|` of Data.List.NonEmpty): the qualified name is
+            // that constructor too (`x NE.:| xs`).
+            if let Some(def_id) = ctx.lookup_constructor(unqualified) {
+                for qualified in [
+                    Symbol::intern(&format!("{qualifier}.{export}")),
+                    Symbol::intern(&format!("{module_name}.{export}")),
+                ] {
+                    if ctx.lookup_constructor(qualified).is_none() {
+                        ctx.bind_constructor(qualified, def_id);
+                    }
+                    if ctx.lookup_value(qualified).is_none() {
+                        ctx.bind_value(qualified, def_id);
                     }
                 }
             }
@@ -7460,7 +7497,7 @@ fn lower_clause_in(
         }
 
         // Lower RHS
-        let (rhs, guards) = match &clause.rhs {
+        let (rhs, mut guards) = match &clause.rhs {
             ast::Rhs::Simple(expr, _) => (lower_expr(ctx, expr), Vec::new()),
             ast::Rhs::Guarded(guarded_rhss, _) => {
                 // Desugaring a guarded RHS here can only fall through to an
@@ -7904,6 +7941,18 @@ fn lower_clause_in(
             if bindings.is_empty() {
                 rhs
             } else {
+                // A guard kept in HIR (so a failing one falls through to the
+                // next equation) is tested outside the RHS: it needs the
+                // `where` bindings too. binary's `put n | n >= lo && n <= hi
+                // = … where lo = …` followed by `put n = …` referred to an
+                // unbound `lo`.
+                for guard in &mut guards {
+                    let cond = std::mem::replace(
+                        &mut guard.cond,
+                        hir::Expr::Tuple(Vec::new(), guard.span),
+                    );
+                    guard.cond = hir::Expr::Let(bindings.clone(), Box::new(cond), guard.span);
+                }
                 hir::Expr::Let(bindings, Box::new(rhs), clause.span)
             }
         };
@@ -8291,6 +8340,15 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             }
             if let Some(desugared) = desugar_base_helper(ctx, None, name, *span) {
                 return desugared;
+            }
+            // A constructor operator in parentheses (`zipWith (:&:) xs ys`,
+            // `(:*:) <$> a <*> b`) is a constructor, which only some imports
+            // also bind as a value.
+            if name.as_str().starts_with(':')
+                && name.as_str() != ":"
+                && ctx.lookup_constructor(name).is_some()
+            {
+                return lower_expr(ctx, &ast::Expr::Con(ident.clone(), *span));
             }
             if let Some(def_id) = resolve_var(ctx, name, *span) {
                 hir::Expr::Var(ctx.def_ref(def_id, *span))

@@ -2114,6 +2114,53 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     }
                 }
             }
+            // An imported type's derived (or hand-written) `==`/`compare`,
+            // and its derived `Enum`/`Bounded` methods: `==` and `compare`
+            // dispatch through these tables, which otherwise learn only this
+            // module's own instances, so `P 1 2 == P 1 2` of an imported `P`
+            // compared addresses (False) and `[minBound .. maxBound]` at an
+            // imported enumeration never ended. A local instance of the same
+            // type name is registered later and wins.
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static NEXT_IMPORTED_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 8_000_000);
+                let name = sym.name.as_str();
+                let derived = |prefix: &str| {
+                    name.strip_prefix(prefix)
+                        .map(Self::strip_deriving_counter_suffix)
+                };
+                let manual = |prefix: &str| {
+                    name.strip_prefix(prefix)
+                        .map(|r| Self::instance_head_key(r).to_string())
+                };
+                // (type name, table, required parameter count)
+                let found: Option<(String, u8, Option<usize>)> = derived("$derived_eq_")
+                    .map(|t| (t, 0, Some(2)))
+                    .or_else(|| manual("$instance_==_").map(|t| (t, 0, Some(2))))
+                    .or_else(|| derived("$derived_compare_").map(|t| (t, 1, Some(2))))
+                    .or_else(|| manual("$instance_compare_").map(|t| (t, 1, Some(2))))
+                    .or_else(|| derived("$derived_fromEnum_").map(|t| (t, 2, Some(1))))
+                    .or_else(|| derived("$derived_toEnum_").map(|t| (t, 3, Some(1))))
+                    .or_else(|| derived("$derived_minBound_").map(|t| (t, 4, None)))
+                    .or_else(|| derived("$derived_maxBound_").map(|t| (t, 5, None)));
+                if let Some((type_name, table, params)) = found {
+                    let table = match table {
+                        0 => &mut self.derived_eq_fns,
+                        1 => &mut self.derived_compare_fns,
+                        2 => &mut self.derived_from_enum_fns,
+                        3 => &mut self.derived_to_enum_fns,
+                        4 => &mut self.derived_min_bound_fns,
+                        _ => &mut self.derived_max_bound_fns,
+                    };
+                    if params.is_none_or(|n| sym.param_count == n)
+                        && !table.contains_key(&type_name)
+                    {
+                        let id = VarId::new(NEXT_IMPORTED_ID.fetch_sub(1, Ordering::Relaxed));
+                        table.insert(type_name, id);
+                        self.functions.insert(id, fn_val);
+                    }
+                }
+            }
             // `==` / `compare` taking type-argument descriptors, imported
             // (BHC-BRIEF-0009).
             let eqt_like = [
@@ -4954,6 +5001,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         );
         self.functions
             .insert(VarId::new(1000459), lbs_h_get_contents);
+        // Strict `Data.ByteString.hGet`/`hGetContents` (bhc-text).
+        // bhc_bs_h_get(i64 count, ptr handle) -> ptr
+        let bs_h_get = self.module.llvm_module().add_function(
+            "bhc_bs_h_get",
+            ptr_type.fn_type(
+                &[self.type_mapper().i64_type().into(), ptr_type.into()],
+                false,
+            ),
+            None,
+        );
+        self.functions.insert(VarId::new(1000940), bs_h_get);
+        // bhc_bs_h_get_contents(ptr handle) -> ptr
+        let bs_h_get_contents = self.module.llvm_module().add_function(
+            "bhc_bs_h_get_contents",
+            ptr_type.fn_type(&[ptr_type.into()], false),
+            None,
+        );
+        self.functions
+            .insert(VarId::new(1000941), bs_h_get_contents);
 
         // ---- Lazy ByteString Char8 RTS functions (VarId 1000470-1000475) ----
         // bhc_lazy_bs_char8_unpack(ptr) -> ptr
@@ -8115,7 +8181,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
             // Misc
             "seq" => self.lower_builtin_seq(args[0], args[1]),
-            "id" => self.lower_expr(args[0]),
+            // `unsafeCoerce` is the identity on the value word.
+            "id" | "unsafeCoerce" => self.lower_expr(args[0]),
             "const" => self.lower_expr(args[0]),
             "not" => self.lower_builtin_not(args[0]),
             // E.63: DeepSeq stubs (no-ops in strict runtime)
@@ -10164,6 +10231,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .lower_builtin_text_io_handle_text_void(args[0], args[1], 1000458, "lbs_h_put_str"),
             "Data.ByteString.Lazy.hGetContents" => {
                 self.lower_builtin_text_io_handle_to_text(args[0], 1000459, "lbs_h_get_contents")
+            }
+            "Data.ByteString.hGetContents" => {
+                self.lower_builtin_text_io_handle_to_text(args[0], 1000941, "bs_h_get_contents")
+            }
+            "Data.ByteString.hGet" => {
+                self.lower_builtin_text_int_ptr_to_ptr(args[1], args[0], 1000940, "bs_h_get")
             }
 
             // Data.ByteString.Lazy.Char8 operations (VarIds 1000470-1000475)
@@ -58224,7 +58297,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 Ok(Some(args[0]))
             }
-            "id" => {
+            "id" | "unsafeCoerce" => {
                 // id :: a -> a
                 Ok(Some(args[0]))
             }
@@ -60308,6 +60381,27 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let result = self
                     .builder()
                     .build_call(*rts_fn, &[args[0].into()], "lbs_io_unary")
+                    .map_err(|e| CodegenError::Internal(format!("{}: {:?}", name, e)))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal(format!("{}: void", name)))?;
+                Ok(Some(result))
+            }
+            "Data.ByteString.hGetContents" | "Data.ByteString.hGet" => {
+                let (id, call_args): (usize, Vec<inkwell::values::BasicMetadataValueEnum>) =
+                    if name == "Data.ByteString.hGet" {
+                        let n = self.to_int_value(args[1])?;
+                        (1000940, vec![n.into(), args[0].into()])
+                    } else {
+                        (1000941, vec![args[0].into()])
+                    };
+                let rts_fn = self
+                    .functions
+                    .get(&VarId::new(id))
+                    .ok_or_else(|| CodegenError::Internal(format!("{} not declared", name)))?;
+                let result = self
+                    .builder()
+                    .build_call(*rts_fn, &call_args, "bs_h_get")
                     .map_err(|e| CodegenError::Internal(format!("{}: {:?}", name, e)))?
                     .try_as_basic_value()
                     .basic()
@@ -69174,7 +69268,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
 
         // Misc
         "seq" => Some(2),
-        "id" => Some(1),
+        "id" | "unsafeCoerce" => Some(1),
         "const" => Some(2),
         "not" => Some(1),
         "otherwise" => Some(0),
@@ -69802,6 +69896,8 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "Data.ByteString.Lazy.putStr" => Some(1),
         "Data.ByteString.Lazy.hPut" | "Data.ByteString.Lazy.hPutStr" => Some(2),
         "Data.ByteString.Lazy.hGetContents" => Some(1),
+        "Data.ByteString.hGetContents" => Some(1),
+        "Data.ByteString.hGet" => Some(2),
 
         // Data.ByteString.Lazy.Char8 operations
         "Data.ByteString.Lazy.Char8.unpack" => Some(1),

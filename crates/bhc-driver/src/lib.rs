@@ -1494,7 +1494,10 @@ impl Compiler {
             unit.source.clone()
         };
 
-        let (maybe_module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+        let (mut maybe_module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+        if let Some(m) = maybe_module.as_mut() {
+            bhc_lower::add_companion_imports(m);
+        }
         // Named as lowering names the HIR module (`Main` without a header).
         let parsed_name = maybe_module
             .as_ref()
@@ -8281,6 +8284,12 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.ST.Strict",
     "Control.Monad.ST.Unsafe",
     "Data.STRef",
+    "GHC.RuntimeRep",
+    "GHC.Fingerprint",
+    "Type.Reflection.Unsafe",
+    "Type.Reflection",
+    "Data.Void",
+    "Control.Monad.Lift",
 ];
 
 /// The stm and ST libraries, bundled into the compiler as Haskell source:
@@ -8353,6 +8362,30 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/Functor/Classes.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Classes.hs"),
+    ),
+    (
+        "GHC/RuntimeRep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/RuntimeRep.hs"),
+    ),
+    (
+        "GHC/Fingerprint.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Fingerprint.hs"),
+    ),
+    (
+        "Type/Reflection/Unsafe.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Type/Reflection/Unsafe.hs"),
+    ),
+    (
+        "Type/Reflection.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Type/Reflection.hs"),
+    ),
+    (
+        "Data/Void.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Void.hs"),
+    ),
+    (
+        "Control/Monad/Lift.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Lift.hs"),
     ),
     (
         "Data/Tree.hs",

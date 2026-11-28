@@ -1591,6 +1591,57 @@ fn test_tier2_numeric_class_tyvars_native() {
     run_native_test("tier2_functions/numeric_class_tyvars", Profile::Default);
 }
 
+/// Derived Eq/Ord/Enum/Bounded of an imported type.
+#[test]
+fn test_tier2_imported_derived_eq_native() {
+    run_native_test("tier2_functions/imported_derived_eq", Profile::Default);
+}
+
+/// A falling-through guard using its clause's where bindings.
+#[test]
+fn test_tier2_where_guard_fallthrough_native() {
+    run_native_test("tier2_functions/where_guard_fallthrough", Profile::Default);
+}
+
+/// Two context dictionaries of one class told apart by annotations.
+#[test]
+fn test_tier2_two_context_dicts_native() {
+    run_native_test("tier2_functions/two_context_dicts", Profile::Default);
+}
+
+/// Strict ByteString hGet/hGetContents and binary-mode file opening.
+#[test]
+fn test_tier3_bytestring_hget_native() {
+    run_native_test("tier3_io/bytestring_hget", Profile::Default);
+}
+
+/// Closure IO model only: Default signatures at instances that define the method (GHC.Generics is bundled).
+#[test]
+fn test_tier3_default_sig_instances_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/default_sig_instances", Profile::Default);
+}
+
+/// Closure IO model only: Type.Reflection, GHC.Fingerprint, RuntimeRep (bundled modules).
+#[test]
+fn test_tier3_type_reflection_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/type_reflection", Profile::Default);
+}
+
+/// Closure IO model only: liftM3.., Data.Void and other bundled base functions.
+#[test]
+fn test_tier3_base_gaps_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_gaps", Profile::Default);
+}
+
 /// Closure IO model only: Alternative in instance contexts is closure-model.
 #[test]
 fn test_tier3_alternative_dict_native() {

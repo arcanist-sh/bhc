@@ -165,3 +165,16 @@ compiled it as a builtin, so `getAlt` was a stub; the bundled directory is
 now searched (`imported_library_modules`).
 
 The numeric classes are not done.
+
+### The numeric classes: not dictionaries (yet)
+
+Measured 2026-11-28, the numeric failures at type variables were gaps in
+numeric specialization (`bhc-core/src/numeric_specialize.rs`), which copies
+a `Num a =>` binding, a library's too, at each numeric type it is used at.
+Fixed there instead: `sum` in a copy, `divMod`-family uses, and the
+checker's types in a copy (fixture `tier2_functions/numeric_class_tyvars`).
+Dictionaries for `Num`/`Fractional`/`Integral` remain the general fix (user
+`Num` types at a variable, polymorphic recursion, several variables in an
+imported body) and are not started. Known gap: an imported `(Enum a,
+Bounded a) =>` body at `Bool` or `Ordering`, whose builtins carry no type
+in the library's Core (`Var::checked_ty` is not serialized).

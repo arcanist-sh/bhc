@@ -20996,9 +20996,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
-    /// Get the element type from a list type.
-    // Type-inspection helper retained for list-handling lowering paths.
-    #[allow(dead_code)]
+    /// Get the element type from a list type (`[a]` or `[] a`).
     fn list_elem_type<'t>(&self, ty: &'t Ty) -> Option<&'t Ty> {
         match ty {
             Ty::List(elem) => Some(elem),
@@ -57359,9 +57357,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let Ty::Fun(list_ty, _) = &self.current_builtin_ty else {
             return None;
         };
-        let Ty::List(elem) = list_ty.as_ref() else {
-            return None;
-        };
+        // Either spelling of a list type: a numeric specialization's copy
+        // substitutes into `[] a` (an application), and `sum` at `Double`
+        // then fell to the machine-int loop.
+        let elem = self.list_elem_type(list_ty)?;
         let elem = Self::wide_numeric_ty(elem)?.clone();
         let is_integer = matches!(&elem, Ty::Con(c) if c.name.as_str() == "Integer");
         let unit = if op == "*" { 1 } else { 0 };

@@ -1585,6 +1585,12 @@ fn test_tier2_eq_ord_dict_native() {
     run_native_test("tier2_functions/eq_ord_dict", Profile::Default);
 }
 
+/// Numeric specialization at Double/Float/Integer and enumerations.
+#[test]
+fn test_tier2_numeric_class_tyvars_native() {
+    run_native_test("tier2_functions/numeric_class_tyvars", Profile::Default);
+}
+
 /// Closure IO model only: Alternative in instance contexts is closure-model.
 #[test]
 fn test_tier3_alternative_dict_native() {

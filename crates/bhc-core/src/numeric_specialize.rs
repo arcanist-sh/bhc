@@ -233,6 +233,13 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
         subst.insert(&bv, image.clone());
     }
     subst.insert(tv, image.clone());
+    // And the checker's copies of it, which `checked_ty`s are written in.
+    // (An imported body has none: `checked_ty` is not serialized.)
+    for (copy_id, sig_id) in ctx.sig_var_origins {
+        if *sig_id == tv.id {
+            subst.insert(&TyVar::new(*copy_id, tv.kind.clone()), image.clone());
+        }
+    }
 
     let id = fresh_var_id();
     let name = Symbol::intern(&format!("{}$$num{}", orig.name.as_str(), id.index()));
@@ -528,6 +535,10 @@ fn uses_class_builtin(e: &Expr) -> bool {
                 | "mod"
                 | "quot"
                 | "rem"
+                | "divMod"
+                | "quotRem"
+                | "gcd"
+                | "lcm"
                 | "=="
                 | "/="
                 | "<"
@@ -549,6 +560,16 @@ fn uses_class_builtin(e: &Expr) -> bool {
                 | "show"
                 | "even"
                 | "odd"
+                | "minBound"
+                | "maxBound"
+                | "toEnum"
+                | "fromEnum"
+                | "succ"
+                | "pred"
+                | "enumFrom"
+                | "enumFromTo"
+                | "enumFromThen"
+                | "enumFromThenTo"
         )
     })
 }
@@ -559,6 +580,23 @@ fn uses_class_builtin(e: &Expr) -> bool {
 fn uses_show(e: &Expr) -> bool {
     mentions(e, &|bare| {
         matches!(bare, "show" | "shows" | "showsPrec" | "print")
+            // The `Enum` and `Bounded` methods likewise learn the type only
+            // from their stamped type: `enumAll = [minBound .. maxBound]`
+            // from a library, at an enumeration, ran its generic body and
+            // never ended.
+            || matches!(
+                bare,
+                "minBound"
+                    | "maxBound"
+                    | "toEnum"
+                    | "fromEnum"
+                    | "succ"
+                    | "pred"
+                    | "enumFrom"
+                    | "enumFromTo"
+                    | "enumFromThen"
+                    | "enumFromThenTo"
+            )
     })
 }
 
@@ -726,7 +764,13 @@ fn collect_body_tyvars(e: &Expr, out: &mut Vec<TyVar>) {
 /// integer literal whose type becomes `Integer` or a floating type becomes a
 /// literal of that type (the generic body built a machine-int literal).
 fn substitute(e: &Expr, subst: &Subst) -> Expr {
-    let var = |v: &Var| Var::new(v.name, v.id, substitute_var_ty(v, subst));
+    // The checker's type too, substituted: codegen reads it where the Core
+    // type is missing (`minBound` in `enumAll = [minBound .. maxBound]`), and
+    // dropping it left the copy at `Bool` enumerating from a raw address.
+    let var = |v: &Var| {
+        Var::new(v.name, v.id, substitute_var_ty(v, subst))
+            .with_checked_ty(subst.apply(&v.checked_ty))
+    };
     match e {
         Expr::Var(v, s) => Expr::Var(var(v), *s),
         Expr::Lit(lit, t, s) => {

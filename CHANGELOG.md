@@ -132,6 +132,16 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- Class-polymorphic numeric code at `Double`, `Float` and `Integer`:
+  `sum`/`product` in a specialized copy added machine ints (the copy spells
+  the list type `[] a`), and `divMod`, `quotRem`, `gcd` and `lcm` did not
+  make a binding specialize, so `halve :: Integral a => …` crashed at
+  `Integer`.
+- `[minBound .. maxBound]` in an `(Enum a, Bounded a) =>` binding of the
+  same module, at `Bool`, `Ordering` or an enumeration: its specialized copy
+  kept the checker's types unsubstituted, and enumerated from an address
+  (it never ended). From another module it is still wrong at `Bool` and
+  `Ordering`: the library's Core does not carry the builtins' types.
 - `throw` has its type `e -> a` (any result, not only an IO action), so
   pure code and STM transactions can throw (#177).
 - A qualified builtin (`E.throw` under `import qualified Control.Exception

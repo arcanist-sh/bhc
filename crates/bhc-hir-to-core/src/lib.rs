@@ -1378,14 +1378,16 @@ mod tests {
 
     #[test]
     fn test_superclass_dictionary_extraction() {
-        // Test that when we have an Ord dictionary in scope but need an Eq dictionary,
-        // we can extract Eq from Ord (since Ord has Eq as a superclass).
+        // Test that when we have a Monoid dictionary in scope but need a
+        // Semigroup dictionary, we extract Semigroup from Monoid (its
+        // superclass).
         //
         // Scenario:
-        // foo :: Ord a => a -> a -> Bool
-        // foo x y = x == y   -- needs Eq, but we only have Ord
+        // foo :: Monoid a => a -> a -> a
+        // foo x y = x <> y   -- needs Semigroup, but we only have Monoid
         //
-        // The (==) call should get its dictionary by extracting Eq from Ord.
+        // (Eq/Ord at a type variable no longer go this way: they are
+        // descriptor-backed dictionaries, `show_desc_dict`.)
 
         use bhc_types::{Constraint, Kind, TyVar};
 
@@ -1395,33 +1397,34 @@ mod tests {
         let a_var = TyVar::new(0, Kind::Star);
         let a_ty = Ty::Var(a_var.clone());
 
-        // Create an Ord dictionary variable (simulating what happens when lowering
-        // a function with Ord constraint)
-        let ord_dict_var = ctx.fresh_var("$dOrd", Ty::Error, Span::default());
+        // A Monoid dictionary variable, as when lowering a function with a
+        // Monoid constraint
+        let monoid_dict_var = ctx.fresh_var("$dMonoid", Ty::Error, Span::default());
 
-        // Push a dictionary scope and register the Ord dictionary
+        // Push a dictionary scope and register the Monoid dictionary
         ctx.push_dict_scope();
-        ctx.register_dict(Symbol::intern("Ord"), ord_dict_var.clone());
+        ctx.register_dict(Symbol::intern("Monoid"), monoid_dict_var.clone());
 
-        // Now try to resolve an Eq constraint - this should extract from Ord
-        let eq_constraint = Constraint::new(Symbol::intern("Eq"), a_ty.clone(), Span::default());
+        // Now try to resolve a Semigroup constraint - this should extract from Monoid
+        let semigroup_constraint =
+            Constraint::new(Symbol::intern("Semigroup"), a_ty.clone(), Span::default());
 
-        let result = ctx.resolve_dictionary(&eq_constraint, Span::default());
+        let result = ctx.resolve_dictionary(&semigroup_constraint, Span::default());
         assert!(
             result.is_some(),
-            "Should resolve Eq via superclass extraction from Ord"
+            "Should resolve Semigroup via superclass extraction from Monoid"
         );
 
-        // The result should be a selector expression that extracts Eq from Ord
+        // The result should be a selector expression that extracts Semigroup from Monoid
         // It should be an App (selector applied to dictionary)
         if let Some(expr) = result {
             match &expr {
                 bhc_core::Expr::App(_, arg, _) => {
-                    // The argument should reference our Ord dictionary
+                    // The argument should reference our Monoid dictionary
                     if let bhc_core::Expr::Var(var, _) = arg.as_ref() {
                         assert_eq!(
-                            var.name, ord_dict_var.name,
-                            "Should extract from the Ord dictionary"
+                            var.name, monoid_dict_var.name,
+                            "Should extract from the Monoid dictionary"
                         );
                     } else {
                         panic!("Expected Var as argument to selector, got {:?}", arg);
@@ -1434,17 +1437,17 @@ mod tests {
             }
         }
 
-        // Also verify that lookup_superclass_dict finds the Ord dictionary
-        let found = ctx.lookup_superclass_dict(Symbol::intern("Eq"));
+        // Also verify that lookup_superclass_dict finds the Monoid dictionary
+        let found = ctx.lookup_superclass_dict(Symbol::intern("Semigroup"));
         assert!(
             found.is_some(),
-            "lookup_superclass_dict should find Ord for Eq"
+            "lookup_superclass_dict should find Monoid for Semigroup"
         );
         let (class, dict) = found.unwrap();
-        assert_eq!(class, Symbol::intern("Ord"), "Should find Ord class");
+        assert_eq!(class, Symbol::intern("Monoid"), "Should find Monoid class");
         assert_eq!(
-            dict.name, ord_dict_var.name,
-            "Should return the Ord dictionary"
+            dict.name, monoid_dict_var.name,
+            "Should return the Monoid dictionary"
         );
 
         ctx.pop_dict_scope();
@@ -1468,16 +1471,17 @@ mod tests {
         ctx.register_dict(Symbol::intern("Num"), num_dict_var);
 
         // Try to resolve Eq - should fail since Num doesn't have Eq as superclass
-        let eq_constraint = Constraint::new(Symbol::intern("Eq"), a_ty, Span::default());
+        let semigroup_constraint =
+            Constraint::new(Symbol::intern("Semigroup"), a_ty, Span::default());
 
-        let result = ctx.resolve_dictionary(&eq_constraint, Span::default());
+        let result = ctx.resolve_dictionary(&semigroup_constraint, Span::default());
         // This should be None because:
         // - No direct Eq dictionary in scope
         // - Num doesn't have Eq as superclass
         // - Type variable means we can't construct from instance
         assert!(
             result.is_none(),
-            "Should not resolve Eq from Num (no superclass relation)"
+            "Should not resolve Semigroup from Num (no superclass relation)"
         );
 
         ctx.pop_dict_scope();

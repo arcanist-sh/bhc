@@ -632,6 +632,48 @@ const PRIM_STATE: &[&str] = &[
     "indexStablePtrOffAddr#",
     "readStablePtrOffAddr#",
     "writeStablePtrOffAddr#",
+    "indexWord8ArrayAsInt#",
+    "readWord8ArrayAsInt#",
+    "writeWord8ArrayAsInt#",
+    "indexWord8ArrayAsWord#",
+    "readWord8ArrayAsWord#",
+    "writeWord8ArrayAsWord#",
+    "indexWord8ArrayAsInt16#",
+    "readWord8ArrayAsInt16#",
+    "writeWord8ArrayAsInt16#",
+    "indexWord8ArrayAsInt32#",
+    "readWord8ArrayAsInt32#",
+    "writeWord8ArrayAsInt32#",
+    "indexWord8ArrayAsInt64#",
+    "readWord8ArrayAsInt64#",
+    "writeWord8ArrayAsInt64#",
+    "indexWord8ArrayAsWord16#",
+    "readWord8ArrayAsWord16#",
+    "writeWord8ArrayAsWord16#",
+    "indexWord8ArrayAsWord32#",
+    "readWord8ArrayAsWord32#",
+    "writeWord8ArrayAsWord32#",
+    "indexWord8ArrayAsWord64#",
+    "readWord8ArrayAsWord64#",
+    "writeWord8ArrayAsWord64#",
+    "indexWord8ArrayAsFloat#",
+    "readWord8ArrayAsFloat#",
+    "writeWord8ArrayAsFloat#",
+    "indexWord8ArrayAsDouble#",
+    "readWord8ArrayAsDouble#",
+    "writeWord8ArrayAsDouble#",
+    "indexWord8ArrayAsChar#",
+    "readWord8ArrayAsChar#",
+    "writeWord8ArrayAsChar#",
+    "indexWord8ArrayAsWideChar#",
+    "readWord8ArrayAsWideChar#",
+    "writeWord8ArrayAsWideChar#",
+    "indexWord8ArrayAsAddr#",
+    "readWord8ArrayAsAddr#",
+    "writeWord8ArrayAsAddr#",
+    "indexWord8ArrayAsStablePtr#",
+    "readWord8ArrayAsStablePtr#",
+    "writeWord8ArrayAsStablePtr#",
     "nullAddr#",
     "plusAddr#",
     "minusAddr#",
@@ -678,9 +720,72 @@ const PRIM_STATE: &[&str] = &[
     "sameSmallMutableArray#",
 ];
 
-/// Names a companion import always brings, whatever the import list says:
-/// the conversions bhc-lower uses for GHC's `IO`/`ST` constructors.
+/// The conversions bhc-lower uses for GHC's `IO`/`ST` constructors, which a
+/// companion import always brings (`is_view_helper`).
 const STATE_VIEW_HELPERS: &[&str] = &["ioFromState#", "ioToState#", "stFromState#", "stToState#"];
+
+/// The names `Data.ByteString.Short.View` gives a short-string import: the
+/// conversions bhc-lower uses for GHC's `SBS` constructor (always brought),
+/// bytestring's pointer copies, and the operations bhc has no strict
+/// builtin for.
+const SHORT_BYTESTRING_VIEW: &[&str] = &[
+    "sbsFromByteArray#",
+    "sbsToByteArray#",
+    "createFromPtr",
+    "copyToPtr",
+    "concat",
+    "splitAt",
+    "span",
+    "break",
+    "foldl",
+    "foldl'",
+    "foldl1",
+    "foldl1'",
+    "foldr",
+    "foldr'",
+    "foldr1",
+    "foldr1'",
+    "any",
+    "all",
+    "filter",
+    "partition",
+    "isInfixOf",
+    "intercalate",
+    "breakSubstring",
+    "stripPrefix",
+    "stripSuffix",
+    "elemIndex",
+    "elemIndices",
+    "findIndex",
+    "findIndices",
+    "count",
+    "find",
+    "dropWhile",
+    "dropWhileEnd",
+    "dropEnd",
+    "takeWhile",
+    "takeWhileEnd",
+    "takeEnd",
+    "spanEnd",
+    "breakEnd",
+    "split",
+    "splitWith",
+    "replicate",
+    "unfoldr",
+    "unfoldrN",
+    "uncons",
+    "unsnoc",
+    "indexMaybe",
+    "!?",
+    "isValidUtf8",
+];
+
+/// Whether `name` is a constructor conversion bhc-lower refers to by name
+/// (`state_view_con`), which a companion import brings whatever the import
+/// list says.
+fn is_view_helper(name: &str) -> bool {
+    STATE_VIEW_HELPERS.contains(&name) || matches!(name, "sbsFromByteArray#" | "sbsToByteArray#")
+}
 
 /// The bundled modules an import of a builtin module also brings in, for
 /// the names the builtin's table lacks: `(builtin, companion, its types)`.
@@ -701,6 +806,11 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.Prim", "GHC.PrimState", PRIM_STATE),
     ("GHC.Types", "GHC.PrimState", PRIM_STATE),
     ("GHC.ST", "GHC.PrimState", STATE_VIEW_HELPERS),
+    (
+        "Data.ByteString.Short",
+        "Data.ByteString.Short.View",
+        SHORT_BYTESTRING_VIEW,
+    ),
     (
         "Data.Data",
         "Data.Data.Rep",
@@ -743,6 +853,12 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
         &["liftM3", "liftM4", "liftM5"],
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    ("Control.Exception", "Control.Exception.Assert", &["assert"]),
+    (
+        "Control.Exception.Base",
+        "Control.Exception.Assert",
+        &["assert"],
+    ),
     (
         "GHC.Read",
         "GHC.Read.Prec",
@@ -813,13 +929,20 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
 /// Run on every parsed module, before its imports are read, so dependency
 /// discovery, ordering and lowering all see the companion.
 pub fn add_companion_imports(module: &mut ast::Module) {
+    canonicalize_builtin_imports(module);
     if !bhc_types::io_closure_mode() {
         return;
     }
+    let own_name = module.name.as_ref().map(ToString::to_string);
     let mut added = Vec::new();
     for import in &module.imports {
         let name = import.module.to_string();
-        for (_, companion, names) in COMPANION_IMPORTS.iter().filter(|(b, _, _)| *b == name) {
+        // A companion does not import itself (`Data.ByteString.Short.View`
+        // is written over `Data.ByteString.Short`).
+        for (_, companion, names) in COMPANION_IMPORTS
+            .iter()
+            .filter(|(b, c, _)| *b == name && own_name.as_deref() != Some(*c))
+        {
             let keep = |item: &ast::Import| match item {
                 ast::Import::Type(ident, _, _) | ast::Import::Var(ident, _) => {
                     names.contains(&ident.name.as_str())
@@ -831,7 +954,7 @@ pub fn add_companion_imports(module: &mut ast::Module) {
                     let mut items: Vec<_> = items.iter().filter(|i| keep(i)).cloned().collect();
                     // The constructor conversions, whatever is listed: `import
                     // GHC.IO (IO (..))` uses them for `IO`.
-                    for helper in names.iter().filter(|n| STATE_VIEW_HELPERS.contains(n)) {
+                    for helper in names.iter().filter(|n| is_view_helper(n)) {
                         if !items.iter().any(
                             |i| matches!(i, ast::Import::Var(id, _) if id.name.as_str() == *helper),
                         ) {
@@ -898,14 +1021,15 @@ pub fn add_companion_imports(module: &mut ast::Module) {
             // The constructor conversions are referred to unqualified by
             // bhc-lower, so a qualified import (`import qualified GHC.ST as
             // GHCST`, for `GHCST.ST`) brings them unqualified as well.
-            if import.qualified && names.iter().any(|n| STATE_VIEW_HELPERS.contains(n)) {
+            if import.qualified && names.iter().any(|n| is_view_helper(n)) {
                 added.push(ast::ImportDecl {
                     module: companion_name.clone(),
                     qualified: false,
                     alias: None,
                     spec: Some(ast::ImportSpec::Only(
-                        STATE_VIEW_HELPERS
+                        names
                             .iter()
+                            .filter(|n| is_view_helper(n))
                             .map(|n| {
                                 ast::Import::Var(
                                     bhc_intern::Ident::new(Symbol::intern(n)),
@@ -932,6 +1056,37 @@ pub fn add_companion_imports(module: &mut ast::Module) {
         }
     }
     module.imports.extend(added);
+}
+
+/// Builtin modules whose operations typeck and hir-to-core know by their
+/// full names (`Data.ByteString.Short.null`), so a re-export of one is
+/// that name, not the bare builtin of the same name (bhc-driver).
+pub const FULL_NAME_BUILTIN_MODULES: &[&str] = &["Data.ByteString.Short"];
+
+/// Builtin modules another module name stands for: bytestring's
+/// `Data.ByteString.Short.Internal` exports the short-string API that
+/// bhc's `Data.ByteString.Short` builtins implement (by their full names).
+const BUILTIN_MODULE_SYNONYMS: &[(&str, &str)] =
+    &[("Data.ByteString.Short.Internal", "Data.ByteString.Short")];
+
+/// Import each builtin module synonym as the module it stands for, keeping
+/// the qualifier the program wrote (`import qualified
+/// Data.ByteString.Short.Internal` still refers to
+/// `Data.ByteString.Short.Internal.length`).
+fn canonicalize_builtin_imports(module: &mut ast::Module) {
+    for import in &mut module.imports {
+        let name = import.module.to_string();
+        let Some((_, canonical)) = BUILTIN_MODULE_SYNONYMS.iter().find(|(s, _)| *s == name) else {
+            continue;
+        };
+        if import.alias.is_none() {
+            import.alias = Some(import.module.clone());
+        }
+        import.module = ast::ModuleName {
+            parts: canonical.split('.').map(Symbol::intern).collect(),
+            span: import.module.span,
+        };
+    }
 }
 
 /// Whether `name` of the builtin `module` comes from its bundled companion

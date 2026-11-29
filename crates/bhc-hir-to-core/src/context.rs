@@ -1507,6 +1507,39 @@ impl LowerContext {
                 });
         }
 
+        // `Semigroup`/`Monoid` of the strict `ByteString` and of
+        // `ShortByteString`: `<>` and `mempty` on either lowered to a stub
+        // (os-string's `(bInp, mempty)`).
+        for name in ["ByteString", "ShortByteString"] {
+            let ty = Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern(name),
+                bhc_types::Kind::Star,
+            ));
+            let mut sg_methods = FxHashMap::default();
+            sg_methods.insert(Symbol::intern("<>"), DefId::new(790_022));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Semigroup"),
+                    instance_types: vec![ty.clone()],
+                    methods: sg_methods,
+                    superclass_instances: Vec::new(),
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+            let mut mo_methods = FxHashMap::default();
+            mo_methods.insert(Symbol::intern("mempty"), DefId::new(790_023));
+            mo_methods.insert(Symbol::intern("mappend"), DefId::new(790_022));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Monoid"),
+                    instance_types: vec![ty.clone()],
+                    methods: mo_methods,
+                    superclass_instances: vec![ty],
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+        }
+
         // `Semigroup ()` / `Monoid ()`. A writer of `()` — pandoc's
         // `AnnotatedTable` runs `RWS ([ColSpec], Int) () RowNumber` — combines
         // its output with `<>` and starts from `mempty` at `()`, and with no
@@ -2171,6 +2204,11 @@ impl LowerContext {
             "Data.ByteString.Builder.append",
             "Data.ByteString.Builder.empty",
             "Data.ByteString.Builder.mconcat",
+            // 790_022–790_023: the builtin `Semigroup`/`Monoid` of the strict
+            // `ByteString` and of `ShortByteString` (a strict ByteString at
+            // run time); `mconcat` is the class default.
+            "Data.ByteString.append",
+            "Data.ByteString.empty",
         ]
         .iter()
         .enumerate()
@@ -6177,6 +6215,7 @@ impl LowerContext {
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
         self.module_name = module.name;
+        crate::pattern::set_pattern_error_module(module.name);
         // Propagate extension flags
         self.generalized_newtype_deriving = module.generalized_newtype_deriving;
 

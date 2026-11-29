@@ -9145,7 +9145,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // kind 0 unsigned, 1 signed, 2 float), as the word representation
             // (a `Double` as its bits, a `Float` widened to a `Double`);
             // `$mem_free` does nothing, as nothing is freed yet.
-            "$mem_alloc" | "$mem_peek" | "$mem_poke" | "$mem_free" => {
+            // `$mem_realloc p n` is libc `realloc`.
+            "$mem_alloc" | "$mem_realloc" | "$mem_peek" | "$mem_poke" | "$mem_free" => {
                 self.lower_builtin_foreign_memory(name, args)
             }
             // `decodeFloat`/`encodeFloat` at Double, or Float (`_single`):
@@ -19415,7 +19416,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let sized = matches!(a.as_ref(), Ty::Con(c) if matches!(
                 c.name.as_str(),
                 "Int8" | "Int16" | "Int32" | "Int64" | "Word" | "Word8" | "Word16" | "Word32"
-                    | "Word64" | "ByteString" | "LazyByteString"
+                    | "Word64" | "ByteString" | "ShortByteString" | "LazyByteString"
             ));
             if sized {
                 let span = bhc_span::Span::default();
@@ -30445,6 +30446,29 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let _ = word(self, args[0])?;
             return Ok(Some(ptr_type.const_null().into()));
         }
+        if name == "$mem_realloc" {
+            let old = word(self, args[0])?;
+            let size = word(self, args[1])?;
+            let old = self
+                .builder()
+                .build_int_to_ptr(old, ptr_type, "mem_old")
+                .map_err(|e| err(&format!("{e:?}")))?;
+            let realloc = match self.module.get_function("realloc") {
+                Some(f) => f,
+                None => self.module.add_function(
+                    "realloc",
+                    ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+                ),
+            };
+            let memory = self
+                .builder()
+                .build_call(realloc, &[old.into(), size.into()], "mem_realloc")
+                .map_err(|e| err(&format!("{e:?}")))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| err("realloc returned void"))?;
+            return Ok(Some(memory));
+        }
         if name == "$mem_alloc" {
             let size = word(self, args[0])?;
             let calloc = match self.module.get_function("calloc") {
@@ -33344,7 +33368,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 } else if self.is_float_type(&ty) {
                     ShowCoerce::Float
                 } else if self.is_text_type(&ty)
-                    || matches!(&ty, Ty::Con(c) if c.name.as_str() == "ByteString")
+                    || matches!(&ty, Ty::Con(c) if matches!(c.name.as_str(), "ByteString" | "ShortByteString"))
                 {
                     // A strict ByteString has Text's layout, and shows as the
                     // same quoted string; inside a tuple or `Just` it was
@@ -69423,6 +69447,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$clz" | "$ctz" | "$popcnt" => Some(1),
         "$lshr" => Some(2),
         "$mem_alloc" | "$mem_free" => Some(1),
+        "$mem_realloc" => Some(2),
         "$decode_float" | "$decode_float_single" => Some(1),
         "$encode_float" | "$encode_float_single" => Some(2),
         "$mem_peek" => Some(3),

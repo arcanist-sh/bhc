@@ -1339,7 +1339,12 @@ impl<'src> Parser<'src> {
     /// Desugars `if | c1 -> e1 | c2 -> e2 | otherwise -> e3` into
     /// nested `if c1 then e1 else if c2 then e2 else e3`.
     fn parse_multi_way_if(&mut self, start: Span) -> ParseResult<Expr> {
-        let guarded_rhss = self.parse_guarded_rhss()?;
+        // The alternatives are a layout block (GHC): a `|` left of the first
+        // one's column belongs to an enclosing guard, as in os-string's
+        // `| c, … = if | … -> … | otherwise -> …` followed by
+        // `| otherwise = …` on its own line.
+        let first_column = self.column_of(self.current_span());
+        let guarded_rhss = self.parse_guarded_rhss_from(Some(first_column))?;
 
         if guarded_rhss.is_empty() {
             return Err(ParseError::Unexpected {
@@ -1483,8 +1488,27 @@ impl<'src> Parser<'src> {
 
     /// Parse guarded right-hand sides: `| guard -> expr | guard -> expr ...`
     fn parse_guarded_rhss(&mut self) -> ParseResult<Vec<GuardedRhs>> {
+        self.parse_guarded_rhss_from(None)
+    }
+
+    /// The column (0-based) where `span` starts in the source.
+    fn column_of(&self, span: Span) -> usize {
+        let offset = usize::try_from(span.lo.0).unwrap_or(0).min(self.src.len());
+        let line_start = self.src[..offset].rfind('\n').map_or(0, |i| i + 1);
+        self.src[line_start..offset].chars().count()
+    }
+
+    /// Guarded alternatives, each starting at `min_column` or to its right
+    /// when one is given.
+    fn parse_guarded_rhss_from(
+        &mut self,
+        min_column: Option<usize>,
+    ) -> ParseResult<Vec<GuardedRhs>> {
         let mut guarded_rhss = Vec::new();
-        while self.eat(&TokenKind::Pipe) {
+        while self.check(&TokenKind::Pipe)
+            && min_column.is_none_or(|c| self.column_of(self.current_span()) >= c)
+        {
+            self.advance();
             let start = self.current_span();
 
             // Parse guards (can be multiple, separated by commas)

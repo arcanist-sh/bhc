@@ -1323,14 +1323,17 @@ pub fn register_imported_names(
         // loader marks such a definition by giving it a module-qualified Core
         // name. Without this, `import Text.Parsec (try)` left bare `try` as
         // `Control.Exception.try`, and every backtracking parser in pandoc ran
-        // its argument as an IO action. A Prelude name is left alone: using an
-        // imported one bare would be ambiguous in Haskell anyway.
+        // its argument as an IO action. A Prelude name in scope is left alone:
+        // using an imported one bare would be ambiguous in Haskell anyway; one
+        // the module hides from the Prelude (os-string's `import Prelude
+        // hiding (null)` with `null` from its short-string module) is the
+        // import's.
         let shadows_builtin =
             ctx.lookup_value(name).is_some_and(|existing| {
                 bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
             }) && ctx.defs.get(&def_id).is_some_and(|info| {
                 info.name != name && info.name.as_str().ends_with(name.as_str())
-            }) && !crate::lower::is_prelude_export(name.as_str());
+            }) && !(crate::lower::is_prelude_export(name.as_str()) && ctx.prelude_in_scope(name));
         // A name the import lists explicitly is the import's, not a same-named
         // builtin's — unless it is a Prelude name, which would be ambiguous in
         // Haskell. `import Text.Pandoc.Class (PandocMonad, lookupEnv)` re-exports
@@ -1349,7 +1352,7 @@ pub fn register_imported_names(
             && ctx.lookup_value(name).is_some_and(|existing| {
                 bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
             })
-            && !crate::lower::is_prelude_export(name.as_str());
+            && !(crate::lower::is_prelude_export(name.as_str()) && ctx.prelude_in_scope(name));
         // A stub too (a builtin module's table entry with no implementation,
         // `import Control.Monad (liftM3)`): the bundled definition is the
         // real one. Left bound to the stub, `liftM3` type-checked as anything

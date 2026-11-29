@@ -1404,3 +1404,32 @@ pub fn boxed_approximation_type(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The `Data.ByteString.Short` operations bhc implements as the strict
+/// `Data.ByteString` operation of the same name: a `ShortByteString` is a
+/// strict `ByteString` at run time. Typed from the strict operation (with
+/// `ByteString` read as `ShortByteString`) and lowered to it. The rest of
+/// the short-string API is `Data.ByteString.Short.View`'s.
+pub const SHORT_BYTESTRING_STRICT_OPS: &[&str] = &[
+    "length",
+    "null",
+    "empty",
+    "pack",
+    "unpack",
+    "index",
+    "singleton",
+    "cons",
+    "snoc",
+    "append",
+    "head",
+    "tail",
+    "last",
+    "init",
+    "map",
+    "reverse",
+    "take",
+    "drop",
+    "isPrefixOf",
+    "isSuffixOf",
+    "elem",
+];

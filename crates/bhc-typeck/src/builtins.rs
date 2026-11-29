@@ -8233,6 +8233,11 @@ impl Builtins {
                     (12227, "$mem_alloc", Ty::fun(int(), io(any()))),
                     (12228, "$mem_free", Ty::fun(any(), io(Ty::unit()))),
                     (
+                        12235,
+                        "$mem_realloc",
+                        Ty::fun(any(), Ty::fun(int(), io(Ty::Var(b.clone())))),
+                    ),
+                    (
                         12229,
                         "$mem_peek",
                         Ty::fun(

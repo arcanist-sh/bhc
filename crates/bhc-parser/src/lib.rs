@@ -1027,6 +1027,9 @@ mod tests {
             "m c = do\n  if c\n     then do\n       pure 1\n       else pure 2\n",
             // a case guard at the column of the previous guard's do statements
             "n v = case v of\n  x\n    | x > 5 -> do\n    pure 1\n    | otherwise -> pure 2\n",
+            // a multi-way if in a guard, followed by the enclosing guard's
+            // next alternative (os-string's `breakSubstring`)
+            "{-# LANGUAGE MultiWayIf #-}\nw x\n  | x > 0 =\n      if | x > 5 -> 1\n         | otherwise -> 2\n  | otherwise\n  = 3\n",
             // Haddock comment inside a type signature
             "q ::\n  -- | the argument\n  Int ->\n  -- | the result\n  Int\nq = id\n",
             // qualified class names in an instance context and head

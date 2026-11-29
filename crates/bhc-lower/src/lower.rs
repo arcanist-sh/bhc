@@ -305,6 +305,11 @@ fn process_imports(
     cache: &mut ModuleCache,
 ) {
     ctx.bare_bytestring_lazy = ast::bare_bytestring_is_lazy(imports);
+    ctx.prelude_imports = imports
+        .iter()
+        .filter(|i| !i.qualified && i.module.to_string() == "Prelude")
+        .map(|i| i.spec.clone())
+        .collect();
     for import in imports {
         // Get the full module name
         let module_name = import
@@ -1883,12 +1888,29 @@ fn register_standard_module_exports(
             "ShortByteString",
             "toShort",
             "fromShort",
+            // bhc_types::SHORT_BYTESTRING_STRICT_OPS; the rest of the API is
+            // the companion Data.ByteString.Short.View's.
             "length",
             "null",
             "empty",
             "pack",
             "unpack",
             "index",
+            "singleton",
+            "cons",
+            "snoc",
+            "append",
+            "head",
+            "tail",
+            "last",
+            "init",
+            "map",
+            "reverse",
+            "take",
+            "drop",
+            "isPrefixOf",
+            "isSuffixOf",
+            "elem",
         ],
         // The lazy ByteString's constructors and chunk functions
         // (spec/BHC-BRIEF-0007; binary's Get).
@@ -6410,6 +6432,22 @@ fn register_standard_module_exports(
             None // No explicit list (import everything) or hiding list
         }
     });
+    // `import Prelude hiding (length)` binds no bare `length`: written after
+    // `import Data.Text (length)`, it rebound the name to the Prelude's.
+    let hidden: rustc_hash::FxHashSet<&str> = match import_decl.and_then(|imp| imp.spec.as_ref()) {
+        Some(ast::ImportSpec::Hiding(items)) => items
+            .iter()
+            .flat_map(|item| match item {
+                ast::Import::Var(ident, _) | ast::Import::Pattern(ident, _) => {
+                    vec![ident.name.as_str()]
+                }
+                ast::Import::Type(ident, ctors, _) => std::iter::once(ident.name.as_str())
+                    .chain(ctors.iter().flatten().map(|c| c.name.as_str()))
+                    .collect(),
+            })
+            .collect(),
+        _ => rustc_hash::FxHashSet::default(),
+    };
 
     for &raw_export in exports {
         // Operator names may appear in the export list wrapped in parens
@@ -6503,6 +6541,10 @@ fn register_standard_module_exports(
                 // typed at lists, pandoc's `F.foldr (>>>) Cat.id` at any
                 // Foldable.)
                 ("Data.Foldable", "null" | "length") => Some(export),
+                // `foldr'` is `foldr` with the accumulator forced as it goes:
+                // the same result whenever either terminates. Like `foldr`,
+                // over lists only (os-string's `Foldable.foldr' k v . unpack`).
+                ("Data.Foldable", "foldr'") => Some("foldr"),
                 // The class methods these modules re-export are Prelude's;
                 // a stub `Semi.<>` had no type, and `(Semi.<>) (Foo 3)
                 // (Foo 4)` printed the newtype's bare `7`.
@@ -6782,6 +6824,20 @@ fn register_standard_module_exports(
             if ctx.lookup_value(aliased_qualified).is_none() {
                 if let Some(def_id) = prelude_bound.or(builtin_now) {
                     ctx.bind_value(aliased_qualified, def_id);
+                } else if ctx.lookup_value(unqualified).is_some() {
+                    // The bare name already means something else here (an
+                    // import, or what the module defines): resolved through
+                    // it at the use, os-string's `List.foldl1'` in a module
+                    // defining its own `foldl1'` was that definition. The
+                    // alias gets the module's export of its own.
+                    let def_id = ctx.fresh_def_id();
+                    let kind = if is_implemented_module_export(module_name, export) {
+                        DefKind::Value
+                    } else {
+                        DefKind::StubValue
+                    };
+                    ctx.define(def_id, unqualified, kind, Span::default());
+                    ctx.bind_value(aliased_qualified, def_id);
                 } else {
                     ctx.register_qualified_name(aliased_qualified, unqualified);
                 }
@@ -6801,7 +6857,9 @@ fn register_standard_module_exports(
         // Data.Text (Text) would override Prelude's foldr/map/etc. with Data.Text's versions.
         let is_explicitly_imported = explicit_imports
             .as_ref()
-            .is_none_or(|names| names.contains(export));
+            .is_none_or(|names| names.contains(export))
+            && !hidden.contains(export)
+            && !hidden.contains(raw_export);
         // A lowercase name only the wildcard let through must not displace a
         // name that is already bound (a Prelude builtin): it cannot be a
         // constructor of the `T(..)` type, and a class method of the same
@@ -9634,6 +9692,8 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
     let names = match name.as_str() {
         "IO" => ("ioFromState#", "ioToState#"),
         "ST" => ("stFromState#", "stToState#"),
+        // GHC's `SBS :: ByteArray# -> ShortByteString` (Data.ByteString.Short.View).
+        "SBS" => ("sbsFromByteArray#", "sbsToByteArray#"),
         _ => return None,
     };
     ctx.lookup_constructor(name).is_none().then_some(names)

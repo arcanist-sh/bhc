@@ -3992,18 +3992,23 @@ impl Compiler {
                 } else {
                     info.reexport_origins.get(&val_name).cloned()
                 };
-                let core_name = if ambiguous {
-                    Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
-                } else if let Some(core) = info.reexport_core_names.get(&val_name) {
-                    *core
-                } else if let Some(origin) = origin
-                    .as_ref()
-                    .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
-                {
-                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
-                } else {
-                    val_name
-                };
+                // A definition named like a codegen builtin is referred to by
+                // its module-qualified symbol, as the interface loader does:
+                // named bare, the call was compiled as the builtin (a library
+                // `filter` ran the list `filter` on its argument).
+                let core_name =
+                    if ambiguous || (defines && shadows_codegen_builtin(val_name.as_str())) {
+                        Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
+                    } else if let Some(core) = info.reexport_core_names.get(&val_name) {
+                        *core
+                    } else if let Some(origin) = origin
+                        .as_ref()
+                        .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
+                    {
+                        Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
+                    } else {
+                        val_name
+                    };
                 if let Some(origin) = origin {
                     ctx.imported_value_origins.insert(fresh_id, origin);
                 }
@@ -4817,7 +4822,28 @@ impl Compiler {
                 } else {
                     bhc_lower::DefKind::Value
                 };
-                ctx.define(fresh, sym, def_kind, bhc_span::Span::default());
+                // A value whose bare name is a builtin, re-exported from a
+                // builtin module whose operations bhc knows by full name, is
+                // that module's operation: named bare, it was typed as the
+                // Prelude's (os-string re-exporting `null` from
+                // `Data.ByteString.Short` got Foldable's `null`). Only those
+                // modules: pandoc's re-exported `def` (Data.Default) is the
+                // class method by its bare name.
+                let builtin_origin = (!is_type
+                    && (shadows_codegen_builtin(name)
+                        || ctx.lookup_value(sym).is_some_and(|d| {
+                            bhc_index::Idx::index(d) < bhc_lower::BUILTIN_DEF_LIMIT
+                        })))
+                .then(|| {
+                    origin.split(';').find(|c| {
+                        bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(c)
+                            && chased.get(c).is_some_and(Option::is_none)
+                    })
+                })
+                .flatten();
+                let def_name = builtin_origin
+                    .map_or(sym, |module| Symbol::intern(&format!("{module}.{name}")));
+                ctx.define(fresh, def_name, def_kind, bhc_span::Span::default());
                 fresh
             });
             if is_type {
@@ -8371,6 +8397,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TSem",
     "Data.ByteString.Builder.Prim",
     "Data.ByteString.Builder.Extra",
+    "Data.ByteString.Short.View",
     "Data.Functor.Const",
     "Data.Complex",
     "Data.Fixed",
@@ -8392,6 +8419,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Foreign.ForeignPtr.Unsafe",
     "Data.Array.Byte",
     "Foreign.Marshal.Utils",
+    "Foreign.Marshal.Array",
+    "Control.Exception.Assert",
     "GHC.Generics",
     "Foreign.C.Types",
     "Data.Tree",
@@ -8462,6 +8491,18 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Builder/Extra.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Extra.hs"),
+    ),
+    (
+        "Data/ByteString/Short/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Short/View.hs"),
+    ),
+    (
+        "Foreign/Marshal/Array.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/Marshal/Array.hs"),
+    ),
+    (
+        "Control/Exception/Assert.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Assert.hs"),
     ),
     (
         "Data/Functor/Const.hs",

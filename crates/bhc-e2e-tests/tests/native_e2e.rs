@@ -1643,6 +1643,16 @@ fn test_tier3_ghc_primops_native() {
     run_native_test("tier3_io/ghc_primops", Profile::Default);
 }
 
+/// Closure IO model only: ShortByteString through GHC's `SBS` constructor,
+/// its full API, Eq/Show/Monoid, `assert`, Foreign.Marshal.Array.
+#[test]
+fn test_tier3_short_bytestring_view_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/short_bytestring_view", Profile::Default);
+}
+
 /// Closure IO model only: the ReadPrec stack, Read dictionaries at type
 /// variables, showList as a ShowS, coerce and the comparison primops.
 #[test]
@@ -2141,6 +2151,13 @@ fn test_tier2_flipped_bind_user_monad() {
 #[test]
 fn test_tier2_gnd_newtype_extra_param() {
     run_native_test("tier2_functions/gnd_newtype_extra_param", Profile::Default);
+}
+
+/// View patterns under as-patterns, a multi-way if in a guard, and
+/// `import Prelude hiding` after a module's same-named import.
+#[test]
+fn test_tier2_view_pattern_scoping() {
+    run_native_test("tier2_functions/view_pattern_scoping", Profile::Default);
 }
 
 /// Dispatch inside instance bodies: `mappend = (<>)` under a `Semigroup a`

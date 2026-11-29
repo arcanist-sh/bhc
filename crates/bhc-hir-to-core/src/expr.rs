@@ -1541,7 +1541,9 @@ fn bytestring_class_op(ctx: &mut LowerContext, name: &str, span: Span) -> Option
     let Ty::Fun(operand, result) = &resolved else {
         return None;
     };
-    if !matches!(operand.as_ref(), Ty::Con(c) if c.name.as_str() == "ByteString") {
+    // A ShortByteString is a strict ByteString at run time, and shows the same.
+    if !matches!(operand.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "ByteString" | "ShortByteString"))
+    {
         return None;
     }
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
@@ -7418,7 +7420,7 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
                     span,
                 ));
             }
-            "length" | "null" | "empty" | "pack" | "unpack" | "index" => op,
+            _ if bhc_types::SHORT_BYTESTRING_STRICT_OPS.contains(&op) => op,
             _ => return None,
         };
         return Some(nullary_var(&format!("Data.ByteString.{strict}"), span));
@@ -7628,6 +7630,9 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             }));
         }
         "mallocBytes" | "callocBytes" => return Some(lam1(ctx, &|n| app(b("$mem_alloc"), n))),
+        "reallocBytes" => {
+            return Some(lam2(ctx, &|p, n| app(app(b("$mem_realloc"), p), n)));
+        }
         "allocaBytes" => {
             // allocaBytes n f = $mem_alloc n >>= f (never reclaimed, as nothing is)
             return Some(lam2(ctx, &|n, f| {
@@ -13341,10 +13346,7 @@ fn make_pattern_error(span: Span) -> core::Expr {
         checked_ty: Ty::Error,
     };
     let msg = core::Expr::Lit(
-        Literal::String(Symbol::intern(&format!(
-            "Non-exhaustive patterns at bytes {}..{}",
-            span.lo.0, span.hi.0
-        ))),
+        Literal::String(Symbol::intern(&crate::pattern::pattern_error_message(span))),
         Ty::Error,
         span,
     );

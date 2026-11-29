@@ -109,6 +109,20 @@ module GHC.PrimState
   , indexAddrOffAddr#, readAddrOffAddr#, writeAddrOffAddr#
   , indexStablePtrArray#, readStablePtrArray#, writeStablePtrArray#
   , indexStablePtrOffAddr#, readStablePtrOffAddr#, writeStablePtrOffAddr#
+  , indexWord8ArrayAsInt#, readWord8ArrayAsInt#, writeWord8ArrayAsInt#
+  , indexWord8ArrayAsWord#, readWord8ArrayAsWord#, writeWord8ArrayAsWord#
+  , indexWord8ArrayAsInt16#, readWord8ArrayAsInt16#, writeWord8ArrayAsInt16#
+  , indexWord8ArrayAsInt32#, readWord8ArrayAsInt32#, writeWord8ArrayAsInt32#
+  , indexWord8ArrayAsInt64#, readWord8ArrayAsInt64#, writeWord8ArrayAsInt64#
+  , indexWord8ArrayAsWord16#, readWord8ArrayAsWord16#, writeWord8ArrayAsWord16#
+  , indexWord8ArrayAsWord32#, readWord8ArrayAsWord32#, writeWord8ArrayAsWord32#
+  , indexWord8ArrayAsWord64#, readWord8ArrayAsWord64#, writeWord8ArrayAsWord64#
+  , indexWord8ArrayAsFloat#, readWord8ArrayAsFloat#, writeWord8ArrayAsFloat#
+  , indexWord8ArrayAsDouble#, readWord8ArrayAsDouble#, writeWord8ArrayAsDouble#
+  , indexWord8ArrayAsChar#, readWord8ArrayAsChar#, writeWord8ArrayAsChar#
+  , indexWord8ArrayAsWideChar#, readWord8ArrayAsWideChar#, writeWord8ArrayAsWideChar#
+  , indexWord8ArrayAsAddr#, readWord8ArrayAsAddr#, writeWord8ArrayAsAddr#
+  , indexWord8ArrayAsStablePtr#, readWord8ArrayAsStablePtr#, writeWord8ArrayAsStablePtr#
     -- * Addresses
   , nullAddr#, plusAddr#, minusAddr#, addr2Int#, int2Addr#
     -- * Arrays of boxed values
@@ -906,6 +920,132 @@ readStablePtrOffAddr# a i = perform (peekElemOff (castPtr a :: Ptr (StablePtr a)
 
 writeStablePtrOffAddr# :: Ptr () -> Int -> (StablePtr a) -> State# s -> State# s
 writeStablePtrOffAddr# a i x = effect (pokeElemOff (castPtr a :: Ptr (StablePtr a)) i x)
+
+indexWord8ArrayAsInt# :: ByteArray# -> Int -> Int
+indexWord8ArrayAsInt# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Int)) i)
+
+readWord8ArrayAsInt# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Int #)
+readWord8ArrayAsInt# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Int)) i)
+
+writeWord8ArrayAsInt# :: MutableByteArray# s -> Int -> Int -> State# s -> State# s
+writeWord8ArrayAsInt# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Int)) i x)
+
+indexWord8ArrayAsWord# :: ByteArray# -> Int -> Word
+indexWord8ArrayAsWord# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Word)) i)
+
+readWord8ArrayAsWord# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Word #)
+readWord8ArrayAsWord# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Word)) i)
+
+writeWord8ArrayAsWord# :: MutableByteArray# s -> Int -> Word -> State# s -> State# s
+writeWord8ArrayAsWord# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Word)) i x)
+
+indexWord8ArrayAsInt16# :: ByteArray# -> Int -> Int16
+indexWord8ArrayAsInt16# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Int16)) i)
+
+readWord8ArrayAsInt16# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Int16 #)
+readWord8ArrayAsInt16# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Int16)) i)
+
+writeWord8ArrayAsInt16# :: MutableByteArray# s -> Int -> Int16 -> State# s -> State# s
+writeWord8ArrayAsInt16# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Int16)) i x)
+
+indexWord8ArrayAsInt32# :: ByteArray# -> Int -> Int32
+indexWord8ArrayAsInt32# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Int32)) i)
+
+readWord8ArrayAsInt32# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Int32 #)
+readWord8ArrayAsInt32# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Int32)) i)
+
+writeWord8ArrayAsInt32# :: MutableByteArray# s -> Int -> Int32 -> State# s -> State# s
+writeWord8ArrayAsInt32# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Int32)) i x)
+
+indexWord8ArrayAsInt64# :: ByteArray# -> Int -> Int64
+indexWord8ArrayAsInt64# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Int64)) i)
+
+readWord8ArrayAsInt64# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Int64 #)
+readWord8ArrayAsInt64# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Int64)) i)
+
+writeWord8ArrayAsInt64# :: MutableByteArray# s -> Int -> Int64 -> State# s -> State# s
+writeWord8ArrayAsInt64# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Int64)) i x)
+
+indexWord8ArrayAsWord16# :: ByteArray# -> Int -> Word16
+indexWord8ArrayAsWord16# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Word16)) i)
+
+readWord8ArrayAsWord16# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Word16 #)
+readWord8ArrayAsWord16# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Word16)) i)
+
+writeWord8ArrayAsWord16# :: MutableByteArray# s -> Int -> Word16 -> State# s -> State# s
+writeWord8ArrayAsWord16# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Word16)) i x)
+
+indexWord8ArrayAsWord32# :: ByteArray# -> Int -> Word32
+indexWord8ArrayAsWord32# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Word32)) i)
+
+readWord8ArrayAsWord32# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Word32 #)
+readWord8ArrayAsWord32# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Word32)) i)
+
+writeWord8ArrayAsWord32# :: MutableByteArray# s -> Int -> Word32 -> State# s -> State# s
+writeWord8ArrayAsWord32# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Word32)) i x)
+
+indexWord8ArrayAsWord64# :: ByteArray# -> Int -> Word64
+indexWord8ArrayAsWord64# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Word64)) i)
+
+readWord8ArrayAsWord64# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Word64 #)
+readWord8ArrayAsWord64# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Word64)) i)
+
+writeWord8ArrayAsWord64# :: MutableByteArray# s -> Int -> Word64 -> State# s -> State# s
+writeWord8ArrayAsWord64# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Word64)) i x)
+
+indexWord8ArrayAsFloat# :: ByteArray# -> Int -> Float
+indexWord8ArrayAsFloat# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Float)) i)
+
+readWord8ArrayAsFloat# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Float #)
+readWord8ArrayAsFloat# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Float)) i)
+
+writeWord8ArrayAsFloat# :: MutableByteArray# s -> Int -> Float -> State# s -> State# s
+writeWord8ArrayAsFloat# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Float)) i x)
+
+indexWord8ArrayAsDouble# :: ByteArray# -> Int -> Double
+indexWord8ArrayAsDouble# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Double)) i)
+
+readWord8ArrayAsDouble# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Double #)
+readWord8ArrayAsDouble# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Double)) i)
+
+writeWord8ArrayAsDouble# :: MutableByteArray# s -> Int -> Double -> State# s -> State# s
+writeWord8ArrayAsDouble# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Double)) i x)
+
+indexWord8ArrayAsChar# :: ByteArray# -> Int -> Char
+indexWord8ArrayAsChar# (ByteArray# p) i = unsafePerformIO (fmap byteChar (peekByteOff (castPtr p :: Ptr (Word8)) i))
+
+readWord8ArrayAsChar# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Char #)
+readWord8ArrayAsChar# (MutableByteArray# p) i = perform (fmap byteChar (peekByteOff (castPtr p :: Ptr (Word8)) i))
+
+writeWord8ArrayAsChar# :: MutableByteArray# s -> Int -> Char -> State# s -> State# s
+writeWord8ArrayAsChar# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Word8)) i (charByte x))
+
+indexWord8ArrayAsWideChar# :: ByteArray# -> Int -> Char
+indexWord8ArrayAsWideChar# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Char)) i)
+
+readWord8ArrayAsWideChar# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Char #)
+readWord8ArrayAsWideChar# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Char)) i)
+
+writeWord8ArrayAsWideChar# :: MutableByteArray# s -> Int -> Char -> State# s -> State# s
+writeWord8ArrayAsWideChar# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Char)) i x)
+
+indexWord8ArrayAsAddr# :: ByteArray# -> Int -> Ptr ()
+indexWord8ArrayAsAddr# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (Ptr ())) i)
+
+readWord8ArrayAsAddr# :: MutableByteArray# s -> Int -> State# s -> (# State# s, Ptr () #)
+readWord8ArrayAsAddr# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (Ptr ())) i)
+
+writeWord8ArrayAsAddr# :: MutableByteArray# s -> Int -> (Ptr ()) -> State# s -> State# s
+writeWord8ArrayAsAddr# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (Ptr ())) i x)
+
+indexWord8ArrayAsStablePtr# :: ByteArray# -> Int -> StablePtr a
+indexWord8ArrayAsStablePtr# (ByteArray# p) i = unsafePerformIO (peekByteOff (castPtr p :: Ptr (StablePtr a)) i)
+
+readWord8ArrayAsStablePtr# :: MutableByteArray# s -> Int -> State# s -> (# State# s, StablePtr a #)
+readWord8ArrayAsStablePtr# (MutableByteArray# p) i = perform (peekByteOff (castPtr p :: Ptr (StablePtr a)) i)
+
+writeWord8ArrayAsStablePtr# :: MutableByteArray# s -> Int -> (StablePtr a) -> State# s -> State# s
+writeWord8ArrayAsStablePtr# (MutableByteArray# p) i x = effect (pokeByteOff (castPtr p :: Ptr (StablePtr a)) i x)
 
 -- ============================================================
 -- Addresses

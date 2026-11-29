@@ -295,6 +295,10 @@ pub struct LowerContext {
     /// something for its alias to resolve through. Such a name is not really in
     /// scope, so an import that genuinely exports it may take it back.
     pub qualified_leak_names: FxHashSet<Symbol>,
+    /// The import specs of the module's unqualified `import Prelude`
+    /// declarations; empty when it has none (the whole Prelude is implicitly
+    /// in scope). See [`LowerContext::prelude_in_scope`].
+    pub prelude_imports: Vec<Option<ast::ImportSpec>>,
     /// Every builtin value by name (DefIds below [`BUILTIN_DEF_LIMIT`]),
     /// whatever the module later binds over the name: `Data.List.sum` is
     /// the Prelude's `sum` even in a module that defines a `sum` of its own.
@@ -381,6 +385,32 @@ impl Default for LowerContext {
 }
 
 impl LowerContext {
+    /// Whether the module's imports bring the Prelude's `name` into scope
+    /// unqualified: always without an explicit `import Prelude`, otherwise
+    /// when one of them lists it or does not hide it.
+    #[must_use]
+    pub fn prelude_in_scope(&self, name: Symbol) -> bool {
+        if self.prelude_imports.is_empty() {
+            return true;
+        }
+        let names = |items: &[ast::Import]| {
+            items.iter().any(|item| match item {
+                ast::Import::Var(ident, _) | ast::Import::Pattern(ident, _) => ident.name == name,
+                ast::Import::Type(ident, children, _) => {
+                    ident.name == name
+                        || children
+                            .as_ref()
+                            .is_some_and(|cs| cs.is_empty() || cs.iter().any(|c| c.name == name))
+                }
+            })
+        };
+        self.prelude_imports.iter().any(|spec| match spec {
+            None => true,
+            Some(ast::ImportSpec::Only(items)) => names(items),
+            Some(ast::ImportSpec::Hiding(items)) => !names(items),
+        })
+    }
+
     /// Creates a new lowering context.
     #[must_use]
     pub fn new() -> Self {
@@ -399,6 +429,7 @@ impl LowerContext {
             interface_value_modules: FxHashMap::default(),
             imported_value_origins: FxHashMap::default(),
             qualified_leak_names: FxHashSet::default(),
+            prelude_imports: Vec::new(),
             builtin_values: FxHashMap::default(),
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),

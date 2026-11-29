@@ -201,6 +201,15 @@ All notable changes to BHC are recorded here. The format follows
   export it; it compiles to a wrapper of the C call), and its entity string
   may name a header (`"stdlib.h labs"`).
 - With these, `primitive` builds through hx.
+- ShortByteString as GHC code uses it: the `SBS` constructor and pattern
+  (copying views over a byte array), `Data.ByteString.Short.Internal`,
+  bytestring's whole short-string API (the strict builtins where bhc has
+  one, the rest over lists), and Eq, Show, Semigroup and Monoid; the strict
+  ByteString's `<>` and `mempty` work too.
+- `assert`, `Foreign.Marshal.Array`, `reallocBytes`, the
+  `indexWord8ArrayAs…#` primop family and `Data.Foldable.foldr'`.
+- A failed pattern match names its module ("Non-exhaustive patterns in M
+  at bytes …").
 
 ### Changed
 
@@ -208,6 +217,17 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `import Prelude hiding (x)` written after another import of `x` brought
+  the Prelude's `x` back; a name the module hides from the Prelude can now
+  be taken by a (re-exporting) import.
+- A multi-way `if` inside a guard took the enclosing guard's next
+  alternative as one of its own.
+- `f a@(negate -> n) b = …` never bound `n` (a view pattern under an
+  as-pattern was matched as a wildcard).
+- A qualified name with no builtin of its own (`List.foldl1'`) resolved to
+  the module's own definition of the bare name.
+- In a whole-program build, a library function named like a builtin
+  (`filter`, `foldr`) was compiled as the builtin.
 - `case e of () -> x` evaluated to 0 when `e` came from the runtime
   (`unsafePerformIO (putStrLn s)`): `()`'s one alternative now matches
   without a tag test.

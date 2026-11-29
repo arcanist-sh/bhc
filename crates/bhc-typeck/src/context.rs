@@ -9466,6 +9466,51 @@ impl TyCtxt {
             };
             self.env.insert_global(def_info.id, scheme);
         }
+        self.register_short_bytestring_ops(defs);
+    }
+
+    /// The `Data.ByteString.Short` operations bhc implements as the strict
+    /// ones (a `ShortByteString` is a strict `ByteString` at run time; see
+    /// hir-to-core): each gets the strict operation's scheme with
+    /// `ByteString` read as `ShortByteString`. The conversions and the
+    /// operations typed above keep their own schemes.
+    fn register_short_bytestring_ops(&mut self, defs: &crate::DefMap) {
+        let strict_ids: FxHashMap<&str, DefId> = defs
+            .values()
+            .filter_map(|d| {
+                d.name
+                    .as_str()
+                    .strip_prefix("Data.ByteString.")
+                    .map(|op| (op, d.id))
+            })
+            .collect();
+        let sbs = Ty::Con(TyCon::new(Symbol::intern("ShortByteString"), Kind::Star));
+        for def_info in defs.values() {
+            let Some(op) = def_info
+                .name
+                .as_str()
+                .strip_prefix("Data.ByteString.Short.")
+            else {
+                continue;
+            };
+            if !bhc_types::SHORT_BYTESTRING_STRICT_OPS.contains(&op)
+                || self.env.lookup_global(def_info.id).is_some()
+            {
+                continue;
+            }
+            let Some(strict) = strict_ids
+                .get(op)
+                .and_then(|id| self.env.lookup_global(*id))
+            else {
+                continue;
+            };
+            let bs = self.builtins.bytestring_ty.clone();
+            let scheme = Scheme {
+                ty: replace_ty(&strict.ty, &bs, &sbs),
+                ..strict.clone()
+            };
+            self.env.insert_global(def_info.id, scheme);
+        }
     }
 
     /// Register a data type definition.

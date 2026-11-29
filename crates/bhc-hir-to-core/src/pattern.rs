@@ -572,6 +572,19 @@ struct ClauseRow {
     binders: Vec<DefId>,
 }
 
+/// Whether a view pattern occurs anywhere in the pattern. The decision tree
+/// treats one as a wildcard, so `f a@(negate -> n) b = …` never bound `n`.
+fn contains_view_pattern(pat: &Pat) -> bool {
+    match pat {
+        Pat::View(..) => true,
+        Pat::As(_, _, inner, _) | Pat::Ann(inner, _, _) => contains_view_pattern(inner),
+        Pat::Con(_, subs, _) => subs.iter().any(contains_view_pattern),
+        Pat::RecordCon(_, fields, _) => fields.iter().any(|f| contains_view_pattern(&f.pat)),
+        Pat::Or(left, right, _) => contains_view_pattern(left) || contains_view_pattern(right),
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::Error(_) => false,
+    }
+}
+
 /// The variables a pattern binds, in order.
 fn pattern_binders(pat: &Pat, out: &mut Vec<DefId>) {
     match pat {
@@ -654,7 +667,7 @@ pub fn compile_match_to_expr(
     let has_view = value_def
         .equations
         .iter()
-        .any(|eq| eq.pats.iter().any(|p| matches!(p, Pat::View(_, _, _))));
+        .any(|eq| eq.pats.iter().any(contains_view_pattern));
     let has_guards = value_def.equations.iter().any(|eq| !eq.guards.is_empty());
 
     if has_view || has_guards {
@@ -2454,6 +2467,31 @@ fn get_existential_classes_from_pat(ctx: &LowerContext, pat: &hir::Pat) -> Vec<S
     }
 }
 
+thread_local! {
+    /// The module whose Core is being built, named in pattern-match errors.
+    static PATTERN_ERROR_MODULE: std::cell::Cell<Option<Symbol>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the module being lowered, for [`pattern_error_message`].
+pub(crate) fn set_pattern_error_module(module: Symbol) {
+    PATTERN_ERROR_MODULE.with(|m| m.set(Some(module)));
+}
+
+/// The message of a failed pattern match at `span`: the module and the
+/// byte span, as a byte span alone named no file.
+pub(crate) fn pattern_error_message(span: Span) -> String {
+    let module = PATTERN_ERROR_MODULE.with(std::cell::Cell::get);
+    match module {
+        Some(m) => format!(
+            "Non-exhaustive patterns in {} at bytes {}..{}",
+            m.as_str(),
+            span.lo.0,
+            span.hi.0
+        ),
+        None => format!("Non-exhaustive patterns at bytes {}..{}", span.lo.0, span.hi.0),
+    }
+}
+
 /// Create a pattern match error expression.
 pub fn make_pattern_error(span: Span) -> core::Expr {
     let error_var = Var {
@@ -2463,10 +2501,7 @@ pub fn make_pattern_error(span: Span) -> core::Expr {
         checked_ty: Ty::Error,
     };
     let msg = core::Expr::Lit(
-        Literal::String(Symbol::intern(&format!(
-            "Non-exhaustive patterns at bytes {}..{}",
-            span.lo.0, span.hi.0
-        ))),
+        Literal::String(Symbol::intern(&pattern_error_message(span))),
         Ty::Error,
         span,
     );

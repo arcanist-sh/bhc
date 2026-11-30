@@ -1494,6 +1494,9 @@ impl Compiler {
             debug!(module = %unit.module_name, "running CPP preprocessor");
             let config = cpp::default_cpp_config(&self.session.options);
             let mut preprocessor = cpp::CppPreprocessor::new(config);
+            if let Some(dir) = unit.path.parent() {
+                preprocessor = preprocessor.with_include_dir(dir.as_std_path());
+            }
             preprocessor
                 .preprocess(&unit.source)
                 .map_err(|e| CompileError::Other(e.to_string()))?
@@ -2823,7 +2826,15 @@ impl Compiler {
             .iter()
             .filter_map(|(&name, def_id)| {
                 let info = lower_ctx.defs.get(def_id)?;
-                (info.kind == bhc_lower::DefKind::ImportedValue && info.name != name)
+                // Or a builtin module's operation known by its full name
+                // (`Data.ByteString.Short.empty`, os-string re-exporting it).
+                let full_name_builtin = info
+                    .name
+                    .as_str()
+                    .rsplit_once('.')
+                    .is_some_and(|(m, _)| bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(&m));
+                ((info.kind == bhc_lower::DefKind::ImportedValue || full_name_builtin)
+                    && info.name != name)
                     .then_some((name, info.name))
             })
             .collect();
@@ -3996,19 +4007,41 @@ impl Compiler {
                 // its module-qualified symbol, as the interface loader does:
                 // named bare, the call was compiled as the builtin (a library
                 // `filter` ran the list `filter` on its argument).
-                let core_name =
-                    if ambiguous || (defines && shadows_codegen_builtin(val_name.as_str())) {
-                        Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
-                    } else if let Some(core) = info.reexport_core_names.get(&val_name) {
-                        *core
-                    } else if let Some(origin) = origin
-                        .as_ref()
-                        .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
-                    {
-                        Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
-                    } else {
-                        val_name
-                    };
+                let core_name = if ambiguous
+                    || (defines && shadows_codegen_builtin(val_name.as_str()))
+                {
+                    Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
+                } else if let Some(core) = info.reexport_core_names.get(&val_name) {
+                    *core
+                } else if let Some(origin) = origin.as_ref().filter(|_| !defines).and_then(|o| {
+                    // Through re-exports of re-exports (os-string's
+                    // Short.Word16 re-exporting its Short's `empty`).
+                    let mut module = o.clone();
+                    for _ in 0..8 {
+                        if bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(&module.as_str()) {
+                            return Some(module);
+                        }
+                        module = registry
+                            .modules
+                            .get(&module)?
+                            .reexport_origins
+                            .get(&val_name)?
+                            .clone();
+                    }
+                    None
+                }) {
+                    // A re-export of a builtin module's operation that bhc
+                    // knows by its full name (os-string re-exporting
+                    // `Data.ByteString.Short.empty`).
+                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
+                } else if let Some(origin) = origin
+                    .as_ref()
+                    .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
+                {
+                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
+                } else {
+                    val_name
+                };
                 if let Some(origin) = origin {
                     ctx.imported_value_origins.insert(fresh_id, origin);
                 }
@@ -4822,25 +4855,21 @@ impl Compiler {
                 } else {
                     bhc_lower::DefKind::Value
                 };
-                // A value whose bare name is a builtin, re-exported from a
-                // builtin module whose operations bhc knows by full name, is
-                // that module's operation: named bare, it was typed as the
-                // Prelude's (os-string re-exporting `null` from
-                // `Data.ByteString.Short` got Foldable's `null`). Only those
+                // A value re-exported from a builtin module whose operations
+                // bhc knows by full name is that module's operation: named
+                // bare, it was typed as the Prelude's (os-string re-exporting
+                // `null` from `Data.ByteString.Short` got Foldable's `null`)
+                // or was no implementation at all (`toShort`). Only those
                 // modules: pandoc's re-exported `def` (Data.Default) is the
                 // class method by its bare name.
-                let builtin_origin = (!is_type
-                    && (shadows_codegen_builtin(name)
-                        || ctx.lookup_value(sym).is_some_and(|d| {
-                            bhc_index::Idx::index(d) < bhc_lower::BUILTIN_DEF_LIMIT
-                        })))
-                .then(|| {
-                    origin.split(';').find(|c| {
-                        bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(c)
-                            && chased.get(c).is_some_and(Option::is_none)
+                let builtin_origin = (!is_type)
+                    .then(|| {
+                        origin.split(';').find(|c| {
+                            bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(c)
+                                && chased.get(c).is_some_and(Option::is_none)
+                        })
                     })
-                })
-                .flatten();
+                    .flatten();
                 let def_name = builtin_origin
                     .map_or(sym, |module| Symbol::intern(&format!("{module}.{name}")));
                 ctx.define(fresh, def_name, def_kind, bhc_span::Span::default());
@@ -8420,6 +8449,14 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Array.Byte",
     "Foreign.Marshal.Utils",
     "Foreign.Marshal.Array",
+    "GHC.IO.Buffer",
+    "GHC.IO.Encoding.Types",
+    "GHC.IO.Encoding.Failure",
+    "GHC.IO.Encoding.UTF8",
+    "GHC.IO.Encoding.UTF16",
+    "GHC.IO.Encoding",
+    "GHC.Foreign",
+    "Data.Type.Coercion",
     "Control.Exception.Assert",
     "GHC.Generics",
     "Foreign.C.Types",
@@ -8495,6 +8532,38 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Short/View.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Short/View.hs"),
+    ),
+    (
+        "GHC/IO/Buffer.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Buffer.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/Types.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/Types.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/Failure.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/Failure.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/UTF8.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/UTF8.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/UTF16.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/UTF16.hs"),
+    ),
+    (
+        "GHC/IO/Encoding.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding.hs"),
+    ),
+    (
+        "GHC/Foreign.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Foreign.hs"),
+    ),
+    (
+        "Data/Type/Coercion.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Type/Coercion.hs"),
     ),
     (
         "Foreign/Marshal/Array.hs",

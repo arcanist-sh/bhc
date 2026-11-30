@@ -1,0 +1,5 @@
+(14,True,18,True)
+("UTF-8//ROUNDTRIP","UTF-16BE//IGNORE")
+42
+3
+(7,8)

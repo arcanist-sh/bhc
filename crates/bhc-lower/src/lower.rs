@@ -9740,15 +9740,18 @@ fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Sc
                 })
                 .collect();
 
-            // Collect free type variables for quantification
-            let mut fvs = inner_ty.free_vars();
-            for c in &type_constraints {
-                for arg in &c.args {
-                    for v in arg.free_vars() {
-                        if !fvs.iter().any(|fv| fv.id == v.id) {
-                            fvs.push(v);
-                        }
-                    }
+            // Collect free type variables for quantification, in GHC's order
+            // for an implicit `forall`: first appearance in the context, then
+            // in the type. A type application fills them in that order:
+            // os-string's `trySafe @SomeException` with `trySafe :: Exception
+            // e => IO a -> IO (Either e a)` instantiates `e`.
+            let mut fvs: Vec<bhc_types::TyVar> = Vec::new();
+            let constraint_vars = type_constraints
+                .iter()
+                .flat_map(|c| c.args.iter().flat_map(|arg| arg.free_vars()));
+            for v in constraint_vars.chain(inner_ty.free_vars()) {
+                if !fvs.iter().any(|fv| fv.id == v.id) {
+                    fvs.push(v);
                 }
             }
 

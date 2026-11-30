@@ -58,6 +58,11 @@ impl std::error::Error for CppError {}
 pub struct CppPreprocessor {
     config: CppConfig,
     cond_stack: Vec<CondState>,
+    /// The directory a quoted `#include "file"` is resolved against: the
+    /// including source's.
+    include_dir: Option<std::path::PathBuf>,
+    /// How deeply includes are nested (a cycle stops at a limit).
+    include_depth: usize,
 }
 
 impl CppPreprocessor {
@@ -66,7 +71,44 @@ impl CppPreprocessor {
         Self {
             config,
             cond_stack: Vec::new(),
+            include_dir: None,
+            include_depth: 0,
         }
+    }
+
+    /// Resolve quoted includes against `dir` (os-string's `Posix.hs` is a
+    /// few `#define`s and `#include "Common.hs"`).
+    #[must_use]
+    pub fn with_include_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.include_dir = Some(dir.into());
+        self
+    }
+
+    /// The text of a quoted `#include "file"` directive, preprocessed with
+    /// the current macros, when the file resolves.
+    fn included_source(&mut self, directive: &str) -> Option<Result<String, CppError>> {
+        const MAX_INCLUDE_DEPTH: usize = 16;
+        let rest = directive
+            .trim_start()
+            .strip_prefix('#')?
+            .trim_start()
+            .strip_prefix("include")?;
+        let name = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
+        let path = self.include_dir.as_ref()?.join(name);
+        if !self.is_active() || self.include_depth >= MAX_INCLUDE_DEPTH {
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        self.include_depth += 1;
+        let saved_dir = self.include_dir.clone();
+        self.include_dir = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .or(saved_dir.clone());
+        let out = self.preprocess_lines(&text);
+        self.include_dir = saved_dir;
+        self.include_depth -= 1;
+        Some(out)
     }
 
     /// Check if we're currently in an active (emitting) state.
@@ -79,6 +121,23 @@ impl CppPreprocessor {
     /// Empty lines are emitted for skipped/directive lines to preserve
     /// line numbering.
     pub fn preprocess(&mut self, source: &str) -> Result<String, CppError> {
+        let output = self.preprocess_lines(source)?;
+        // Check for unterminated conditionals
+        if !self.cond_stack.is_empty() {
+            return Err(CppError {
+                line: source.lines().count(),
+                message: format!(
+                    "unterminated #if/#ifdef (#endif expected, {} level(s) open)",
+                    self.cond_stack.len()
+                ),
+            });
+        }
+        Ok(output)
+    }
+
+    /// Preprocess the lines without requiring the conditionals to close
+    /// (an included file is part of its includer's conditional).
+    fn preprocess_lines(&mut self, source: &str) -> Result<String, CppError> {
         let mut output = String::with_capacity(source.len());
         let lines: Vec<&str> = source.lines().collect();
         let had_trailing_newline = source.ends_with('\n');
@@ -102,6 +161,14 @@ impl CppPreprocessor {
                     directive.push_str(lines[line_idx]);
                     line_idx += 1;
                     joined += 1;
+                }
+                // A quoted include that resolves is replaced by the file.
+                if let Some(included) = self.included_source(&directive) {
+                    output.push_str(&included?);
+                    for _ in 0..joined {
+                        output.push('\n');
+                    }
+                    continue;
                 }
                 // Parse as CPP directive
                 self.process_directive(&directive, line_num)?;
@@ -133,17 +200,6 @@ impl CppPreprocessor {
                 // Inactive: emit empty line
                 output.push('\n');
             }
-        }
-
-        // Check for unterminated conditionals
-        if !self.cond_stack.is_empty() {
-            return Err(CppError {
-                line: lines.len(),
-                message: format!(
-                    "unterminated #if/#ifdef (#endif expected, {} level(s) open)",
-                    self.cond_stack.len()
-                ),
-            });
         }
 
         // Remove the trailing newline we added if the source didn't have one
@@ -1459,6 +1515,28 @@ const MACH_DEPS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quoted_include_is_expanded_with_current_macros() {
+        let dir = std::env::temp_dir().join(format!("bhc-cpp-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Common.hs"),
+            "#ifdef WINDOWS\nw = PLATFORM\n#else\np = PLATFORM\n#endif\n",
+        )
+        .unwrap();
+        let config = CppConfig {
+            defines: FxHashMap::default(),
+        };
+        let out = CppPreprocessor::new(config)
+            .with_include_dir(&dir)
+            .preprocess("#define PLATFORM 42\n#include \"Common.hs\"\nmain = 1\n")
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.contains("p = 42"), "{out}");
+        assert!(!out.contains("w = "), "{out}");
+        assert!(out.contains("main = 1"), "{out}");
+    }
+
     #[test]
     fn mach_deps_include_defines_sizes() {
         let out = preprocess("#include \"MachDeps.h\"\nx = SIZEOF_HSCHAR\ny = WORD_SIZE_IN_BITS\n");

@@ -210,6 +210,19 @@ All notable changes to BHC are recorded here. The format follows
   `indexWord8ArrayAs…#` primop family and `Data.Foldable.foldr'`.
 - A failed pattern match names its module ("Non-exhaustive patterns in M
   at bytes …").
+- GHC's text codecs: `GHC.IO.Buffer`, `GHC.IO.Encoding` (`.Types`,
+  `.Failure`, `.UTF8`, `.UTF16`) and `GHC.Foreign` (`peekCStringLen`,
+  `withCStringLen`, …); `System.IO` also exports `utf16le` and friends.
+  The process encodings are UTF-8 and a codec's state is `()`.
+- `Data.Type.Coercion`; base's exception types are `Exception` instances;
+  `CString`/`CStringLen` are the synonyms they are in base; `import Foreign`
+  re-exports `Foreign.Marshal.Array`.
+- Record pattern synonyms (`pattern P {f} <- C f where …`), with their
+  field selectors.
+- CPP: `#include "file"` is read from the including file's directory and
+  preprocessed with the current macros.
+- With these, `os-string` builds through hx (11 modules) and its
+  `encodeUtf`/`decodeUtf` round-trip.
 
 ### Changed
 
@@ -217,6 +230,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A type application filled a signature's variables in the wrong order
+  (`trySafe @SomeException` with `trySafe :: Exception e => IO a -> …`
+  instantiated `a`); it now follows GHC: the context's variables first,
+  within a module and across interfaces.
 - `import Prelude hiding (x)` written after another import of `x` brought
   the Prelude's `x` back; a name the module hides from the Prelude can now
   be taken by a (re-exporting) import.

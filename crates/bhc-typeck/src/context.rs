@@ -1272,6 +1272,15 @@ impl TyCtxt {
         match class_name {
             // E.63: Generic/NFData satisfied by any concrete type
             "Generic" | "NFData" if args.len() == 1 => !matches!(&args[0], Ty::Var(_)),
+            // base's own exception types are `Exception`s: os-string's
+            // `trySafe @SomeException` asked for `Exception SomeException`.
+            "Exception" if args.len() == 1 => matches!(&args[0], Ty::Con(c) if matches!(
+                c.name.as_str(),
+                "SomeException" | "SomeAsyncException" | "AsyncException" | "IOException"
+                    | "ErrorCall" | "ArithException" | "ArrayException" | "AssertionFailed"
+                    | "PatternMatchFail" | "BlockedIndefinitelyOnMVar"
+                    | "BlockedIndefinitelyOnSTM" | "Deadlock" | "ExitCode"
+            )),
             // Monad IO is always satisfied; also State, Reader, Writer, RWS
             "Monad" if args.len() == 1 => {
                 if let Ty::Con(tycon) = &args[0] {

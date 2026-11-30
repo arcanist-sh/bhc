@@ -100,6 +100,9 @@ pub struct Parser<'src> {
     src: &'src str,
     /// Current recursion depth (expressions, types, patterns).
     depth: usize,
+    /// Top-level declarations a declaration brings with it (a record
+    /// pattern synonym's field selectors), emitted after it.
+    pending_top_decls: Vec<bhc_ast::Decl>,
     /// Module-declared operator fixities (`infixl 1 \`op\``, `infix 0 ~~>`),
     /// collected in a token pre-scan so declarations work regardless of where
     /// they appear relative to the operator's uses.
@@ -135,6 +138,7 @@ impl<'src> Parser<'src> {
             file_id,
             src,
             depth: 0,
+            pending_top_decls: Vec::new(),
             declared_fixities,
             phantom_rbraces: 0,
             default_sigs: Vec::new(),

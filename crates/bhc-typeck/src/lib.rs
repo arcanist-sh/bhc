@@ -600,6 +600,29 @@ pub fn type_check_module_with_imports(
             ),
         );
 
+        // Foreign.C.String: type CString = Ptr CChar; type CStringLen =
+        // (Ptr CChar, Int). Left opaque, a CStringLen could not be built
+        // or taken apart as the pair it is (GHC.Foreign's withCStringLen).
+        {
+            let cstring = Ty::App(
+                Box::new(Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("Ptr"),
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                ))),
+                Box::new(Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("CChar"),
+                    Kind::Star,
+                ))),
+            );
+            let int_ty = Ty::Con(bhc_types::TyCon::new(Symbol::intern("Int"), Kind::Star));
+            ctx.type_aliases
+                .insert(Symbol::intern("CString"), (vec![], cstring.clone()));
+            ctx.type_aliases.insert(
+                Symbol::intern("CStringLen"),
+                (vec![], Ty::Tuple(vec![cstring, int_ty])),
+            );
+        }
+
         // type Target = (Text, Text)
         ctx.type_aliases.insert(
             Symbol::intern("Target"),

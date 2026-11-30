@@ -733,6 +733,10 @@ const SHORT_BYTESTRING_VIEW: &[&str] = &[
     "sbsToByteArray#",
     "createFromPtr",
     "copyToPtr",
+    "packCString",
+    "packCStringLen",
+    "useAsCString",
+    "useAsCStringLen",
     "concat",
     "splitAt",
     "span",
@@ -786,6 +790,32 @@ const SHORT_BYTESTRING_VIEW: &[&str] = &[
 fn is_view_helper(name: &str) -> bool {
     STATE_VIEW_HELPERS.contains(&name) || matches!(name, "sbsFromByteArray#" | "sbsToByteArray#")
 }
+
+/// Foreign.Marshal.Array's functions.
+const MARSHAL_ARRAY: &[&str] = &[
+    "mallocArray",
+    "mallocArray0",
+    "allocaArray",
+    "allocaArray0",
+    "reallocArray",
+    "reallocArray0",
+    "callocArray",
+    "callocArray0",
+    "peekArray",
+    "peekArray0",
+    "pokeArray",
+    "pokeArray0",
+    "newArray",
+    "newArray0",
+    "withArray",
+    "withArray0",
+    "withArrayLen",
+    "withArrayLen0",
+    "copyArray",
+    "moveArray",
+    "lengthArray0",
+    "advancePtr",
+];
 
 /// The bundled modules an import of a builtin module also brings in, for
 /// the names the builtin's table lacks: `(builtin, companion, its types)`.
@@ -854,6 +884,16 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
+    // System.IO's encodings beyond its builtin `utf8` (os-string imports
+    // `utf16le` from it).
+    (
+        "System.IO",
+        "GHC.IO.Encoding",
+        &["utf16le", "utf16be", "utf16", "utf8_bom", "mkTextEncoding"],
+    ),
+    // `Foreign` and `Foreign.Marshal` re-export Foreign.Marshal.Array.
+    ("Foreign", "Foreign.Marshal.Array", MARSHAL_ARRAY),
+    ("Foreign.Marshal", "Foreign.Marshal.Array", MARSHAL_ARRAY),
     (
         "Control.Exception.Base",
         "Control.Exception.Assert",

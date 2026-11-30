@@ -20,6 +20,11 @@ module Data.ByteString.Short.View
   , sbsToByteArray#
   , createFromPtr
   , copyToPtr
+    -- * C strings
+  , packCString
+  , packCStringLen
+  , useAsCString
+  , useAsCStringLen
     -- * Operations bhc has no strict builtin for
   , concat
   , splitAt
@@ -76,9 +81,11 @@ import Prelude hiding
   )
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Word (Word8)
+import Foreign.C.String (CString, CStringLen)
+import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Foreign.Storable (peekByteOff)
+import Foreign.Storable (peekByteOff, pokeByteOff)
 import GHC.PrimState
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -340,3 +347,34 @@ isValidUtf8 = go . unpack
     continuation 0 ws = go ws
     continuation n (c : ws) | c >= 0x80 && c < 0xC0 = continuation (n - 1) ws
     continuation _ _ = False
+
+-- | The bytes of the NUL-terminated string, copied.
+packCString :: CString -> IO ShortByteString
+packCString p = go 0
+  where
+    go n = do
+      b <- peekByteOff p n :: IO Word8
+      if b == 0 then createFromPtr p n else go (n + 1)
+
+-- | The @n@ bytes at the address, copied.
+packCStringLen :: CStringLen -> IO ShortByteString
+packCStringLen (p, n) = createFromPtr p n
+
+-- | Run an action with a NUL-terminated copy of the bytes.
+useAsCString :: ShortByteString -> (CString -> IO a) -> IO a
+useAsCString sbs f =
+  allocaBytes (n + 1) (\p -> do
+    copyToPtr sbs 0 p n
+    pokeByteOff p n (0 :: Word8)
+    f (castPtr p))
+  where
+    n = length (unpack sbs)
+
+-- | Run an action with a copy of the bytes and their number.
+useAsCStringLen :: ShortByteString -> (CStringLen -> IO a) -> IO a
+useAsCStringLen sbs f =
+  allocaBytes n (\p -> do
+    copyToPtr sbs 0 p n
+    f (castPtr p, n))
+  where
+    n = length (unpack sbs)

@@ -2488,7 +2488,10 @@ pub(crate) fn pattern_error_message(span: Span) -> String {
             span.lo.0,
             span.hi.0
         ),
-        None => format!("Non-exhaustive patterns at bytes {}..{}", span.lo.0, span.hi.0),
+        None => format!(
+            "Non-exhaustive patterns at bytes {}..{}",
+            span.lo.0, span.hi.0
+        ),
     }
 }
 

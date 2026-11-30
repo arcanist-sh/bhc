@@ -141,10 +141,16 @@ impl TypeConverter {
         // sites — the first use pins it, and a second use at a different type
         // errors (`stringify :: a -> Text` from Shared.bhi produced
         // `expected Meta, found Pandoc` in Text.Pandoc.Chunks).
+        // In creation order (the ids are sequential): the context's
+        // variables before the type's, GHC's order for an implicit forall,
+        // which a type application fills in (`trySafe @SomeException`). The
+        // map's own order is arbitrary.
+        let mut mentioned: Vec<TyVar> = self.var_map.values().cloned().collect();
+        mentioned.sort_by_key(|v| v.id);
         let mut all_vars = vars;
-        for var in self.var_map.values() {
+        for var in mentioned {
             if !all_vars.iter().any(|v| v.id == var.id) {
-                all_vars.push(var.clone());
+                all_vars.push(var);
             }
         }
 

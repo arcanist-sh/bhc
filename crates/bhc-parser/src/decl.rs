@@ -116,7 +116,10 @@ impl<'src> Parser<'src> {
                 continue;
             }
             match self.parse_top_decl() {
-                Ok(decl) => decls.push(decl),
+                Ok(decl) => {
+                    decls.push(decl);
+                    decls.append(&mut self.pending_top_decls);
+                }
                 Err(e) => {
                     // Try to recover
                     self.emit(e.to_diagnostic(self.file_id));
@@ -2424,11 +2427,25 @@ impl<'src> Parser<'src> {
             }));
         }
 
-        // Parse zero or more variable arguments
+        // Parse zero or more variable arguments, or a record synonym's
+        // fields: `pattern WS { unWS } <- WindowsString unWS` (os-string).
         let mut args = Vec::new();
-        while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
-            self.advance();
-            args.push(Ident::new(sym));
+        let mut record_fields = false;
+        if self.eat(&TokenKind::LBrace) {
+            record_fields = true;
+            while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
+                self.advance();
+                args.push(Ident::new(sym));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
+                self.advance();
+                args.push(Ident::new(sym));
+            }
         }
 
         // Check direction: `=` (bidirectional) or `<-` (unidirectional)
@@ -2459,6 +2476,35 @@ impl<'src> Parser<'src> {
         }
 
         let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
+
+        // Each field of a record synonym is also a selector:
+        // `unWS (WS unWS) = unWS`.
+        if record_fields {
+            for (i, field) in args.iter().enumerate() {
+                let pats = args
+                    .iter()
+                    .enumerate()
+                    .map(|(j, a)| {
+                        if i == j {
+                            Pat::Var(*a, span)
+                        } else {
+                            Pat::Wildcard(span)
+                        }
+                    })
+                    .collect();
+                self.pending_top_decls.push(Decl::FunBind(FunBind {
+                    doc: None,
+                    name: *field,
+                    clauses: vec![Clause {
+                        pats: vec![Pat::Con(name, pats, span)],
+                        rhs: Rhs::Simple(Expr::Var(*field, span), span),
+                        wheres: Vec::new(),
+                        span,
+                    }],
+                    span,
+                }));
+            }
+        }
 
         Ok(Decl::PatternSynonym(PatternSynonymDecl {
             name,

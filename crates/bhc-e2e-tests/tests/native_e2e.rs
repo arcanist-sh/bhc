@@ -1643,6 +1643,16 @@ fn test_tier3_ghc_primops_native() {
     run_native_test("tier3_io/ghc_primops", Profile::Default);
 }
 
+/// Closure IO model only: GHC.Foreign over the UTF-8/UTF-16 codecs, a
+/// record pattern synonym, type application order, Data.Type.Coercion.
+#[test]
+fn test_tier3_text_codecs_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/text_codecs", Profile::Default);
+}
+
 /// Closure IO model only: ShortByteString through GHC's `SBS` constructor,
 /// its full API, Eq/Show/Monoid, `assert`, Foreign.Marshal.Array.
 #[test]

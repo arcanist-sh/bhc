@@ -212,6 +212,28 @@ pub type ClassFunDep = (Vec<usize>, Vec<usize>);
 /// monad defined as one has its transformer layer in whatever it wraps.
 pub type InterfaceConstructorEntry = (String, u32, u32, Option<String>, bool, Vec<bhc_types::Ty>);
 
+/// A `foreign import capi` lowered to a call of a generated C wrapper, as
+/// GHC compiles it: the wrapper includes the declared headers, so the import
+/// can name a macro or a `static inline` function (hashable's
+/// `hs_XXH3_64bits_withSeed_u64`) or, with `value`, a constant.
+#[derive(Clone, Debug)]
+pub struct CapiStub {
+    /// The wrapper's symbol, which the import calls. It depends only on what
+    /// it wraps, and the driver emits it weak, so two modules importing the
+    /// same thing share it.
+    pub wrapper: String,
+    /// Headers to include (`"HsXXHash.h"`).
+    pub headers: Vec<String>,
+    /// The C entity: a function, a macro, or (`value`) an expression.
+    pub c_name: String,
+    /// `value`: the wrapper returns the entity rather than calling it.
+    pub value: bool,
+    /// `&entity`: the wrapper returns the entity's address.
+    pub address: bool,
+    /// The import's Haskell type.
+    pub ty: bhc_types::Ty,
+}
+
 /// An imported class as threaded from module interfaces: (name, method names,
 /// superclass names, defaulted method names, method arities, parameter count,
 /// superclass parameter indices, method-level schemes). See
@@ -356,6 +378,9 @@ pub struct LowerContext {
     /// not the builtin (Data.Bifunctor's `first` default was Either's builtin
     /// `first`). Absent for every other default, which keeps its bare name.
     pub interface_default_core_names: FxHashMap<(Symbol, Symbol), Symbol>,
+    /// The C wrappers this module's `capi` foreign imports call (in the
+    /// order declared); the driver writes and compiles them.
+    pub capi_stubs: Vec<CapiStub>,
     /// The declared type of each field of a parameterless record loaded from
     /// an interface, with the record's type name — consulted by the type
     /// checker for record updates only (closure IO model).
@@ -449,6 +474,7 @@ impl LowerContext {
             interface_assoc_type_eqs: Vec::new(),
             interface_default_constraints: FxHashMap::default(),
             interface_default_core_names: FxHashMap::default(),
+            capi_stubs: Vec::new(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),

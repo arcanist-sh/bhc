@@ -2227,6 +2227,12 @@ fn test_tier2_imported_over_stub_native() {
     run_native_test("tier2_functions/imported_over_stub", Profile::Default);
 }
 
+/// `foreign import capi` through generated C wrappers.
+#[test]
+fn test_tier3_capi_import_native() {
+    run_native_test("tier3_io/capi_import", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Bifunctor): the Bifunctor class.
 #[test]
 fn test_tier3_bifunctor_class_native() {

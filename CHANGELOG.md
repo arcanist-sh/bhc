@@ -262,7 +262,14 @@ All notable changes to BHC are recorded here. The format follows
   archive (`library-dirs`/`hs-libraries` of its `.conf`, scoped by
   `--package-id`): hx's link step. bhc read every input as source, so no
   hx-built executable could link. (A package's C sources and `capi` imports
-  are not compiled yet: hashable's `hs_XXH3_*` stay unresolved.)
+  are not compiled yet.)
+- `foreign import capi` reaches what only C can: a `static inline`
+  function, a macro or (`value`) a constant from the declared header. As in
+  GHC, each import calls a generated wrapper; bhc writes them per module
+  (`Module.capi.c`, compiled beside the module's object with the package's
+  header directories) for `-c` and whole-program builds alike. hashable's
+  xxHash imports link, and an hx-built program using unordered-containers
+  and hashable runs.
 - `System.IO.fixIO`, for an action that does not use its own result: bhc
   cannot pass a value on unevaluated, so one that does fails with an error.
 

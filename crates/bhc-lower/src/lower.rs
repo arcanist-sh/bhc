@@ -10143,6 +10143,43 @@ fn lower_export(exp: &ast::Export) -> hir::Export {
 /// `[static] [header.h] [&]name`: `"stdlib.h labs"` is `labs`. `None` for
 /// an entity that names no symbol (`""`, `"dynamic"`, `"wrapper"`), when the
 /// Haskell name is used.
+/// The [`crate::context::CapiStub`] for a `capi` import with this entity
+/// string, or `None` when it names no header and is not a `value` (then the
+/// symbol is called directly, as for `ccall`).
+fn capi_stub(
+    entity: Option<&str>,
+    c_name: Symbol,
+    ty: &bhc_types::Ty,
+) -> Option<crate::context::CapiStub> {
+    use std::hash::{Hash, Hasher};
+    let words: Vec<&str> = entity.unwrap_or("").split_whitespace().collect();
+    let headers: Vec<String> = words
+        .iter()
+        .filter(|w| w.ends_with(".h"))
+        .map(|w| (*w).to_string())
+        .collect();
+    let value = words.contains(&"value");
+    let address = words.iter().any(|w| w.starts_with('&'));
+    if headers.is_empty() && !value {
+        return None;
+    }
+    let c_name = c_name.as_str().to_string();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&headers, &c_name, value, address, format!("{ty:?}")).hash(&mut hasher);
+    let ident: String = c_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Some(crate::context::CapiStub {
+        wrapper: format!("bhc_capi_{ident}_{:016x}", hasher.finish()),
+        headers,
+        c_name,
+        value,
+        address,
+        ty: ty.clone(),
+    })
+}
+
 fn c_entity_name(entity: &str) -> Option<String> {
     let name = entity
         .split_whitespace()
@@ -11109,14 +11146,25 @@ fn lower_foreign_decl(
         ast::ForeignSafety::Interruptible => hir::ForeignSafety::Interruptible,
     };
 
+    let mut foreign_name = foreign
+        .external_name
+        .as_ref()
+        .and_then(|s| c_entity_name(s))
+        .map_or(foreign.name.name, |s| Symbol::intern(&s));
+    // `capi` with a header (or `value`): the import calls a C wrapper that
+    // includes it, as GHC compiles it, so a macro or `static inline` function
+    // is reachable.
+    if foreign.convention.as_str() == "capi" {
+        if let Some(stub) = capi_stub(foreign.external_name.as_deref(), foreign_name, &ty.ty) {
+            foreign_name = Symbol::intern(&stub.wrapper);
+            ctx.capi_stubs.push(stub);
+        }
+    }
+
     Ok(hir::ForeignDecl {
         id: def_id,
         name: foreign.name.name,
-        foreign_name: foreign
-            .external_name
-            .as_ref()
-            .and_then(|s| c_entity_name(s))
-            .map_or(foreign.name.name, |s| Symbol::intern(&s)),
+        foreign_name,
         convention,
         safety,
         ty,

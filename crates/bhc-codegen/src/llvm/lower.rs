@@ -70267,6 +70267,36 @@ fn rts_function_id_of(name: &str) -> Option<VarId> {
     }
 }
 
+/// The C parameter and result types bhc passes and expects at a foreign
+/// call of this Haskell type (an `IO` result unwrapped; `None` for no
+/// result): the prototype a generated `capi` wrapper must have so the call
+/// and the wrapper agree on widths. C converts to the wrapped entity's own
+/// types inside the wrapper, as in GHC's `capi` stubs.
+#[must_use]
+pub fn ffi_c_signature(ty: &Ty) -> (Vec<&'static str>, Option<&'static str>) {
+    fn c(t: FfiType) -> Option<&'static str> {
+        match t {
+            FfiType::Int8 => Some("int8_t"),
+            FfiType::Int32 => Some("int32_t"),
+            FfiType::Int64 => Some("int64_t"),
+            FfiType::Float => Some("float"),
+            FfiType::Double => Some("double"),
+            FfiType::Ptr => Some("void *"),
+            FfiType::Void => None,
+        }
+    }
+    let mut params = Vec::new();
+    let mut current = ty;
+    while let Ty::Forall(_, body) = current {
+        current = body;
+    }
+    while let Ty::Fun(arg, ret) = current {
+        params.push(c(Lowering::haskell_type_to_ffi(arg)).unwrap_or("void *"));
+        current = ret;
+    }
+    (params, c(Lowering::unwrap_io_type(current)))
+}
+
 /// Whether `name` is a name codegen would intercept as a builtin, primop, or
 /// RTS function (rather than resolve as an ordinary/imported symbol). Used by
 /// name resolution to qualify a builtin-named import so it is not shadowed.

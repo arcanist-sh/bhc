@@ -2776,6 +2776,12 @@ impl<'src> Parser<'src> {
         let start = self.current_span();
         self.expect(&TokenKind::Newtype)?;
 
+        // `newtype instance F A = C x`: a data family instance with one
+        // constructor, as `data instance` (hashable's `HashArgs One a`).
+        if self.check(&TokenKind::Instance) {
+            return self.parse_data_instance_decl(start, doc);
+        }
+
         // `newtype (f :.: g) p` is written prefix as `newtype (:.:) f g p`.
         let name = self.parse_conid_or_op()?;
         let params = self.parse_ty_var_list()?;

@@ -8427,6 +8427,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.ByteString.Builder.Prim",
     "Data.ByteString.Builder.Extra",
     "Data.ByteString.Short.View",
+    "Data.ByteString.Internal.View",
     "Data.Functor.Const",
     "Data.Complex",
     "Data.Fixed",
@@ -8528,6 +8529,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Builder/Extra.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Extra.hs"),
+    ),
+    (
+        "Data/ByteString/Internal/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/View.hs"),
     ),
     (
         "Data/ByteString/Short/View.hs",

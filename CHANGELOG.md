@@ -221,8 +221,14 @@ All notable changes to BHC are recorded here. The format follows
   field selectors.
 - CPP: `#include "file"` is read from the including file's directory and
   preprocessed with the current macros.
-- With these, `os-string` builds through hx (11 modules) and its
+- With these, `os-string` builds (11 modules; through hx it needs hx's fix
+  for imports in `#include`d files, arcanist-sh/hx#96) and its
   `encodeUtf`/`decodeUtf` round-trip.
+- GHC's `Word#`/`Int#` arithmetic and bit primops (`timesWord2#`, `xor#`,
+  `byteSwap#`, shifts, narrowing, `popCnt#`, `clz#`, …) in `GHC.PrimOps`.
+- bytestring's `BS` constructor and pattern (copying views over a
+  `ForeignPtr`); a constructor view may have several fields.
+- `newtype instance` declarations (as `data instance`).
 
 ### Changed
 

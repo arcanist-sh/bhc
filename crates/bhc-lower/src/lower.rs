@@ -9224,10 +9224,16 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
             let con_name = ident.name;
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
-            if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| pats.len() == 1) {
+            if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| !pats.is_empty()) {
+                // A view of several fields answers them as a tuple (`BS fp n`).
+                let target = if pats.len() == 1 {
+                    pats[0].clone()
+                } else {
+                    ast::Pat::Tuple(pats.clone(), *span)
+                };
                 let view = ast::Pat::View(
                     Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
-                    Box::new(pats[0].clone()),
+                    Box::new(target),
                     *span,
                 );
                 return lower_pat(ctx, &view);
@@ -9365,10 +9371,15 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
         ast::Pat::QualCon(module_name, ident, pats, span) => {
             // `GHCST.ST m`: GHC's `ST` constructor, qualified (see
             // `state_view_con`).
-            if let Some((_, to)) = state_view_con(ctx, ident.name).filter(|_| pats.len() == 1) {
+            if let Some((_, to)) = state_view_con(ctx, ident.name).filter(|_| !pats.is_empty()) {
+                let target = if pats.len() == 1 {
+                    pats[0].clone()
+                } else {
+                    ast::Pat::Tuple(pats.clone(), *span)
+                };
                 let view = ast::Pat::View(
                     Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
-                    Box::new(pats[0].clone()),
+                    Box::new(target),
                     *span,
                 );
                 return lower_pat(ctx, &view);
@@ -9694,6 +9705,9 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
         "ST" => ("stFromState#", "stToState#"),
         // GHC's `SBS :: ByteArray# -> ShortByteString` (Data.ByteString.Short.View).
         "SBS" => ("sbsFromByteArray#", "sbsToByteArray#"),
+        // bytestring's `BS :: ForeignPtr Word8 -> Int -> ByteString`
+        // (Data.ByteString.Internal.View); its pattern views a pair.
+        "BS" => ("bsFromForeignPtr#", "bsToForeignPtr#"),
         _ => return None,
     };
     ctx.lookup_constructor(name).is_none().then_some(names)

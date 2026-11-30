@@ -1050,6 +1050,65 @@ fn lower_fold_map_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core:
     ))
 }
 
+/// `Data.Foldable.fold xs`, which has a type but no builtin implementation:
+/// `foldr mappend mempty xs` over the Monoid of the occurrence type `t m ->
+/// m` (`concat` at a list Monoid). async's `replicateConcurrently_` folds a
+/// list of `Concurrently ()`.
+fn lower_fold_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(container, result) = &occ else {
+        return None;
+    };
+    // The Monoid is the container's element type, which the argument fixes
+    // when the stub's loose result type does not (`[Acc] -> ?r`).
+    let element = match ctx.expand_type_aliases(container) {
+        Ty::List(m) => Some(m.as_ref().clone()),
+        Ty::App(_, m) => Some(m.as_ref().clone()),
+        _ => None,
+    };
+    let m_ty = match (ctx.expand_type_aliases(result), element) {
+        (Ty::Var(_), Some(m)) => ctx.expand_type_aliases(&m),
+        (r, _) => r,
+    };
+    let builtin = |name: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    if matches!(m_ty, Ty::List(_)) {
+        return Some(builtin("concat"));
+    }
+    let monoid = Symbol::intern("Monoid");
+    let dict_expr = match &m_ty {
+        Ty::Var(_) => core::Expr::Var(ctx.lookup_dict(monoid)?.clone(), span),
+        t if has_concrete_head(t) => {
+            ctx.resolve_dictionary(&Constraint::new(monoid, t.clone(), span), span)?
+        }
+        _ => return None,
+    };
+    let dict_var = ctx.fresh_var("$dFold", Ty::Error, span);
+    let mappend =
+        ctx.select_method_from_dict(&dict_var, monoid, Symbol::intern("mappend"), span)?;
+    let mempty = ctx.select_method_from_dict(&dict_var, monoid, Symbol::intern("mempty"), span)?;
+    let xs = ctx.fresh_var("$fold_xs", Ty::Error, span);
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let body = app(
+        app(app(builtin("foldr"), mappend), mempty),
+        core::Expr::Var(xs.clone(), span),
+    );
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dict_var, Box::new(dict_expr))),
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
+        span,
+    ))
+}
+
 /// Lower a variable reference to Core.
 ///
 /// This handles several cases:
@@ -2043,6 +2102,16 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             "foldMap" | "F.foldMap" | "Data.Foldable.foldMap"
         ) {
             if let Some(lam) = lower_fold_map_via_monoid(ctx, def_ref.span) {
+                return Ok(lam);
+            }
+        }
+        // The builtin `fold`, or the builtin table's stub of it (named by its
+        // module), not a program's own function of that name.
+        if name.as_str() == "Data.Foldable.fold"
+            || (name.as_str() == "fold"
+                && bhc_index::Idx::index(def_ref.def_id) < crate::BUILTIN_DEF_LIMIT)
+        {
+            if let Some(lam) = lower_fold_via_monoid(ctx, def_ref.span) {
                 return Ok(lam);
             }
         }

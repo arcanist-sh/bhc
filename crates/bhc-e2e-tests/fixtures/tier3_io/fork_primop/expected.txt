@@ -1,0 +1,6 @@
+42
+(True,False)
+caught Stop
+thread blocked indefinitely in an MVar operation
+caught STM block
+killed: thread killed

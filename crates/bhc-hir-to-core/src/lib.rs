@@ -47,6 +47,12 @@ pub struct DefInfo {
 /// Map from `DefId` to definition information.
 pub type DefMap = IndexMap<DefId, DefInfo>;
 
+/// Every builtin definition has a DefId below this; the first user or
+/// imported definition is allocated at it. Mirrors
+/// `bhc_lower::BUILTIN_DEF_LIMIT` (this crate does not depend on bhc-lower;
+/// a bhc-driver test holds the two equal).
+pub const BUILTIN_DEF_LIMIT: usize = 12323;
+
 /// Map from `DefId` to type scheme (from type checker).
 pub type TypeSchemeMap = FxHashMap<DefId, Scheme>;
 
@@ -123,6 +129,21 @@ pub type ImportedDefaultConstraints = rustc_hash::FxHashMap<
 /// an imported class that uses a default supplies them.
 pub fn set_imported_default_constraints(map: ImportedDefaultConstraints) {
     IMPORTED_DEFAULT_CONSTRAINTS.with(|m| *m.borrow_mut() = map);
+}
+
+thread_local! {
+    static IMPORTED_DEFAULT_CORE_NAMES: std::cell::RefCell<
+        rustc_hash::FxHashMap<(bhc_intern::Symbol, bhc_intern::Symbol), bhc_intern::Symbol>,
+    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// The next module's imported class defaults that have module-qualified Core
+/// names, by (class, method) (bhc-lower's `interface_default_core_names`),
+/// consumed by [`lower_module_with_imports`].
+pub fn set_imported_default_core_names(
+    map: rustc_hash::FxHashMap<(bhc_intern::Symbol, bhc_intern::Symbol), bhc_intern::Symbol>,
+) {
+    IMPORTED_DEFAULT_CORE_NAMES.with(|m| *m.borrow_mut() = map);
 }
 
 thread_local! {
@@ -282,6 +303,8 @@ pub fn lower_module_with_imports(
 
     // AFTER register_lowered_builtins — it clears var_map, which would wipe
     // the synthetic $instance_* method vars registered here.
+    ctx.default_core_names =
+        IMPORTED_DEFAULT_CORE_NAMES.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if let Some((classes, instances)) = imported_instances {
         ctx.register_imported_instances(classes, instances);
     }

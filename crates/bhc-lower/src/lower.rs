@@ -2621,6 +2621,7 @@ fn register_standard_module_exports(
             "withForeignPtr",
         ],
         "GHC.Conc" => &[
+            "ThreadId",
             "forkIO",
             "killThread",
             "threadDelay",
@@ -9762,6 +9763,8 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
         "IS" => ("integerFromIS#", "integerIS#"),
         "IP" => ("integerFromIP#", "integerIP#"),
         "IN" => ("integerFromIN#", "integerIN#"),
+        // GHC.Conc's `ThreadId :: ThreadId# -> ThreadId` (GHC.Conc.Fork).
+        "ThreadId" => ("threadIdFromId#", "threadIdToId#"),
         _ => return None,
     };
     // Only when the conversions are in scope, which an import of the module

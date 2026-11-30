@@ -889,8 +889,20 @@ fn is_view_helper(name: &str) -> bool {
                 | "integerIS#"
                 | "integerIP#"
                 | "integerIN#"
+                | "threadIdFromId#"
+                | "threadIdToId#"
         )
 }
+
+/// GHC.Conc.Fork's names: the forking primops and the conversions behind
+/// GHC.Conc's `ThreadId` constructor.
+const FORK_PRIMOPS: &[&str] = &[
+    "ThreadId#",
+    "fork#",
+    "forkOn#",
+    "threadIdFromId#",
+    "threadIdToId#",
+];
 
 /// Foreign.Marshal.Array's functions.
 const MARSHAL_ARRAY: &[&str] = &[
@@ -1014,6 +1026,22 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
+    (
+        "Control.Exception",
+        "Control.Exception.Async",
+        &[
+            "BlockedIndefinitelyOnMVar",
+            "BlockedIndefinitelyOnSTM",
+            "asyncExceptionToException",
+            "asyncExceptionFromException",
+        ],
+    ),
+    ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
+    ("System.IO", "System.IO.Fix", &["fixIO"]),
+    ("GHC.Conc", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Exts", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Base", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Prim", "GHC.Conc.Fork", FORK_PRIMOPS),
     (
         "Data.Tuple",
         "Data.Tuple.Solo",

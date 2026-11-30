@@ -25,6 +25,17 @@ instance Num a => Monoid (Sum a) where
   mempty = Sum 0
 
 -- | Monoid under multiplication.
+-- | Arithmetic on the wrapped numbers, as base's derived instance: @'Sum' 1
+-- + 2@ is @'Sum' 3@, and a literal is a 'Sum'.
+instance Num a => Num (Sum a) where
+  Sum a + Sum b = Sum (a + b)
+  Sum a - Sum b = Sum (a - b)
+  Sum a * Sum b = Sum (a * b)
+  negate (Sum a) = Sum (negate a)
+  abs (Sum a) = Sum (abs a)
+  signum (Sum a) = Sum (signum a)
+  fromInteger n = Sum (fromInteger n)
+
 newtype Product a = Product { getProduct :: a } deriving (Eq, Ord, Show)
 
 instance Num a => Semigroup (Product a) where
@@ -34,6 +45,17 @@ instance Num a => Monoid (Product a) where
   mempty = Product 1
 
 -- | Boolean monoid under conjunction ('&&').
+-- | Arithmetic on the wrapped numbers, as base's derived instance: @'Product' 1
+-- + 2@ is @'Product' 3@, and a literal is a 'Product'.
+instance Num a => Num (Product a) where
+  Product a + Product b = Product (a + b)
+  Product a - Product b = Product (a - b)
+  Product a * Product b = Product (a * b)
+  negate (Product a) = Product (negate a)
+  abs (Product a) = Product (abs a)
+  signum (Product a) = Product (signum a)
+  fromInteger n = Product (fromInteger n)
+
 newtype All = All { getAll :: Bool } deriving (Eq, Ord, Show)
 
 instance Semigroup All where

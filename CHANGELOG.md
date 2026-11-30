@@ -249,6 +249,16 @@ All notable changes to BHC are recorded here. The format follows
   `stimesIdempotent` and `stimesIdempotentMonoid`; `Data.Data`'s `gcast1`
   and `gcast2`, which always answer `Nothing` (no `Typeable` evidence to
   compare with).
+- `Data.Bifunctor` is base's class (`bimap`, `first`, `second`, with pair,
+  triple and `Either` instances and user instances); `bimap` had no
+  implementation. `Data.Foldable.fold` (at any Monoid; it had none either),
+  `Num` for `Sum` and `Product`, `fork#`/`forkOn#` and GHC.Conc's `ThreadId`
+  constructor, `GHC.IO.unsafeUnmask`, `BlockedIndefinitelyOnMVar`/`OnSTM`,
+  `asyncExceptionToException`/`FromException`. With them every module of
+  `async`'s library compiles (hx then fails linking its benchmark programs:
+  bhc does not link object files yet).
+- `System.IO.fixIO`, for an action that does not use its own result: bhc
+  cannot pass a value on unevaluated, so one that does fails with an error.
 
 ### Changed
 
@@ -274,6 +284,12 @@ All notable changes to BHC are recorded here. The format follows
   a `do` block's `let` was ignored.
 - Codegen's raw address conversions go through named boundary helpers; the
   boundary lint failed since the foreign-memory primitives.
+- A bodiless `#define X` expanded to `1` in code; it expands to nothing, as
+  in cpp (async's `CALLSTACK`), and `#if X` stays true.
+- An imported constructor replaces one of bhc's placeholders for external
+  packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
+- Under `-c`, an imported class-body default named like a builtin (`first`)
+  called the builtin.
 
 - With two constraints of one class in an instance context (`instance
   (GSum a, GSum b) => …`), a method used at `a` could take `b`'s

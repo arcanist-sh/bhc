@@ -265,6 +265,11 @@ pub struct LowerContext {
     current_scope: ScopeId,
     /// Definition information.
     pub defs: DefMap,
+    /// The placeholder constructors `define_stubs` declares for external
+    /// packages (X11's `Full`, System.Posix's `Default`, …). They are
+    /// defined as constructors, with their arities, but are stubs: a real
+    /// import of the same name replaces them.
+    stub_constructors: FxHashSet<DefId>,
     /// The Prelude's own value bindings, as defined before any module is
     /// lowered. A module may define a `show` or an `==` of its own, which
     /// shadows the unqualified name; `Prelude.show` still means this one.
@@ -345,6 +350,12 @@ pub struct LowerContext {
     /// variables they are written in (BHC-BRIEF-0010).
     pub interface_default_constraints:
         FxHashMap<(Symbol, Symbol), (Vec<bhc_types::TyVar>, Vec<bhc_types::Constraint>)>,
+    /// The Core name of an imported class-body default whose method name is
+    /// also a codegen builtin, by (class, method): module-qualified, as an
+    /// imported value of such a name is, so codegen calls the default and
+    /// not the builtin (Data.Bifunctor's `first` default was Either's builtin
+    /// `first`). Absent for every other default, which keeps its bare name.
+    pub interface_default_core_names: FxHashMap<(Symbol, Symbol), Symbol>,
     /// The declared type of each field of a parameterless record loaded from
     /// an interface, with the record's type name — consulted by the type
     /// checker for record updates only (closure IO model).
@@ -424,6 +435,7 @@ impl LowerContext {
             scopes: vec![root_scope],
             current_scope: ScopeId::new(0),
             defs: IndexMap::default(),
+            stub_constructors: FxHashSet::default(),
             interface_type_aliases: Vec::new(),
             interface_symbols: Vec::new(),
             interface_value_modules: FxHashMap::default(),
@@ -436,6 +448,7 @@ impl LowerContext {
             interface_instances: Vec::new(),
             interface_assoc_type_eqs: Vec::new(),
             interface_default_constraints: FxHashMap::default(),
+            interface_default_core_names: FxHashMap::default(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),
@@ -2299,6 +2312,7 @@ impl LowerContext {
             let def_id = self.fresh_def_id();
             self.define_constructor(def_id, sym, Span::default(), *arity);
             self.bind_constructor(sym, def_id);
+            self.stub_constructors.insert(def_id);
         }
 
         // Stub functions from external packages
@@ -2716,9 +2730,11 @@ impl LowerContext {
     /// Checks if a definition is a stub (external package placeholder).
     #[must_use]
     pub fn is_stub(&self, def_id: DefId) -> bool {
-        self.defs
-            .get(&def_id)
-            .is_some_and(|info| info.kind.is_stub())
+        self.stub_constructors.contains(&def_id)
+            || self
+                .defs
+                .get(&def_id)
+                .is_some_and(|info| info.kind.is_stub())
     }
 
     /// Gets the `DefKind` for a definition.

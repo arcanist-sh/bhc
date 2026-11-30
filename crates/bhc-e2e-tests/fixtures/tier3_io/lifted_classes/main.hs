@@ -1,12 +1,14 @@
 -- deepseq's NFData1/NFData2, Show2's liftShowList2, Data.Semigroup's
 -- stimesIdempotent(Monoid), Data.Data's gcast1 and Data.Bifoldable
--- (unordered-containers).
+-- and Num on Sum/Product (unordered-containers).
 module Main where
 
 import Control.DeepSeq (NFData (..), NFData1 (..), NFData2 (..), rnf1, rnf2)
 import Data.Bifoldable (Bifoldable (..), biList, bilength, bisum)
 import Data.Data (gcast1)
+import Data.Monoid (Product (..), Sum (..))
 import Data.Semigroup (stimesIdempotent, stimesIdempotentMonoid)
+import System.IO (fixIO)
 import Data.Functor.Classes (Show2 (..), showsPrec2)
 
 data Pair a b = Pair a b
@@ -41,3 +43,6 @@ main = do
   print (bifoldr (:) (\b acc -> b * 10 : acc) [] (Pair 1 (2 :: Int)))
   print (biList (Left 'q' :: Either Char Char), biList ('a', 'b'))
   print (bilength (Pair 'a' True), bisum (4 :: Int, 5))
+  print (foldMap (\x -> if x == 'a' then Sum (1 :: Int) else Sum 0) "banana" == 3)
+  print (getProduct (Product 4 * 5 :: Product Int))
+  fixIO (\_ -> return (5 :: Int)) >>= print

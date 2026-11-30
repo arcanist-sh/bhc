@@ -506,13 +506,12 @@ impl CppPreprocessor {
                 });
             }
 
-            if value.is_empty() {
-                self.config.defines.insert(name.to_string(), MacroDef::Flag);
-            } else {
-                self.config
-                    .defines
-                    .insert(name.to_string(), MacroDef::Object(value.to_string()));
-            }
+            // An empty body is still an object macro: in code it expands to
+            // nothing (async's `#define CALLSTACK` before a signature's
+            // context), not to the `1` a command-line flag stands for.
+            self.config
+                .defines
+                .insert(name.to_string(), MacroDef::Object(value.to_string()));
         }
 
         Ok(())
@@ -746,6 +745,8 @@ impl CppPreprocessor {
                 if let Some(def) = self.config.defines.get(&word) {
                     match def {
                         MacroDef::Flag => result.push('1'),
+                        // `#if X` of a bodiless `#define X`, as before: true.
+                        MacroDef::Object(val) if val.trim().is_empty() => result.push('1'),
                         MacroDef::Object(val) => result.push_str(val),
                         MacroDef::Function(params, body) => {
                             // Check for args
@@ -1535,6 +1536,20 @@ mod tests {
         assert!(out.contains("p = 42"), "{out}");
         assert!(!out.contains("w = "), "{out}");
         assert!(out.contains("main = 1"), "{out}");
+    }
+
+    #[test]
+    fn bodiless_define_expands_to_nothing_in_code() {
+        // async's `#define CALLSTACK` (without DEBUG_AUTO_LABEL) before a
+        // signature's context; `#if` of such a macro is still true.
+        let out = preprocess(
+            "#define CALLSTACK
+f ::\n  CALLSTACK\n  Num a => a\n#if CALLSTACK\nyes = 1\n#endif\n",
+        );
+        assert!(!out.contains("CALLSTACK"), "{out}");
+        assert!(out.contains("  Num a => a"), "{out}");
+        assert!(out.contains("yes = 1"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "1"), "{out}");
     }
 
     #[test]

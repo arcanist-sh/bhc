@@ -1986,6 +1986,9 @@ impl Compiler {
         bhc_hir_to_core::set_imported_default_constraints(
             lower_ctx.interface_default_constraints.clone(),
         );
+        bhc_hir_to_core::set_imported_default_core_names(
+            lower_ctx.interface_default_core_names.clone(),
+        );
         let mut core = bhc_hir_to_core::lower_module_with_imports(
             hir,
             Some(&def_map),
@@ -4557,6 +4560,7 @@ impl Compiler {
                 ctx.interface_class_fundeps
                     .insert(class_name, class.fundeps.clone());
             }
+            record_default_core_names(ctx, class_name, &defaulted_names, &module_name);
             ctx.interface_classes.push((
                 class_name,
                 method_names,
@@ -4578,7 +4582,7 @@ impl Compiler {
                 .push((name, module_name.clone(), im.arity));
         }
         for cd in &iface.class_defaults {
-            let name = Symbol::intern(&cd.name);
+            let name = default_core_name(&cd.name, &module_name);
             if known_symbols.contains(&(name, module_name.clone())) {
                 continue;
             }
@@ -5398,6 +5402,7 @@ impl Compiler {
                 .map(|m| Symbol::intern(&m.name))
                 .collect();
             record_default_constraints(ctx, class, &mut converter);
+            record_default_core_names(ctx, class_name, &defaulted_names, module_name);
             // See the flat-dir loader: instance heads split by this count.
             ctx.register_class_param_count(class_name, class.params.len().max(1));
             if !class.fundeps.is_empty() {
@@ -5434,7 +5439,7 @@ impl Compiler {
         // omit the method.
         for cd in &iface.class_defaults {
             ctx.interface_symbols.push((
-                Symbol::intern(&cd.name),
+                default_core_name(&cd.name, module_name),
                 module_name.to_string(),
                 cd.arity,
             ));
@@ -7730,6 +7735,35 @@ fn resolve_interface_in(
     None
 }
 
+/// The Core name of an imported class-body default: module-qualified when
+/// its method name is also a codegen builtin (as for an imported value), else
+/// the bare name. Its extern (`interface_symbols`) and the variable
+/// hir-to-core gives it must agree.
+fn default_core_name(method: &str, module: &str) -> Symbol {
+    if shadows_codegen_builtin(method) {
+        Symbol::intern(&format!("{module}.{method}"))
+    } else {
+        Symbol::intern(method)
+    }
+}
+
+/// Record [`default_core_name`] for each of a class's defaulted methods
+/// whose name it qualifies.
+fn record_default_core_names(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    defaulted: &[Symbol],
+    module: &str,
+) {
+    for method in defaulted {
+        let core = default_core_name(method.as_str(), module);
+        if core != *method {
+            ctx.interface_default_core_names
+                .insert((class, *method), core);
+        }
+    }
+}
+
 /// Resolve `module`'s interface from a registered package's `import-dirs`
 /// whether or not the package exposes it: the origin of a re-export from one
 /// of the package's exposed modules.
@@ -8512,6 +8546,10 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Product",
     "GHC.Fingerprint.Type",
     "Control.Exception.Assert",
+    "Control.Exception.Async",
+    "GHC.Conc.Fork",
+    "GHC.IO.Unmask",
+    "System.IO.Fix",
     "Control.DeepSeq.Lifted",
     "Data.Semigroup.Idempotent",
     "GHC.Generics",
@@ -8519,6 +8557,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Tree",
     "Data.Functor.Classes",
     "Data.Bifoldable",
+    "Data.Bifunctor",
     "Data.Ix",
     "Data.Array",
     "Data.Array.IArray",
@@ -8695,8 +8734,28 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Assert.hs"),
     ),
     (
+        "Control/Exception/Async.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Async.hs"),
+    ),
+    (
+        "GHC/Conc/Fork.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Conc/Fork.hs"),
+    ),
+    (
+        "GHC/IO/Unmask.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Unmask.hs"),
+    ),
+    (
+        "System/IO/Fix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/IO/Fix.hs"),
+    ),
+    (
         "Control/DeepSeq/Lifted.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/DeepSeq/Lifted.hs"),
+    ),
+    (
+        "Data/Bifunctor.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bifunctor.hs"),
     ),
     (
         "Data/Bifoldable.hs",
@@ -9256,6 +9315,28 @@ exposed-modules: Data.Text Data.Text.Internal
         assert!(resolve_interface_in("Data.Hidden", &[], std::slice::from_ref(&pkg)).is_none());
         // Exposed but the file is absent → still None (no panic).
         assert!(resolve_interface_in("Data.Public", &[], &[pkg]).is_none());
+    }
+
+    #[test]
+    fn imported_default_named_like_a_builtin_is_qualified() {
+        // Data.Bifunctor's `first` default: bare, codegen called Either's
+        // builtin `first` instead (pandoc's `Bifunctor.first` in readWithM).
+        assert_eq!(
+            default_core_name("first", "Data.Bifunctor").as_str(),
+            "Data.Bifunctor.first"
+        );
+        assert_eq!(
+            default_core_name("bimap", "Data.Bifunctor").as_str(),
+            "bimap"
+        );
+    }
+
+    #[test]
+    fn builtin_def_limit_agrees_across_crates() {
+        assert_eq!(
+            bhc_hir_to_core::BUILTIN_DEF_LIMIT,
+            bhc_lower::BUILTIN_DEF_LIMIT
+        );
     }
 
     #[test]

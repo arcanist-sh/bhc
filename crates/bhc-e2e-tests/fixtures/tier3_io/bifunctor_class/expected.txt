@@ -1,0 +1,7 @@
+Left 4
+(3,True)
+("abc",False)
+Left "5"
+Right 42
+Right 40
+('x',-1,"ba")

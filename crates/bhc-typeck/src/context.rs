@@ -9498,6 +9498,7 @@ impl TyCtxt {
             self.env.insert_global(def_info.id, scheme);
         }
         self.register_short_bytestring_ops(defs);
+        self.register_foldable_stub_schemes(defs);
     }
 
     /// The `Data.ByteString.Short` operations bhc implements as the strict
@@ -9541,6 +9542,41 @@ impl TyCtxt {
                 ..strict.clone()
             };
             self.env.insert_global(def_info.id, scheme);
+        }
+    }
+
+    /// A qualified `Data.Foldable` name with no definition of its own (the
+    /// builtin table's stub, `F.fold`) takes the builtin's scheme, so its
+    /// result has a type: untyped, `print (F.fold [Acc …])` showed an
+    /// address. hir-to-core implements the stub (`lower_fold_via_monoid`).
+    fn register_foldable_stub_schemes(&mut self, defs: &crate::DefMap) {
+        // The first definition of each name: builtins come first, before a
+        // program's own `fold`.
+        let mut by_name: FxHashMap<&str, DefId> = FxHashMap::default();
+        for d in defs.values() {
+            by_name.entry(d.name.as_str()).or_insert(d.id);
+        }
+        for (stub, builtin) in [("Data.Foldable.fold", "fold")] {
+            let Some(scheme) = by_name
+                .get(builtin)
+                .and_then(|id| self.env.lookup_global(*id))
+                .cloned()
+            else {
+                continue;
+            };
+            // Every stub of that name: a qualified and an unqualified import
+            // each make their own.
+            for d in defs.values().filter(|d| d.name.as_str() == stub) {
+                // Only the stub's placeholder `forall a. a`.
+                if self
+                    .env
+                    .lookup_global(d.id)
+                    .is_some_and(|existing| !matches!(existing.ty, Ty::Var(_)))
+                {
+                    continue;
+                }
+                self.env.insert_global(d.id, scheme.clone());
+            }
         }
     }
 

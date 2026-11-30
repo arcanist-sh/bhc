@@ -1389,7 +1389,14 @@ pub fn register_imported_names(
             && ctx
                 .lookup_type(name)
                 .is_some_and(|existing| is_builtin_def(existing) && existing != def_id);
-        if !import.qualified && (ctx.lookup_type(name).is_none() || bundled_over_builtin) {
+        // A placeholder for an external package's type (`define_stubs`)
+        // never keeps a real import's name.
+        let over_stub = ctx
+            .lookup_type(name)
+            .is_some_and(|existing| ctx.is_stub(existing));
+        if !import.qualified
+            && (ctx.lookup_type(name).is_none() || bundled_over_builtin || over_stub)
+        {
             ctx.bind_type(name, def_id);
         }
     }
@@ -1404,7 +1411,15 @@ pub fn register_imported_names(
             && ctx
                 .lookup_constructor(name)
                 .is_some_and(|existing| is_builtin_def(existing) && existing != info.def_id);
-        if !import.qualified && (ctx.lookup_constructor(name).is_none() || bundled_over_builtin) {
+        // Nor a placeholder constructor a real one's: X11's stub `Full`
+        // shadowed unordered-containers' `HashMap`'s `Full`, typing its
+        // matches and applications as the stub's.
+        let over_stub = ctx
+            .lookup_constructor(name)
+            .is_some_and(|existing| ctx.is_stub(existing));
+        if !import.qualified
+            && (ctx.lookup_constructor(name).is_none() || bundled_over_builtin || over_stub)
+        {
             ctx.bind_constructor(name, info.def_id);
         }
     }

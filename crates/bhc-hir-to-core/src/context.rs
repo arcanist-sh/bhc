@@ -101,6 +101,9 @@ pub struct LowerContext {
     /// The type checker's `sig_var_origins` for this module
     /// (`crate::set_sig_var_origins`).
     pub(crate) sig_var_origins: FxHashMap<u32, u32>,
+    /// Imported class defaults with module-qualified Core names, by (class,
+    /// method) (`crate::set_imported_default_core_names`).
+    pub(crate) default_core_names: FxHashMap<(Symbol, Symbol), Symbol>,
     /// While lowering a hand-written Show instance's `$instance_showt_T`
     /// (BHC-BRIEF-0008): its `targs` parameter, and the position among the
     /// head type's arguments of each head variable (by id).
@@ -342,6 +345,7 @@ impl LowerContext {
             expr_types: FxHashMap::default(),
             resolved_expr_types: FxHashMap::default(),
             sig_var_origins: FxHashMap::default(),
+            default_core_names: FxHashMap::default(),
             show_targs: None,
             module_name: Symbol::intern("Main"),
             binder_types: FxHashMap::default(),
@@ -5745,7 +5749,14 @@ impl LowerContext {
             for method in defaulted_names {
                 let def_id = DefId::new(next_default_id);
                 next_default_id += 1;
-                let var = self.named_var(*method, Ty::Error);
+                // A default named like a codegen builtin is the module-
+                // qualified extern (`Data.Bifunctor.first`), else the builtin.
+                let core = self
+                    .default_core_names
+                    .get(&(*class_name, *method))
+                    .copied()
+                    .unwrap_or(*method);
+                let var = self.named_var(core, Ty::Error);
                 self.register_var(def_id, var);
                 defaults.insert(*method, def_id);
             }

@@ -2215,6 +2215,37 @@ fn test_tier2_local_param_types() {
     run_native_test("tier2_functions/local_param_types", Profile::Default);
 }
 
+/// Data.Foldable's `fold` at user and list Monoids.
+#[test]
+fn test_tier2_foldable_fold() {
+    run_native_test("tier2_functions/foldable_fold", Profile::Default);
+}
+
+/// An imported constructor replaces a same-named external-package stub.
+#[test]
+fn test_tier2_imported_over_stub_native() {
+    run_native_test("tier2_functions/imported_over_stub", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Bifunctor): the Bifunctor class.
+#[test]
+fn test_tier3_bifunctor_class_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bifunctor_class", Profile::Default);
+}
+
+/// Closure IO model only (companion imports): async's rawForkIO through
+/// fork#, its async exception conversions, BlockedIndefinitelyOnMVar/STM.
+#[test]
+fn test_tier3_fork_primop_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/fork_primop", Profile::Default);
+}
+
 /// Closure IO model only (companion imports): deepseq's NFData1/NFData2,
 /// Show2's liftShowList2.
 #[test]

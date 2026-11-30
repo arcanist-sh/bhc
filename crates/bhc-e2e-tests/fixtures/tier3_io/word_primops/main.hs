@@ -25,6 +25,10 @@ newtype instance Box Int = IntBox Int
 unbox :: Box Int -> Int
 unbox (IntBox n) = n
 
+-- `tagToEnum#` at Bool (unordered-containers' `unsafeSameArray`).
+sameInt :: Int -> Int -> Bool
+sameInt (I# a) (I# b) = tagToEnum# (a ==# b)
+
 main :: IO ()
 main = do
   print (hiLo 0x123456789 0x987654321)
@@ -35,3 +39,4 @@ main = do
   case b of
     BS fp n -> print (B.unpack (BS fp (n - 1)))
   print (unbox (IntBox 7))
+  print (sameInt 3 3, sameInt 3 4)

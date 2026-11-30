@@ -441,6 +441,27 @@ impl<'src> Parser<'src> {
             TokenKind::LParenHash => {
                 let start = self.current_span();
                 self.advance();
+                // An unboxed sum alternative, `(# | x #)` or `(# x | #)`.
+                let before = self.eat_sum_pipes();
+                if before > 0 || {
+                    let saved = (self.pos, self.phantom_rbraces);
+                    let is_sum = !self.check(&TokenKind::HashRParen)
+                        && self.parse_expr().is_ok()
+                        && self.check(&TokenKind::Pipe);
+                    (self.pos, self.phantom_rbraces) = saved;
+                    is_sum
+                } {
+                    let e = self.parse_expr()?;
+                    let after = self.eat_sum_pipes();
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    let span = start.to(end.span);
+                    return Ok(crate::unboxed_sum::expr(
+                        before,
+                        before + 1 + after,
+                        e,
+                        span,
+                    ));
+                }
                 let mut exprs = Vec::new();
                 if !self.check(&TokenKind::HashRParen) {
                     exprs.push(self.parse_expr()?);
@@ -1505,9 +1526,15 @@ impl<'src> Parser<'src> {
         min_column: Option<usize>,
     ) -> ParseResult<Vec<GuardedRhs>> {
         let mut guarded_rhss = Vec::new();
-        while self.check(&TokenKind::Pipe)
-            && min_column.is_none_or(|c| self.column_of(self.current_span()) >= c)
-        {
+        loop {
+            // A guard's `let` block closed by the parser leaves the lexer's
+            // `}` before the next `|` (or after the last body).
+            self.skip_phantom_rbraces();
+            if !(self.check(&TokenKind::Pipe)
+                && min_column.is_none_or(|c| self.column_of(self.current_span()) >= c))
+            {
+                break;
+            }
             self.advance();
             let start = self.current_span();
 
@@ -1515,10 +1542,10 @@ impl<'src> Parser<'src> {
             // Each guard is either:
             //   - A pattern guard: `pat <- expr`
             //   - A boolean guard: `expr`
+            //   - `let` bindings
             let mut guards = Vec::new();
             loop {
-                let guard = self.parse_guard_item()?;
-                guards.push(guard);
+                self.parse_guard_qualifier(&mut guards)?;
 
                 // Multiple guards can be separated by commas
                 if !self.eat(&TokenKind::Comma) {
@@ -1527,39 +1554,12 @@ impl<'src> Parser<'src> {
             }
 
             self.expect(&TokenKind::Arrow)?;
+            self.skip_phantom_rbraces();
             let body = self.parse_expr()?;
             let span = start.to(body.span());
             guarded_rhss.push(GuardedRhs { guards, body, span });
         }
         Ok(guarded_rhss)
-    }
-
-    /// Parse a single guard item (pattern guard `pat <- expr` or boolean guard `expr`).
-    fn parse_guard_item(&mut self) -> ParseResult<Guard> {
-        let start = self.current_span();
-
-        // Save position for backtracking
-        let saved_pos = self.pos;
-
-        // Try parsing as pattern guard: pat <- expr
-        if let Ok(pat) = self.parse_pattern() {
-            if self.eat(&TokenKind::LeftArrow) {
-                // This is a pattern guard
-                let expr = self.parse_expr()?;
-                let span = start.to(expr.span());
-                return Ok(Guard::Pattern(pat, expr, span));
-            }
-            // Not a pattern guard, backtrack
-            self.pos = saved_pos;
-        } else {
-            // Couldn't parse as pattern, reset position
-            self.pos = saved_pos;
-        }
-
-        // Parse as boolean guard
-        let expr = self.parse_expr()?;
-        let span = start.to(expr.span());
-        Ok(Guard::Expr(expr, span))
     }
 
     /// Parse a do expression.

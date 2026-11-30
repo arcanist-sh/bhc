@@ -438,6 +438,11 @@ impl LowerContext {
         self.expected_arg_tys.insert(span, ty);
     }
 
+    /// Drop the expected type recorded for `span`.
+    pub(crate) fn forget_expected_ty(&mut self, span: bhc_span::Span) {
+        self.expected_arg_tys.remove(&span);
+    }
+
     /// The caller's expected type for the expression at `span`, if one was
     /// pushed inward.
     #[must_use]
@@ -3054,7 +3059,17 @@ impl LowerContext {
     /// `Ok(None)`: dictionaries of the class are in scope but none fits — the
     /// dictionary must be built from an instance instead. `Err(())`: none of
     /// the class is in scope at all.
+    ///
+    /// The wanted types are a body's copies of its signature's variables,
+    /// which are compared as the signature's own: in `instance (GSum arity a,
+    /// GSum arity b) => GSum arity (a :+: b)` (hashable) the `L1 x` branch's
+    /// `hashSum` at `a` otherwise tied with `b`'s dictionary and took it.
     pub(crate) fn lookup_dict_for(&self, class: Symbol, want: &[Ty]) -> Result<Option<Var>, ()> {
+        let want: Vec<Ty> = want.iter().map(|t| self.to_signature_vars(t)).collect();
+        self.lookup_dict_for_sig(class, &want)
+    }
+
+    fn lookup_dict_for_sig(&self, class: Symbol, want: &[Ty]) -> Result<Option<Var>, ()> {
         fn fits(a: &Ty, b: &Ty, score: &mut usize) -> bool {
             match (a, b) {
                 // A variable never equals an application it occurs in: inside
@@ -3245,13 +3260,22 @@ impl LowerContext {
     /// by the signature's own (`sig_var_origins`).
     fn to_signature_vars(&self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Var(v) => match self.sig_var_origins.get(&v.id) {
-                Some(&id) => Ty::Var(bhc_types::TyVar {
+            // Through copies of copies (a where-bound helper inside an
+            // instance method is checked against a copy of the method's
+            // copy), to the signature's own variable.
+            Ty::Var(v) => {
+                let mut id = v.id;
+                for _ in 0..16 {
+                    match self.sig_var_origins.get(&id) {
+                        Some(&next) if next != id => id = next,
+                        _ => break,
+                    }
+                }
+                Ty::Var(bhc_types::TyVar {
                     id,
                     kind: v.kind.clone(),
-                }),
-                None => ty.clone(),
-            },
+                })
+            }
             Ty::App(f, a) => Ty::App(
                 Box::new(self.to_signature_vars(f)),
                 Box::new(self.to_signature_vars(a)),

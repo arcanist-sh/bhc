@@ -8271,7 +8271,11 @@ fn lower_body_with_wheres(
 /// signature's `m` — ScopedTypeVariables behaviour, which is what pandoc's
 /// `go :: PandocMonad m => Int -> MarkdownParser m ()` helpers rely on. The
 /// full pandoc sweep type-checks with them attached.
-fn attach_local_sigs(ctx: &mut LowerContext, decls: &[ast::Decl], bindings: &mut [hir::Binding]) {
+pub(crate) fn attach_local_sigs(
+    ctx: &mut LowerContext,
+    decls: &[ast::Decl],
+    bindings: &mut [hir::Binding],
+) {
     for decl in decls {
         let ast::Decl::TypeSig(sig) = decl else {
             continue;

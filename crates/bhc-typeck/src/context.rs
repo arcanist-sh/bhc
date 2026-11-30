@@ -9894,6 +9894,23 @@ impl TyCtxt {
                 }
             }
         }
+        // With ScopedTypeVariables the head's variables are in scope in the
+        // methods, as this instance's copies: `sumSize :: Tagged a` in
+        // hashable's `instance (GSum arity a, GSum arity b) => GSum arity (a
+        // :+: b)` is the head's `a`, not the method signature's `a` of the
+        // same name.
+        let head_scoped: FxHashMap<u32, Ty> = if self.scoped_type_variables {
+            instance
+                .types
+                .iter()
+                .flat_map(|t| t.free_vars())
+                .filter_map(|v| own.get(&v).map(|copy| (v.id, copy.clone())))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
+        let head_scoped_ids: Vec<u32> = head_scoped.keys().copied().collect();
+        self.push_scoped_type_vars(&head_scoped);
         let outer = std::mem::replace(&mut self.checking_instance_methods, true);
         for method in &instance.methods {
             if class_known {
@@ -10013,6 +10030,7 @@ impl TyCtxt {
             }
         }
         self.checking_instance_methods = outer;
+        self.pop_scoped_type_vars(&head_scoped_ids);
     }
 
     /// The type of a `Functor`/`Applicative`/`Monad` method at the instance

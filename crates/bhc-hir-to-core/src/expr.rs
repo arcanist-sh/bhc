@@ -11896,6 +11896,12 @@ fn lower_lambda(
     // its type. The registration above happens BEFORE the body is lowered
     // precisely so every occurrence in the body sees the same Var, so retyping
     // here reaches all of them.
+    // What is left after these parameters: the expected type of a lambda
+    // body that is itself a lambda. `sc d x = …` is `\d -> \x -> …` with one
+    // span for both, and the inner lambda, looking its type up by that span,
+    // took the whole `Int -> Char -> ShowS` and typed `x` as `Int` (a local
+    // `showsPrec d x` then showed a `Char` as its code).
+    let mut rest_ty: Option<Ty> = None;
     if let Some(expected) = ctx.expected_ty_opt(span) {
         let mut ty = expected;
         for pat in pats {
@@ -11903,6 +11909,7 @@ fn lower_lambda(
             crate::binding::retype_pattern_binders(ctx, pat, arg_ty.as_ref());
             ty = ret_ty.as_ref().clone();
         }
+        rest_ty = Some(ty);
     } else if let Some(own) = ctx.resolved_expr_ty_opt(span) {
         // Otherwise the lambda's own inferred type, for the parameters whose
         // type changes their representation: an `Integer` (a boxed bignum) or
@@ -11922,7 +11929,26 @@ fn lower_lambda(
     }
 
     // Now lower the body (pattern vars are registered)
-    let body_core = lower_expr(ctx, body)?;
+    let inner_lambda_span = match body {
+        hir::Expr::Lam(_, _, inner_span) => Some(*inner_span),
+        _ => None,
+    };
+    let saved_inner = match (inner_lambda_span, &rest_ty) {
+        (Some(inner_span), Some(rest)) => {
+            let saved = ctx.expected_ty_opt(inner_span);
+            ctx.record_expected_ty(inner_span, rest.clone());
+            Some((inner_span, saved))
+        }
+        _ => None,
+    };
+    let body_core = lower_expr(ctx, body);
+    if let Some((inner_span, saved)) = saved_inner {
+        match saved {
+            Some(t) => ctx.record_expected_ty(inner_span, t),
+            None => ctx.forget_expected_ty(inner_span),
+        }
+    }
+    let body_core = body_core?;
 
     // Every parameter gets its lambda binder first, and the pattern matches
     // go INSIDE all of them: `\(a, b) x -> e` is `\lam x -> case lam of

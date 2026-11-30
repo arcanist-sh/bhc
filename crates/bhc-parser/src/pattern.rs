@@ -148,6 +148,7 @@ impl<'src> Parser<'src> {
                     | TokenKind::CharLit(_)
                     | TokenKind::StringLit(_)
                     | TokenKind::LParen
+                    | TokenKind::LParenHash   // Unboxed tuple or sum
                     | TokenKind::LBracket
                     | TokenKind::Underscore
                     | TokenKind::Tilde        // Lazy pattern ~x
@@ -293,6 +294,22 @@ impl<'src> Parser<'src> {
             TokenKind::LParenHash => {
                 let start = self.current_span();
                 self.advance();
+                // An unboxed sum alternative, `(# | x #)` or `(# x | #)`.
+                let before = self.eat_sum_pipes();
+                if before > 0 || {
+                    let saved = (self.pos, self.phantom_rbraces);
+                    let is_sum = !self.check(&TokenKind::HashRParen)
+                        && self.parse_pattern().is_ok()
+                        && self.check(&TokenKind::Pipe);
+                    (self.pos, self.phantom_rbraces) = saved;
+                    is_sum
+                } {
+                    let p = self.parse_pattern()?;
+                    let after = self.eat_sum_pipes();
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    let span = start.to(end.span);
+                    return Ok(crate::unboxed_sum::pat(before, before + 1 + after, p, span));
+                }
                 let mut pats = Vec::new();
                 if !self.check(&TokenKind::HashRParen) {
                     pats.push(self.parse_pattern()?);

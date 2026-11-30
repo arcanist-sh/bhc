@@ -347,6 +347,16 @@ impl<'src> Parser<'src> {
     /// Consume leftover VirtualRBraces of blocks closed early (see
     /// `phantom_rbraces`). Being nested inside the current block, their
     /// closers arrive before its own.
+    /// After `(#`: the pipes before an unboxed sum's element, which also
+    /// tells a sum (`(# | x #)`) from a tuple.
+    pub(crate) fn eat_sum_pipes(&mut self) -> usize {
+        let mut n = 0;
+        while self.eat(&TokenKind::Pipe) {
+            n += 1;
+        }
+        n
+    }
+
     pub(crate) fn skip_phantom_rbraces(&mut self) {
         while self.phantom_rbraces > 0 && self.check(&TokenKind::VirtualRBrace) {
             self.advance();
@@ -2293,5 +2303,63 @@ bar = 2"#;
             }
             _ => panic!("Expected TypeAlias"),
         }
+    }
+}
+
+/// An unboxed sum alternative or type, read as nested `Either`s (bhc has no
+/// unboxed representation, as for unboxed tuples, #36): alternative `alt`
+/// of `arity` is `Left x` at 0 and `Right` of the rest's after, so `(# |
+/// x #)` is `Right x` and `(# a | b | c #)` is `Either a (Either b c)`.
+pub(crate) mod unboxed_sum {
+    use bhc_ast::{Expr, Pat, Type};
+    use bhc_intern::Ident;
+    use bhc_span::Span;
+
+    /// The constructors wrapping alternative `alt` of `arity`, outermost
+    /// first.
+    fn wrappers(alt: usize, arity: usize) -> Vec<&'static str> {
+        let mut out = vec!["Right"; alt];
+        if alt + 1 < arity {
+            out.push("Left");
+        }
+        out
+    }
+
+    /// The expression for alternative `alt` of `arity` holding `e`.
+    pub(crate) fn expr(alt: usize, arity: usize, e: Expr, span: Span) -> Expr {
+        wrappers(alt, arity)
+            .into_iter()
+            .rev()
+            .fold(e, |inner, con| {
+                Expr::App(
+                    Box::new(Expr::Con(Ident::from_str(con), span)),
+                    Box::new(inner),
+                    span,
+                )
+            })
+    }
+
+    /// The pattern for alternative `alt` of `arity` matching `p`.
+    pub(crate) fn pat(alt: usize, arity: usize, p: Pat, span: Span) -> Pat {
+        wrappers(alt, arity)
+            .into_iter()
+            .rev()
+            .fold(p, |inner, con| {
+                Pat::Con(Ident::from_str(con), vec![inner], span)
+            })
+    }
+
+    /// The type of a sum of `tys` (at least two).
+    pub(crate) fn ty(mut tys: Vec<Type>, span: Span) -> Type {
+        let mut acc = tys.pop().expect("an unboxed sum has alternatives");
+        while let Some(t) = tys.pop() {
+            let either = Type::Con(Ident::from_str("Either"), span);
+            acc = Type::App(
+                Box::new(Type::App(Box::new(either), Box::new(t), span)),
+                Box::new(acc),
+                span,
+            );
+        }
+        acc
     }
 }

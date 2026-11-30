@@ -37,6 +37,9 @@ module Data.Data.Rep
   , constrIndex
   , showConstr
   , readConstr
+    -- * Casts
+  , gcast1
+  , gcast2
   ) where
 
 -- | A data type's representation: its name and constructors.
@@ -178,3 +181,14 @@ readConstr dt str = case datarep dt of
     (c : _) -> Just c
     [] -> Nothing
   _ -> Nothing
+
+-- | A cast through a unary type constructor. bhc has no 'Typeable'
+-- evidence to compare the constructors with, so no cast is ever known to
+-- succeed: the answer is 'Nothing', as from 'dataCast1''s default, and a
+-- generic query extended with @ext1Q@ falls back to its default case.
+gcast1 :: c (t a) -> Maybe (c (t' a))
+gcast1 _ = Nothing
+
+-- | 'gcast1' for a binary type constructor; likewise always 'Nothing'.
+gcast2 :: c (t a b) -> Maybe (c (t' a b))
+gcast2 _ = Nothing

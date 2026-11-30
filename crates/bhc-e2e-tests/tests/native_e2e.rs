@@ -2190,6 +2190,41 @@ fn test_tier2_same_class_dicts() {
     run_native_test("tier2_functions/same_class_dicts", Profile::Default);
 }
 
+/// `let` qualifiers in guards, closed by the guard's `=`, `->` or `,`.
+#[test]
+fn test_tier2_guard_let() {
+    run_native_test("tier2_functions/guard_let", Profile::Default);
+}
+
+/// An instance head's variables scope over its methods, and a
+/// multi-parameter class's call picks the dictionary for its own variable.
+#[test]
+fn test_tier2_scoped_instance_head() {
+    run_native_test("tier2_functions/scoped_instance_head", Profile::Default);
+}
+
+/// Unboxed sums `(# a | b #)` in expressions, patterns and types.
+#[test]
+fn test_tier2_unboxed_sums() {
+    run_native_test("tier2_functions/unboxed_sums", Profile::Default);
+}
+
+/// A local function's later parameters typed by their own position.
+#[test]
+fn test_tier2_local_param_types() {
+    run_native_test("tier2_functions/local_param_types", Profile::Default);
+}
+
+/// Closure IO model only (companion imports): deepseq's NFData1/NFData2,
+/// Show2's liftShowList2.
+#[test]
+fn test_tier3_lifted_classes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lifted_classes", Profile::Default);
+}
+
 /// View patterns under as-patterns, a multi-way if in a guard, and
 /// `import Prelude hiding` after a module's same-named import.
 #[test]

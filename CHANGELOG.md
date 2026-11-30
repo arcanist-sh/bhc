@@ -240,12 +240,40 @@ All notable changes to BHC are recorded here. The format follows
   `isDenormalized`, `isNegativeZero`; strict container folds
   (`Map.foldlWithKey'`, `Set.foldl'`, `IntSet.foldl'`, …) and
   `foldrChunks` for lazy ByteString and Text.
+- Unboxed sums (`(# a | #)`, `(# | b #)`, `(# a | b | c #)`) in
+  expressions, patterns and types, read as nested `Either`, as unboxed
+  tuples are read as tuples; `tagToEnum#`.
+- `Data.Bifoldable` (base's class, defaults and folds, with `Either` and
+  pair instances); deepseq's `NFData1`/`NFData2` (`liftRnf`, `liftRnf2`,
+  `rnf1`, `rnf2`); `Show2`'s `liftShowList2`; `Data.Semigroup`'s
+  `stimesIdempotent` and `stimesIdempotentMonoid`; `Data.Data`'s `gcast1`
+  and `gcast2`, which always answer `Nothing` (no `Typeable` evidence to
+  compare with).
 
 ### Changed
 
 - `showList` is `[a] -> ShowS`, as in base (it gave a `String`).
 
 ### Fixed
+
+- A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
+  also over several lines and in case alternatives) did not parse.
+- With ScopedTypeVariables an instance head's variables scope over its
+  methods: `sumSize :: Tagged a` in hashable's generic instances meant the
+  method signature's `a`, and code generation failed.
+- A multi-parameter class's method used at one of several same-class
+  dictionaries (`instance (GSum arity a, GSum arity b) => …`) could take the
+  wrong one and crash.
+- A function argument pattern could not start with `(#`.
+- Through a package database, the names an exposed module re-exports from
+  one of its package's hidden modules (`Data.Hashable`'s `Hashable (..)`,
+  from `Data.Hashable.Class`) were not found, nor were the hidden modules'
+  instances.
+- A local function's later parameters took the first one's type (`let sc d
+  x = showsPrec d x` showed a `Char` as its code), and a type signature in
+  a `do` block's `let` was ignored.
+- Codegen's raw address conversions go through named boundary helpers; the
+  boundary lint failed since the foreign-memory primitives.
 
 - With two constraints of one class in an instance context (`instance
   (GSum a, GSum b) => …`), a method used at `a` could take `b`'s

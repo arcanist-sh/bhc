@@ -362,6 +362,14 @@ impl<'src> Parser<'src> {
                         tys.push(self.parse_type()?);
                     }
                 }
+                // An unboxed sum type `(# a | b #)`.
+                if tys.len() == 1 && self.check(&TokenKind::Pipe) {
+                    while self.eat(&TokenKind::Pipe) {
+                        tys.push(self.parse_type()?);
+                    }
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    return Ok(crate::unboxed_sum::ty(tys, start.to(end.span)));
+                }
                 let end = self.expect(&TokenKind::HashRParen)?;
                 let span = start.to(end.span);
                 if tys.len() == 1 {

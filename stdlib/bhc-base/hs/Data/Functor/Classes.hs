@@ -151,6 +151,11 @@ class Show2 f where
   liftShowsPrec2
     :: (Int -> a -> ShowS) -> ([a] -> ShowS) -> (Int -> b -> ShowS) -> ([b] -> ShowS)
     -> Int -> f a b -> ShowS
+  -- | 'showList', given the same.
+  liftShowList2
+    :: (Int -> a -> ShowS) -> ([a] -> ShowS) -> (Int -> b -> ShowS) -> ([b] -> ShowS)
+    -> [f a b] -> ShowS
+  liftShowList2 sp1 sl1 sp2 sl2 xs = showListWith (liftShowsPrec2 sp1 sl1 sp2 sl2 0) xs
 
 -- | 'liftShowsPrec2' with the arguments' own 'showsPrec' and 'showList'.
 showsPrec2 :: (Show2 f, Show a, Show b) => Int -> f a b -> ShowS

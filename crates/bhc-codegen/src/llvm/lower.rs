@@ -30513,10 +30513,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if name == "$mem_realloc" {
             let old = word(self, args[0])?;
             let size = word(self, args[1])?;
-            let old = self
-                .builder()
-                .build_int_to_ptr(old, ptr_type, "mem_old")
-                .map_err(|e| err(&format!("{e:?}")))?;
+            let old = self.address_from_int(old, "mem_old")?;
             let realloc = match self.module.get_function("realloc") {
                 Some(f) => f,
                 None => self.module.add_function(
@@ -30565,10 +30562,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_int_add(base, offset, "mem_addr")
             .map_err(|e| err(&format!("{e:?}")))?;
-        let address = self
-            .builder()
-            .build_int_to_ptr(address, ptr_type, "mem_ptr")
-            .map_err(|e| err(&format!("{e:?}")))?;
+        let address = self.address_from_int(address, "mem_ptr")?;
         let ctx = self.llvm_context();
         let f64_type = ctx.f64_type();
         let f32_type = ctx.f32_type();
@@ -30718,10 +30712,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .basic()
                 .ok_or_else(|| CodegenError::Internal(format!("{name}: no exponent")))?
                 .into_int_value();
-            let mant_word = self
-                .builder()
-                .build_ptr_to_int(mant, i64_ty, "decode_mant_word")
-                .map_err(err)?;
+            let mant_word = self.int_from_address(mant, "decode_mant_word")?;
             return self.allocate_int_pair_tuple(mant_word, exp, "decode_float");
         }
         let m = self
@@ -61980,8 +61971,36 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     // * `word_bits`: the word is inspected to find out HOW it is represented
     //   (an immediate tag, or a pointer to an object).
     //
+    // A fourth kind is not a value at all: `address_from_int` and
+    // `int_from_address` convert a raw machine address (foreign memory, a
+    // C allocator's result) and never box, whatever the representation.
+    //
     // `inttoptr` and `ptrtoint` appear nowhere else in this file (a test
     // holds that), so the representation can be changed here.
+
+    /// A raw machine address held as an integer, as a pointer to load from,
+    /// store to or hand to C. Never boxed: an address is not a Haskell value.
+    fn address_from_int(
+        &self,
+        address: IntValue<'ctx>,
+        label: &str,
+    ) -> CodegenResult<PointerValue<'ctx>> {
+        self.builder()
+            .build_int_to_ptr(address, self.type_mapper().ptr_type(), label)
+            .map_err(|e| CodegenError::Internal(format!("failed to form an address: {e:?}")))
+    }
+
+    /// A raw machine address as an integer (a C allocator's result, an
+    /// `Integer`'s limb pointer). Never unboxed: see [`Self::address_from_int`].
+    fn int_from_address(
+        &self,
+        address: PointerValue<'ctx>,
+        label: &str,
+    ) -> CodegenResult<IntValue<'ctx>> {
+        self.builder()
+            .build_ptr_to_int(address, self.type_mapper().i64_type(), label)
+            .map_err(|e| CodegenError::Internal(format!("failed to read an address: {e:?}")))
+    }
 
     /// A scalar as a value word: the scalar's own bits, or, built for boxed
     /// values, a box holding it. A float's bits are boxed as a `Double`

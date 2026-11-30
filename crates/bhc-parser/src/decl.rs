@@ -1005,6 +1005,7 @@ impl<'src> Parser<'src> {
                         | TokenKind::CharLit(_)
                         | TokenKind::StringLit(_)
                         | TokenKind::LParen
+                        | TokenKind::LParenHash
                         | TokenKind::LBracket
                         | TokenKind::Bang
                         | TokenKind::Tilde
@@ -1434,10 +1435,17 @@ impl<'src> Parser<'src> {
     /// Parse guarded right-hand sides for bindings: `| guard = expr | guard = expr ...`
     fn parse_guarded_binding_rhss(&mut self) -> ParseResult<Vec<GuardedRhs>> {
         let mut guarded_rhss = Vec::new();
-        while self.eat(&TokenKind::Pipe) {
+        loop {
+            // A guard's `let` block closed by the parser leaves the lexer's
+            // `}` before the next `|` (or after the last body).
+            self.skip_phantom_rbraces();
+            if !self.eat(&TokenKind::Pipe) {
+                break;
+            }
             let guard_start = self.current_span();
             let guards = self.parse_guards()?;
             self.expect(&TokenKind::Eq)?;
+            self.skip_phantom_rbraces();
             let body = self.parse_expr()?;
             let span = guard_start.to(body.span());
             guarded_rhss.push(GuardedRhs { guards, body, span });
@@ -1461,13 +1469,53 @@ impl<'src> Parser<'src> {
     /// bindings. A `let` of plain variable bindings (`, let sb = f x`, as
     /// primitive writes) is the pattern guards `sb <- f x`, which bind
     /// the same names for the later qualifiers and the body.
-    fn parse_guard_qualifier(&mut self, guards: &mut Vec<Guard>) -> ParseResult<()> {
+    pub(crate) fn parse_guard_qualifier(&mut self, guards: &mut Vec<Guard>) -> ParseResult<()> {
         if !self.check(&TokenKind::Let) {
             guards.push(self.parse_single_guard()?);
             return Ok(());
         }
         let start = self.current_span();
         self.advance();
+        // Plain bindings in an implicit block, which a token that cannot
+        // continue it closes (the layout rule's parse-error(t)): in
+        // unordered-containers' `go i | (# x #) <- index# ary0 i, let fx = f
+        // x = …` the equation's `=` ends the `let`.
+        if self.check(&TokenKind::VirtualLBrace) {
+            let saved = self.pos;
+            self.advance();
+            let mut parsed = Vec::new();
+            let closed = loop {
+                let Some(TokenKind::Ident(name)) = self.current_kind().cloned() else {
+                    break None;
+                };
+                let name_span = self.current_span();
+                self.advance();
+                if !self.eat(&TokenKind::Eq) {
+                    break None;
+                }
+                let expr = self.parse_expr()?;
+                let span = name_span.to(expr.span());
+                parsed.push(Guard::Pattern(
+                    Pat::Var(Ident::new(name), name_span),
+                    expr,
+                    span,
+                ));
+                if self.eat(&TokenKind::VirtualSemi) {
+                    continue;
+                }
+                if self.eat(&TokenKind::VirtualRBrace) {
+                    break Some(());
+                }
+                // Closed here by the parser; the lexer's brace comes later.
+                self.phantom_rbraces += 1;
+                break Some(());
+            };
+            if closed.is_some() {
+                guards.extend(parsed);
+                return Ok(());
+            }
+            self.pos = saved;
+        }
         for decl in self.parse_local_decls()? {
             match decl {
                 Decl::TypeSig(_) => {}

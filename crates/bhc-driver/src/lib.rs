@@ -4428,8 +4428,8 @@ impl Compiler {
         current_module: &str,
         ctx: &mut LowerContext,
     ) {
-        // Collect candidate .bhi paths: recursive walk of the flat dirs plus
-        // each package's exposed modules resolved through the normal search.
+        // Collect candidate .bhi paths: recursive walks of the flat dirs and
+        // of each visible package's interface directories.
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
         fn walk_bhi(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -4447,11 +4447,11 @@ impl Compiler {
         for dir in flat_dirs {
             walk_bhi(dir.as_std_path(), &mut paths);
         }
+        // Every interface of each visible package, exposed or not: instances
+        // are global, and hashable's live in its hidden `Data.Hashable.Class`.
         for pkg in packages {
-            for module in &pkg.exposed_modules {
-                if let Some(p) = resolve_interface_in(module, &[], std::slice::from_ref(pkg)) {
-                    paths.push(p.as_std_path().to_path_buf());
-                }
+            for dir in &pkg.import_dirs {
+                walk_bhi(dir.as_std_path(), &mut paths);
             }
         }
         paths.sort();
@@ -4644,10 +4644,19 @@ impl Compiler {
         if let Some(done) = memo.get(module_name) {
             return Some(done.clone());
         }
+        // Only the import itself is held to `exposed-modules`: what an exposed
+        // module re-exports may live in one of its package's hidden modules
+        // (`Data.Hashable` re-exports `Hashable (..)` from the unexposed
+        // `Data.Hashable.Class`, whose methods were otherwise never found).
+        let reexported = !visited.is_empty();
         if !visited.insert(module_name.to_string()) {
             return None;
         }
-        let iface_path = resolve_interface_in(module_name, flat_dirs, packages)?;
+        let iface_path = resolve_interface_in(module_name, flat_dirs, packages).or_else(|| {
+            reexported
+                .then(|| resolve_hidden_interface_in(module_name, packages))
+                .flatten()
+        })?;
         let iface = match bhc_interface::ModuleInterface::read_from_file(&iface_path) {
             Ok(iface) => iface,
             Err(e) => {
@@ -7721,6 +7730,19 @@ fn resolve_interface_in(
     None
 }
 
+/// Resolve `module`'s interface from a registered package's `import-dirs`
+/// whether or not the package exposes it: the origin of a re-export from one
+/// of the package's exposed modules.
+fn resolve_hidden_interface_in(module: &str, packages: &[ConfPackage]) -> Option<Utf8PathBuf> {
+    packages
+        .iter()
+        .flat_map(|pkg| &pkg.import_dirs)
+        .find_map(|dir| {
+            let path = bhc_interface::interface_path(dir, module);
+            path.as_std_path().exists().then_some(path)
+        })
+}
+
 /// Count the number of leading lambda parameters in an expression (free function).
 fn count_lambda_params_static(expr: &Expr) -> usize {
     let mut count = 0;
@@ -8490,10 +8512,13 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Product",
     "GHC.Fingerprint.Type",
     "Control.Exception.Assert",
+    "Control.DeepSeq.Lifted",
+    "Data.Semigroup.Idempotent",
     "GHC.Generics",
     "Foreign.C.Types",
     "Data.Tree",
     "Data.Functor.Classes",
+    "Data.Bifoldable",
     "Data.Ix",
     "Data.Array",
     "Data.Array.IArray",
@@ -8668,6 +8693,18 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Exception/Assert.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Assert.hs"),
+    ),
+    (
+        "Control/DeepSeq/Lifted.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/DeepSeq/Lifted.hs"),
+    ),
+    (
+        "Data/Bifoldable.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bifoldable.hs"),
+    ),
+    (
+        "Data/Semigroup/Idempotent.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Semigroup/Idempotent.hs"),
     ),
     (
         "Data/Functor/Const.hs",
@@ -9219,6 +9256,31 @@ exposed-modules: Data.Text Data.Text.Internal
         assert!(resolve_interface_in("Data.Hidden", &[], std::slice::from_ref(&pkg)).is_none());
         // Exposed but the file is absent → still None (no panic).
         assert!(resolve_interface_in("Data.Public", &[], &[pkg]).is_none());
+    }
+
+    #[test]
+    fn test_resolve_hidden_interface_for_reexport_origin() {
+        // An exposed module's re-export may come from a hidden module of the
+        // same package (hashable's `Data.Hashable.Class`): that interface
+        // resolves for the chase, though not for a direct import.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let hidden = bhc_interface::interface_path(&root, "Data.Hidden");
+        std::fs::create_dir_all(hidden.parent().unwrap()).unwrap();
+        std::fs::write(&hidden, b"").unwrap();
+        let pkg = ConfPackage {
+            id: "p-1.0-x".to_string(),
+            exposed_modules: ["Data.Public".to_string()].into_iter().collect(),
+            import_dirs: vec![root],
+            depends: Vec::new(),
+        };
+        let packages = std::slice::from_ref(&pkg);
+        assert!(resolve_interface_in("Data.Hidden", &[], packages).is_none());
+        assert_eq!(
+            resolve_hidden_interface_in("Data.Hidden", packages),
+            Some(hidden)
+        );
+        assert!(resolve_hidden_interface_in("Data.Absent", packages).is_none());
     }
 
     #[test]

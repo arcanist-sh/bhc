@@ -11,6 +11,7 @@
 -- these (the companion imports of @bhc-lower@).
 module GHC.PrimOps
   ( isTrue#
+  , tagToEnum#
   , (==#), (/=#), (<#), (<=#), (>#), (>=#)
   , (==##), (/=##), (<##), (<=##), (>##), (>=##)
   , eqChar#, neChar#, ltChar#, leChar#, gtChar#, geChar#
@@ -82,6 +83,11 @@ infix 4 ==#, /=#, <#, <=#, >#, >=#, ==##, /=##, <##, <=##, >##, >=##
 -- | Whether a comparison primop's result is true (non-zero).
 isTrue# :: Int -> Bool
 isTrue# x = x /= 0
+
+-- | The constructor of an enumeration with the given tag: GHC's
+-- @tagToEnum# :: Int# -> a@, usually at 'Bool' (@tagToEnum# (x ==# y)@).
+tagToEnum# :: Enum a => Int -> a
+tagToEnum# = toEnum
 
 bit :: Bool -> Int
 bit True = 1

@@ -412,6 +412,10 @@ fn desugar_let_decls(
         }
     }
 
+    // A do-block `let`'s signatures, as for `let … in` and `where`: without
+    // them `let l :: Int -> Double -> String; l n v = show v` typed `v` from
+    // its uses alone and showed the Double's bits as an Int.
+    crate::lower::attach_local_sigs(ctx, decls, &mut bindings);
     if bindings.is_empty() {
         body
     } else {

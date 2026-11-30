@@ -1394,6 +1394,9 @@ impl LowerContext {
             "logBase",
             "isNaN",
             "isInfinite",
+            "isIEEE",
+            "isDenormalized",
+            "isNegativeZero",
             // Strict ByteString handle input, typed by name likewise; bound
             // here so the closure IO model knows them as IO primitives.
             "Data.ByteString.hGetContents",

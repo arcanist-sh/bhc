@@ -3552,8 +3552,12 @@ impl LowerContext {
         // holder: wanting `Monad m` with `MonadError e (t m)` and
         // `PandocMonad m` in scope, it could hand back `Monad (t m)`.
         if let [want] = constraint.args.as_slice() {
+            // In the enclosing signature's variables, which the dictionaries
+            // in scope are registered at (`sumSize :: Tagged a` inside
+            // `instance (GSum a, GSum b) => GSum (S2 a b)`).
+            let want = self.to_signature_vars(want);
             if let Some((holder, dict_var)) =
-                self.lookup_superclass_dict_for(constraint.class, want)
+                self.lookup_superclass_dict_for(constraint.class, &want)
             {
                 if let Some(superclass_expr) = crate::dictionary::select_superclass(
                     &dict_var,
@@ -6348,6 +6352,22 @@ impl LowerContext {
                         self.read_shapes.insert(newtype_def.name, shape);
                     }
                 }
+                // A data family instance's constructors are registered as a
+                // data type's, under the family's name: unregistered, a
+                // nullary one used as a value (`k = HashArgs0`, hashable) was
+                // an unknown variable.
+                Item::DataFamilyInst(inst) => {
+                    let as_data = bhc_hir::DataDef {
+                        id: inst.cons.first().map_or(DefId::new(0), |c| c.id),
+                        name: inst.family_name,
+                        params: Vec::new(),
+                        cons: inst.cons.clone(),
+                        is_gadt: false,
+                        deriving: Vec::new(),
+                        span: inst.span,
+                    };
+                    self.register_data_constructors(&as_data);
+                }
                 _ => {}
             }
         }
@@ -7226,11 +7246,19 @@ impl LowerContext {
         // head falls through to the enclosing instance.
         let own_class = self.current_instance_class;
         for ((class_name, dict_var), c) in dict_vars.iter().zip(inst_constraints) {
+            // Several constraints of one class (`instance (SumSize a, SumSize
+            // b) => …`) are told apart only by their types: registered
+            // untyped, `sumSize :: Tagged a` took `b`'s, the last one.
+            let several_of_class = inst_constraints
+                .iter()
+                .filter(|o| o.class == *class_name)
+                .nth(1)
+                .is_some();
             // Not the Functor/Applicative/Monad family: their instance bodies
             // (`fmap f (R g) = R (fmap f . g)`) use the inner dictionary at
             // occurrences typeck leaves unrecorded, which a typed entry would
             // refuse.
-            if Some(*class_name) == own_class
+            if (Some(*class_name) == own_class || several_of_class)
                 && !c.args.is_empty()
                 && !self.is_monad_family_class(*class_name)
             {

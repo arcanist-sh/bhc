@@ -1643,6 +1643,16 @@ fn test_tier3_ghc_primops_native() {
     run_native_test("tier3_io/ghc_primops", Profile::Default);
 }
 
+/// Closure IO model only: Integer/Natural/Text representation views,
+/// data-family instance constructors, Set.foldl', StableName, isIEEE.
+#[test]
+fn test_tier3_bignum_text_views_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bignum_text_views", Profile::Default);
+}
+
 /// Closure IO model only: Word#/Int# primops, bytestring's BS view, a
 /// newtype instance.
 #[test]
@@ -2171,6 +2181,13 @@ fn test_tier2_flipped_bind_user_monad() {
 #[test]
 fn test_tier2_gnd_newtype_extra_param() {
     run_native_test("tier2_functions/gnd_newtype_extra_param", Profile::Default);
+}
+
+/// Two constraints of one class in an instance context are told apart by
+/// their types.
+#[test]
+fn test_tier2_same_class_dicts() {
+    run_native_test("tier2_functions/same_class_dicts", Profile::Default);
 }
 
 /// View patterns under as-patterns, a multi-way if in a guard, and

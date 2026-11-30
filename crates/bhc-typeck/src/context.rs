@@ -3085,7 +3085,8 @@ impl TyCtxt {
                         "sqrt" | "exp" | "log" | "sin" | "cos" | "tan" | "asin" | "acos"
                         | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
                         | "logBase" | "**" => ("Floating", false),
-                        "atan2" | "isNaN" | "isInfinite" => ("RealFloat", false),
+                        "atan2" | "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized"
+                        | "isNegativeZero" => ("RealFloat", false),
                         "truncate" | "round" | "floor" | "ceiling" => ("RealFrac", false),
                         "succ" | "pred" | "fromEnum" => ("Enum", false),
                         "toEnum" => ("Enum", true),
@@ -3594,7 +3595,7 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                     ),
                 ),
-                "isNaN" | "isInfinite" => Scheme::poly(
+                "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
                 ),
@@ -6571,7 +6572,28 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Set.foldr" | "Data.Set.foldl" | "Data.Set.foldr'" | "Data.Set.foldl'" => {
+                // foldl :: (b -> a -> b) -> b -> Set a -> b (it was given
+                // foldr's type, and `Set.foldl' (flip (:)) []` failed to check).
+                "Data.Set.foldl" | "Data.Set.foldl'" => {
+                    let set_a = Ty::App(
+                        Box::new(Ty::Con(TyCon::new(
+                            Symbol::intern("Set"),
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ))),
+                        Box::new(Ty::Var(a.clone())),
+                    );
+                    Scheme::poly(
+                        vec![a.clone(), b.clone()],
+                        Ty::fun(
+                            Ty::fun(
+                                Ty::Var(b.clone()),
+                                Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                            ),
+                            Ty::fun(Ty::Var(b.clone()), Ty::fun(set_a, Ty::Var(b.clone()))),
+                        ),
+                    )
+                }
+                "Data.Set.foldr" | "Data.Set.foldr'" => {
                     let set_a = Ty::App(
                         Box::new(Ty::Con(TyCon::new(
                             Symbol::intern("Set"),
@@ -7164,7 +7186,7 @@ impl TyCtxt {
                     self.builtins.bytestring_ty.clone(),
                     Ty::fun(self.builtins.lazy_bs_ty.clone(), self.builtins.lazy_bs_ty.clone()),
                 )),
-                "Data.ByteString.Lazy.Internal.foldrChunks" => Scheme::poly(
+                "Data.ByteString.Lazy.Internal.foldrChunks" | "Data.ByteString.Lazy.foldrChunks" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
                         Ty::fun(
@@ -7177,7 +7199,7 @@ impl TyCtxt {
                         ),
                     ),
                 ),
-                "Data.ByteString.Lazy.Internal.foldlChunks" => Scheme::poly(
+                "Data.ByteString.Lazy.Internal.foldlChunks" | "Data.ByteString.Lazy.foldlChunks" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
                         Ty::fun(

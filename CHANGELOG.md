@@ -229,6 +229,17 @@ All notable changes to BHC are recorded here. The format follows
 - bytestring's `BS` constructor and pattern (copying views over a
   `ForeignPtr`); a constructor view may have several fields.
 - `newtype instance` declarations (as `data instance`).
+- ghc-bignum's `Integer` constructors `IS`/`IP`/`IN` (partial views),
+  `GHC.Num.BigNat`, `GHC.Num.Natural`/`Numeric.Natural` (GHC's
+  representation; arithmetic through `Integer`); text's `Text arr off len`
+  and `Data.Text.Array`. A constructor view may be partial.
+- `Data.Functor.Compose`/`Sum`/`Product` (compile only: Functor and
+  Foldable are not yet dictionary-passed at a type variable), `Data.Tuple`'s
+  `Solo`, `GHC.Fingerprint.Type`, `typeRepFingerprint`,
+  `System.Mem.StableName`, `GHC.Conc.Sync.fromThreadId`, `isIEEE`,
+  `isDenormalized`, `isNegativeZero`; strict container folds
+  (`Map.foldlWithKey'`, `Set.foldl'`, `IntSet.foldl'`, …) and
+  `foldrChunks` for lazy ByteString and Text.
 
 ### Changed
 
@@ -236,6 +247,15 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- With two constraints of one class in an instance context (`instance
+  (GSum a, GSum b) => …`), a method used at `a` could take `b`'s
+  dictionary and compute the wrong result.
+- A data family instance's constructors were not registered for code
+  generation (a nullary one used as a value was "not implemented") nor
+  exported under the family's `(..)`.
+- `Data.Set.foldl` had `foldr`'s type.
+- A builtin table's type name, bound as a stub constructor, blocked the
+  constructor views (`Text`).
 - A type application filled a signature's variables in the wrong order
   (`trySafe @SomeException` with `trySafe :: Exception e => IO a -> …`
   instantiated `a`); it now follows GHC: the context's variables first,

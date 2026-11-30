@@ -169,6 +169,40 @@ pub fn generate_interface(
                     definition: Some(TypeDefinition::Data(constructors)),
                 });
             }
+            // A data family instance's constructors are exported under the
+            // family's name, all instances' together (hashable's
+            // `HashArgs (..)`); the importer types each at the family
+            // applied to fresh variables.
+            bhc_ast::Decl::DataInstanceDecl(inst) => {
+                let constructors: Vec<DataConstructor> = inst
+                    .constrs
+                    .iter()
+                    .map(convert_con_decl)
+                    .chain(inst.gadt_constrs.iter().map(convert_gadt_con_decl))
+                    .collect();
+                let name = inst.family_name.name.as_str().to_string();
+                let existing = iface.types.iter_mut().find(|t| t.name == name);
+                match existing {
+                    Some(ExportedType {
+                        definition: Some(TypeDefinition::Data(cons)),
+                        ..
+                    }) => {
+                        cons.extend(constructors);
+                    }
+                    Some(t) => t.definition = Some(TypeDefinition::Data(constructors)),
+                    None => {
+                        let params: Vec<String> =
+                            (0..inst.args.len()).map(|i| format!("f{i}")).collect();
+                        let kind = params_to_kind(params.len());
+                        iface.add_type(ExportedType {
+                            name,
+                            params,
+                            kind,
+                            definition: Some(TypeDefinition::Data(constructors)),
+                        });
+                    }
+                }
+            }
             bhc_ast::Decl::Newtype(nt) => {
                 let params: Vec<String> = nt
                     .params

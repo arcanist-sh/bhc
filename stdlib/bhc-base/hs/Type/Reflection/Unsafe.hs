@@ -21,8 +21,13 @@ module Type.Reflection.Unsafe
   , mkTrApp
   , tyConKindArgs
   , tyConKindRep
+  , typeRepFingerprint
   ) where
 
+import Data.Bits (xor)
+import Data.Char (ord)
+import Data.Word (Word64)
+import GHC.Fingerprint (Fingerprint (..))
 import GHC.RuntimeRep (RuntimeRep (..))
 
 -- | A type constructor: where it is defined, and its kind.
@@ -97,3 +102,25 @@ mkTrCon = Con'
 -- | An application. Unchecked: the kinds are not compared.
 mkTrApp :: TypeRep a -> TypeRep b -> TypeRep c
 mkTrApp = App
+
+-- | A fingerprint of the type: two FNV-1a hashes of its structure (the
+-- defining package, module and name of each constructor, and how they are
+-- applied). Equal types have equal fingerprints.
+--
+-- = Differences from base
+--
+-- base fingerprints with MD5; the values differ from GHC's.
+typeRepFingerprint :: TypeRep a -> Fingerprint
+typeRepFingerprint rep = Fingerprint (fnv 0xcbf29ce484222325 key) (fnv 0x84222325cbf29ce4 key)
+  where
+    key = describe rep
+    fnv :: Word64 -> String -> Word64
+    fnv = foldl (\h c -> (h `xor` fromIntegral (ord c)) * 0x100000001b3)
+
+-- The structure of a type as a string.
+describe :: TypeRep a -> String
+describe (Con' tc args) =
+  "(" ++ tyConPackage tc ++ ":" ++ tyConModule tc ++ "." ++ tyConName tc
+    ++ concatMap (\(SomeTypeRep r) -> " " ++ describe r) args ++ ")"
+describe (App f x) = "(@ " ++ describe f ++ " " ++ describe x ++ ")"
+describe (Fun a r) = "(-> " ++ describe a ++ " " ++ describe r ++ ")"

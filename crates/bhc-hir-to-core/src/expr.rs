@@ -2311,6 +2311,35 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                         return Ok(method_expr);
                     }
                 }
+                // The dictionary for the occurrence's own type first, direct
+                // or through a superclass of a holder about that type: with
+                // `(GSum a, GSum b)` in scope, `sumSize :: Tagged a` is `a`'s
+                // superclass, which the untyped hop below cannot tell from
+                // `b`'s.
+                if let Some([want]) = ctx
+                    .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
+                    .as_deref()
+                {
+                    let want = ctx.to_signature_vars_pub(want);
+                    if matches!(want, Ty::Var(_)) {
+                        if let Some(dict) = ctx.dict_known_for_var(class_name, &want, def_ref.span)
+                        {
+                            let dict_var = ctx.fresh_var("$dict_for", Ty::Error, def_ref.span);
+                            if let Some(sel) = ctx.select_method_from_dict(
+                                &dict_var,
+                                class_name,
+                                name,
+                                def_ref.span,
+                            ) {
+                                return Ok(core::Expr::Let(
+                                    Box::new(Bind::NonRec(dict_var, Box::new(dict))),
+                                    Box::new(sel),
+                                    def_ref.span,
+                                ));
+                            }
+                        }
+                    }
+                }
                 // No direct dict in scope — try superclass extraction.
                 // If we have MyOrd in scope and need MyEq, extract MyEq from MyOrd.
                 if let Some(method_expr) =
@@ -7446,7 +7475,9 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             ));
         }
         "Data.ByteString.Lazy.Internal.foldrChunks"
-        | "Data.ByteString.Lazy.Internal.foldlChunks" => {
+        | "Data.ByteString.Lazy.Internal.foldlChunks"
+        | "Data.ByteString.Lazy.foldrChunks"
+        | "Data.ByteString.Lazy.foldlChunks" => {
             let fold = if name.as_str().ends_with("foldrChunks") {
                 "foldr"
             } else {

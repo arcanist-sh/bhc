@@ -693,6 +693,15 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         // An IntSet/IntMap lists in ascending order.
         ("Data.IntSet", "toAscList") => "Data.IntSet.toList",
         ("Data.IntMap" | "Data.IntMap.Strict", "toAscList") => "Data.IntMap.toList",
+        // The strict folds give the lazy ones' results (strictness only
+        // forces the accumulator earlier). hashable folds Map, IntMap, Set.
+        ("Data.Map" | "Data.Map.Strict" | "Data.Map.Lazy", "foldlWithKey'") => {
+            "Data.Map.foldlWithKey"
+        }
+        ("Data.IntMap" | "Data.IntMap.Strict", "foldlWithKey'") => "Data.IntMap.foldlWithKey",
+        ("Data.Set" | "Data.Set.Internal", "foldl'") => "Data.Set.foldl",
+        ("Data.ByteString.Lazy", "foldrChunks") => "Data.ByteString.Lazy.Internal.foldrChunks",
+        ("Data.ByteString.Lazy", "foldlChunks") => "Data.ByteString.Lazy.Internal.foldlChunks",
         ("Data.ByteString.Lazy.Internal", "fromChunks") => "Data.ByteString.Lazy.fromChunks",
         ("Data.ByteString.Lazy.Internal", "toChunks") => "Data.ByteString.Lazy.toChunks",
         ("Data.ByteString.Unsafe", "unsafeTake") => "Data.ByteString.take",
@@ -773,6 +782,7 @@ fn register_standard_module_exports(
             "keysSet",
             "isSubmapOf",
             "!",
+            "foldlWithKey'",
         ],
         "Data.Set" | "Data.Set.Internal" => &[
             "fromDistinctAscList",
@@ -808,6 +818,7 @@ fn register_standard_module_exports(
             "lookupMax",
             "deleteMin",
             "deleteMax",
+            "foldl'",
         ],
         "Data.IntMap" | "Data.IntMap.Strict" => &[
             "fromDistinctAscList",
@@ -848,6 +859,7 @@ fn register_standard_module_exports(
             "lookupLT",
             "lookupGE",
             "lookupLE",
+            "foldlWithKey'",
         ],
         "Data.IntSet" => &[
             "toAscList",
@@ -1351,6 +1363,10 @@ fn register_standard_module_exports(
         ],
         "Data.Function" => &["id", "const", "flip", "($)", "(&)", "on", "fix"],
         "Data.Tuple" => &["fst", "snd", "curry", "uncurry", "swap"],
+        // ghc-bignum's and text's internal modules: their types, and their
+        // constructors through the companion views (`state_view_con`).
+        "GHC.Num.Integer" => &["Integer"],
+        "Data.Text.Internal" => &["Text"],
         "Data.Ord" => &[
             "compare",
             "(<)",
@@ -1568,6 +1584,8 @@ fn register_standard_module_exports(
             "hGetContents",
             "getContents",
             "interact",
+            "foldrChunks",
+            "foldlChunks",
         ],
         "Data.ByteString.Lazy.Char8" => &[
             "uncons",
@@ -6496,6 +6514,7 @@ fn register_standard_module_exports(
                 | "Data.IntMap.Strict"
                 | "Data.IntSet"
                 | "System.IO"
+                | "Data.ByteString.Lazy"
         ) && builtin_export_alias(module_name, export).is_some()
             || matches!(
                 module_name,
@@ -6556,7 +6575,14 @@ fn register_standard_module_exports(
             };
             if let Some(def) = target.and_then(|t| ctx.lookup_value(Symbol::intern(t))) {
                 ctx.bind_value(Symbol::intern(&format!("{qualifier}.{export}")), def);
-                if !is_qualified_import {
+                // Only a name the import brings: `import Data.Set ((\\))`
+                // bound Set's `foldl'` bare too (pandoc's JATS reader).
+                let imported = explicit_imports
+                    .as_ref()
+                    .is_none_or(|names| names.contains(export) || names.contains(raw_export))
+                    && !hidden.contains(export)
+                    && !hidden.contains(raw_export);
+                if !is_qualified_import && imported {
                     ctx.bind_value(unqualified, def);
                 }
                 continue;
@@ -8506,8 +8532,12 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             // Qualified constructor like M.Just or Data.Maybe.Just
             let qualifier = Symbol::intern(&module_name.to_string());
             let name = ident.name;
-            // `GHCST.ST $ \s -> …`: GHC's `ST` constructor, qualified.
-            if ctx.resolve_qualified_constructor(qualifier, name).is_none() {
+            // `GHCST.ST $ \s -> …`: GHC's `ST` constructor, qualified (a
+            // builtin table's stub constructor of the name does not count).
+            if ctx
+                .resolve_qualified_constructor(qualifier, name)
+                .is_none_or(|def| ctx.is_stub(def))
+            {
                 if let Some((from, _)) = state_view_con(ctx, name) {
                     return lower_expr(
                         ctx,
@@ -9231,6 +9261,12 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
                 } else {
                     ast::Pat::Tuple(pats.clone(), *span)
                 };
+                // A partial view answers `Just` the fields.
+                let target = if is_partial_view_con(con_name) {
+                    ast::Pat::Con(Ident::new(Symbol::intern("Just")), vec![target], *span)
+                } else {
+                    target
+                };
                 let view = ast::Pat::View(
                     Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
                     Box::new(target),
@@ -9376,6 +9412,12 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
                     pats[0].clone()
                 } else {
                     ast::Pat::Tuple(pats.clone(), *span)
+                };
+                // A partial view answers `Just` the fields.
+                let target = if is_partial_view_con(ident.name) {
+                    ast::Pat::Con(Ident::new(Symbol::intern("Just")), vec![target], *span)
+                } else {
+                    target
                 };
                 let view = ast::Pat::View(
                     Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
@@ -9708,9 +9750,32 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
         // bytestring's `BS :: ForeignPtr Word8 -> Int -> ByteString`
         // (Data.ByteString.Internal.View); its pattern views a pair.
         "BS" => ("bsFromForeignPtr#", "bsToForeignPtr#"),
+        // text's `Text :: Array -> Int -> Int -> Text` (Data.Text.Internal.View).
+        "Text" => ("textFromArray#", "textToArray#"),
+        // GHC.Num.Integer's constructors (GHC.Num.Integer.View); each matches
+        // only some integers, so their patterns are partial views
+        // (`is_partial_view_con`).
+        "IS" => ("integerFromIS#", "integerIS#"),
+        "IP" => ("integerFromIP#", "integerIP#"),
+        "IN" => ("integerFromIN#", "integerIN#"),
         _ => return None,
     };
-    ctx.lookup_constructor(name).is_none().then_some(names)
+    // Only when the conversions are in scope, which an import of the module
+    // the constructor belongs to brings (the companion imports): pandoc's
+    // doclayout, doctemplates and XML types have `Text` constructors of
+    // their own. A builtin table's type name is also bound as a stub
+    // constructor (`Data.Text`'s `Text`), which is not the program's own.
+    (ctx.lookup_value(Symbol::intern(names.1)).is_some()
+        && ctx
+            .lookup_constructor(name)
+            .is_none_or(|def| ctx.is_stub(def)))
+    .then_some(names)
+}
+
+/// Whether a constructor view of `state_view_con` matches only some values:
+/// its pattern's view answers a `Maybe` (`IS n` is `(integerIS# -> Just n)`).
+fn is_partial_view_con(name: Symbol) -> bool {
+    matches!(name.as_str(), "IS" | "IP" | "IN")
 }
 
 /// Lower a literal.

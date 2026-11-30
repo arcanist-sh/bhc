@@ -2964,6 +2964,22 @@ impl Compiler {
                                     }
                                 }
                             }
+                            // A data family's `(..)` exports the
+                            // constructors of its instances here
+                            // (hashable's `HashArgs (..)`).
+                            if let bhc_hir::Item::DataFamilyInst(inst) = item {
+                                if inst.family_name == export.name {
+                                    found_locally = true;
+                                    for con in &inst.cons {
+                                        con_names.insert(con.name);
+                                    }
+                                }
+                            }
+                            if let bhc_hir::Item::DataFamily(fam) = item {
+                                if fam.name == export.name {
+                                    found_locally = true;
+                                }
+                            }
                         }
                         // If not found locally, this could be:
                         // 1. A re-exported type — search for its constructors
@@ -8458,6 +8474,21 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.IO.Encoding",
     "GHC.Foreign",
     "Data.Type.Coercion",
+    "Data.Tuple.Solo",
+    "Data.IntSet.Folds",
+    "GHC.Num.BigNat",
+    "GHC.Num.Integer.View",
+    "GHC.Num.Natural",
+    "Numeric.Natural",
+    "Data.Text.Array",
+    "Data.Text.Internal.View",
+    "System.Mem.StableName",
+    "GHC.Conc.Sync",
+    "Data.Text.Lazy.Chunks",
+    "Data.Functor.Compose",
+    "Data.Functor.Sum",
+    "Data.Functor.Product",
+    "GHC.Fingerprint.Type",
     "Control.Exception.Assert",
     "GHC.Generics",
     "Foreign.C.Types",
@@ -8565,6 +8596,66 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "GHC/Foreign.hs",
         include_str!("../../../stdlib/bhc-base/hs/GHC/Foreign.hs"),
+    ),
+    (
+        "Data/Functor/Compose.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Compose.hs"),
+    ),
+    (
+        "Data/Functor/Sum.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Sum.hs"),
+    ),
+    (
+        "Data/Functor/Product.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Product.hs"),
+    ),
+    (
+        "GHC/Fingerprint/Type.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Fingerprint/Type.hs"),
+    ),
+    (
+        "GHC/Num/BigNat.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/BigNat.hs"),
+    ),
+    (
+        "GHC/Num/Integer/View.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/Integer/View.hs"),
+    ),
+    (
+        "GHC/Num/Natural.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/Natural.hs"),
+    ),
+    (
+        "Numeric/Natural.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Numeric/Natural.hs"),
+    ),
+    (
+        "Data/Text/Array.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Array.hs"),
+    ),
+    (
+        "Data/Text/Internal/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Internal/View.hs"),
+    ),
+    (
+        "System/Mem/StableName.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/Mem/StableName.hs"),
+    ),
+    (
+        "GHC/Conc/Sync.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Conc/Sync.hs"),
+    ),
+    (
+        "Data/IntSet/Folds.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntSet/Folds.hs"),
+    ),
+    (
+        "Data/Text/Lazy/Chunks.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Lazy/Chunks.hs"),
+    ),
+    (
+        "Data/Tuple/Solo.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Tuple/Solo.hs"),
     ),
     (
         "Data/Type/Coercion.hs",

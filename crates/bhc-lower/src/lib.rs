@@ -876,7 +876,18 @@ fn is_view_helper(name: &str) -> bool {
     STATE_VIEW_HELPERS.contains(&name)
         || matches!(
             name,
-            "sbsFromByteArray#" | "sbsToByteArray#" | "bsFromForeignPtr#" | "bsToForeignPtr#"
+            "sbsFromByteArray#"
+                | "sbsToByteArray#"
+                | "bsFromForeignPtr#"
+                | "bsToForeignPtr#"
+                | "textFromArray#"
+                | "textToArray#"
+                | "integerFromIS#"
+                | "integerFromIP#"
+                | "integerFromIN#"
+                | "integerIS#"
+                | "integerIP#"
+                | "integerIN#"
         )
 }
 
@@ -936,6 +947,23 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
         &["bsFromForeignPtr#", "bsToForeignPtr#"],
     ),
     (
+        "Data.Text.Internal",
+        "Data.Text.Internal.View",
+        &["textFromArray#", "textToArray#"],
+    ),
+    (
+        "GHC.Num.Integer",
+        "GHC.Num.Integer.View",
+        &[
+            "integerFromIS#",
+            "integerFromIP#",
+            "integerFromIN#",
+            "integerIS#",
+            "integerIP#",
+            "integerIN#",
+        ],
+    ),
+    (
         "Data.Data",
         "Data.Data.Rep",
         &[
@@ -978,6 +1006,17 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
+    (
+        "Data.Tuple",
+        "Data.Tuple.Solo",
+        &["Solo", "MkSolo", "getSolo"],
+    ),
+    ("Data.IntSet", "Data.IntSet.Folds", &["foldl", "foldl'"]),
+    (
+        "Data.Text.Lazy",
+        "Data.Text.Lazy.Chunks",
+        &["foldrChunks", "foldlChunks"],
+    ),
     // System.IO's encodings beyond its builtin `utf8` (os-string imports
     // `utf16le` from it).
     (

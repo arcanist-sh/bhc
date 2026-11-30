@@ -8560,6 +8560,70 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .map_err(|e| CodegenError::Internal(format!("logBase: {e:?}")))?;
                 Ok(Some(self.floating_result(args[0], r)?.into()))
             }
+            // bhc's floats are IEEE doubles: `isIEEE` holds; a denormal is a
+            // non-zero below the least normal; a negative zero is a zero
+            // whose sign bit is set.
+            "isIEEE" | "isDenormalized" | "isNegativeZero" => {
+                let x = self.lower_f64_operand(args[0], name)?;
+                let i64_ty = self.type_mapper().i64_type();
+                let err = |e: inkwell::builder::BuilderError| {
+                    CodegenError::Internal(format!("{name}: {e:?}"))
+                };
+                let bits = self
+                    .builder()
+                    .build_bit_cast(x, i64_ty, "float_bits")
+                    .map_err(err)?
+                    .into_int_value();
+                let flag = match name {
+                    "isIEEE" => self.llvm_context().bool_type().const_int(1, false),
+                    "isNegativeZero" => self
+                        .builder()
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            bits,
+                            i64_ty.const_int(0x8000_0000_0000_0000, false),
+                            "neg_zero",
+                        )
+                        .map_err(err)?,
+                    _ => {
+                        // Exponent bits zero, mantissa bits non-zero.
+                        let exponent = self
+                            .builder()
+                            .build_and(bits, i64_ty.const_int(0x7FF0_0000_0000_0000, false), "exp")
+                            .map_err(err)?;
+                        let mantissa = self
+                            .builder()
+                            .build_and(bits, i64_ty.const_int(0x000F_FFFF_FFFF_FFFF, false), "mant")
+                            .map_err(err)?;
+                        let exp_zero = self
+                            .builder()
+                            .build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                exponent,
+                                i64_ty.const_zero(),
+                                "exp0",
+                            )
+                            .map_err(err)?;
+                        let mant_nonzero = self
+                            .builder()
+                            .build_int_compare(
+                                inkwell::IntPredicate::NE,
+                                mantissa,
+                                i64_ty.const_zero(),
+                                "mant1",
+                            )
+                            .map_err(err)?;
+                        self.builder()
+                            .build_and(exp_zero, mant_nonzero, "denormal")
+                            .map_err(err)?
+                    }
+                };
+                let tag = self
+                    .builder()
+                    .build_int_z_extend(flag, i64_ty, "flag")
+                    .map_err(err)?;
+                self.allocate_bool_adt(tag, name)
+            }
             "isNaN" | "isInfinite" => {
                 let x = self.lower_f64_operand(args[0], name)?;
                 let f64_ty = self.type_mapper().f64_type();
@@ -57547,6 +57611,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 | "logBase"
                 | "isNaN"
                 | "isInfinite"
+                | "isIEEE"
+                | "isDenormalized"
+                | "isNegativeZero"
                 | "realToFrac"
         ) || (matches!(name, "floor" | "ceiling" | "round" | "truncate")
             && matches!(var.ty, Ty::Fun(..)))
@@ -69357,7 +69424,9 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "atan2" => Some(2),
         "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => Some(1),
         "**" | "^^" | "logBase" => Some(2),
-        "isNaN" | "isInfinite" | "realToFrac" => Some(1),
+        "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" | "realToFrac" => {
+            Some(1)
+        }
         "ceiling" => Some(1),
         "floor" => Some(1),
         "round" => Some(1),

@@ -630,6 +630,9 @@ fn try_compile_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("Invalid UTF-8 in package-db path"))?,
         );
     }
+    for id in &cli.package_ids {
+        builder = builder.package_id(id.clone());
+    }
 
     // Add CPP defines
     for def in &cli.defines {
@@ -648,6 +651,22 @@ fn try_compile_files(files: &[PathBuf], cli: &Cli) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("Invalid UTF-8 in path: {}", p.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+
+    // Only object files, not under -c: link them (hx's link step).
+    if !cli.compile_only
+        && !utf8_paths.is_empty()
+        && utf8_paths.iter().all(|p| p.extension() == Some("o"))
+    {
+        return match compiler.link_objects(&utf8_paths) {
+            Ok(output) => {
+                if !cli.quiet {
+                    println!("{}", output.path);
+                }
+                Ok(())
+            }
+            Err(e) => Err(CompileFailed(e.to_string()).into()),
+        };
+    }
 
     // Use ordered compilation for multiple files, or auto-discovery for single file.
     // In compile-only mode a single file goes through compile_module_only, which

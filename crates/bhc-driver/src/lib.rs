@@ -4249,10 +4249,17 @@ impl Compiler {
     /// its names left every call unimplemented (#179). `None` outside `-c`,
     /// while that directory is itself being built, or if it cannot be.
     fn library_package(&self) -> Option<Utf8PathBuf> {
-        if !self.session.options.compile_only
-            || !bhc_types::io_closure_mode()
-            || std::env::var_os(LIBRARY_PACKAGE_BUILDING).is_some()
-        {
+        if !self.session.options.compile_only {
+            return None;
+        }
+        Self::bundled_library_package()
+    }
+
+    /// The compiled bundled library package (closure IO model), built on
+    /// first use; also what an object-file link links against
+    /// ([`Self::link_objects`]).
+    fn bundled_library_package() -> Option<Utf8PathBuf> {
+        if !bhc_types::io_closure_mode() || std::env::var_os(LIBRARY_PACKAGE_BUILDING).is_some() {
             return None;
         }
         static PACKAGE: std::sync::OnceLock<Option<Utf8PathBuf>> = std::sync::OnceLock::new();
@@ -5641,6 +5648,79 @@ impl Compiler {
 
     /// Link object files into an executable.
     fn link(&self, objects: &[std::path::PathBuf], output: &Utf8Path) -> CompileResult<()> {
+        self.link_with(objects, &[], output)
+    }
+
+    /// Link object files that `-c` compiled into an executable: hx's link
+    /// step (`bhc A.o B.o Main.o -o prog --package-db … --package-id …`).
+    ///
+    /// Besides the objects and the runtime, the program needs what they were
+    /// compiled against: the bundled library package's objects (the closure
+    /// IO model's `Data.Bifunctor`, transformers, …) and the archive of each
+    /// visible registered package (`library-dirs:`/`hs-libraries:` of its
+    /// `.conf`, scoped by `--package-id` like interface lookup).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an object is missing or the link fails.
+    pub fn link_objects(&self, objects: &[Utf8PathBuf]) -> CompileResult<CompileOutput> {
+        let output = self
+            .session
+            .options
+            .output_path
+            .clone()
+            .unwrap_or_else(|| Utf8PathBuf::from("a.out"));
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        for object in objects {
+            if !object.as_std_path().is_file() {
+                return Err(CompileError::LinkError(format!(
+                    "no such object file: {object}"
+                )));
+            }
+            paths.push(object.as_std_path().to_path_buf());
+        }
+        // The bundled library's modules, unless an object given is the same
+        // module (an object ends in `<Module path>.o` either way).
+        if let Some(dir) = Self::bundled_library_package() {
+            let mut bundled = Vec::new();
+            collect_files_with_extension(dir.as_std_path(), "o", &mut bundled);
+            bundled.sort();
+            for object in bundled {
+                let rel = object.strip_prefix(dir.as_std_path()).unwrap_or(&object);
+                if !objects.iter().any(|o| o.as_std_path().ends_with(rel)) {
+                    paths.push(object);
+                }
+            }
+        }
+        let (_, packages) = self.collect_package_interfaces();
+        let mut archives = Vec::new();
+        for pkg in &packages {
+            for lib in &pkg.hs_libraries {
+                let file = format!("lib{lib}.a");
+                if let Some(path) = pkg
+                    .library_dirs
+                    .iter()
+                    .map(|dir| dir.join(&file))
+                    .find(|path| path.as_std_path().is_file())
+                {
+                    archives.push(LinkLibrary::with_path(lib.clone(), path));
+                }
+            }
+        }
+        self.link_with(&paths, &archives, &output)?;
+        Ok(CompileOutput {
+            path: output,
+            output_type: bhc_session::OutputType::Executable,
+        })
+    }
+
+    /// [`Self::link`], with these archives linked before the runtime's.
+    fn link_with(
+        &self,
+        objects: &[std::path::PathBuf],
+        archives: &[LinkLibrary],
+        output: &Utf8Path,
+    ) -> CompileResult<()> {
         debug!("linking to: {}", output);
 
         let target = self.get_target_spec();
@@ -5689,6 +5769,10 @@ impl Compiler {
         if release_path.exists() {
             config = config
                 .with_library_path(Utf8PathBuf::from_path_buf(release_path).unwrap_or_default());
+        }
+
+        for archive in archives {
+            config = config.with_library(archive.clone());
         }
 
         // The BHC runtime and standard library archives. Each is linked by
@@ -7672,6 +7756,11 @@ struct ConfPackage {
     import_dirs: Vec<Utf8PathBuf>,
     /// Package ids this package depends on (`depends:` field).
     depends: Vec<String>,
+    /// Directories holding the package's archives (`library-dirs:`).
+    library_dirs: Vec<Utf8PathBuf>,
+    /// The package's archives by library name (`hs-libraries:`;
+    /// `HSfoo-1.0` is `libHSfoo-1.0.a`).
+    hs_libraries: Vec<String>,
 }
 
 /// Parse a GHC/BHC package `.conf` file into a [`ConfPackage`].
@@ -7698,6 +7787,10 @@ fn parse_conf_package(content: &str) -> ConfPackage {
             pkg.exposed_modules = split(rest).into_iter().collect();
         } else if let Some(rest) = trimmed.strip_prefix("depends:") {
             pkg.depends = split(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("library-dirs:") {
+            pkg.library_dirs = split(rest).into_iter().map(Utf8PathBuf::from).collect();
+        } else if let Some(rest) = trimmed.strip_prefix("hs-libraries:") {
+            pkg.hs_libraries = split(rest);
         }
     }
     pkg
@@ -7733,6 +7826,25 @@ fn resolve_interface_in(
         }
     }
     None
+}
+
+/// Every file under `dir` (recursively) with the given extension.
+fn collect_files_with_extension(
+    dir: &std::path::Path,
+    ext: &str,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_with_extension(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
 }
 
 /// The Core name of an imported class-body default: module-qualified when
@@ -9311,6 +9423,8 @@ exposed-modules: Data.Text Data.Text.Internal
             exposed_modules: ["Data.Public".to_string()].into_iter().collect(),
             import_dirs: vec![Utf8PathBuf::from("/nonexistent")],
             depends: Vec::new(),
+            library_dirs: Vec::new(),
+            hs_libraries: Vec::new(),
         };
         assert!(resolve_interface_in("Data.Hidden", &[], std::slice::from_ref(&pkg)).is_none());
         // Exposed but the file is absent → still None (no panic).
@@ -9354,6 +9468,8 @@ exposed-modules: Data.Text Data.Text.Internal
             exposed_modules: ["Data.Public".to_string()].into_iter().collect(),
             import_dirs: vec![root],
             depends: Vec::new(),
+            library_dirs: Vec::new(),
+            hs_libraries: Vec::new(),
         };
         let packages = std::slice::from_ref(&pkg);
         assert!(resolve_interface_in("Data.Hidden", &[], packages).is_none());

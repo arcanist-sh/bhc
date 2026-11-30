@@ -257,6 +257,12 @@ All notable changes to BHC are recorded here. The format follows
   `asyncExceptionToException`/`FromException`. With them every module of
   `async`'s library compiles (hx then fails linking its benchmark programs:
   bhc does not link object files yet).
+- `bhc A.o Main.o -o prog` links object files `-c` compiled, with the
+  bundled library package's objects and each visible registered package's
+  archive (`library-dirs`/`hs-libraries` of its `.conf`, scoped by
+  `--package-id`): hx's link step. bhc read every input as source, so no
+  hx-built executable could link. (A package's C sources and `capi` imports
+  are not compiled yet: hashable's `hs_XXH3_*` stay unresolved.)
 - `System.IO.fixIO`, for an action that does not use its own result: bhc
   cannot pass a value on unevaluated, so one that does fails with an error.
 

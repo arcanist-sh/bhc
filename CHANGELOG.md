@@ -307,6 +307,12 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- A class's default method body was type-checked without its method's
+  signature, so its arguments' types were never pinned: a superclass method
+  called on one (`fill _ b x = put1 b x` under `class Sink Box a => Holder h
+  a`) found no instance and failed code generation, and an ill-typed
+  default was accepted. Defaults are now checked at their declared type
+  (#189, vector's `basicUnsafeCopy`).
 - A wildcard binding `_ = e` (in a `let`, a `do` block's `let`, or a
   `where`) was a parse error.
 - A constraint on a type family application (`describe :: C (Mut v) =>

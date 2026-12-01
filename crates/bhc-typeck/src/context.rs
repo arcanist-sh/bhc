@@ -9845,6 +9845,25 @@ impl TyCtxt {
             // them (`describe (3 :: Int)` asked for `GDescribe (Rep Int)`).
             let method_scheme = self.def_schemes.get(&default.id).cloned();
             let global_scheme = self.env.lookup_global(default.id).cloned();
+            // Checked at the method's declared type, as GHC does. Without it
+            // the body was inferred freely: `fill _ b x = put1 b x` under
+            // `fill :: h a -> Box a -> a -> [a]` left `b` a variable, so
+            // `put1` found no instance and was compiled as a bare name
+            // (vector's `basicUnsafeCopy`, #189). The class constraint is
+            // left off: the types are what lowering reads.
+            let typed_default;
+            let default = match (&default.sig, &method_scheme) {
+                (None, Some(scheme)) => {
+                    let mut sig = scheme.clone();
+                    sig.constraints.clear();
+                    typed_default = ValueDef {
+                        sig: Some(sig),
+                        ..default.clone()
+                    };
+                    &typed_default
+                }
+                _ => default,
+            };
             self.check_value_def(default);
             if let Some(scheme) = method_scheme {
                 self.def_schemes.insert(default.id, scheme);

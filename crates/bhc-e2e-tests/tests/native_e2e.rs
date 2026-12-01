@@ -2302,6 +2302,12 @@ fn test_tier2_family_constraint_dict_native() {
     run_native_test("tier2_functions/family_constraint_dict", Profile::Default);
 }
 
+/// A default method is checked at its declared type (#189).
+#[test]
+fn test_tier2_default_method_typed_native() {
+    run_native_test("tier2_functions/default_method_typed", Profile::Default);
+}
+
 /// `_ = e` bindings in let, do-let and where.
 #[test]
 fn test_tier2_wildcard_binding_native() {

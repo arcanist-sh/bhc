@@ -17672,6 +17672,32 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if is_object {
             return Ok(value_ptr);
         }
+        // Thrown at a type not known here (`throwIO e` in `thr :: Exception
+        // e => e -> IO a`): the value may already be an exception object (an
+        // `IOException`), which the runtime then throws as it is (#174).
+        let unknown = |t: &Ty| matches!(t, Ty::Var(_) | Ty::Error);
+        if user_tag.is_none() && thrown_ty.is_none_or(unknown) && unknown(&expr.ty()) {
+            let from_value = self
+                .module
+                .llvm_module()
+                .get_function("bhc_exception_from_value");
+            let ptr_type = self.type_mapper().ptr_type();
+            let from_value = from_value.unwrap_or_else(|| {
+                self.module.llvm_module().add_function(
+                    "bhc_exception_from_value",
+                    ptr_type.fn_type(&[ptr_type.into()], false),
+                    None,
+                )
+            });
+            let exc = self
+                .builder()
+                .build_call(from_value, &[value_ptr.into()], "exc_from_value")
+                .map_err(|e| CodegenError::Internal(format!("exception from value: {e:?}")))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal("exception from value: void".to_string()))?;
+            return self.value_to_ptr(exc);
+        }
         let make_exc_fn = *self.functions.get(&VarId::new(1000700)).ok_or_else(|| {
             CodegenError::Internal("bhc_make_some_exception not declared".to_string())
         })?;
@@ -62536,6 +62562,40 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         args: &[&Expr],
         op_ty: &Ty,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        // `==`/`/=` at Bool: by tag. A Bool read from a constructor field is
+        // a boxed constructor, one built by a comparison an immediate 0/1,
+        // and comparing the two words said `False == False` was False under
+        // the eager IO model (#160).
+        if matches!(op, PrimOp::Eq | PrimOp::Ne) && args.len() == 2 {
+            let at_bool = matches!(op_ty, Ty::Fun(a, _) if self.is_bool_type(a))
+                || args.iter().any(|a| self.is_bool_type(&a.ty()));
+            if at_bool {
+                let lhs = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("bool eq: no lhs".to_string()))?;
+                let rhs = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("bool eq: no rhs".to_string()))?;
+                let l = self.bool_operand_to_int(lhs)?;
+                let r = self.bool_operand_to_int(rhs)?;
+                let l = self.widen_to_i64(l)?;
+                let r = self.widen_to_i64(r)?;
+                let pred = if op == PrimOp::Eq {
+                    inkwell::IntPredicate::EQ
+                } else {
+                    inkwell::IntPredicate::NE
+                };
+                let cmp = self
+                    .builder()
+                    .build_int_compare(pred, l, r, "bool_cmp")
+                    .map_err(|e| CodegenError::Internal(format!("bool eq: {e:?}")))?;
+                let result = self
+                    .builder()
+                    .build_int_z_extend(cmp, self.type_mapper().i64_type(), "bool_cmp_ext")
+                    .map_err(|e| CodegenError::Internal(format!("bool eq: {e:?}")))?;
+                return Ok(Some(result.into()));
+            }
+        }
         // Check if operands are Rational — dispatch to RTS
         if !args.is_empty() && self.is_rational_expr(args[0]) {
             match op {

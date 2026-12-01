@@ -3384,6 +3384,29 @@ impl LowerContext {
         &mut self.class_registry
     }
 
+    /// The empty `Exception` dictionary, when the class as registered has no
+    /// methods or superclasses: nothing ever selects from it, so it is the
+    /// same at every type, including one not pinned yet (see
+    /// `resolve_dictionary`).
+    fn builtin_exception_dict(&self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Exception" || constraint.args.len() != 1 {
+            return None;
+        }
+        let class = self.class_registry.lookup_class(constraint.class)?;
+        if !class.methods.is_empty() || !class.superclasses.is_empty() {
+            return None;
+        }
+        Some(core::Expr::Var(
+            Var {
+                name: Symbol::intern("()"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        ))
+    }
+
     /// Try to resolve a dictionary for a constraint.
     ///
     /// Resolution order:
@@ -3413,6 +3436,14 @@ impl LowerContext {
         } else {
             constraint
         };
+        // `Exception`: typeck knows base's own instances (`IOException`,
+        // `ErrorCall`, …), the registry does not, and without a dictionary a
+        // call to `thr :: Exception e => e -> IO a` lost its argument slot and
+        // never threw (#174). The class has no methods here, so its
+        // dictionary is the empty one a user instance gets.
+        if let Some(dict) = self.builtin_exception_dict(constraint, span) {
+            return Some(dict);
+        }
         // The builtin value monads (`Maybe`, lists) have no instances to
         // build a monad-family dictionary from; it is written out instead.
         if crate::dictionary::monad_witness_enabled() {

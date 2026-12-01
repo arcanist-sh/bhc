@@ -4278,7 +4278,38 @@ pub extern "C" fn bhc_make_some_exception(type_tag: i64, payload: *mut u8) -> *m
     // An exception is laid out as a one-field constructor whose tag is its
     // type tag.
     // SAFETY: the payload is the caller's to vouch for.
-    unsafe { object::alloc_con(type_tag, &[payload]) }
+    let exc = unsafe { object::alloc_con(type_tag, &[payload]) };
+    exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(exc as usize);
+    exc
+}
+
+/// Every exception object [`bhc_make_some_exception`] built. A heap object is
+/// never freed (the allocator does not collect), so an address in the set
+/// stays an exception object.
+fn exception_objects() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static OBJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    OBJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// The exception object to throw for `value` when the thrower's type is not
+/// known (`throwIO e` under `Exception e =>`): `value` itself when it already
+/// is one (an `IOException` from `userError`, an `ErrorCall`, a wrapped user
+/// exception), else `value` wrapped as an untyped exception (#174).
+#[no_mangle]
+pub extern "C" fn bhc_exception_from_value(value: *mut u8) -> *mut u8 {
+    let known = exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(value as usize));
+    if known {
+        value
+    } else {
+        bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
+    }
 }
 
 /// The text of `userError msg`, as GHC shows it: `user error (msg)`.

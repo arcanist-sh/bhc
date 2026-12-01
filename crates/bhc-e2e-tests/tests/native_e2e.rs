@@ -2215,6 +2215,18 @@ fn test_tier2_local_param_types() {
     run_native_test("tier2_functions/local_param_types", Profile::Default);
 }
 
+/// An exception thrown through `Exception e =>` keeps its type (#174).
+#[test]
+fn test_tier3_polymorphic_throw_native() {
+    run_native_test("tier3_io/polymorphic_throw", Profile::Default);
+}
+
+/// `==` on a Bool from a constructor field and a Bool argument (#160).
+#[test]
+fn test_tier2_bool_field_eq_native() {
+    run_native_test("tier2_functions/bool_field_eq", Profile::Default);
+}
+
 /// Rational min/max/maximum and comparisons by value (#163).
 #[test]
 fn test_tier2_rational_ordering_native() {

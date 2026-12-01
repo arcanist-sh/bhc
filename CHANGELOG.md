@@ -307,6 +307,15 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- A function polymorphic in its exception type (`thr :: Exception e => e
+  -> IO a`) never threw at base's own exception types: the call passed no
+  `Exception` dictionary, so the argument filled the dictionary's slot
+  (#174). Base's types now get the (empty) dictionary, and `throwIO` at an
+  unknown type throws an existing exception object as it is, so
+  `try @IOException (thr (userError …))` catches it.
+- Eager IO model: `==` between a Bool from a constructor field and a Bool
+  argument compared the two words, so `False == False` was False (#160).
+  Bool `==` and `/=` now compare tags.
 - Rational ordering compared addresses in several places (#163): `min`,
   `max`, `maximum`, `minimum`, and a comparison in a section or lambda over
   `[Rational]`; a bare integer literal in a `[Rational]` was a machine int

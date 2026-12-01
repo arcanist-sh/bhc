@@ -2275,6 +2275,16 @@ fn test_tier3_capi_import_native() {
     run_native_test("tier3_io/capi_import", Profile::Default);
 }
 
+/// Closure IO model only (bundled STM): `return` under `<|>` deep in a
+/// `do` block runs in STM (#175).
+#[test]
+fn test_tier3_stm_alternative_deep_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stm_alternative_deep", Profile::Default);
+}
+
 /// Closure IO model only: a handler catches exceptions of its own type.
 #[test]
 fn test_tier3_typed_user_exceptions_native() {

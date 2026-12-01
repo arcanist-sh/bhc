@@ -307,6 +307,10 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- `return` as an operand of `<|>` deep in a `do` block ran in IO, not the
+  monad `<|>` was used at (`atomically (retry <|> return x)` as a third
+  statement crashed, #175). A type with an unsolved part (`STM ?`) now still
+  carries its known monad to the operands.
 - A function polymorphic in its exception type (`thr :: Exception e => e
   -> IO a`) never threw at base's own exception types: the call passed no
   `Exception` dictionary, so the argument filled the dictionary's slot

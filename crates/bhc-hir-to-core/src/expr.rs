@@ -3846,9 +3846,20 @@ pub(crate) fn propagate_expected_ty(
     }
     // The walk is bounded: a deeply nested spine gains nothing from more
     // levels, and the hint only ever refines what typeck already recorded.
-    if depth > 6 || ty_has_error(expected) {
+    if depth > 6 || matches!(expected, Ty::Error) {
         return;
     }
+    // An error inside the type (`STM ERR`, an argument position typeck left
+    // unsolved) says nothing about that part, but the rest still holds: the
+    // monad of `atomically`'s argument is STM whatever it carries. Refusing
+    // the whole type left `return` deep in a `do` block at IO (#175).
+    let erased;
+    let expected = if ty_has_error(expected) {
+        erased = erase_error_parts(expected);
+        &erased
+    } else {
+        expected
+    };
     match expr {
         Expr::Var(def_ref) => {
             ctx.record_expected_ty(def_ref.span, expected.clone());
@@ -3952,6 +3963,27 @@ pub(crate) fn propagate_expected_ty(
             propagate_spine(ctx, head, &args, expected, depth);
         }
         _ => {}
+    }
+}
+
+/// `ty` with each error part replaced by an unknown type variable, from the
+/// range `monadic_operand_tys` uses for "some type" (never one typeck or
+/// lowering allocates).
+fn erase_error_parts(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Error => Ty::Var(bhc_types::TyVar::new_star(0xFFE0_0010)),
+        Ty::App(f, a) => Ty::App(
+            Box::new(erase_error_parts(f)),
+            Box::new(erase_error_parts(a)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(erase_error_parts(a)),
+            Box::new(erase_error_parts(r)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(erase_error_parts(e))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(erase_error_parts).collect()),
+        Ty::Forall(vs, body) => Ty::Forall(vs.clone(), Box::new(erase_error_parts(body))),
+        other => other.clone(),
     }
 }
 

@@ -3897,6 +3897,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000510), int_list_extreme);
+        // bhc_rational_list_extreme(list, want_max) -> ptr (#163)
+        let rational_list_extreme = self.module.llvm_module().add_function(
+            "bhc_rational_list_extreme",
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+            None,
+        );
+        self.functions
+            .insert(VarId::new(1000960), rational_list_extreme);
         // bhc_enum_from_step_int(from, step) -> lazy list (#58)
         let enum_from_step_int = self.module.llvm_module().add_function(
             "bhc_enum_from_step_int",
@@ -36824,11 +36832,22 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(result))
     }
 
-    /// Lower `fix` (simplified).
+    /// Lower `fix`. `fix (\v -> body)` is `let v = body in v`, a recursive
+    /// binding (a knot-tied cell for `fix (1 :)`, #182; a lifted function for
+    /// `fix (\rec n -> …)`). Any other argument still lowers to the
+    /// function itself, as before.
     fn lower_builtin_fix(
         &mut self,
         func_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if let Expr::Lam(v, body, span) = func_expr {
+            let knot = Expr::Let(
+                Box::new(Bind::Rec(vec![(v.clone(), body.clone())])),
+                Box::new(Expr::Var(v.clone(), *span)),
+                *span,
+            );
+            return self.lower_expr(&knot);
+        }
         self.lower_expr(func_expr)
     }
 
@@ -37569,6 +37588,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         a_expr: &Expr,
         b_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if self.is_rational_expr(a_expr) || self.is_rational_expr(b_expr) {
+            return self.lower_rational_min_max(a_expr, b_expr, false);
+        }
         if let Some(v) = self.lower_min_max_adt(a_expr, b_expr, false)? {
             return Ok(Some(v));
         }
@@ -37592,11 +37614,64 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     /// Lower `max` - returns the larger of two Ints.
+    /// `min`/`max` at Rational: by value through `bhc_rational_compare`.
+    /// The Int path compared the two values' addresses (#163).
+    fn lower_rational_min_max(
+        &mut self,
+        a_expr: &Expr,
+        b_expr: &Expr,
+        is_max: bool,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let a_val = self
+            .lower_expr(a_expr)?
+            .ok_or_else(|| CodegenError::Internal("min/max: a has no value".to_string()))?;
+        let b_val = self
+            .lower_expr(b_expr)?
+            .ok_or_else(|| CodegenError::Internal("min/max: b has no value".to_string()))?;
+        let a_ptr = self.value_to_ptr(a_val)?;
+        let b_ptr = self.value_to_ptr(b_val)?;
+        let rts_fn = *self.functions.get(&VarId::new(1000911)).ok_or_else(|| {
+            CodegenError::Internal("bhc_rational_compare not declared".to_string())
+        })?;
+        let cmp = self
+            .builder()
+            .build_call(rts_fn, &[a_ptr.into(), b_ptr.into()], "rational_minmax_cmp")
+            .map_err(|e| CodegenError::Internal(format!("rational min/max: {:?}", e)))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("rational compare returned void".to_string()))?;
+        let cmp = if cmp.is_int_value() {
+            cmp.into_int_value()
+        } else {
+            self.ptr_to_int(cmp.into_pointer_value())?
+        };
+        let zero = cmp.get_type().const_zero();
+        // max: a when a >= b (GHC's `max x y = if x <= y then y else x`
+        // returns y on a tie; both are equal values here). min: a when a <= b.
+        let pred = if is_max {
+            inkwell::IntPredicate::SGT
+        } else {
+            inkwell::IntPredicate::SLE
+        };
+        let take_a = self
+            .builder()
+            .build_int_compare(pred, cmp, zero, "rational_minmax_take_a")
+            .map_err(|e| CodegenError::Internal(format!("rational min/max: {:?}", e)))?;
+        let result = self
+            .builder()
+            .build_select(take_a, a_ptr, b_ptr, "rational_minmax")
+            .map_err(|e| CodegenError::Internal(format!("rational min/max: {:?}", e)))?;
+        Ok(Some(result))
+    }
+
     fn lower_builtin_max(
         &mut self,
         a_expr: &Expr,
         b_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if self.is_rational_expr(a_expr) || self.is_rational_expr(b_expr) {
+            return self.lower_rational_min_max(a_expr, b_expr, true);
+        }
         if let Some(v) = self.lower_min_max_adt(a_expr, b_expr, true)? {
             return Ok(Some(v));
         }
@@ -39279,6 +39354,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if self.list_builtin_at_integer() {
             return self.lower_integer_list_extreme(list_expr, true);
         }
+        if self.list_builtin_at_rational() {
+            return self.lower_list_extreme_rts(list_expr, true, 1000960);
+        }
         self.lower_builtin_max_min_impl(list_expr, inkwell::IntPredicate::SGT, "maximum")
     }
 
@@ -39292,6 +39370,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
         if self.list_builtin_at_integer() {
             return self.lower_integer_list_extreme(list_expr, false);
+        }
+        if self.list_builtin_at_rational() {
+            return self.lower_list_extreme_rts(list_expr, false, 1000960);
         }
         self.lower_builtin_max_min_impl(list_expr, inkwell::IntPredicate::SLT, "minimum")
     }
@@ -39510,6 +39591,39 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     /// Whether this list builtin's stamped argument is `[Integer]`.
+    fn list_builtin_at_rational(&self) -> bool {
+        matches!(&self.current_builtin_ty, Ty::Fun(a, _)
+            if matches!(a.as_ref(), Ty::List(e) if self.is_rational_type(e)))
+    }
+
+    /// `maximum`/`minimum` through the runtime function `rts_id(list,
+    /// want_max)`, which compares by value.
+    fn lower_list_extreme_rts(
+        &mut self,
+        list_expr: &Expr,
+        want_max: bool,
+        rts_id: usize,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let list = self
+            .lower_expr(list_expr)?
+            .ok_or_else(|| CodegenError::Internal("list extreme: no list".to_string()))?;
+        let list_ptr = self.value_to_ptr(list)?;
+        let rts_fn = *self
+            .functions
+            .get(&VarId::new(rts_id))
+            .ok_or_else(|| CodegenError::Internal(format!("list extreme {rts_id} not declared")))?;
+        let flag = self
+            .type_mapper()
+            .i64_type()
+            .const_int(u64::from(want_max), false);
+        Ok(self
+            .builder()
+            .build_call(rts_fn, &[list_ptr.into(), flag.into()], "list_extreme")
+            .map_err(|e| CodegenError::Internal(format!("list extreme: {e:?}")))?
+            .try_as_basic_value()
+            .basic())
+    }
+
     fn list_builtin_at_integer(&self) -> bool {
         matches!(&self.current_builtin_ty, Ty::Fun(a, _)
             if matches!(a.as_ref(), Ty::List(e) if self.is_integer_type(e)))
@@ -53976,8 +54090,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                             if name == "%" {
                                 return true;
                             }
-                            if matches!(name, "+" | "-" | "*" | "/" | "negate" | "abs" | "signum")
-                                && (self.is_rational_expr(inner_arg) || self.is_rational_expr(arg))
+                            if matches!(
+                                name,
+                                "+" | "-" | "*" | "/" | "negate" | "abs" | "signum" | "min" | "max"
+                            ) && (self.is_rational_expr(inner_arg) || self.is_rational_expr(arg))
                             {
                                 return true;
                             }
@@ -65300,6 +65416,34 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // structure, and consuming one needs list walks to force the
                 // tail they read — which they do not yet do — so that shape is
                 // left on the old path rather than traded for a crash.
+                // A saturated constructor (`xs = 1 : xs`, `fix (1 :)` after
+                // inlining): allocate the cell first, bind the variable to it,
+                // then fill the fields, so a field that names the variable
+                // points at the cell itself — a cyclic structure with nothing
+                // to force, as GHC builds it (#182).
+                if bindings.len() == 1 && self.count_lambda_params(bindings[0].1.as_ref()) == 0 {
+                    let (var, rhs) = &bindings[0];
+                    if let Some((tag, arity, args)) = self.saturated_con_app(rhs.as_ref()) {
+                        let cell = self.alloc_adt(tag, arity)?;
+                        self.env.insert(var.id, cell.into());
+                        for (i, arg) in args.iter().enumerate() {
+                            let value = if !Self::is_trivial_expr(arg)
+                                && (self.free_vars(arg).contains(&var.id)
+                                    || self.arg_should_thunk(arg))
+                            {
+                                self.lower_lazy(arg)?
+                            } else {
+                                self.lower_expr(arg)?
+                            };
+                            if let Some(value) = value {
+                                self.store_adt_field(cell, arity, i as u32, value)?;
+                            }
+                        }
+                        let result = self.lower_expr(body)?;
+                        self.env.remove(&var.id);
+                        return Ok(result);
+                    }
+                }
                 if bindings.len() == 1
                     && self.count_lambda_params(bindings[0].1.as_ref()) == 0
                     && !self.rec_rhs_builds_data(bindings[0].1.as_ref())
@@ -65405,6 +65549,30 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 Ok(result)
             }
         }
+    }
+
+    /// `C a1 … an` with `C` a constructor of arity exactly `n`: its tag,
+    /// arity and arguments.
+    fn saturated_con_app<'e>(&self, expr: &'e Expr) -> Option<(u32, u32, Vec<&'e Expr>)> {
+        let mut args = Vec::new();
+        let mut head = expr;
+        loop {
+            match head {
+                Expr::App(f, a, _) => {
+                    args.push(a.as_ref());
+                    head = f.as_ref();
+                }
+                Expr::TyApp(f, _, _) => head = f.as_ref(),
+                _ => break,
+            }
+        }
+        let Expr::Var(con, _) = head else { return None };
+        let (tag, arity) = self.constructor_info(con.name.as_str())?;
+        if arity == 0 || args.len() != arity as usize {
+            return None;
+        }
+        args.reverse();
+        Some((tag, arity, args))
     }
 
     /// Whether a recursive value binding constructs a cyclic data structure

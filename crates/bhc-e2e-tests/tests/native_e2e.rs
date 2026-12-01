@@ -2215,6 +2215,24 @@ fn test_tier2_local_param_types() {
     run_native_test("tier2_functions/local_param_types", Profile::Default);
 }
 
+/// Rational min/max/maximum and comparisons by value (#163).
+#[test]
+fn test_tier2_rational_ordering_native() {
+    run_native_test("tier2_functions/rational_ordering", Profile::Default);
+}
+
+/// A local recursive binding that builds cyclic data (#182).
+#[test]
+fn test_tier2_cyclic_local_let_native() {
+    run_native_test("tier2_functions/cyclic_local_let", Profile::Default);
+}
+
+/// A refutable list comprehension bound through `return` (#180).
+#[test]
+fn test_tier2_list_comp_bind_native() {
+    run_native_test("tier2_functions/list_comp_bind", Profile::Default);
+}
+
 /// `import Prelude (Bool (..), …)` leaves out the Prelude's `null`/`span`.
 #[test]
 fn test_tier2_prelude_import_list_native() {

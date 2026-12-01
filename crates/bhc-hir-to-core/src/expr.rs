@@ -449,6 +449,26 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
 /// `T.length` on it segfaulted. `fromString` is gone by Core (it lowers to
 /// identity, which is right for `String`), so the conversion has to key off the
 /// literal's own occurrence type.
+/// The Rational `n % 1`.
+fn rational_literal(n: i128, span: Span) -> core::Expr {
+    let ratio = Var {
+        name: Symbol::intern("%"),
+        id: VarId::new(0),
+        ty: Ty::Error,
+        checked_ty: Ty::Error,
+    };
+    let int = |v: i64| core::Expr::Lit(Literal::Int(v), Ty::Error, span);
+    core::Expr::App(
+        Box::new(core::Expr::App(
+            Box::new(core::Expr::Var(ratio, span)),
+            Box::new(int(n as i64)),
+            span,
+        )),
+        Box::new(int(1)),
+        span,
+    )
+}
+
 fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = lower_lit(lit, span)?;
     if let Lit::Int(n) = lit {
@@ -480,6 +500,16 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             Some("Float") => {
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Float"), Kind::Star));
                 return Ok(core::Expr::Lit(Literal::Float(*n as f64), ty, span));
+            }
+            // At `Rational`: `n % 1`. A bare machine int in a `[Rational]`
+            // reached `bhc_rational_compare` as a null pointer (#163).
+            Some("Rational") => return Ok(rational_literal(*n, span)),
+            _ if resolved.as_ref().is_some_and(|t| {
+                matches!(t, Ty::App(f, _)
+                if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"))
+            }) =>
+            {
+                return Ok(rational_literal(*n, span));
             }
             _ => {}
         }
@@ -12143,8 +12173,16 @@ fn lower_lambda(
         let mut ty = own;
         for pat in pats {
             let Ty::Fun(arg_ty, ret_ty) = ty else { break };
+            // A Rational (a boxed pair) too: `filter (> 0)` over
+            // `[Rational]` compared addresses (#163).
+            let is_ratio = |t: &Ty| match t {
+                Ty::Con(c) => c.name.as_str() == "Rational",
+                Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
+                _ => false,
+            };
             if matches!(arg_ty.as_ref(), Ty::Con(c)
                 if matches!(c.name.as_str(), "Integer" | "Double" | "Float"))
+                || is_ratio(arg_ty.as_ref())
             {
                 crate::binding::retype_pattern_binders(ctx, pat, arg_ty.as_ref());
             }

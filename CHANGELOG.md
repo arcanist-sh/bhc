@@ -307,6 +307,17 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- Rational ordering compared addresses in several places (#163): `min`,
+  `max`, `maximum`, `minimum`, and a comparison in a section or lambda over
+  `[Rational]`; a bare integer literal in a `[Rational]` was a machine int
+  that crashed the comparison. All now compare by value.
+- A local recursive binding that builds cyclic data (`let xs = 1 : xs`,
+  `let r = Ring 1 (Ring 2 r)`) crashed, and `fix f` was lowered as `f`
+  (#182). The constructor cell is now allocated before its fields, and
+  `fix (\v -> body)` is the recursive binding `let v = body in v`.
+- A list comprehension with a refutable pattern (`[x | Just x <- ms]`)
+  left its element type uninferred, so bound through `return` and printed
+  it showed as an address (#180).
 - `import Prelude (Bool (..), …)`: an explicit Prelude list with a
   `T (..)` item put every Prelude name in scope, so an imported `null` or
   `span` lost to the Prelude's (filepath's OsPath modules). `T (..)` now

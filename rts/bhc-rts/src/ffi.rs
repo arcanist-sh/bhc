@@ -1842,6 +1842,33 @@ pub extern "C" fn bhc_rational_compare(a: *mut u8, b: *mut u8) -> i32 {
     }
 }
 
+/// `maximum` (`want_max` 1) or `minimum` (0) of a `[Rational]`, by value.
+#[no_mangle]
+pub extern "C" fn bhc_rational_list_extreme(list: *mut u8, want_max: i64) -> *mut u8 {
+    let mut best: *mut u8 = std::ptr::null_mut();
+    let mut cur = unsafe { bhc_force(list) };
+    while !cur.is_null() && unsafe { object::tag(cur) } == 1 {
+        let head = unsafe { bhc_force(object::field(cur, 0)) };
+        let better = best.is_null() || {
+            let order = bhc_rational_compare(head, best);
+            if want_max != 0 {
+                order >= 0
+            } else {
+                order < 0
+            }
+        };
+        if better {
+            best = head;
+        }
+        cur = unsafe { bhc_force(object::field(cur, 1)) };
+    }
+    if best.is_null() {
+        let which = if want_max != 0 { "maximum" } else { "minimum" };
+        rts_abort(&format!("Prelude.{which}: empty list"));
+    }
+    best
+}
+
 /// Convert Int to Rational: n -> n/1
 #[no_mangle]
 pub extern "C" fn bhc_rational_from_int(n: i64) -> *mut u8 {

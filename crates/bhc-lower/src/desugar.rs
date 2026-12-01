@@ -582,7 +582,7 @@ fn desugar_stmts_for_comp(
             } else {
                 let scrut_name = Symbol::intern("$lcgen");
                 let scrut_id = ctx.fresh_def_id();
-                ctx.define(scrut_id, scrut_name, crate::context::DefKind::Value, span);
+                ctx.define(scrut_id, scrut_name, crate::context::DefKind::PatVar, span);
                 let scrut_ref = hir::Expr::Var(ctx.def_ref(scrut_id, span));
                 let case = hir::Expr::Case(
                     Box::new(scrut_ref),

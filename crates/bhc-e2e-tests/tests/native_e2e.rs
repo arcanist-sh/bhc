@@ -2215,6 +2215,12 @@ fn test_tier2_local_param_types() {
     run_native_test("tier2_functions/local_param_types", Profile::Default);
 }
 
+/// `import Prelude (Bool (..), …)` leaves out the Prelude's `null`/`span`.
+#[test]
+fn test_tier2_prelude_import_list_native() {
+    run_native_test("tier2_functions/prelude_import_list", Profile::Default);
+}
+
 /// traverse/sequenceA at an Applicative with no Monad instance.
 #[test]
 fn test_tier2_applicative_traverse() {

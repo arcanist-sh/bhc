@@ -434,9 +434,20 @@ impl LowerContext {
                 ast::Import::Var(ident, _) | ast::Import::Pattern(ident, _) => ident.name == name,
                 ast::Import::Type(ident, children, _) => {
                     ident.name == name
-                        || children
-                            .as_ref()
-                            .is_some_and(|cs| cs.is_empty() || cs.iter().any(|c| c.name == name))
+                        || children.as_ref().is_some_and(|cs| {
+                            if cs.is_empty() {
+                                // `T (..)`: T's constructors, or a class's
+                                // methods. `Bool (..)` matched every name,
+                                // so `import Prelude (Bool (..), …)` kept
+                                // the Prelude's `null`/`span` over an
+                                // import's (filepath's OsPath modules).
+                                let text = name.as_str();
+                                text.starts_with(|c: char| c.is_uppercase() || c == ':')
+                                    || prelude_class_methods(ident.name.as_str()).contains(&text)
+                            } else {
+                                cs.iter().any(|c| c.name == name)
+                            }
+                        })
                 }
             })
         };
@@ -3327,4 +3338,71 @@ pub(crate) fn is_lazy_bytestring_module(module: &str) -> bool {
         module,
         "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
     )
+}
+
+/// The methods a Prelude class brings with `Class (..)`, for
+/// [`LowerContext::prelude_in_scope`].
+fn prelude_class_methods(class: &str) -> &'static [&'static str] {
+    match class {
+        "Eq" => &["==", "/="],
+        "Ord" => &["compare", "<", "<=", ">", ">=", "max", "min"],
+        "Show" => &["showsPrec", "show", "showList"],
+        "Read" => &["readsPrec", "readList"],
+        "Enum" => &[
+            "succ",
+            "pred",
+            "toEnum",
+            "fromEnum",
+            "enumFrom",
+            "enumFromThen",
+            "enumFromTo",
+            "enumFromThenTo",
+        ],
+        "Bounded" => &["minBound", "maxBound"],
+        "Num" => &["+", "-", "*", "negate", "abs", "signum", "fromInteger"],
+        "Real" => &["toRational"],
+        "Integral" => &[
+            "quot",
+            "rem",
+            "div",
+            "mod",
+            "quotRem",
+            "divMod",
+            "toInteger",
+        ],
+        "Fractional" => &["/", "recip", "fromRational"],
+        "Floating" => &[
+            "pi", "exp", "log", "sqrt", "**", "logBase", "sin", "cos", "tan", "asin", "acos",
+            "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        ],
+        "RealFrac" => &["properFraction", "truncate", "round", "ceiling", "floor"],
+        "RealFloat" => &[
+            "floatRadix",
+            "floatDigits",
+            "floatRange",
+            "decodeFloat",
+            "encodeFloat",
+            "exponent",
+            "significand",
+            "scaleFloat",
+            "isNaN",
+            "isInfinite",
+            "isDenormalized",
+            "isNegativeZero",
+            "isIEEE",
+            "atan2",
+        ],
+        "Semigroup" => &["<>", "sconcat", "stimes"],
+        "Monoid" => &["mempty", "mappend", "mconcat"],
+        "Functor" => &["fmap", "<$"],
+        "Applicative" => &["pure", "<*>", "liftA2", "*>", "<*"],
+        "Monad" => &[">>=", ">>", "return"],
+        "MonadFail" => &["fail"],
+        "Foldable" => &[
+            "foldMap", "foldr", "foldl", "foldr1", "foldl1", "elem", "maximum", "minimum", "sum",
+            "product", "null", "length", "foldl'", "foldr'", "toList", "fold",
+        ],
+        "Traversable" => &["traverse", "sequenceA", "mapM", "sequence"],
+        _ => &[],
+    }
 }

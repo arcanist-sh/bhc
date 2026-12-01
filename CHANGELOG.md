@@ -307,6 +307,10 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- `import Prelude (Bool (..), …)`: an explicit Prelude list with a
+  `T (..)` item put every Prelude name in scope, so an imported `null` or
+  `span` lost to the Prelude's (filepath's OsPath modules). `T (..)` now
+  brings T's constructors, or a class's methods.
 - A handler for an exception type of the program's own caught every
   exception (any type but the five builtin ones fell to the catch-all), so
   `catch act (\(_ :: Boom) -> …)` also took an `ErrorCall` or another

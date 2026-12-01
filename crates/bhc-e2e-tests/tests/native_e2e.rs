@@ -2263,6 +2263,19 @@ fn test_tier2_foldable_fold() {
     run_native_test("tier2_functions/foldable_fold", Profile::Default);
 }
 
+/// Closure IO model only: an imported constructor of a parameterless type
+/// keeps its declared field types in a whole-program build.
+#[test]
+fn test_tier2_imported_monomorphic_fields_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/imported_monomorphic_fields",
+        Profile::Default,
+    );
+}
+
 /// An imported constructor replaces a same-named external-package stub.
 #[test]
 fn test_tier2_imported_over_stub_native() {

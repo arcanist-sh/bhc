@@ -307,6 +307,12 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- In a whole-program build, a constructor imported from a sibling module
+  gave the checker a fresh variable for every field of a parameterless
+  type, so `Path mempty` had no `mempty` instance to pick and `a <> b` on
+  its fields none either (filepath's OsPath modules from source). Its
+  declared field types now come with it, as they already do through `.bhi`
+  interfaces (closure IO model).
 - `return` as an operand of `<|>` deep in a `do` block ran in IO, not the
   monad `<|>` was used at (`atomically (retry <|> return x)` as a third
   statement crashed, #175). A type with an unsolved part (`STM ?`) now still

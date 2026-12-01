@@ -2916,6 +2916,18 @@ impl Compiler {
         registry: Option<&ModuleRegistry>,
     ) -> ModuleExports {
         let mut exports = ModuleExports::new(Symbol::intern(module_name));
+        // This module's parameterless type synonyms, expanded in its
+        // constructors' field types: an importer may not know them.
+        let hir_aliases: Vec<(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)> = hir
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                bhc_hir::Item::TypeAlias(a) if a.params.is_empty() => {
+                    Some((a.name, Vec::new(), a.ty.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
         // Build a mapping from constructor DefId to (type_con_name, type_param_count, tag)
         // using HIR data definitions, since the lowering context's DefInfo may not have
@@ -3318,7 +3330,10 @@ impl Compiler {
                         tag,
                         field_names,
                         is_newtype,
-                        type_scheme: newtype_def.and_then(newtype_con_scheme).or(data_scheme),
+                        type_scheme: newtype_def
+                            .and_then(newtype_con_scheme)
+                            .or(data_scheme)
+                            .or_else(|| parameterless_con_scheme(hir, def_info.id, &hir_aliases)),
                     };
                     exports.constructors.insert(export_con_name, con_info);
                     // Also export constructor as a value (constructors are
@@ -8341,6 +8356,72 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
         nt.params.clone(),
         bhc_types::Ty::fun(field, head),
     ))
+}
+
+/// The type of a constructor of a parameterless `data`/`newtype` defined in
+/// `hir`, as the interface path builds it for separate compilation (closure IO
+/// model): each field whose type has no variable keeps it, after expanding
+/// the module's parameterless synonyms; any other field is a fresh variable.
+/// Without it a sibling module in the same build typed `PosixString mempty`
+/// with a free field type, and `mempty` had no instance to pick.
+fn parameterless_con_scheme(
+    hir: &HirModule,
+    con_id: bhc_hir::DefId,
+    aliases: &[(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)],
+) -> Option<bhc_types::Scheme> {
+    if !bhc_types::io_closure_mode() {
+        return None;
+    }
+    let (type_name, fields): (Symbol, Vec<bhc_types::Ty>) =
+        hir.items.iter().find_map(|item| match item {
+            bhc_hir::Item::Newtype(nt) if nt.con.id == con_id && nt.params.is_empty() => {
+                let fields = match &nt.con.fields {
+                    bhc_hir::ConFields::Positional(tys) => tys.clone(),
+                    bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+                };
+                Some((nt.name, fields))
+            }
+            bhc_hir::Item::Data(d) if d.params.is_empty() && !d.is_gadt => {
+                let con = d.cons.iter().find(|c| c.id == con_id)?;
+                if con.gadt_return_ty.is_some()
+                    || !con.existential_vars.is_empty()
+                    || !con.existential_context.is_empty()
+                {
+                    return None;
+                }
+                let fields = match &con.fields {
+                    bhc_hir::ConFields::Positional(tys) => tys.clone(),
+                    bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+                };
+                Some((d.name, fields))
+            }
+            _ => None,
+        })?;
+    let converted: Vec<bhc_types::Ty> = fields
+        .iter()
+        .map(|f| expand_interface_alias(f, aliases))
+        .collect();
+    if !converted.iter().any(pinnable_field) {
+        return None;
+    }
+    let mut quantified = Vec::new();
+    let mut field_tys = Vec::with_capacity(converted.len());
+    for (i, f) in converted.into_iter().enumerate() {
+        if pinnable_field(&f) {
+            field_tys.push(f);
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = bhc_types::TyVar::new_star(0xFFFD_0000 + i as u32);
+            quantified.push(v.clone());
+            field_tys.push(bhc_types::Ty::Var(v));
+        }
+    }
+    let head = bhc_types::Ty::Con(bhc_types::TyCon::new(type_name, bhc_types::Kind::Star));
+    let ty = field_tys
+        .into_iter()
+        .rev()
+        .fold(head, |acc, f| bhc_types::Ty::fun(f, acc));
+    Some(bhc_types::Scheme::poly(quantified, ty))
 }
 
 /// Record an imported class's default-signature constraints (BHC-BRIEF-0010)

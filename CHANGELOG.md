@@ -307,6 +307,17 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- `F.sum`, `F.product`, `F.maximum`, `F.minimum` and `F.elem` under a
+  qualified `Data.Foldable` import were stubs that failed code generation
+  (primitive's SmallArray); they are now the Prelude's folds, which reach a
+  user `Foldable` instance too.
+- `import GHC.Types (…)` was "could not find module"; `GHC.Types` now
+  imports bhc's builtin types and `SPEC` (vector-stream). `ZipList` is in
+  `Control.Applicative` (indexed-traversable). Both are bundled modules
+  under the closure IO model.
+- `Fail.fail` through `import qualified Control.Monad.Fail as Fail` warned
+  "stub function used (external package not implemented)" although it ran;
+  it is now bound to the Prelude's `fail`.
 - In a whole-program build, a constructor imported from a sibling module
   gave the checker a fresh variable for every field of a parameterless
   type, so `Path mempty` had no `mempty` instance to pick and `a <> b` on

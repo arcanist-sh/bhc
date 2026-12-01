@@ -1039,6 +1039,13 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
     ("System.IO", "System.IO.Fix", &["fixIO"]),
     ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
+    ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
+    ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
+    (
+        "Control.Applicative",
+        "Control.Applicative.ZipList",
+        &["ZipList", "getZipList"],
+    ),
     (
         "Control.Exception",
         "Control.Exception.Masking",

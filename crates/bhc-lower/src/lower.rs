@@ -426,7 +426,10 @@ fn process_imports(
 
 /// Modules whose exports are all builtins, so they have no export table in
 /// `register_standard_module_exports` but importing them is not an error.
-const BUILTIN_ONLY_MODULES: &[&str] = &["Data.Kind"];
+// `GHC.Types` exports the builtin types themselves (`Int`, `Char`, `Bool`,
+// `IO`, …) and, through its companion, `SPEC`; importing it was "could not
+// find module" (vector-stream's `import GHC.Types (SPEC (..))`).
+const BUILTIN_ONLY_MODULES: &[&str] = &["Data.Kind", "GHC.Types"];
 
 /// What `Prelude` exports, as far as bhc models it. An unqualified import
 /// never displaces one of these builtins (see `is_prelude_export`).
@@ -6527,6 +6530,7 @@ fn register_standard_module_exports(
                     | "Data.ByteString.Unsafe"
                     | "Data.ByteString.Internal"
                     | "Data.ByteString.Lazy.Internal"
+                    | "Control.Monad.Fail"
             )
         {
             // The lazy ByteString's constructors, at their fixed DefIds.
@@ -6554,6 +6558,12 @@ fn register_standard_module_exports(
                     "for_" | "traverse_" | "foldl'" | "foldMap" | "mapM_" | "forM_" | "sequence_"
                     | "sequenceA_",
                 ) => Some(export),
+                // The Prelude's folds reach a user `Foldable` instance too;
+                // `F.sum` (primitive's SmallArray, under `import qualified
+                // Data.Foldable as F`) was a stub that failed codegen.
+                ("Data.Foldable", "sum" | "product" | "maximum" | "minimum" | "elem") => {
+                    Some(export)
+                }
                 // `length` and `null` are the Prelude's builtins:
                 // `Data.Foldable.length` had no implementation, and
                 // primitive's `length ary` (under `import Data.Foldable as
@@ -6572,6 +6582,10 @@ fn register_standard_module_exports(
                     "Data.Semigroup" | "Data.Monoid",
                     "<>" | "sconcat" | "stimes" | "mempty" | "mappend" | "mconcat",
                 ) => Some(export),
+                // `Fail.fail` (`import qualified Control.Monad.Fail as Fail`)
+                // is the Prelude's `fail`; as a stub it warned "external
+                // package not implemented" although it ran.
+                ("Control.Monad.Fail", "fail") => Some(export),
                 _ => None,
             };
             if let Some(def) = target.and_then(|t| ctx.lookup_value(Symbol::intern(t))) {

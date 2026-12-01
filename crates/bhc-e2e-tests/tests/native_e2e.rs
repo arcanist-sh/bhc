@@ -2276,6 +2276,27 @@ fn test_tier2_imported_monomorphic_fields_native() {
     );
 }
 
+/// Closure IO model only (bundled companions): ZipList and SPEC.
+#[test]
+fn test_tier3_ziplist_spec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ziplist_spec", Profile::Default);
+}
+
+/// `F.sum`/`F.product`/… from a qualified `Data.Foldable` import.
+#[test]
+fn test_tier2_qualified_foldable_folds_native() {
+    run_native_test("tier2_functions/qualified_foldable_folds", Profile::Default);
+}
+
+/// `Fail.fail` from a qualified `Control.Monad.Fail` import.
+#[test]
+fn test_tier2_qualified_monad_fail_native() {
+    run_native_test("tier2_functions/qualified_monad_fail", Profile::Default);
+}
+
 /// An imported constructor replaces a same-named external-package stub.
 #[test]
 fn test_tier2_imported_over_stub_native() {

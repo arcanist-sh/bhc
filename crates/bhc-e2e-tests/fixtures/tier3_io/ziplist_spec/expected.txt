@@ -1,0 +1,6 @@
+[11,22]
+[('a',True),('b',False)]
+"xx"
+ZipList {getZipList = [1,2]}
+(6,True)
+55

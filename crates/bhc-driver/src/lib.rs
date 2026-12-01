@@ -8907,6 +8907,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.IO.Unmask",
     "System.IO.Fix",
     "Control.Concurrent.Yield",
+    "GHC.Types.Spec",
+    "Control.Applicative.ZipList",
     "Control.Exception.Masking",
     "Control.DeepSeq.Lifted",
     "Data.Semigroup.Idempotent",
@@ -9110,6 +9112,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Concurrent/Yield.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Concurrent/Yield.hs"),
+    ),
+    (
+        "GHC/Types/Spec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Types/Spec.hs"),
+    ),
+    (
+        "Control/Applicative/ZipList.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Applicative/ZipList.hs"),
     ),
     (
         "Control/Exception/Masking.hs",

@@ -307,6 +307,14 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- A handler for an exception type of the program's own caught every
+  exception (any type but the five builtin ones fell to the catch-all), so
+  `catch act (\(_ :: Boom) -> …)` also took an `ErrorCall` or another
+  type's exception and then failed to match it. A user exception now
+  carries a tag from its type's name where it is thrown (`throw`,
+  `throwIO`, `throwTo`, `toException`), and a handler takes the type from
+  `catch`'s own type; one thrown where its type was not known still reaches
+  any handler (closure IO model).
 - A foreign import of a C function codegen itself declares (an RTS
   function) was declared a second time and renamed `name.1`, which links
   nowhere; it reuses the declaration.

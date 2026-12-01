@@ -4196,6 +4196,9 @@ const EXC_TAG_WHOLE_EXCEPTION: i64 = 3;
 const EXC_TAG_ARITH_EXCEPTION: i64 = 4;
 /// `AsyncException` (`ThreadKilled`), with its text as a C-string payload.
 const EXC_TAG_ASYNC_EXCEPTION: i64 = 5;
+/// Tags of exceptions of a program's own types begin here (codegen's
+/// `user_exception_tag`: the base plus a hash of the type's name).
+const EXC_TAG_USER_BASE: i64 = 1 << 32;
 
 /// Throw an `ArithException`. The caller returns a placeholder, which the pending
 /// exception stops from being used, as with every other throw.
@@ -4226,6 +4229,9 @@ fn exception_matches(exc: *mut u8, type_tag: i64) -> bool {
     type_tag == EXC_TAG_SOME_EXCEPTION
         || type_tag == EXC_TAG_WHOLE_EXCEPTION
         || bhc_exc_get_tag(exc) == type_tag
+        // A handler for a program's own exception type also takes one thrown
+        // where its type was not known (tag 0), as every handler used to.
+        || (type_tag >= EXC_TAG_USER_BASE && bhc_exc_get_tag(exc) == EXC_TAG_SOME_EXCEPTION)
 }
 
 /// Allocate a SomeException struct with the given type tag and payload.

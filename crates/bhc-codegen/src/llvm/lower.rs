@@ -81,6 +81,10 @@ const EXC_TAG_ARITH_EXCEPTION: u64 = 4;
 /// The RTS exception tag of `AsyncException` (`EXC_TAG_ASYNC_EXCEPTION` in
 /// `bhc-rts`).
 const EXC_TAG_ASYNC_EXCEPTION: u64 = 5;
+/// Tags of exceptions of a program's own types begin here: the base plus a
+/// hash of the type's name (`user_exception_tag`). The RTS knows the base
+/// (`EXC_TAG_USER_BASE` in bhc-rts's ffi.rs).
+const EXC_TAG_USER_BASE: u64 = 1 << 32;
 
 /// The RTS masking states (`MASK_INTERRUPTIBLE`, `MASK_UNINTERRUPTIBLE` in
 /// `bhc-rts`).
@@ -17617,7 +17621,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             &self.current_builtin_ty,
             Ty::Fun(a, _) if Self::is_exception_object_ty(a)
         ) || Self::is_user_error_call(msg_expr);
-        let exception = self.lower_exception_object(msg_expr, is_object)?;
+        let thrown_ty = match &self.current_builtin_ty {
+            Ty::Fun(a, _) => Some(a.as_ref().clone()),
+            _ => None,
+        };
+        let exception = self.lower_exception_object(msg_expr, is_object, thrown_ty.as_ref())?;
         let throw_fn = *self
             .functions
             .get(&VarId::new(1000080))
@@ -17636,11 +17644,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// (`is_object`: an `IOException`, `ErrorCall`, `SomeException` and so on)
     /// is thrown as it is, since wrapping it would hide its tag from a handler;
     /// any other value is wrapped with tag 0.
+    ///
+    /// A value of a program's own exception type (`thrown_ty`, else the
+    /// expression's type) is wrapped with that type's tag
+    /// ([`user_exception_tag`]), so only a handler for that type catches it.
     fn lower_exception_object(
         &mut self,
         expr: &Expr,
         is_object: bool,
+        thrown_ty: Option<&Ty>,
     ) -> CodegenResult<PointerValue<'ctx>> {
+        let user_tag = thrown_ty
+            .and_then(user_exception_tag)
+            .or_else(|| user_exception_tag(&expr.ty()));
         let value = self
             .lower_expr(expr)?
             .ok_or_else(|| CodegenError::Internal("throw: exception has no value".to_string()))?;
@@ -17651,7 +17667,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let make_exc_fn = *self.functions.get(&VarId::new(1000700)).ok_or_else(|| {
             CodegenError::Internal("bhc_make_some_exception not declared".to_string())
         })?;
-        let tag_val = self.llvm_context().i64_type().const_int(0, false);
+        let tag_val = self
+            .llvm_context()
+            .i64_type()
+            .const_int(user_tag.unwrap_or(0), false);
         let some_exc = self
             .builder()
             .build_call(make_exc_fn, &[tag_val.into(), value_ptr.into()], "some_exc")
@@ -18063,8 +18082,29 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let action_fn = self.extract_closure_fn_ptr(action_closure)?;
         let handler_fn = self.extract_closure_fn_ptr(handler_closure)?;
 
-        // Infer exception type tag from handler expression
-        let type_tag = tag.unwrap_or_else(|| self.infer_exception_tag_from_handler(handler_expr));
+        // The exception type the handler takes: from `catch`'s own type
+        // (`IO a -> (e -> IO a) -> IO a`), which the checker resolves even
+        // where the handler's parameter is an erased pattern variable
+        // (`\(_ :: Boom) -> …`); else from the handler's lambda.
+        let handled_ty = match &self.current_builtin_ty {
+            Ty::Fun(_, rest) => match rest.as_ref() {
+                Ty::Fun(handler, _) => match handler.as_ref() {
+                    Ty::Fun(e, _) => Some(e.as_ref().clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let type_tag = tag.unwrap_or_else(|| {
+            handled_ty
+                .as_ref()
+                .and_then(|e| match Self::exception_tag_of_ty(e) {
+                    0 => user_exception_tag(e),
+                    builtin => Some(builtin),
+                })
+                .unwrap_or_else(|| self.infer_exception_tag_from_handler(handler_expr))
+        });
         let i64_type = self.llvm_context().i64_type();
         let tag_val = i64_type.const_int(type_tag, false);
 
@@ -18303,7 +18343,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 } else if ty_name.contains("AsyncException") {
                     EXC_TAG_ASYNC_EXCEPTION
                 } else {
-                    0 // EXC_TAG_SOME_EXCEPTION (catch-all)
+                    // A program's own exception type: only its own exceptions
+                    // (and untyped ones). Else the catch-all.
+                    user_exception_tag(&var.ty).unwrap_or(0)
                 }
             }
             _ => 0, // Default: catch-all
@@ -18325,7 +18367,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         })?;
 
         let i64_type = self.llvm_context().i64_type();
-        let tag_val = i64_type.const_int(0, false);
+        // A program's own exception type keeps its tag, so a handler for
+        // another type does not catch it.
+        let thrown_ty = match &self.current_builtin_ty {
+            Ty::Fun(a, _) => a.as_ref().clone(),
+            _ => val_expr.ty(),
+        };
+        let user_tag =
+            user_exception_tag(&thrown_ty).or_else(|| user_exception_tag(&val_expr.ty()));
+        let tag_val = i64_type.const_int(user_tag.unwrap_or(0), false);
 
         let result = self
             .builder()
@@ -31101,7 +31151,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     )
                 ) || Self::is_user_error_call(args[1]);
                 let thread = self.lower_concurrency_handle(args[0])?;
-                let exception = self.lower_exception_object(args[1], is_object)?;
+                let thrown_ty = match &self.current_builtin_ty {
+                    Ty::Fun(_, rest) => match rest.as_ref() {
+                        Ty::Fun(e, _) => Some(e.as_ref().clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let exception =
+                    self.lower_exception_object(args[1], is_object, thrown_ty.as_ref())?;
                 self.call_concurrency_rts("bhc_throw_to", &[thread, exception], false)?
             }
             "threadDelay" => {
@@ -70271,6 +70329,54 @@ fn rts_function_id_of(name: &str) -> Option<VarId> {
         "putStr" => Some(VarId::new(1000004)), // bhc_print_string
         _ => None,
     }
+}
+
+/// The exception tag of a program's own exception type: [`EXC_TAG_USER_BASE`]
+/// plus an FNV-1a hash of the type constructor's name, the same in every
+/// module. `None` for a type the RTS tags itself (`IOException`, `ErrorCall`,
+/// …), for base exception types it may throw on its own (`ExitCode`), and for
+/// a type that is not a known constructor (a variable, an erased type).
+fn user_exception_tag(ty: &Ty) -> Option<u64> {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f.as_ref();
+    }
+    let Ty::Con(con) = head else {
+        return None;
+    };
+    let name = con.name.as_str();
+    let name = name.rsplit('.').next().unwrap_or(name);
+    if matches!(
+        name,
+        "IOException"
+            | "IOError"
+            | "ErrorCall"
+            | "SomeException"
+            | "ArithException"
+            | "AsyncException"
+            | "SomeAsyncException"
+            | "ExitCode"
+            | "ArrayException"
+            | "AssertionFailed"
+            | "PatternMatchFail"
+            | "NonTermination"
+            | "NestedAtomically"
+            | "Deadlock"
+            | "String"
+            | "[]"
+            | "Int"
+            | "Char"
+            | "Bool"
+            | "()"
+    ) {
+        return None;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    Some(EXC_TAG_USER_BASE | u64::from(hash))
 }
 
 /// The C parameter and result types bhc passes and expects at a foreign

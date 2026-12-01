@@ -1,0 +1,5 @@
+inner Bang Bang 3
+outer Bang Bang 4
+ErrorCall pure failure
+some <<exception>>
+try Bang Bang 9

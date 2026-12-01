@@ -5935,12 +5935,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None => self.llvm_ctx.void_type().fn_type(&c_param_types, false),
         };
 
-        // Declare the C function
-        let c_fn = self.module.llvm_module().add_function(
-            fi.c_name.as_str(),
-            c_fn_type,
-            Some(inkwell::module::Linkage::External),
-        );
+        // Declare the C function, or reuse a declaration of the same type
+        // the module already has (an RTS function codegen itself calls, such
+        // as `bhc_get_masking_state`): a second `add_function` of that name
+        // is renamed `name.1`, a symbol that links nowhere.
+        let c_fn = match self.module.llvm_module().get_function(fi.c_name.as_str()) {
+            Some(existing) if existing.get_type() == c_fn_type => existing,
+            _ => self.module.llvm_module().add_function(
+                fi.c_name.as_str(),
+                c_fn_type,
+                Some(inkwell::module::Linkage::External),
+            ),
+        };
 
         // 2. Create the BHC wrapper function
         // Wrapper signature: (env_ptr, arg1, arg2, ...) -> ptr

@@ -8825,6 +8825,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.Conc.Fork",
     "GHC.IO.Unmask",
     "System.IO.Fix",
+    "Control.Concurrent.Yield",
+    "Control.Exception.Masking",
     "Control.DeepSeq.Lifted",
     "Data.Semigroup.Idempotent",
     "GHC.Generics",
@@ -9023,6 +9025,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "System/IO/Fix.hs",
         include_str!("../../../stdlib/bhc-base/hs/System/IO/Fix.hs"),
+    ),
+    (
+        "Control/Concurrent/Yield.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Concurrent/Yield.hs"),
+    ),
+    (
+        "Control/Exception/Masking.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Masking.hs"),
     ),
     (
         "Control/DeepSeq/Lifted.hs",

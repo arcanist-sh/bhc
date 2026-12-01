@@ -1038,6 +1038,18 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ),
     ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
     ("System.IO", "System.IO.Fix", &["fixIO"]),
+    ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
+    (
+        "Control.Exception",
+        "Control.Exception.Masking",
+        &[
+            "MaskingState",
+            "Unmasked",
+            "MaskedInterruptible",
+            "MaskedUninterruptible",
+            "getMaskingState",
+        ],
+    ),
     ("GHC.Conc", "GHC.Conc.Fork", FORK_PRIMOPS),
     ("GHC.Exts", "GHC.Conc.Fork", FORK_PRIMOPS),
     ("GHC.Base", "GHC.Conc.Fork", FORK_PRIMOPS),

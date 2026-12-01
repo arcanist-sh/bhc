@@ -4,3 +4,9 @@ caught Stop
 thread blocked indefinitely in an MVar operation
 caught STM block
 killed: thread killed
+Unmasked
+MaskedInterruptible
+MaskedUninterruptible
+(True,True)
+child 1
+child 2

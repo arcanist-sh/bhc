@@ -2,7 +2,7 @@
 -- async's rawForkIO (fork# and GHC.Conc's ThreadId constructor), its
 -- asyncExceptionTo/FromException instances, and the BlockedIndefinitely
 -- exceptions (which bhc never throws, but which can be caught); a thread
--- forked under mask_ is killable inside unsafeUnmask.
+-- forked under mask_ is killable inside unsafeUnmask; MaskingState and yield.
 module Main where
 
 import Control.Concurrent
@@ -49,3 +49,12 @@ main = do
   threadDelay 20000
   killThread victim
   takeMVar done >>= putStrLn
+  getMaskingState >>= print
+  mask_ (getMaskingState >>= print)
+  uninterruptibleMask_ (getMaskingState >>= print)
+  s <- mask_ getMaskingState
+  print (s == MaskedInterruptible, s /= Unmasked)
+  fin <- newEmptyMVar
+  _ <- forkIO (mapM_ (\i -> yield >> putStrLn ("child " ++ show i)) [1, 2 :: Int] >> putMVar fin ())
+  yield
+  takeMVar fin

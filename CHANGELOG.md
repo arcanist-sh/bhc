@@ -270,6 +270,10 @@ All notable changes to BHC are recorded here. The format follows
   header directories) for `-c` and whole-program builds alike. hashable's
   xxHash imports link, and an hx-built program using unordered-containers
   and hashable runs.
+- `Control.Concurrent.yield`, and `Control.Exception`'s `MaskingState`
+  (`Unmasked`, `MaskedInterruptible`, `MaskedUninterruptible`) with
+  `getMaskingState` at that type: the states match, compare and show
+  (`print =<< getMaskingState` showed an address).
 - `System.IO.fixIO`, for an action that does not use its own result: bhc
   cannot pass a value on unevaluated, so one that does fails with an error.
 
@@ -303,6 +307,9 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- A foreign import of a C function codegen itself declares (an RTS
+  function) was declared a second time and renamed `name.1`, which links
+  nowhere; it reuses the declaration.
 - `traverse`/`sequenceA` (and the discarding forms) at an Applicative with
   no Monad instance, async's `Concurrently`, ran no actions: they now go
   through its `pure`/`fmap`/`<*>` (closure IO model), also point-free and

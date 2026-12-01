@@ -307,6 +307,14 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- An arithmetic sequence (`[x .. y]`) called whatever `enumFromTo` was in
+  scope, so in a module defining its own (vector-stream's streams) it did
+  not type-check. It is always the Prelude's `Enum` method, as in GHC.
+- `import Data.Foldable as Foldable` (unqualified, with an alias) renamed
+  the Prelude's `foldr` in scope to `Data.Foldable.foldr`, which nothing
+  implements, so any `foldr` failed code generation. A builtin keeps its
+  own name unless the module's name for it is itself a builtin. primitive
+  now builds.
 - Record fields sharing a signature (`a, b :: Int`, also across lines as in
   old-locale's `TimeLocale`) did not parse.
 - A doc comment at an instance or class body's indentation after its last

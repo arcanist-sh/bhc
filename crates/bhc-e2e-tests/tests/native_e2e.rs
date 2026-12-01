@@ -2295,6 +2295,18 @@ fn test_tier3_ziplist_spec_native() {
     run_native_test("tier3_io/ziplist_spec", Profile::Default);
 }
 
+/// An arithmetic sequence uses the Prelude's Enum methods.
+#[test]
+fn test_tier2_arith_seq_shadowed_enum_native() {
+    run_native_test("tier2_functions/arith_seq_shadowed_enum", Profile::Default);
+}
+
+/// `import Data.Foldable as Foldable` keeps the Prelude's folds.
+#[test]
+fn test_tier2_foldable_alias_import_native() {
+    run_native_test("tier2_functions/foldable_alias_import", Profile::Default);
+}
+
 /// `a, b :: T` record fields; a doc comment after an instance body.
 #[test]
 fn test_tier2_record_field_lists_native() {

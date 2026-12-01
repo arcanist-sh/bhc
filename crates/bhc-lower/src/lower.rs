@@ -7000,8 +7000,18 @@ fn register_standard_module_exports(
             let existing_def_id = ctx.lookup_value(unqualified).unwrap();
             let existing_kind = ctx.defs.get(&existing_def_id).map(|info| info.kind);
             let def_id = ctx.fresh_def_id();
-            let def_name = if has_typed_sigs {
-                Symbol::intern(&format!("{module_name}.{export}"))
+            // A Prelude name keeps its bare name, under which codegen
+            // implements it, unless the module's own name for it is a real
+            // builtin (`Data.Map.foldr`). `import Data.Foldable as Foldable`
+            // renamed the Prelude's `foldr` to `Data.Foldable.foldr`, which
+            // nothing implements (primitive's SmallArray). Other names keep
+            // the module's name: `Data.Foldable.fold` is lowered by that name.
+            let full = Symbol::intern(&format!("{module_name}.{export}"));
+            let full_is_real = ctx.lookup_value(full).is_some_and(|d| !ctx.is_stub(d));
+            let keeps_builtin = existing_kind.is_some_and(|k| !k.is_stub());
+            let bare_builtin = keeps_builtin && !full_is_real && is_prelude_export(export);
+            let def_name = if has_typed_sigs && !bare_builtin {
+                full
             } else {
                 unqualified
             };
@@ -10051,7 +10061,12 @@ fn lower_arith_seq(ctx: &mut LowerContext, seq: &ast::ArithSeq, span: Span) -> h
     };
 
     let func_sym = Symbol::intern(func_name);
-    let func = if let Some(def_id) = ctx.lookup_value(func_sym) {
+    // The Prelude's `Enum` method whatever the module binds over the name,
+    // as in GHC: vector-stream defines a Stream `enumFromTo` of its own and
+    // writes `fromList [x .. y]` beside it.
+    let func = if let Some(&def_id) = ctx.builtin_values.get(&func_sym) {
+        hir::Expr::Var(ctx.def_ref(def_id, span))
+    } else if let Some(def_id) = ctx.lookup_value(func_sym) {
         hir::Expr::Var(ctx.def_ref(def_id, span))
     } else {
         let def_id = ctx.fresh_def_id();

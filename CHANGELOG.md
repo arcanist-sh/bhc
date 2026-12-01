@@ -307,6 +307,14 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- Record fields sharing a signature (`a, b :: Int`, also across lines as in
+  old-locale's `TimeLocale`) did not parse.
+- A doc comment at an instance or class body's indentation after its last
+  item (`  -- | …` before the next declaration) was a parse error
+  (indexed-profunctors).
+- A program's own type named `Unit` showed its values as `()`.
+- `Data.Functor.Constant` is in the bundled transformers library, and
+  `GHC.Base`/`GHC.Char` export `unsafeChr` (vector-stream).
 - `F.sum`, `F.product`, `F.maximum`, `F.minimum` and `F.elem` under a
   qualified `Data.Foldable` import were stubs that failed code generation
   (primitive's SmallArray); they are now the Prelude's folds, which reach a

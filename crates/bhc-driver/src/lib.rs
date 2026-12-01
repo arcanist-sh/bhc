@@ -8598,6 +8598,7 @@ fn ty_mentions_any(ty: &bhc_types::Ty, vars: &[bhc_types::TyVar]) -> bool {
 /// instead of being treated as builtins (spec/BHC-BRIEF-0005, Phase 2).
 const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Identity",
+    "Data.Functor.Constant",
     "Control.Monad.Identity",
     "Control.Monad.Trans",
     "Control.Monad.Trans.Class",
@@ -8795,6 +8796,10 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/Functor/Identity.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Identity.hs"),
+    ),
+    (
+        "Data/Functor/Constant.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Constant.hs"),
     ),
     (
         "Control/Monad/Trans/Cont.hs",

@@ -682,6 +682,9 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         ("Data.ByteString.Internal", "accursedUnutterablePerformIO" | "unsafeDupablePerformIO") => {
             "unsafePerformIO"
         }
+        // `chr` without its range check; the same for every valid code point
+        // (vector-stream's enumeration of Char).
+        ("GHC.Base" | "GHC.Char", "unsafeChr") => "chr",
         // Distinct ascending input builds the same container as `fromList`.
         ("Data.Set" | "Data.Set.Internal", "fromDistinctAscList" | "fromAscList") => {
             "Data.Set.fromList"
@@ -2492,6 +2495,7 @@ fn register_standard_module_exports(
         ],
         "GHC.IO" | "GHC.IO.Handle" => &["IO", "Handle", "hFlush", "hClose"],
         "GHC.Base" => &[
+            "unsafeChr",
             "id",
             "const",
             "flip",
@@ -6519,6 +6523,8 @@ fn register_standard_module_exports(
                 | "Data.IntSet"
                 | "System.IO"
                 | "Data.ByteString.Lazy"
+                | "GHC.Base"
+                | "GHC.Char"
         ) && builtin_export_alias(module_name, export).is_some()
             || matches!(
                 module_name,

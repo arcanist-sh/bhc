@@ -21217,11 +21217,23 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether the program has a data type of its own named `Unit` (the
+    /// name bhc gives `()` internally): `data Unit = Unit` then showed as
+    /// `()` in a tuple or list.
+    fn program_defines_unit_type(&self) -> bool {
+        self.constructor_metadata
+            .iter()
+            .any(|(name, meta)| name != "()" && meta.type_name.as_deref() == Some("Unit"))
+    }
+
     /// Check if a type is unit ().
     fn is_unit_type(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Tuple(elems) => elems.is_empty(),
-            Ty::Con(con) => con.name.as_str() == "()" || con.name.as_str() == "Unit",
+            Ty::Con(con) => {
+                con.name.as_str() == "()"
+                    || (con.name.as_str() == "Unit" && !self.program_defines_unit_type())
+            }
             Ty::Forall(_, body) => self.is_unit_type(body),
             _ => false,
         }
@@ -68079,7 +68091,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     "Char" | "Char#" => Ok(Some(tm.i32_type().into())),
                     // Bool uses i64 for consistency with how comparisons return values
                     "Bool" => Ok(Some(tm.i64_type().into())),
-                    "()" | "Unit" => Ok(None), // Unit type has no value
+                    "()" => Ok(None), // Unit type has no value
+                    "Unit" if !self.program_defines_unit_type() => Ok(None),
                     _ => {
                         // Unknown type - use a pointer for now
                         Ok(Some(tm.ptr_type().into()))

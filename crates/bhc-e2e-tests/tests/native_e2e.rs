@@ -2276,6 +2276,16 @@ fn test_tier2_imported_monomorphic_fields_native() {
     );
 }
 
+/// Closure IO model only (bundled transformers): Data.Functor.Constant;
+/// GHC.Base's unsafeChr.
+#[test]
+fn test_tier3_constant_functor_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/constant_functor", Profile::Default);
+}
+
 /// Closure IO model only (bundled companions): ZipList and SPEC.
 #[test]
 fn test_tier3_ziplist_spec_native() {
@@ -2283,6 +2293,12 @@ fn test_tier3_ziplist_spec_native() {
         return;
     }
     run_native_test("tier3_io/ziplist_spec", Profile::Default);
+}
+
+/// `a, b :: T` record fields; a doc comment after an instance body.
+#[test]
+fn test_tier2_record_field_lists_native() {
+    run_native_test("tier2_functions/record_field_lists", Profile::Default);
 }
 
 /// `F.sum`/`F.product`/… from a qualified `Data.Foldable` import.

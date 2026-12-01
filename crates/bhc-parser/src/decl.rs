@@ -2267,7 +2267,7 @@ impl<'src> Parser<'src> {
         self.skip_doc_comments();
 
         if !self.check(&TokenKind::RBrace) {
-            fields.push(self.parse_field_decl()?);
+            fields.extend(self.parse_field_decl()?);
             // Skip trailing doc comments after field (e.g., `-- ^ description`)
             self.skip_doc_comments();
             while self.eat(&TokenKind::Comma) {
@@ -2276,7 +2276,7 @@ impl<'src> Parser<'src> {
                 if self.check(&TokenKind::RBrace) {
                     break;
                 }
-                fields.push(self.parse_field_decl()?);
+                fields.extend(self.parse_field_decl()?);
                 // Skip trailing doc comments after field
                 self.skip_doc_comments();
             }
@@ -2286,19 +2286,29 @@ impl<'src> Parser<'src> {
         Ok(ConFields::Record(fields))
     }
 
-    /// Parse a field declaration.
-    fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
+    /// Parse a field declaration: one or more names sharing a type, `a, b ::
+    /// Int` (old-locale's `dateTimeFmt, dateFmt, timeFmt, time12Fmt ::
+    /// String`), one field each. A comma right after a name continues the
+    /// list: the separator between fields always follows a type.
+    fn parse_field_decl(&mut self) -> ParseResult<Vec<FieldDecl>> {
         let start = self.current_span();
-        let name = self.parse_ident()?;
+        let mut names = vec![self.parse_ident()?];
+        while self.eat(&TokenKind::Comma) {
+            self.skip_doc_comments();
+            names.push(self.parse_ident()?);
+        }
         self.expect(&TokenKind::DoubleColon)?;
         let ty = self.parse_type()?;
         let span = start.to(ty.span());
-        Ok(FieldDecl {
-            doc: None,
-            name,
-            ty,
-            span,
-        })
+        Ok(names
+            .into_iter()
+            .map(|name| FieldDecl {
+                doc: None,
+                name,
+                ty: ty.clone(),
+                span,
+            })
+            .collect())
     }
 
     /// Parse all deriving clauses (there may be multiple in a row).
@@ -3097,6 +3107,10 @@ impl<'src> Parser<'src> {
             if !self.check(&TokenKind::RBrace) {
                 self.parse_class_body_item(&mut methods, &mut assoc_types)?;
                 while self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::RBrace) {
                         break;
                     }
@@ -3110,6 +3124,10 @@ impl<'src> Parser<'src> {
                 self.parse_class_body_item(&mut methods, &mut assoc_types)?;
                 // Explicit `;` separates items in a layout block too.
                 while self.eat(&TokenKind::VirtualSemi) || self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::VirtualRBrace) {
                         break;
                     }
@@ -3350,6 +3368,10 @@ impl<'src> Parser<'src> {
             if !self.check(&TokenKind::RBrace) {
                 self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
                 while self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::RBrace) {
                         break;
                     }
@@ -3363,6 +3385,10 @@ impl<'src> Parser<'src> {
                 self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
                 // Explicit `;` separates items in a layout block too.
                 while self.eat(&TokenKind::VirtualSemi) || self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::VirtualRBrace) {
                         break;
                     }

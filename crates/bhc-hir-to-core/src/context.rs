@@ -3421,6 +3421,25 @@ impl LowerContext {
         constraint: &Constraint,
         span: Span,
     ) -> Option<core::Expr> {
+        // A constraint on a type family application, at what it reduces to:
+        // `C (Mut v)` with `v = Box` is looked up as `C MBox`.
+        let family_reduced;
+        let constraint = {
+            let args: Vec<Ty> = constraint
+                .args
+                .iter()
+                .map(crate::reduce_type_families)
+                .collect();
+            if args == constraint.args {
+                constraint
+            } else {
+                family_reduced = Constraint {
+                    args,
+                    ..constraint.clone()
+                };
+                &family_reduced
+            }
+        };
         // `GDefault (Rep T)`: at T's representation (BHC-BRIEF-0010).
         let reduced;
         let constraint = if constraint.args.iter().any(mentions_generic_rep) {

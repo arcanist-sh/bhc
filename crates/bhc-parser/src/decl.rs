@@ -1080,6 +1080,17 @@ impl<'src> Parser<'src> {
             return self.parse_pattern_binding(start);
         }
 
+        // A wildcard binding, `_ = e` (in a `let`, a `do` block's `let`, or a
+        // `where`): evaluated for nothing, but a declaration all the same.
+        if self.check(&TokenKind::Underscore)
+            && matches!(
+                self.peek_nth(1).map(|t| &t.node.kind),
+                Some(TokenKind::Eq | TokenKind::Pipe)
+            )
+        {
+            return self.parse_pattern_binding(start);
+        }
+
         // Handle declarations starting with a constructor:
         // This could be an infix operator definition like `Box f <*> Box x = Box (f x)`
         // (i.e., `pat varop pat = rhs`) or a pattern binding like `Box x = expr`.
@@ -2632,11 +2643,39 @@ impl<'src> Parser<'src> {
         let params = self.parse_ty_var_list()?;
 
         // Optional kind signature: `:: * -> *`
-        let kind = if self.eat(&TokenKind::DoubleColon) {
+        let mut kind = if self.eat(&TokenKind::DoubleColon) {
             Some(self.parse_kind()?)
         } else {
             None
         };
+
+        // TypeFamilyDependencies: a named result, `= r` or `= (r :: k)`,
+        // and its injectivity annotation `| r -> a b` (vector's `type family
+        // Mutable (v :: Type -> Type) = (mv :: Type -> Type -> Type) | mv ->
+        // v`). The result's kind is the family's; injectivity is not used.
+        if self.eat(&TokenKind::Eq) {
+            if self.eat(&TokenKind::LParen) {
+                if matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+                if self.eat(&TokenKind::DoubleColon) {
+                    let result_kind = self.parse_kind()?;
+                    kind.get_or_insert(result_kind);
+                }
+                self.expect(&TokenKind::RParen)?;
+            } else if matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                self.advance();
+            }
+            if self.eat(&TokenKind::Pipe) {
+                while matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+                self.expect(&TokenKind::Arrow)?;
+                while matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+            }
+        }
 
         // Check for `where` (closed family) vs end (open family)
         if self.eat(&TokenKind::Where) {

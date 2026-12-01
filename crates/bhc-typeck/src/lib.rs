@@ -119,6 +119,10 @@ pub struct TypedModule {
     /// consults to decide how a definition is called: these say only what a
     /// binder holds (#94, #95).
     pub binder_types: FxHashMap<DefId, Ty>,
+    /// The type family equations in scope, `(family, argument patterns,
+    /// right-hand side)` in matching order (see
+    /// `TypeEnv::type_family_equations`).
+    pub type_family_equations: Vec<(Symbol, Vec<Ty>, Ty)>,
     /// Type synonyms in scope at this module's compilation (local + imported),
     /// mapping the synonym name to its `(parameters, right-hand side)`. Exposed
     /// so interface generation can expand synonyms in exported signatures,

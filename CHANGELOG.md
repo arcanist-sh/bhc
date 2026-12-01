@@ -307,6 +307,16 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- A wildcard binding `_ = e` (in a `let`, a `do` block's `let`, or a
+  `where`) was a parse error.
+- A constraint on a type family application (`describe :: C (Mut v) =>
+  v -> String`) found no instance at a call (`describe Box` needs
+  `C (Mut Box)`, which is `C MBox`), and the program crashed. Dictionary
+  resolution now reduces families in a constraint's arguments first.
+- An injective type family's result and annotation (`type family F a =
+  (r :: k) | r -> a`, TypeFamilyDependencies) did not parse (vector's
+  `Mutable`); the result's kind is the family's, the annotation is read
+  and not used.
 - An arithmetic sequence (`[x .. y]`) called whatever `enumFromTo` was in
   scope, so in a module defining its own (vector-stream's streams) it did
   not type-check. It is always the Prelude's `Enum` method, as in GHC.

@@ -2295,6 +2295,25 @@ fn test_tier3_ziplist_spec_native() {
     run_native_test("tier3_io/ziplist_spec", Profile::Default);
 }
 
+/// A constraint on a type family application finds its instance at the
+/// reduced type.
+#[test]
+fn test_tier2_family_constraint_dict_native() {
+    run_native_test("tier2_functions/family_constraint_dict", Profile::Default);
+}
+
+/// `_ = e` bindings in let, do-let and where.
+#[test]
+fn test_tier2_wildcard_binding_native() {
+    run_native_test("tier2_functions/wildcard_binding", Profile::Default);
+}
+
+/// Injective type families: `= (r :: k) | r -> a`.
+#[test]
+fn test_tier2_injective_type_family_native() {
+    run_native_test("tier2_functions/injective_type_family", Profile::Default);
+}
+
 /// An arithmetic sequence uses the Prelude's Enum methods.
 #[test]
 fn test_tier2_arith_seq_shadowed_enum_native() {

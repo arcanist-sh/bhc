@@ -497,6 +497,42 @@ impl TypeEnv {
         None
     }
 
+    /// Every type family equation this environment can reduce by, as
+    /// `(family, argument patterns, right-hand side)`, in the order
+    /// [`Self::reduce_type_family`] tries them: a closed family's equations
+    /// in declaration order, an open family's instances, then instances'
+    /// associated-type equations. For Core lowering, which reduces families
+    /// in constraint arguments (`MVector (Mutable v) a` at `v = Vector`).
+    #[must_use]
+    pub fn type_family_equations(&self) -> Vec<(Symbol, Vec<Ty>, Ty)> {
+        let mut out = Vec::new();
+        for (name, info) in &self.type_families {
+            let eqns = if info.is_closed {
+                info.equations.as_slice()
+            } else {
+                self.type_family_instances
+                    .get(name)
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            out.extend(eqns.iter().map(|e| (*name, e.args.clone(), e.rhs.clone())));
+        }
+        // Open-family instances whose family declaration is not in scope
+        // (imported): still equations.
+        for (name, eqns) in &self.type_family_instances {
+            if !self.type_families.contains_key(name) {
+                out.extend(eqns.iter().map(|e| (*name, e.args.clone(), e.rhs.clone())));
+            }
+        }
+        for instances in self.instances.values() {
+            for instance in instances {
+                for i in &instance.assoc_type_impls {
+                    out.push((i.name, i.args.clone(), i.rhs.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Try to reduce a type family application.
     ///
     /// Given an associated type family name and its arguments, tries to find

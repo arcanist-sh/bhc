@@ -113,6 +113,129 @@ pub fn set_sig_var_origins(origins: rustc_hash::FxHashMap<u32, u32>) {
 }
 
 thread_local! {
+    static TYPE_FAMILY_EQUATIONS: std::cell::RefCell<Vec<(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The next module's type family equations (`TypedModule::type_family_equations`),
+/// read while resolving dictionaries: a constraint on a family application
+/// (`C (Mut v)` at `v = Box`) is looked up at what the family reduces to.
+pub fn set_type_family_equations(
+    eqns: Vec<(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
+) {
+    TYPE_FAMILY_EQUATIONS.with(|e| *e.borrow_mut() = eqns);
+}
+
+/// `ty` with each saturated type family application reduced, innermost
+/// first, by the equations [`set_type_family_equations`] recorded. Bounded,
+/// so a family that does not terminate leaves the rest unreduced.
+pub(crate) fn reduce_type_families(ty: &bhc_types::Ty) -> bhc_types::Ty {
+    TYPE_FAMILY_EQUATIONS.with(|e| {
+        let eqns = e.borrow();
+        if eqns.is_empty() {
+            ty.clone()
+        } else {
+            reduce_with(ty, &eqns, 16)
+        }
+    })
+}
+
+fn reduce_with(
+    ty: &bhc_types::Ty,
+    eqns: &[(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)],
+    fuel: u32,
+) -> bhc_types::Ty {
+    use bhc_types::Ty;
+    let ty = match ty {
+        Ty::App(f, a) => Ty::App(
+            Box::new(reduce_with(f, eqns, fuel)),
+            Box::new(reduce_with(a, eqns, fuel)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(reduce_with(a, eqns, fuel)),
+            Box::new(reduce_with(r, eqns, fuel)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(reduce_with(e, eqns, fuel))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| reduce_with(t, eqns, fuel)).collect()),
+        other => other.clone(),
+    };
+    if fuel == 0 {
+        return ty;
+    }
+    let mut head = &ty;
+    let mut args = Vec::new();
+    while let Ty::App(f, a) = head {
+        args.push(a.as_ref());
+        head = f.as_ref();
+    }
+    args.reverse();
+    let Ty::Con(con) = head else { return ty };
+    for (name, pats, rhs) in eqns {
+        if *name != con.name || pats.len() != args.len() {
+            continue;
+        }
+        let mut binds: rustc_hash::FxHashMap<u32, Ty> = rustc_hash::FxHashMap::default();
+        if pats
+            .iter()
+            .zip(&args)
+            .all(|(p, a)| match_pattern(p, a, &mut binds))
+        {
+            return reduce_with(&substitute(rhs, &binds), eqns, fuel - 1);
+        }
+    }
+    ty
+}
+
+/// First-order match of an equation's argument pattern against a type,
+/// binding the pattern's variables consistently.
+fn match_pattern(
+    pat: &bhc_types::Ty,
+    ty: &bhc_types::Ty,
+    binds: &mut rustc_hash::FxHashMap<u32, bhc_types::Ty>,
+) -> bool {
+    use bhc_types::Ty;
+    match (pat, ty) {
+        (Ty::Var(v), _) => match binds.get(&v.id) {
+            Some(bound) => bound == ty,
+            None => {
+                binds.insert(v.id, ty.clone());
+                true
+            }
+        },
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            match_pattern(f1, f2, binds) && match_pattern(a1, a2, binds)
+        }
+        (Ty::List(a), Ty::List(b)) => match_pattern(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| match_pattern(x, y, binds))
+        }
+        _ => pat == ty,
+    }
+}
+
+fn substitute(
+    ty: &bhc_types::Ty,
+    binds: &rustc_hash::FxHashMap<u32, bhc_types::Ty>,
+) -> bhc_types::Ty {
+    use bhc_types::Ty;
+    match ty {
+        Ty::Var(v) => binds.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(substitute(f, binds)),
+            Box::new(substitute(a, binds)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(substitute(a, binds)),
+            Box::new(substitute(r, binds)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(substitute(e, binds))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| substitute(t, binds)).collect()),
+        other => other.clone(),
+    }
+}
+
+thread_local! {
     static IMPORTED_DEFAULT_CONSTRAINTS: std::cell::RefCell<ImportedDefaultConstraints> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }

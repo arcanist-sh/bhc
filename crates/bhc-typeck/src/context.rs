@@ -11444,6 +11444,7 @@ impl TyCtxt {
             sig_var_origins: self.sig_var_origins.clone(),
             def_schemes,
             binder_types,
+            type_family_equations: self.env.type_family_equations(),
             type_aliases: self.type_aliases.clone(),
             warnings: Vec::new(),
         }

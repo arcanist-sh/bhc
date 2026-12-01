@@ -2000,6 +2000,7 @@ impl Compiler {
                 .collect(),
         );
         bhc_hir_to_core::set_sig_var_origins(typed.sig_var_origins.clone());
+        bhc_hir_to_core::set_type_family_equations(typed.type_family_equations.clone());
         bhc_hir_to_core::set_imported_default_constraints(
             lower_ctx.interface_default_constraints.clone(),
         );

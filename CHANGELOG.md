@@ -303,6 +303,14 @@ All notable changes to BHC are recorded here. The format follows
   packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
 - Under `-c`, an imported class-body default named like a builtin (`first`)
   called the builtin.
+- `traverse`/`sequenceA` (and the discarding forms) at an Applicative with
+  no Monad instance, async's `Concurrently`, ran no actions: they now go
+  through its `pure`/`fmap`/`<*>` (closure IO model), also point-free and
+  over a `Traversable` variable. In an instance method, `pure = Conc .
+  return` took the instance's own `pure` for the inner `return`, IO's.
+  With both, `mapConcurrently` works, and a program using async's `async`,
+  `wait`, `concurrently`, `race`, `mapConcurrently` and `cancel` runs
+  correctly.
 
 - With two constraints of one class in an instance context (`instance
   (GSum a, GSum b) => …`), a method used at `a` could take `b`'s

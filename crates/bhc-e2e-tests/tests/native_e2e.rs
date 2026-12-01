@@ -2215,6 +2215,12 @@ fn test_tier2_local_param_types() {
     run_native_test("tier2_functions/local_param_types", Profile::Default);
 }
 
+/// traverse/sequenceA at an Applicative with no Monad instance.
+#[test]
+fn test_tier2_applicative_traverse() {
+    run_native_test("tier2_functions/applicative_traverse", Profile::Default);
+}
+
 /// Data.Foldable's `fold` at user and list Monoids.
 #[test]
 fn test_tier2_foldable_fold() {

@@ -6320,6 +6320,136 @@ fn lower_monadic_lift(
     Ok(Some(body))
 }
 
+/// A list traversal at an Applicative with no `>>=` of its own, through its
+/// `pure`, `fmap` and `<*>`:
+///
+/// ```text
+/// traverse f xs  = foldr (\x acc -> (:) <$> f x <*> acc) (pure []) xs
+/// traverse_ f xs = foldr (\x acc -> (\_ r -> r) <$> f x <*> acc) (pure ()) xs
+/// ```
+///
+/// (`sequenceA`/`sequenceA_` with `f` the identity). `None` unless the
+/// container is a list and the instance has all three methods.
+#[allow(clippy::too_many_arguments)]
+fn lower_applicative_list_traversal(
+    ctx: &mut LowerContext,
+    args: &[&hir::Expr],
+    applicative_ty: &Ty,
+    collect: bool,
+    elems: bool,
+    flipped: bool,
+    missing_list: bool,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    // Closure IO model only: the eager model runs an IO action as it is
+    // built, so composing them through `<*>` loses their order and output.
+    if !io_closure_mode() || applied_head_name(applicative_ty).is_none() {
+        return Ok(None);
+    }
+    // The container: an argument, or (`traverse g` point-free, as async's
+    // `mapConcurrently f = runConcurrently . traverse (Concurrently . f)`)
+    // a lambda parameter.
+    let (f_h, list_h) = match (elems, flipped, missing_list, args) {
+        (true, _, false, [list]) => (None, Some(*list)),
+        (true, _, true, []) => (None, None),
+        (false, false, false, [f, list]) => (Some(*f), Some(*list)),
+        (false, false, true, [f]) => (Some(*f), None),
+        (false, true, false, [list, f]) => (Some(*f), Some(*list)),
+        _ => return Ok(None),
+    };
+    // A list, or a container type bhc cannot tell (a `Traversable t =>`
+    // variable, which is not dictionary-passed and is a list in practice,
+    // as for the builtin `traverse`).
+    let list_like = |t: &Ty| match t {
+        Ty::List(_) | Ty::Var(_) => true,
+        Ty::App(f, _) => matches!(
+            applied_head_name(f)
+                .map(|n| n.as_str().to_string())
+                .as_deref(),
+            None | Some("[]" | "List")
+        ),
+        _ => false,
+    };
+    if let Some(list) = list_h {
+        if !ctx
+            .resolved_expr_ty_opt(list.span())
+            .is_none_or(|t| list_like(&t))
+        {
+            return Ok(None);
+        }
+    }
+    let resolve = |ctx: &mut LowerContext, name: &str, class: &str| {
+        ctx.resolve_method_at_concrete_type(
+            Symbol::intern(name),
+            Symbol::intern(class),
+            applicative_ty,
+            span,
+        )
+    };
+    let (Some(pure_e), Some(ap_e), Some(fmap_e)) = (
+        resolve(ctx, "pure", "Applicative"),
+        resolve(ctx, "<*>", "Applicative"),
+        resolve(ctx, "fmap", "Functor"),
+    ) else {
+        return Ok(None);
+    };
+    let f_core = match f_h {
+        Some(f) => Some(lower_expr(ctx, f)?),
+        None => None,
+    };
+    let missing = list_h
+        .is_none()
+        .then(|| ctx.fresh_var("$atrav_xs", Ty::Error, span));
+    let list_core = match (list_h, &missing) {
+        (Some(list), _) => lower_expr(ctx, list)?,
+        (None, Some(v)) => core::Expr::Var(v.clone(), span),
+        (None, None) => return Ok(None),
+    };
+    let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    let x = ctx.fresh_var("$atrav_x", Ty::Error, span);
+    let acc = ctx.fresh_var("$atrav_acc", Ty::Error, span);
+    let action = match f_core {
+        Some(f) => app(f, core::Expr::Var(x.clone(), span)),
+        None => core::Expr::Var(x.clone(), span),
+    };
+    let (combine, empty) = if collect {
+        (nullary_var(":", span), nullary_var("[]", span))
+    } else {
+        let ignored = ctx.fresh_var("$atrav_i", Ty::Error, span);
+        let rest = ctx.fresh_var("$atrav_r", Ty::Error, span);
+        (
+            core::Expr::Lam(
+                ignored,
+                Box::new(core::Expr::Lam(
+                    rest.clone(),
+                    Box::new(core::Expr::Var(rest, span)),
+                    span,
+                )),
+                span,
+            ),
+            nullary_var("()", span),
+        )
+    };
+    let step = core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(
+            acc.clone(),
+            Box::new(app(
+                app(ap_e, app(app(fmap_e, combine), action)),
+                core::Expr::Var(acc, span),
+            )),
+            span,
+        )),
+        span,
+    );
+    let foldr = nullary_var("foldr", span);
+    let traversal = app(app(app(foldr, step), app(pure_e, empty)), list_core);
+    Ok(Some(match missing {
+        Some(v) => core::Expr::Lam(v, Box::new(traversal), span),
+        None => traversal,
+    }))
+}
+
 /// `\mf mx -> mf >>= \g -> mx >>= \v -> pure (g v)` at `monad_ty`: `ap` used
 /// as a value, which is how parsec defines `<*>` for `ParsecT`.
 fn lower_ap_lambda(ctx: &mut LowerContext, monad_ty: &Ty, span: Span) -> Option<core::Expr> {
@@ -8663,7 +8793,18 @@ fn lower_monadic_traversal_spine_inner(
             if std::env::var("BHC_DBG_TRAV").is_ok() {
                 eprintln!("trav {}: no >>= at {:?}", name.as_str(), monad_ty);
             }
-            return Ok(None);
+            // An Applicative that is no Monad (async's `Concurrently`):
+            // the list traversal through `pure`/`fmap`/`<*>`.
+            return lower_applicative_list_traversal(
+                ctx,
+                args,
+                &monad_ty,
+                collect,
+                elems,
+                flipped,
+                missing_list,
+                span,
+            );
         };
         let Some(pure_e) = ctx
             .resolve_method_at_concrete_type(
@@ -10652,9 +10793,23 @@ fn lower_app(
                     // pick the parser again. Falling out leaves the builtin
                     // `return`, which `annotate_ty` types from this same
                     // occurrence so codegen reads `Just` off it.
+                    // Or, when the application has no recorded type (one the
+                    // lowering built: a point-free `pure = Conc . return`
+                    // eta-expanded to `\x -> Conc (return x)`), the result of
+                    // the `return` occurrence's own type, `a -> IO a`; else
+                    // the instance being defined (4. below) took it and
+                    // `pure` returned a Conc inside a Conc (async's
+                    // Concurrently).
                     let own_monad = match ctx.resolved_expr_ty_opt(span) {
                         Some(Ty::App(head, _)) => Some(*head),
-                        _ => None,
+                        Some(_) => None,
+                        None => match ctx.resolved_expr_ty_opt(def_ref.span) {
+                            Some(Ty::Fun(_, result)) => match *result {
+                                Ty::App(head, _) => Some(*head),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
                     }
                     .filter(has_concrete_head);
                     let own_is_codegen_monad =

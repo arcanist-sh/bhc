@@ -9327,6 +9327,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // `decodeFloat`/`encodeFloat` at Double, or Float (`_single`):
             // the runtime's IEEE decode (`bhc_decode_float_*`,
             // `bhc_encode_float`); chosen by type in hir-to-core.
+            // `fromException` through an `Exception` dictionary, which is the
+            // type's handler tag (hir-to-core's `builtin_exception_dict`).
+            "$from_exception_dyn" => {
+                let tag = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("fromException: no tag".to_string()))?;
+                let tag = self.coerce_to_int(tag)?;
+                self.lower_from_exception_tagged(args[1], tag)
+            }
             "$decode_float" | "$decode_float_single" | "$encode_float" | "$encode_float_single" => {
                 self.lower_builtin_float_codec(name, args)
             }
@@ -18520,6 +18529,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         exc_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        // At the type the occurrence asks for (`SomeException -> Maybe T`):
+        // `Just` only when a handler for `T` would catch it. It was `Just`
+        // whatever the type, so `catches`' handlers all matched the first.
+        let target_tag = match &self.current_builtin_ty {
+            Ty::Fun(_, r) => match r.as_ref() {
+                Ty::App(_, t) => bhc_types::exception_type_tag(t),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if target_tag != 0 {
+            let tag = self.type_mapper().i64_type().const_int(target_tag, false);
+            return self.lower_from_exception_tagged(exc_expr, tag);
+        }
         let exc_val = self
             .lower_expr(exc_expr)?
             .ok_or_else(|| CodegenError::Internal("fromException: no value".to_string()))?;
@@ -18541,6 +18564,53 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let just = self.alloc_adt(1, 1)?;
         self.store_adt_field(just, 1, 0, payload)?;
         Ok(Some(just.into()))
+    }
+
+    /// `fromException` against the handler tag `tag` (`bhc_from_exception`):
+    /// `Just` the value a handler would get, or `Nothing`.
+    fn lower_from_exception_tagged(
+        &mut self,
+        exc_expr: &Expr,
+        tag: inkwell::values::IntValue<'ctx>,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let exc_val = self
+            .lower_expr(exc_expr)?
+            .ok_or_else(|| CodegenError::Internal("fromException: no value".to_string()))?;
+        let exc_ptr = self.value_to_ptr(exc_val)?;
+        let tm = self.type_mapper();
+        let (ptr_ty, i64_ty) = (tm.ptr_type(), tm.i64_type());
+        let err = |e: inkwell::builder::BuilderError| {
+            CodegenError::Internal(format!("fromException: {e:?}"))
+        };
+        let f = self
+            .module
+            .get_function("bhc_from_exception")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "bhc_from_exception",
+                    ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+                )
+            });
+        let value = self
+            .builder()
+            .build_call(f, &[exc_ptr.into(), tag.into()], "from_exc")
+            .map_err(err)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("fromException: no result".to_string()))?
+            .into_pointer_value();
+        let just = self.alloc_adt(1, 1)?;
+        self.store_adt_field(just, 1, 0, value.into())?;
+        let nothing = self.alloc_adt(0, 0)?;
+        let caught = self
+            .builder()
+            .build_is_not_null(value, "from_exc_caught")
+            .map_err(err)?;
+        let result = self
+            .builder()
+            .build_select(caught, just, nothing, "from_exc_maybe")
+            .map_err(err)?;
+        Ok(Some(result))
     }
 
     /// Lower `displayException` - convert exception to string.
@@ -69948,6 +70018,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$mem_alloc" | "$mem_free" => Some(1),
         "$mem_realloc" => Some(2),
         "$decode_float" | "$decode_float_single" => Some(1),
+        "$from_exception_dyn" => Some(2),
         "$encode_float" | "$encode_float_single" => Some(2),
         "$mem_peek" => Some(3),
         "$bs_address" => Some(1),

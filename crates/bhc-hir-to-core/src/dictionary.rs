@@ -322,7 +322,7 @@ pub(crate) const BUILTIN_CLASS_NAMES: &[&str] = &[
 /// Whether `name` is one of [`BUILTIN_CLASS_NAMES`]. Under the closure IO
 /// model the mtl classes (`MonadState`, `MonadIO`, ...) are library classes and
 /// get ordinary dictionary passing (spec/BHC-BRIEF-0005).
-pub(crate) fn is_builtin_class_name(name: &str) -> bool {
+pub fn is_builtin_class_name(name: &str) -> bool {
     // Under the closure IO model GHC.Generics is bundled Haskell
     // (BHC-BRIEF-0010): `Generic` is a class like any other.
     if name == "Generic" && bhc_types::io_closure_mode() {

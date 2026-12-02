@@ -1433,3 +1433,40 @@ pub const SHORT_BYTESTRING_STRICT_OPS: &[&str] = &[
     "isSuffixOf",
     "elem",
 ];
+
+/// The runtime exception tag for handling, or matching, exceptions of type
+/// `ty`: the runtime's own tags for the exception types it throws itself (1
+/// `IOException`, 2 `ErrorCall`, 3 `SomeException`, 4 `ArithException`, 5
+/// `AsyncException`), `1 << 32` plus an FNV-1a hash of the type
+/// constructor's name for a program's own exception type, and 0 (anything)
+/// for a type that names neither, such as a variable. Codegen's
+/// `exception_tag_of_ty` and `user_exception_tag` together give the same.
+#[must_use]
+pub fn exception_type_tag(ty: &Ty) -> u64 {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f.as_ref();
+    }
+    let Ty::Con(con) = head else {
+        return 0;
+    };
+    let name = con.name.as_str();
+    let name = name.rsplit('.').next().unwrap_or(name);
+    match name {
+        "IOException" | "IOError" => return 1,
+        "ErrorCall" => return 2,
+        "SomeException" => return 3,
+        "ArithException" => return 4,
+        "AsyncException" => return 5,
+        "SomeAsyncException" | "ExitCode" | "ArrayException" | "AssertionFailed"
+        | "PatternMatchFail" | "NonTermination" | "NestedAtomically" | "Deadlock" | "String"
+        | "[]" | "Int" | "Char" | "Bool" | "()" => return 0,
+        _ => {}
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (1u64 << 32) | u64::from(hash)
+}

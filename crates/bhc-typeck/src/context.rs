@@ -9314,6 +9314,10 @@ impl TyCtxt {
                         | "bitSize"
                         | "isSigned"
                         | "bitSizeMaybe"
+                        // `import Control.Exception`: typed fresh, the type a
+                        // `fromException` is asked at never reached codegen,
+                        // which then answered `Just` for every type.
+                        | "fromException"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"

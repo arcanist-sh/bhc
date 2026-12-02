@@ -1,0 +1,4 @@
+boom x
+arith divide by zero
+fine
+rethrown

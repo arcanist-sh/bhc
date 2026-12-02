@@ -804,15 +804,25 @@ fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
         name: con.name.name.as_str().to_string(),
         fields,
         field_names: None,
+        existential_context: Vec::new(),
     }
 }
 
 fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
+    let existential_context: Vec<Constraint> = con
+        .existential_context
+        .iter()
+        .map(|c| Constraint {
+            class: c.class.name.as_str().to_string(),
+            args: c.args.iter().map(convert_ast_type).collect(),
+        })
+        .collect();
     match &con.fields {
         bhc_ast::ConFields::Positional(types) => DataConstructor {
             name: con.name.name.as_str().to_string(),
             fields: types.iter().map(convert_ast_type).collect(),
             field_names: None,
+            existential_context,
         },
         bhc_ast::ConFields::Record(fields) => DataConstructor {
             name: con.name.name.as_str().to_string(),
@@ -823,6 +833,7 @@ fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
                     .map(|f| f.name.name.as_str().to_string())
                     .collect(),
             ),
+            existential_context,
         },
     }
 }

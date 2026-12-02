@@ -225,6 +225,11 @@ pub struct DataConstructor {
     pub fields: Vec<Type>,
     /// Field names (if record).
     pub field_names: Option<Vec<String>>,
+    /// The constraints of an existential constructor's context (`Exception
+    /// e` for `forall e. Exception e => Handler (e -> IO a)`): an importer
+    /// passes their dictionaries when it builds one.
+    #[serde(default)]
+    pub existential_context: Vec<Constraint>,
 }
 
 /// An exported type class.

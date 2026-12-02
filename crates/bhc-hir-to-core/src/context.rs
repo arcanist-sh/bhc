@@ -42,6 +42,10 @@ pub struct ConstructorInfo {
     pub existential_dict_count: u32,
     /// Class names for existential dictionary fields (in order).
     pub existential_classes: Vec<Symbol>,
+    /// The constraints those dictionary fields are for, with the
+    /// declaration's type variables (`Exception e`), matched against a
+    /// construction's type to build the dictionaries.
+    pub existential_context: Vec<Constraint>,
     /// Declared field types, in positional order. Populated for imported
     /// constructors from their interface so a call site can recover a field's
     /// expected type (e.g. to pack an OverloadedStrings literal in a `Text`
@@ -255,10 +259,6 @@ pub struct LowerContext {
     local_value_defs: FxHashSet<DefId>,
     /// The module's higher-rank constrained arguments by (owner, position),
     /// and the variables bound from them (see `crate::rank_n`).
-    /// A local existential constructor's dictionary constraints
-    /// (`Exception e` for `forall e. Exception e => Handler (e -> IO a)`),
-    /// with the declaration's type variables, in dictionary order.
-    existential_contexts: FxHashMap<DefId, Vec<Constraint>>,
     rank_n: FxHashMap<(DefId, usize), bhc_hir::RankNContext>,
     rank_n_binders: FxHashMap<DefId, bhc_hir::RankNContext>,
 
@@ -382,7 +382,6 @@ impl LowerContext {
             instance_alias_ty: None,
             local_method_defs: FxHashSet::default(),
             local_value_defs: FxHashSet::default(),
-            existential_contexts: FxHashMap::default(),
             rank_n: FxHashMap::default(),
             rank_n_binders: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
@@ -501,6 +500,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -515,6 +515,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -532,6 +533,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -546,6 +548,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -563,6 +566,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -577,6 +581,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -594,6 +599,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -608,6 +614,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -625,6 +632,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -655,6 +663,7 @@ impl LowerContext {
                     is_newtype: false,
                     existential_dict_count: 0,
                     existential_classes: vec![],
+                    existential_context: Vec::new(),
                     field_types,
                 },
             );
@@ -673,6 +682,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -687,6 +697,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -701,6 +712,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -715,6 +727,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -729,6 +742,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -743,6 +757,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -3406,6 +3421,20 @@ impl LowerContext {
         let class = self.class_registry.lookup_class(constraint.class)?;
         if !class.methods.is_empty() || !class.superclasses.is_empty() {
             return None;
+        }
+        // At a known type, the type's exception handler tag: what
+        // `fromException` through the dictionary compares (`$from_exception_dyn`,
+        // HUnit's `catches` over existential `Handler`s). Otherwise `()`,
+        // which nothing selects from.
+        let ty = self.expand_type_aliases(&constraint.args[0]);
+        let tag = bhc_types::exception_type_tag(&ty);
+        if tag != 0 {
+            #[allow(clippy::cast_possible_wrap)]
+            return Some(core::Expr::Lit(
+                core::Literal::Int(tag as i64),
+                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                span,
+            ));
         }
         Some(core::Expr::Var(
             Var {
@@ -6072,14 +6101,12 @@ impl LowerContext {
                 .collect();
             let existential_dict_count = user_existential.len() as u32;
             let existential_classes = user_existential;
-            self.existential_contexts.insert(
-                con.id,
-                con.existential_context
-                    .iter()
-                    .filter(|c| self.is_user_class(c.class))
-                    .cloned()
-                    .collect(),
-            );
+            let existential_context: Vec<Constraint> = con
+                .existential_context
+                .iter()
+                .filter(|c| self.is_user_class(c.class))
+                .cloned()
+                .collect();
             // Arity includes dict fields for existential constructors
             let total_arity = arity + existential_dict_count;
             self.register_constructor(
@@ -6093,6 +6120,7 @@ impl LowerContext {
                     is_newtype: false,
                     existential_dict_count,
                     existential_classes,
+                    existential_context,
                     field_types: field_tys.clone(),
                 },
             );
@@ -6175,6 +6203,7 @@ impl LowerContext {
                 is_newtype: true,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -6366,11 +6395,6 @@ impl LowerContext {
             span,
         );
         Ok(Some(Bind::NonRec(showt_var, Box::new(showt))))
-    }
-
-    /// A local existential constructor's dictionary constraints, if known.
-    pub(crate) fn existential_context(&self, con: DefId) -> Option<&Vec<Constraint>> {
-        self.existential_contexts.get(&con)
     }
 
     /// The higher-rank constrained argument `arg` of `owner`, if recorded.

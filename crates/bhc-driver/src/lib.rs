@@ -127,7 +127,7 @@ pub enum CompileError {
         /// Number of type errors.
         count: usize,
         /// Module info with exports (available because HIR parsed/lowered successfully).
-        info: CompiledModuleInfo,
+        info: Box<CompiledModuleInfo>,
     },
 
     /// HIR to Core lowering failed.
@@ -309,6 +309,10 @@ pub struct CompiledModuleInfo {
     /// fields, so an importer can pack an OverloadedStrings literal in an
     /// imported `Text` field.
     pub con_field_types: FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Ty>>,
+    /// The existential contexts of this module's constructors whose
+    /// classes are passed as dictionaries, by constructor name: an importer
+    /// builds one with those dictionaries first (`Handler`).
+    pub con_existentials: FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Constraint>>,
     /// The module's interface, as `-c` would write it to its `.bhi`: whole-
     /// program builds register its classes and instances for later modules
     /// the way separate compilation reads them from disk.
@@ -673,6 +677,7 @@ fn add_newtype_reps(
                 is_newtype: true,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types,
             },
         );
@@ -922,17 +927,37 @@ impl Compiler {
                 let sym = Symbol::intern(name);
                 let by_name = lower_ctx.lookup_constructor(sym);
                 let recorded = lower_ctx.interface_constructor_ids.get(i).copied();
+                // An existential constructor's dictionary fields, as its own
+                // module lays it out (`Control.Exception`'s `Handler`): the
+                // constraints of classes passed as dictionaries, first.
+                let existential: Vec<bhc_types::Constraint> = lower_ctx
+                    .interface_constructor_existentials
+                    .get(i)
+                    .map(|cs| {
+                        cs.iter()
+                            .filter(|c| {
+                                !bhc_hir_to_core::dictionary::is_builtin_class_name(
+                                    c.class.as_str(),
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                #[allow(clippy::cast_possible_truncation)]
+                let dict_count = existential.len() as u32;
                 let info = |def_id| bhc_hir_to_core::ConstructorInfo {
                     name: sym,
                     type_name: type_name.as_ref().map_or(sym, |t| Symbol::intern(t)),
                     tag: *tag,
-                    arity: *arity,
+                    arity: *arity + dict_count,
                     field_names: lower_ctx
                         .get_constructor_field_names(def_id)
                         .unwrap_or_default(),
                     is_newtype: *is_newtype,
-                    existential_dict_count: 0,
-                    existential_classes: vec![],
+                    existential_dict_count: dict_count,
+                    existential_classes: existential.iter().map(|c| c.class).collect(),
+                    existential_context: existential.clone(),
                     field_types: field_types.clone(),
                 };
                 if let Some(def_id) = recorded {
@@ -2900,6 +2925,7 @@ impl Compiler {
             type_aliases,
             value_schemes,
             con_field_types: hir_con_field_types(&hir),
+            con_existentials: hir_con_existentials(&hir),
             interface: Some(Box::new(bhc_interface::generate::generate_interface(
                 module_name,
                 &ast,
@@ -3837,17 +3863,18 @@ impl Compiler {
         if let Some(count) = type_errors {
             return Err(CompileError::TypeErrorWithInfo {
                 count,
-                info: CompiledModuleInfo {
+                info: Box::new(CompiledModuleInfo {
                     module_name: module_name.to_string(),
                     symbols: Vec::new(),
                     exports,
                     type_aliases,
                     value_schemes: FxHashMap::default(),
                     con_field_types,
+                    con_existentials: hir_con_existentials(&hir),
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
-                },
+                }),
             });
         }
 
@@ -3858,6 +3885,7 @@ impl Compiler {
             type_aliases,
             value_schemes,
             con_field_types,
+            con_existentials: hir_con_existentials(&hir),
             interface: None,
             reexport_core_names: FxHashMap::default(),
             reexport_origins: FxHashMap::default(),
@@ -3943,6 +3971,11 @@ impl Compiler {
                         }
                     }
                 }
+                let existential = info
+                    .con_existentials
+                    .get(&con_name)
+                    .cloned()
+                    .unwrap_or_default();
                 for def_id in ids {
                     result.insert(
                         def_id,
@@ -3950,11 +3983,12 @@ impl Compiler {
                             name: con_name,
                             type_name: con_info.type_con_name,
                             tag: con_info.tag,
-                            arity: con_info.arity as u32,
+                            arity: con_info.arity as u32 + existential.len() as u32,
                             field_names: con_info.field_names.as_ref().cloned().unwrap_or_default(),
                             is_newtype: con_info.is_newtype,
-                            existential_dict_count: 0,
-                            existential_classes: vec![],
+                            existential_dict_count: existential.len() as u32,
+                            existential_classes: existential.iter().map(|c| c.class).collect(),
+                            existential_context: existential.clone(),
                             field_types: field_types_by_name
                                 .get(con_name.as_str())
                                 .map(|tys| (*tys).clone())
@@ -5372,6 +5406,18 @@ impl Compiler {
                     // cross-module constructor applications and matches).
                     #[allow(clippy::cast_possible_truncation)]
                     ctx.interface_constructor_ids.push(fresh_con_id);
+                    ctx.interface_constructor_existentials.push(
+                        con.existential_context
+                            .iter()
+                            .map(|c| {
+                                bhc_types::Constraint::new_multi(
+                                    Symbol::intern(&c.class),
+                                    c.args.iter().map(|a| converter.convert_type(a)).collect(),
+                                    bhc_span::Span::default(),
+                                )
+                            })
+                            .collect(),
+                    );
                     ctx.interface_constructors.push((
                         con.name.clone(),
                         tag as u32,
@@ -6473,6 +6519,7 @@ impl Compiler {
                         type_aliases: Vec::new(),
                         value_schemes: FxHashMap::default(),
                         con_field_types: FxHashMap::default(),
+                        con_existentials: FxHashMap::default(),
                         interface: None,
                         reexport_core_names: FxHashMap::default(),
                         reexport_origins: FxHashMap::default(),
@@ -6685,6 +6732,7 @@ impl Compiler {
                     type_aliases: Vec::new(),
                     value_schemes: FxHashMap::default(),
                     con_field_types: FxHashMap::default(),
+                    con_existentials: FxHashMap::default(),
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
@@ -7640,6 +7688,7 @@ impl Compiler {
                                     type_aliases: Vec::new(),
                                     value_schemes: FxHashMap::default(),
                                     con_field_types: FxHashMap::default(),
+                                    con_existentials: FxHashMap::default(),
                                     interface: None,
                                     reexport_core_names: FxHashMap::default(),
                                     reexport_origins: FxHashMap::default(),
@@ -7708,7 +7757,7 @@ impl Compiler {
                     // Type checking failed, but parsing and lowering succeeded.
                     // Register the module's exports so downstream modules can
                     // still be checked (they won't be skipped due to dependency failure).
-                    registry.modules.insert(mod_name.clone(), info);
+                    registry.modules.insert(mod_name.clone(), *info);
                     // Still mark as failed for reporting purposes, but do NOT
                     // add to failed_modules so downstream modules aren't skipped.
                     if report {
@@ -8553,6 +8602,32 @@ fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc
 
 /// Each constructor's declared field types, by constructor name, from a
 /// module's data and newtype declarations.
+/// The existential contexts, of classes passed as dictionaries, of a
+/// module's constructors, by name ([`CompiledModuleInfo::con_existentials`]).
+fn hir_con_existentials(
+    hir: &HirModule,
+) -> FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Constraint>> {
+    let mut out = FxHashMap::default();
+    for item in &hir.items {
+        if let bhc_hir::Item::Data(d) = item {
+            for c in &d.cons {
+                let cs: Vec<bhc_types::Constraint> = c
+                    .existential_context
+                    .iter()
+                    .filter(|c| {
+                        !bhc_hir_to_core::dictionary::is_builtin_class_name(c.class.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !cs.is_empty() {
+                    out.insert(c.name, cs);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn hir_con_field_types(hir: &HirModule) -> FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Ty>> {
     fn field_tys(fields: &bhc_hir::ConFields) -> Vec<bhc_types::Ty> {
         match fields {
@@ -8969,6 +9044,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.Yield",
     "GHC.Types.Spec",
     "Control.Applicative.ZipList",
+    "Control.Exception.Catches",
+    "GHC.Stack.SrcLoc",
     "Control.Exception.Masking",
     "Control.DeepSeq.Lifted",
     "Data.Semigroup.Idempotent",
@@ -9180,6 +9257,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Applicative/ZipList.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Applicative/ZipList.hs"),
+    ),
+    (
+        "Control/Exception/Catches.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Catches.hs"),
+    ),
+    (
+        "GHC/Stack/SrcLoc.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Stack/SrcLoc.hs"),
     ),
     (
         "Control/Exception/Masking.hs",
@@ -10486,16 +10571,19 @@ exposed-modules: Data.Text Data.Text.Internal
                     name: "Red".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
                 DataConstructor {
                     name: "Green".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
                 DataConstructor {
                     name: "Blue".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
             ])),
         });

@@ -4326,3 +4326,27 @@ fn test_tier2_type_app_method_native() {
 fn test_tier2_existential_field_dict_native() {
     run_native_test("tier2_functions/existential_field_dict", Profile::Default);
 }
+
+/// `fromException` is `Just` only at the type a handler for it would catch.
+#[test]
+fn test_tier3_from_exception_types_native() {
+    run_native_test("tier3_io/from_exception_types", Profile::Default);
+}
+
+/// Closure IO model only (bundled Control.Exception.Catches): `catches`.
+#[test]
+fn test_tier3_exception_catches_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/exception_catches", Profile::Default);
+}
+
+/// Closure IO model only (bundled GHC.Stack.SrcLoc): `SrcLoc`'s fields.
+#[test]
+fn test_tier3_srcloc_fields_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/srcloc_fields", Profile::Default);
+}

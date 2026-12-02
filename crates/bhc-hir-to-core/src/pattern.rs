@@ -2727,6 +2727,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2741,6 +2742,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2796,6 +2798,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2810,6 +2813,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2862,6 +2866,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2876,6 +2881,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -3017,6 +3023,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );

@@ -1046,6 +1046,25 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
     ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
     (
+        "GHC.Stack",
+        "GHC.Stack.SrcLoc",
+        &[
+            "SrcLoc",
+            "srcLocPackage",
+            "srcLocModule",
+            "srcLocFile",
+            "srcLocStartLine",
+            "srcLocStartCol",
+            "srcLocEndLine",
+            "srcLocEndCol",
+        ],
+    ),
+    (
+        "Control.Exception",
+        "Control.Exception.Catches",
+        &["Handler", "catches"],
+    ),
+    (
         "Control.Applicative",
         "Control.Applicative.ZipList",
         &["ZipList", "getZipList"],

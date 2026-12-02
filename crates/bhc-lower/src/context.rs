@@ -349,6 +349,9 @@ pub struct LowerContext {
     /// for index. A qualified-only import (`A.Done`) binds no bare name, so the
     /// constructor cannot be found again by name alone.
     pub interface_constructor_ids: Vec<DefId>,
+    /// Each interface constructor's existential context, index for index
+    /// with `interface_constructors` (empty for most).
+    pub interface_constructor_existentials: Vec<Vec<bhc_types::Constraint>>,
     /// Instances loaded from `.bhi` interfaces: (class name, instance types,
     /// the instance's own method names). hir-to-core registers these so
     /// class-method calls on concrete types specialize to
@@ -498,6 +501,7 @@ impl LowerContext {
             builtin_values: FxHashMap::default(),
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),
+            interface_constructor_existentials: Vec::new(),
             interface_instances: Vec::new(),
             interface_assoc_type_eqs: Vec::new(),
             interface_default_constraints: FxHashMap::default(),

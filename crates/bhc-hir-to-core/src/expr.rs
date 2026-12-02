@@ -2048,6 +2048,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_from_exception_via_dict(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_bits_user_instance(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -7140,6 +7143,33 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
         "Int8" | "Word8" => Some(8),
         _ => None,
     }
+}
+
+/// `fromException` at a type variable with an `Exception` dictionary in
+/// scope (an existential `Handler`'s, in HUnit's `catches`): compared with
+/// the type's tag the dictionary carries. At a known type codegen reads the
+/// type itself.
+fn lower_from_exception_via_dict(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next()? != "fromException" {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::App(_, target) = fun_result(&occ)? else {
+        return None;
+    };
+    if !matches!(target.as_ref(), Ty::Var(_)) {
+        return None;
+    }
+    let dict = ctx.lookup_dict(Symbol::intern("Exception"))?.clone();
+    Some(core::Expr::App(
+        Box::new(nullary_var("$from_exception_dyn", span)),
+        Box::new(core::Expr::Var(dict, span)),
+        span,
+    ))
 }
 
 /// `e`, a `case` on a `Bool` (`make_if_expr`'s, built untyped), typed as
@@ -12316,6 +12346,30 @@ fn lower_app(
     Ok(core::Expr::App(Box::new(f_core), Box::new(x_core), span))
 }
 
+/// Bind the type variables of `pat` to the parts of `ty` at the same
+/// positions, where the two have the same shape; parts that differ are
+/// skipped rather than failing the match (the field's monad still a variable
+/// at the construction, `Boom -> m x` against `e -> IO a`, says nothing about
+/// `e`). The first binding of a variable wins.
+fn bind_type_vars(pat: &Ty, ty: &Ty, binds: &mut rustc_hash::FxHashMap<u32, Ty>) {
+    match (pat, ty) {
+        (Ty::Var(v), _) => {
+            binds.entry(v.id).or_insert_with(|| ty.clone());
+        }
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            bind_type_vars(f1, f2, binds);
+            bind_type_vars(a1, a2, binds);
+        }
+        (Ty::List(a), Ty::List(b)) => bind_type_vars(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys) {
+                bind_type_vars(x, y, binds);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The dictionaries an existential constructor takes at this occurrence,
 /// one per constraint of its declared context, instantiated by matching its
 /// declared field types against the occurrence's type. `None` when the
@@ -12325,8 +12379,11 @@ fn existential_dicts_at(
     def_ref: &DefRef,
     info: &crate::context::ConstructorInfo,
 ) -> Option<Vec<core::Expr>> {
-    let constraints = ctx.existential_context(def_ref.def_id)?.clone();
-    if constraints.len() != info.existential_dict_count as usize || info.field_types.is_empty() {
+    let constraints = info.existential_context.clone();
+    if constraints.is_empty()
+        || constraints.len() != info.existential_dict_count as usize
+        || info.field_types.is_empty()
+    {
         return None;
     }
     let mut occ = ctx.resolved_expr_ty_opt(def_ref.span)?;
@@ -12335,9 +12392,7 @@ fn existential_dicts_at(
         let Ty::Fun(arg, rest) = occ else {
             return None;
         };
-        if !crate::match_pattern(field, &arg, &mut binds) {
-            return None;
-        }
+        bind_type_vars(field, &arg, &mut binds);
         occ = *rest;
     }
     let mut dicts = Vec::with_capacity(constraints.len());
@@ -12520,7 +12575,36 @@ fn lower_lambda(
         }
         _ => None,
     };
+    // A parameter matched against an existential constructor (`\(Handler h)
+    // rest -> …`) brings its dictionaries into scope for the body, as a
+    // `case` alternative does: binders made here, in scope while the body
+    // is lowered, and handed to the pattern below.
+    let mut param_dicts: Vec<Vec<Var>> = Vec::with_capacity(pats.len());
+    let mut pushed = false;
+    for pat in pats {
+        let classes = get_existential_classes(ctx, pat);
+        if classes.is_empty() {
+            param_dicts.push(Vec::new());
+            continue;
+        }
+        if !pushed {
+            ctx.push_dict_scope();
+            pushed = true;
+        }
+        let vars: Vec<Var> = classes
+            .iter()
+            .map(|class| {
+                let v = ctx.fresh_var(&format!("$dict_{}", class.as_str()), Ty::Error, span);
+                ctx.register_dict(*class, v.clone());
+                v
+            })
+            .collect();
+        param_dicts.push(vars);
+    }
     let body_core = lower_expr(ctx, body);
+    if pushed {
+        ctx.pop_dict_scope();
+    }
     if let Some((inner_span, saved)) = saved_inner {
         match saved {
             Some(t) => ctx.record_expected_ty(inner_span, t),
@@ -12536,8 +12620,8 @@ fn lower_lambda(
     // returning a closure, and a builtin fold that applies its function to
     // both arguments at once (`foldl (\(a, b) x -> …)`) crashed.
     let mut binders: Vec<Var> = Vec::with_capacity(pats.len());
-    let mut matches: Vec<(Var, &hir::Pat)> = Vec::new();
-    for pat in pats {
+    let mut matches: Vec<(Var, &hir::Pat, Vec<Var>)> = Vec::new();
+    for (pat, dicts) in pats.iter().zip(param_dicts) {
         match pat {
             hir::Pat::Var(name, def_id, _) => {
                 let var = ctx.lookup_var(*def_id).cloned().unwrap_or_else(|| Var {
@@ -12552,14 +12636,17 @@ fn lower_lambda(
             _ => {
                 let arg_var = ctx.fresh_var("lam", Ty::Error, span);
                 binders.push(arg_var.clone());
-                matches.push((arg_var, pat));
+                matches.push((arg_var, pat, dicts));
             }
         }
     }
 
     // Wrap the body in the matches, the first pattern outermost.
     let mut result = body_core;
-    for (arg_var, pat) in matches.into_iter().rev() {
+    for (arg_var, pat, dicts) in matches.into_iter().rev() {
+        if !dicts.is_empty() {
+            ctx.existential_dict_binders = dicts;
+        }
         let alt = lower_pat_to_alt(ctx, pat, result, span)?;
         let default_alt = Alt {
             con: AltCon::Default,

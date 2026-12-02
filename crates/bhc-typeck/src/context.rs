@@ -3086,7 +3086,8 @@ impl TyCtxt {
                         | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
                         | "logBase" | "**" => ("Floating", false),
                         "atan2" | "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized"
-                        | "isNegativeZero" => ("RealFloat", false),
+                        | "isNegativeZero" | "floatRadix" | "floatDigits" | "floatRange"
+                        | "exponent" | "significand" => ("RealFloat", false),
                         "truncate" | "round" | "floor" | "ceiling" => ("RealFrac", false),
                         "succ" | "pred" | "fromEnum" => ("Enum", false),
                         "toEnum" => ("Enum", true),
@@ -3598,6 +3599,75 @@ impl TyCtxt {
                 "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                ),
+                // The rest of `RealFloat`: `floatRadix :: a -> Integer`,
+                // `floatDigits`/`exponent :: a -> Int`, `floatRange :: a ->
+                // (Int, Int)`, `significand :: a -> a`, `scaleFloat :: Int ->
+                // a -> a`.
+                "floatRadix" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.integer_ty.clone()),
+                ),
+                "floatDigits" | "exponent" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.int_ty.clone()),
+                ),
+                "floatRange" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![
+                            self.builtins.int_ty.clone(),
+                            self.builtins.int_ty.clone(),
+                        ]),
+                    ),
+                ),
+                // `stimes :: b -> a -> a` (`Integral b`, `Semigroup a`);
+                // `sconcat :: f a -> a`: a `NonEmpty`, or the list bhc's
+                // builtin `sconcat` also takes.
+                "stimes" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::Var(b.clone()),
+                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                    ),
+                ),
+                "sconcat" => {
+                    let f = TyVar::new(0xFFFF_00F4, Kind::star_to_star());
+                    Scheme::poly(
+                        vec![f.clone(), a.clone()],
+                        Ty::fun(
+                            Ty::App(Box::new(Ty::Var(f)), Box::new(Ty::Var(a.clone()))),
+                            Ty::Var(a.clone()),
+                        ),
+                    )
+                }
+                // `Data.Bits`: `isSigned :: a -> Bool`, `bitSizeMaybe :: a ->
+                // Maybe Int`.
+                "isSigned" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                ),
+                "bitSizeMaybe" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::App(
+                            Box::new(Ty::Con(self.builtins.maybe_con.clone())),
+                            Box::new(self.builtins.int_ty.clone()),
+                        ),
+                    ),
+                ),
+                "significand" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                ),
+                "scaleFloat" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.builtins.int_ty.clone(),
+                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                    ),
                 ),
                 // show :: a -> String
                 "show" => Scheme::poly(
@@ -9242,6 +9312,8 @@ impl TyCtxt {
                         | "countTrailingZeros"
                         | "finiteBitSize"
                         | "bitSize"
+                        | "isSigned"
+                        | "bitSizeMaybe"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"

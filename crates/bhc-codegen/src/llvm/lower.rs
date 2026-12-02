@@ -8642,6 +8642,99 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .map_err(err)?;
                 self.allocate_bool_adt(tag, name)
             }
+            // The rest of `RealFloat` for bhc's IEEE floats, at `Double` or
+            // (by the occurrence type) `Float`: the radix, digits and range
+            // are constants of the format; `exponent`, `significand` and
+            // `scaleFloat` go through the runtime's decode/encode. tagged's
+            // `RealFloat (Tagged s a)` instance names all of them.
+            "floatRadix" => {
+                let f = *self.functions.get(&VarId::new(1000600)).ok_or_else(|| {
+                    CodegenError::Internal("bhc_integer_from_i64 not declared".to_string())
+                })?;
+                let two = self.type_mapper().i64_type().const_int(2, false);
+                let r = self
+                    .builder()
+                    .build_call(f, &[two.into()], "float_radix")
+                    .map_err(|e| CodegenError::Internal(format!("floatRadix: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal("floatRadix: no value".to_string()))?;
+                Ok(Some(r))
+            }
+            "floatDigits" | "floatRange" => {
+                let single = self.builtin_at_single_float(args[0]);
+                let i64_ty = self.type_mapper().i64_type();
+                if name == "floatDigits" {
+                    let digits = if single { 24 } else { 53 };
+                    return Ok(Some(i64_ty.const_int(digits, false).into()));
+                }
+                let (lo, hi): (i64, i64) = if single { (-125, 128) } else { (-1021, 1024) };
+                self.allocate_int_pair_tuple(
+                    i64_ty.const_int(lo as u64, true),
+                    i64_ty.const_int(hi as u64, true),
+                    "float_range",
+                )
+            }
+            "exponent" | "significand" | "scaleFloat" => {
+                let x_arg = if name == "scaleFloat" {
+                    args[1]
+                } else {
+                    args[0]
+                };
+                let single = self.builtin_at_single_float(x_arg)
+                    || (name == "scaleFloat"
+                        && matches!(&self.current_builtin_ty, Ty::Fun(_, r)
+                            if matches!(r.as_ref(), Ty::Fun(a, _) if self.is_single_float_type(a))));
+                let tm = self.type_mapper();
+                let (i64_ty, f64_ty) = (tm.i64_type(), tm.f64_type());
+                let single_flag = i64_ty.const_int(u64::from(single), false);
+                let x = self.lower_f64_operand(x_arg, name)?;
+                let err = |e: inkwell::builder::BuilderError| {
+                    CodegenError::Internal(format!("{name}: {e:?}"))
+                };
+                let (symbol, fn_ty, call_args): (
+                    &str,
+                    inkwell::types::FunctionType<'ctx>,
+                    Vec<inkwell::values::BasicMetadataValueEnum<'ctx>>,
+                ) = match name {
+                    "exponent" => (
+                        "bhc_float_exponent",
+                        i64_ty.fn_type(&[f64_ty.into(), i64_ty.into()], false),
+                        vec![x.into(), single_flag.into()],
+                    ),
+                    "significand" => (
+                        "bhc_float_significand",
+                        f64_ty.fn_type(&[f64_ty.into(), i64_ty.into()], false),
+                        vec![x.into(), single_flag.into()],
+                    ),
+                    _ => {
+                        let k = self
+                            .lower_expr(args[0])?
+                            .ok_or_else(|| CodegenError::Internal("scaleFloat: no value".into()))?;
+                        let k = self.coerce_to_int(k)?;
+                        (
+                            "bhc_scale_float",
+                            f64_ty.fn_type(&[i64_ty.into(), f64_ty.into(), i64_ty.into()], false),
+                            vec![k.into(), x.into(), single_flag.into()],
+                        )
+                    }
+                };
+                let function = self
+                    .module
+                    .get_function(symbol)
+                    .unwrap_or_else(|| self.module.add_function(symbol, fn_ty));
+                let r = self
+                    .builder()
+                    .build_call(function, &call_args, symbol)
+                    .map_err(err)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal(format!("{name}: no value")))?;
+                if name == "exponent" {
+                    return Ok(Some(r));
+                }
+                Ok(Some(self.f64_to_ptr(r.into_float_value())?.into()))
+            }
             "isNaN" | "isInfinite" => {
                 let x = self.lower_f64_operand(args[0], name)?;
                 let f64_ty = self.type_mapper().f64_type();
@@ -56136,7 +56229,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             Expr::Let(_, body, _) => self.infer_adt_type_from_expr(body),
             // Type application: check inner
             Expr::TyApp(inner, _, _) => self.infer_adt_type_from_expr(inner),
-            // Case expression: check any alternative's DataCon for type info
+            // Case expression: check any alternative's DataCon for type info.
+            // Those constructors are the SCRUTINEE's, so only when the case's
+            // own type is unknown: an `Int`-valued case on a `Bool` (bhc's
+            // `shift`) was taken for a `Bool`, and `shift x 63 == minBound`
+            // forced the `Int` as one.
+            Expr::Case(_, _, ty, _) if !matches!(ty, Ty::Error | Ty::Var(_)) => None,
             Expr::Case(_, alts, _, _) => {
                 for alt in alts {
                     if let AltCon::DataCon(con) = &alt.con {
@@ -57824,6 +57922,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 | "isDenormalized"
                 | "isNegativeZero"
                 | "realToFrac"
+                | "floatRadix"
+                | "floatDigits"
+                | "floatRange"
+                | "exponent"
+                | "significand"
+                | "scaleFloat"
         ) || (matches!(name, "floor" | "ceiling" | "round" | "truncate")
             && matches!(var.ty, Ty::Fun(..)))
             // `map fromEnum [LT, GT]`, `map succ [1 :: Integer ..]` and
@@ -69751,6 +69855,8 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" | "realToFrac" => {
             Some(1)
         }
+        "floatRadix" | "floatDigits" | "floatRange" | "exponent" | "significand" => Some(1),
+        "scaleFloat" => Some(2),
         "ceiling" => Some(1),
         "floor" => Some(1),
         "round" => Some(1),

@@ -4259,3 +4259,33 @@ fn test_tier3_base_extras_native() {
     }
     run_native_test("tier3_io/base_extras", Profile::Default);
 }
+
+/// The rest of `RealFloat`: floatRadix, floatDigits, floatRange, exponent,
+/// significand and scaleFloat.
+#[test]
+fn test_tier2_real_float_methods_native() {
+    run_native_test("tier2_functions/real_float_methods", Profile::Default);
+}
+
+/// `shift`, the rotations, `isSigned`, `bitSizeMaybe`, and `Bits` methods
+/// at a type with its own instance.
+#[test]
+fn test_tier2_bits_shift_rotate_native() {
+    run_native_test("tier2_functions/bits_shift_rotate", Profile::Default);
+}
+
+/// `stimes` (an instance's own, with its context's dictionary, and base's
+/// default) and `sconcat` over a `NonEmpty`.
+#[test]
+fn test_tier2_semigroup_stimes_native() {
+    run_native_test("tier2_functions/semigroup_stimes", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
+#[test]
+fn test_tier3_data_data_proxy_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_data_proxy", Profile::Default);
+}

@@ -1,0 +1,11 @@
+(16,32,-4)
+1
+(3,24,192)
+(True,1)
+(32768,5)
+True
+(True,False,True)
+(Just 64,Just 16,Nothing)
+(T 2,T (-1))
+(T 12,T 8)
+(True,3)

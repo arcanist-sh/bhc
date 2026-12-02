@@ -1447,6 +1447,22 @@ impl LowerContext {
             "isIEEE",
             "isDenormalized",
             "isNegativeZero",
+            "floatRadix",
+            "floatDigits",
+            "floatRange",
+            "exponent",
+            "significand",
+            "scaleFloat",
+            // `Data.Bits`' `isSigned` and `bitSizeMaybe`, likewise typed by
+            // name and lowered by the operand's type in hir-to-core.
+            "isSigned",
+            "bitSizeMaybe",
+            // `Semigroup`'s `sconcat` and `stimes`, which `Data.Semigroup`
+            // re-exports: unbound, an instance defining `stimes` in terms of
+            // itself (tagged's, primitive's) did not resolve. Lowered by type
+            // in hir-to-core (`lower_sconcat_stimes`).
+            "sconcat",
+            "stimes",
             // Strict ByteString handle input, typed by name likewise; bound
             // here so the closure IO model knows them as IO primitives.
             "Data.ByteString.hGetContents",

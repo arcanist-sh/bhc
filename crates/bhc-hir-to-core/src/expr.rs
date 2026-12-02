@@ -2037,6 +2037,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_bits_user_instance(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_bits_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -7128,6 +7131,48 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
     }
 }
 
+/// `e`, a `case` on a `Bool` (`make_if_expr`'s, built untyped), typed as
+/// `ty`, so that what it is compared or shown with knows its type.
+fn with_case_ty(e: core::Expr, ty: Ty) -> core::Expr {
+    match e {
+        core::Expr::Case(scrut, alts, _, span) => core::Expr::Case(scrut, alts, ty, span),
+        other => other,
+    }
+}
+
+/// A `Bits`/`FiniteBits` method at a type with its own instance (tagged's
+/// `Bits (Tagged s a)`): that instance's definition, given its context's
+/// dictionaries. bhc lowers these methods by the operand's machine type
+/// (below), which for a user type either ran the word operation on its
+/// representation or reached the stub. By the first argument's type, for
+/// the methods that take the bits value first.
+fn lower_bits_user_instance(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    let class = match bare {
+        ".&." | ".|." | "xor" | "complement" | "shift" | "rotate" | "setBit" | "clearBit"
+        | "complementBit" | "testBit" | "bitSizeMaybe" | "bitSize" | "isSigned" | "shiftL"
+        | "unsafeShiftL" | "shiftR" | "unsafeShiftR" | "rotateL" | "rotateR" | "popCount" => "Bits",
+        "finiteBitSize" | "countLeadingZeros" | "countTrailingZeros" => "FiniteBits",
+        _ => return None,
+    };
+    let operand = ctx
+        .resolved_expr_ty_opt(span)
+        .and_then(|occ| fun_arg(&occ))?;
+    let Ty::Con(head) = applied_head_ty(&operand) else {
+        return None;
+    };
+    if fixed_int_width(&Ty::Con(head.clone())).is_some()
+        || matches!(head.name.as_str(), "Integer" | "Natural" | "Bool")
+    {
+        return None;
+    }
+    ctx.instance_own_method(Symbol::intern(class), Symbol::intern(bare), &operand, span)
+}
+
 /// `Data.Bits`' size and counting functions at the argument's type, whose
 /// width they depend on, and the Prelude's `asTypeOf`:
 ///
@@ -7144,6 +7189,8 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
 ///   builtin `foldl1` (the same result).
 /// - `readHex`/`readOct`/`readDec` at a machine-word type, read by the
 ///   runtime (`bhc_read_radix`).
+/// - `shift` by the sign of its count, and `rotate`/`rotateL`/`rotateR` over
+///   the width; `isSigned` and `bitSizeMaybe` by the type.
 fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
     let bare = name.as_str().rsplit('.').next().unwrap_or("");
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
@@ -7223,6 +7270,94 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     if bare == "zeroBits" {
         return Some(int(0));
     }
+    // `shift x i`: left for a non-negative `i`, else right by `-i` (the
+    // right shift chosen by the operand's type, as `shiftR` is). The
+    // rotations, over the operand's width: `rotate x i` is `rotateL x (i
+    // `mod` w)`, `rotateR x i` is `rotateL x (w - i `mod` w)`, and `rotateL x
+    // k` is `x `shiftL` k .|. x `lshr` (w - k)` masked to the width, `x`
+    // itself for `k == 0`. A signed type narrower than the word (its value
+    // kept sign-extended) is left to the stub.
+    if bare == "shift" {
+        // A signed operand's right shift is the builtin's (arithmetic).
+        let right =
+            lower_bits_builtin(ctx, Symbol::intern("shiftR"), span).unwrap_or_else(|| b("shiftR"));
+        let x = ctx.fresh_var("$shift_x", Ty::Error, span);
+        let i = ctx.fresh_var("$shift_i", Ty::Error, span);
+        let xe = || core::Expr::Var(x.clone(), span);
+        let ie = || core::Expr::Var(i.clone(), span);
+        // Typed as the operand, so a comparison with it (`shift x 63 ==
+        // minBound`) knows the type of the other side.
+        let result_ty = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|occ| fun_arg(&occ))
+            .unwrap_or(Ty::Error);
+        let body = with_case_ty(
+            make_if_expr(
+                app(app(b(">="), ie()), int(0)),
+                app(app(b("shiftL"), xe()), ie()),
+                app(app(right, xe()), app(b("negate"), ie())),
+                span,
+            ),
+            result_ty,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
+    if matches!(bare, "rotate" | "rotateL" | "rotateR") {
+        let arg_ty = ctx.resolved_expr_ty_opt(span).and_then(|occ| fun_arg(&occ));
+        let width = match &arg_ty {
+            None | Some(Ty::Var(_) | Ty::Error) => 64,
+            Some(t) => fixed_int_width(t)?,
+        };
+        let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
+        if width < 64 && !unsigned {
+            return None;
+        }
+        let x = ctx.fresh_var("$rot_x", Ty::Error, span);
+        let i = ctx.fresh_var("$rot_i", Ty::Error, span);
+        let xe = || core::Expr::Var(x.clone(), span);
+        let i_mod = app(app(b("mod"), core::Expr::Var(i.clone(), span)), int(width));
+        let k_expr = if bare == "rotateR" {
+            app(app(b("-"), int(width)), i_mod)
+        } else {
+            i_mod
+        };
+        let k = ctx.fresh_var("$rot_k", Ty::Error, span);
+        let ke = || core::Expr::Var(k.clone(), span);
+        let mask = |e: core::Expr| {
+            if width == 64 {
+                e
+            } else {
+                app(app(b(".&."), e), int((1i64 << width) - 1))
+            }
+        };
+        let rotated = mask(app(
+            app(b(".|."), app(app(b("shiftL"), xe()), ke())),
+            app(
+                app(b("$lshr"), mask(xe())),
+                app(app(b("-"), int(width)), ke()),
+            ),
+        ));
+        let body = core::Expr::Let(
+            Box::new(Bind::NonRec(
+                k.clone(),
+                Box::new(app(app(b("mod"), k_expr), int(width))),
+            )),
+            Box::new(with_case_ty(
+                make_if_expr(app(app(b("=="), ke()), int(0)), xe(), rotated, span),
+                arg_ty.clone().unwrap_or(Ty::Error),
+            )),
+            span,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
     // The unchecked shifts are the shifts (bhc's shift amounts are not
     // checked either); `unsafeShiftR` at an unsigned type is the logical
     // shift below.
@@ -7276,6 +7411,8 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
             | "popCount"
             | "shiftR"
             | "unsafeShiftR"
+            | "isSigned"
+            | "bitSizeMaybe"
     ) {
         return None;
     }
@@ -7289,6 +7426,24 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
         _ => None,
     });
     let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
+    // `isSigned` by the type (a `Word` is unsigned; `Int`, its sized
+    // variants and `Integer` are signed); `bitSizeMaybe` is the width of a
+    // fixed-width type and `Nothing` for `Integer`.
+    if matches!(bare, "isSigned" | "bitSizeMaybe") {
+        let x = ctx.fresh_var("$bits_x", Ty::Error, span);
+        let body = if bare == "isSigned" {
+            b(if unsigned { "False" } else { "True" })
+        } else {
+            match &arg_ty {
+                None | Some(Ty::Var(_) | Ty::Error) => app(b("Just"), int(64)),
+                Some(t) => match fixed_int_width(t) {
+                    Some(width) => app(b("Just"), int(width)),
+                    None => b("Nothing"),
+                },
+            }
+        };
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
     if matches!(bare, "shiftR" | "unsafeShiftR") && !unsigned {
         return (bare == "unsafeShiftR").then(|| b("shiftR"));
     }
@@ -7383,6 +7538,55 @@ fn lower_instance_some_many(
     Some(core::Expr::Var(method, span))
 }
 
+/// base's default `stimes n x`, as `foldr1 (<>) (replicate n x)` over the
+/// `<>` of `ty`'s `Semigroup` instance or of the dictionary in scope for it:
+/// the same value, and like base an error for `n <= 0`. Only for a count
+/// that is a machine word (`Int`, or a type left open, which bhc passes as
+/// one); an `Integer` count is left to the stub.
+fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let count_ty = fun_arg(occ)?;
+    if !matches!(&count_ty, Ty::Var(_) | Ty::Error)
+        && !matches!(&count_ty, Ty::Con(c) if c.name.as_str() == "Int")
+    {
+        return None;
+    }
+    let semigroup = Symbol::intern("Semigroup");
+    let op = ctx
+        .resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, ty, span)
+        .or_else(|| {
+            // At a variable the occurrence's type names afresh (an instance
+            // method's body, `Semigroup a =>`): the one `Semigroup` dictionary
+            // in scope.
+            if !matches!(ty, Ty::Var(_)) {
+                return None;
+            }
+            let dict = ctx.lookup_dict(semigroup)?.clone();
+            crate::dictionary::select_method(
+                &dict,
+                semigroup,
+                Symbol::intern("<>"),
+                ctx.class_registry(),
+                span,
+            )
+        })?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let n = ctx.fresh_var("$stimes_n", Ty::Error, span);
+    let x = ctx.fresh_var("$stimes_x", ty.clone(), span);
+    let copies = app(
+        app(
+            nullary_var("replicate", span),
+            core::Expr::Var(n.clone(), span),
+        ),
+        core::Expr::Var(x.clone(), span),
+    );
+    let body = app(app(nullary_var("foldr1", span), op), copies);
+    Some(core::Expr::Lam(
+        n,
+        Box::new(core::Expr::Lam(x, Box::new(body), span)),
+        span,
+    ))
+}
+
 /// `sconcat` or `stimes` at a concrete type: the type's `Semigroup`
 /// instance's own definition (bhc's `Semigroup` class has only `<>`, so they
 /// are not dispatched as methods), or for `sconcat` base's default, `foldr1
@@ -7404,20 +7608,24 @@ fn lower_sconcat_stimes(ctx: &mut LowerContext, name: Symbol, span: Span) -> Opt
         },
         _ => fun_arg(&fun_result(&occ)?)?,
     };
-    if matches!(applied_head_ty(&ty), Ty::Var(_) | Ty::Error) {
-        return None;
-    }
     let semigroup = Symbol::intern("Semigroup");
-    let own = ctx
-        .class_registry()
-        .resolve_instance(semigroup, &ty)
-        .and_then(|(inst, _)| inst.methods.get(&Symbol::intern(bare)).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned());
-    if let Some(method) = own {
-        return Some(core::Expr::Var(method, span));
+    if matches!(applied_head_ty(&ty), Ty::Var(_) | Ty::Error) {
+        // At a type variable (tagged's `stimes n (Tagged a) = Tagged (stimes
+        // n a)` under `Semigroup a`): base's default over the `<>` of the
+        // dictionary in scope.
+        return if bare == "stimes" && matches!(ty, Ty::Var(_)) {
+            default_stimes(ctx, &occ, &ty, span)
+        } else {
+            None
+        };
+    }
+    // The instance's own, given its context's dictionaries (`instance
+    // Semigroup a => Semigroup (Tagged s a)`'s method takes `Semigroup a`).
+    if let Some(own) = ctx.instance_own_method(semigroup, Symbol::intern(bare), &ty, span) {
+        return Some(own);
     }
     if bare != "sconcat" {
-        return None;
+        return default_stimes(ctx, &occ, &ty, span);
     }
     let op = ctx.resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, &ty, span)?;
     let ne = ctx.fresh_var("$sconcat_ne", Ty::Error, span);

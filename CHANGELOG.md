@@ -14,6 +14,11 @@ All notable changes to BHC are recorded here. The format follows
 - `?callStack`, the implicit parameter `HasCallStack` stands for, is the
   (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
 - `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- The rest of `RealFloat` in the Prelude: `floatRadix`, `floatDigits`,
+  `floatRange`, `exponent`, `significand` and `scaleFloat`, at `Double` and
+  `Float` (tagged's `RealFloat (Tagged s a)` instance).
+- `Data.Bits`' `shift`, `rotate`, `rotateL` and `rotateR` (all were stubs),
+  `isSigned` and `bitSizeMaybe`.
 - A wildcard in a type application (`fromIntegral @_ @Int`) leaves that
   type to inference; it failed to parse.
 - bytestring's `Builder` is a `Semigroup` and `Monoid` (`<>`, `mempty`,
@@ -313,6 +318,17 @@ All notable changes to BHC are recorded here. The format follows
   a`) found no instance and failed code generation, and an ill-typed
   default was accepted. Defaults are now checked at their declared type
   (#189, vector's `basicUnsafeCopy`).
+- `sconcat` and `stimes` were not in scope as values, so an instance that
+  defines `stimes` through the inner type's (`stimes n (Tagged a) = Tagged
+  (stimes n a)`) did not compile. An instance's own `stimes` is now called
+  with its context's dictionaries, and a type without one gets base's
+  default through its `<>`.
+- A `Bits` method at a type with its own `Bits` instance ran the machine
+  word operation on its representation, or failed code generation; it calls
+  the instance's definition.
+- `Proxy`, imported through `Data.Data` or `Data.Typeable`, was a stub.
+- An `Int`-valued `case` on a `Bool` compared with `minBound` or `maxBound`
+  was taken for a `Bool` and crashed.
 - A wildcard binding `_ = e` (in a `let`, a `do` block's `let`, or a
   `where`) was a parse error.
 - A constraint on a type family application (`describe :: C (Mut v) =>

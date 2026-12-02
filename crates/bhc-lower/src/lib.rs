@@ -976,6 +976,10 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
             "integerIN#",
         ],
     ),
+    // `Proxy`, which `Data.Typeable` (and through it `Data.Data`)
+    // re-exports: Data.Proxy's, not the builtin table's stub.
+    ("Data.Typeable", "Data.Proxy", &["Proxy"]),
+    ("Data.Data", "Data.Proxy", &["Proxy"]),
     (
         "Data.Data",
         "Data.Data.Rep",

@@ -1281,6 +1281,8 @@ fn register_standard_module_exports(
             "bitSize",
             "unsafeShiftL",
             "unsafeShiftR",
+            "isSigned",
+            "bitSizeMaybe",
         ],
         "Data.Bool" => &["bool"],
         "Data.Char" => &[
@@ -2195,12 +2197,18 @@ fn register_standard_module_exports(
         "Data.Functor" => &["<$>", "<$!>", "$>", "<&>", "void", "fmap"],
         "Data.Default" | "Data.Default.Class" => &["Default", "def"],
         "Data.Typeable" => &["Typeable", "typeOf", "typeRep", "cast", "Proxy"],
+        // `Data.Data` re-exports `Data.Typeable`, `Proxy (..)` with it.
         "Data.Data" => &[
             "Data",
             "toConstr",
             "showConstr",
             "dataTypeOf",
             "dataTypeName",
+            "Typeable",
+            "typeOf",
+            "typeRep",
+            "cast",
+            "Proxy",
         ],
         "Data.Coerce" => &["coerce", "Coercible"],
         "Data.STRef" => &[
@@ -2707,6 +2715,8 @@ fn register_standard_module_exports(
             "countTrailingZeros",
             "finiteBitSize",
             "bitSize",
+            "isSigned",
+            "bitSizeMaybe",
         ],
         "Foreign.Ptr" => &[
             "Ptr",

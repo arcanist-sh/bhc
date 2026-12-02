@@ -3787,6 +3787,59 @@ impl LowerContext {
         Some(result)
     }
 
+    /// An instance's own definition of `method` at `ty`, applied to the
+    /// dictionaries of the instance's context: one per constraint its
+    /// methods take a dictionary for (the filter they were wrapped with), in
+    /// order. For a method that is not a slot of the class's dictionary
+    /// (`stimes` of bhc's one-method `Semigroup`), which no dictionary
+    /// selection reaches. `None` when there is no such instance or method.
+    pub fn instance_own_method(
+        &mut self,
+        class_name: Symbol,
+        method: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let ty = self.expand_type_aliases(ty);
+        let (inst, subst) = self.class_registry.resolve_instance(class_name, &ty)?;
+        let id = *inst.methods.get(&method)?;
+        let constraints: Vec<Constraint> = inst
+            .instance_constraints
+            .iter()
+            .filter(|c| {
+                self.class_registry
+                    .instance_context_needs_dict_param(inst.class, c.class)
+            })
+            .map(|c| Constraint {
+                class: c.class,
+                args: c.args.iter().map(|a| subst.apply(a)).collect(),
+                span,
+            })
+            .collect();
+        let mut result = core::Expr::Var(self.lookup_var(id)?.clone(), span);
+        if constraints.is_empty() {
+            return Some(result);
+        }
+        let mut dict_ctx =
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+        dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+        dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+        // A slot no dictionary can fill (`Bits Int`: a builtin class bhc
+        // lowers by type, not by dictionary) gets the null placeholder, as
+        // dictionary construction gives it; dropping it would shift every
+        // argument.
+        for constraint in &constraints {
+            let dict = dict_ctx
+                .get_dictionary(constraint, span)
+                .unwrap_or_else(|| null_dict_placeholder(constraint.class, &[], span));
+            result = core::Expr::App(Box::new(result), Box::new(dict), span);
+        }
+        for bind in dict_ctx.take_bindings().into_iter().rev() {
+            result = core::Expr::Let(Box::new(bind), Box::new(result), span);
+        }
+        Some(result)
+    }
+
     /// Resolve a class method call at multiple concrete types (multi-param classes).
     ///
     /// Similar to `resolve_method_at_concrete_type` but takes multiple types

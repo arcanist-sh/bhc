@@ -7634,6 +7634,75 @@ pub extern "C" fn bhc_encode_float(m: *const u8, e: i64, single: i64) -> f64 {
     }
 }
 
+/// `m * 2^e` for a mantissa that fits a float exactly, scaled in steps so an
+/// intermediate power of two does not overflow or underflow, rounded to the
+/// type (`single != 0` for `Float`).
+fn scale_mantissa(m: i64, mut e: i64, single: i64) -> f64 {
+    let mut r = m as f64;
+    while e > 0 {
+        let step = e.min(1000);
+        r *= 2f64.powi(step as i32);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(1000);
+        r /= 2f64.powi(step as i32);
+        e += step;
+    }
+    if single != 0 {
+        (r as f32) as f64
+    } else {
+        r
+    }
+}
+
+/// The digits of the type: 24 for `Float` (`single != 0`), 53 for `Double`.
+fn float_digits(single: i64) -> i64 {
+    if single != 0 {
+        24
+    } else {
+        53
+    }
+}
+
+/// `exponent x`, as in base: `0` for zero, else `e + floatDigits x` with
+/// `(m, e) = decodeFloat x`.
+#[no_mangle]
+pub extern "C" fn bhc_float_exponent(x: f64, single: i64) -> i64 {
+    let (m, e) = decode_float_parts(x, single);
+    if m == 0 {
+        0
+    } else {
+        e + float_digits(single)
+    }
+}
+
+/// `significand x`, as in base: `encodeFloat m (negate (floatDigits x))`,
+/// the mantissa scaled into `[0.5, 1)`, with its sign.
+#[no_mangle]
+pub extern "C" fn bhc_float_significand(x: f64, single: i64) -> f64 {
+    let (m, _) = decode_float_parts(x, single);
+    scale_mantissa(m, -float_digits(single), single)
+}
+
+/// `scaleFloat k x`, as in base: `x` itself for zero, NaN and infinity,
+/// else `x * 2^k` with `k` clamped to the type's exponent range plus its
+/// digits, so a huge `k` saturates rather than wrapping.
+#[no_mangle]
+pub extern "C" fn bhc_scale_float(k: i64, x: f64, single: i64) -> f64 {
+    if k == 0 || x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let (lo, hi) = if single != 0 {
+        (-125, 128)
+    } else {
+        (-1021, 1024)
+    };
+    let bound = hi - lo + 4 * float_digits(single);
+    let (m, e) = decode_float_parts(x, single);
+    scale_mantissa(m, e + k.clamp(-bound, bound), single)
+}
+
 #[cfg(test)]
 mod decode_float_tests {
     use super::decode_float_parts;
@@ -7651,5 +7720,19 @@ mod decode_float_tests {
             decode_float_parts(f64::from_bits(1), 0),
             (4503599627370496, -1126)
         );
+    }
+
+    #[test]
+    fn real_float_helpers_like_base() {
+        use super::{bhc_float_exponent, bhc_float_significand, bhc_scale_float};
+        // GHC: exponent 8.0 == 4, significand 8.0 == 0.5, exponent 0 == 0.
+        assert_eq!(bhc_float_exponent(8.0, 0), 4);
+        assert_eq!(bhc_float_exponent(0.0, 0), 0);
+        assert_eq!(bhc_float_significand(8.0, 0), 0.5);
+        assert_eq!(bhc_float_significand(-3.0, 1), -0.75);
+        // GHC: scaleFloat 3 1.5 == 12.0; a huge k saturates to infinity.
+        assert_eq!(bhc_scale_float(3, 1.5, 0), 12.0);
+        assert_eq!(bhc_scale_float(i64::MAX, 1.0, 0), f64::INFINITY);
+        assert_eq!(bhc_scale_float(-5, 0.0, 0), 0.0);
     }
 }

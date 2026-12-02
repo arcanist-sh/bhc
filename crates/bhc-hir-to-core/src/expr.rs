@@ -2066,6 +2066,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_mconcat_via_dict(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_ordering_monoid(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -2087,7 +2090,13 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         // parsec writes `instance Applicative (ParsecT s u m) where (<*>) = ap`.
         // codegen has no implementation and emits `stub: ap not implemented`,
         // which is where `readMarkdown` stopped once its parsers ran at all.
-        if name.as_str() == "ap" {
+        // `ap` at the list monad.
+        if is_control_monad_ap(name)
+            && matches!(ctx.resolved_expr_ty_opt(def_ref.span), Some(Ty::Fun(a, _)) if is_list_ty(&a))
+        {
+            return Ok(list_ap_lambda(ctx, def_ref.span));
+        }
+        if is_control_monad_ap(name) {
             // The occurrence type when typeck recorded one, else the instance
             // being defined — `(<*>) = ap` is a bare Var with no type of its
             // own, and it is exactly the case that matters.
@@ -6689,6 +6698,46 @@ fn lower_lift_a2_lambda(ctx: &mut LowerContext, monad_ty: &Ty, span: Span) -> Op
 
 /// `ap mf mx` = `mf >>= \g -> mx >>= \v -> pure (g v)`, at a monad codegen
 /// does not run eagerly.
+/// `ap` at the list monad, from list functions alone: `\fs xs -> concatMap
+/// (\g -> map g xs) fs`.
+fn list_ap_lambda(ctx: &mut LowerContext, span: Span) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let fs = ctx.fresh_var("$ap_fs", Ty::Error, span);
+    let xs = ctx.fresh_var("$ap_xs", Ty::Error, span);
+    let g = ctx.fresh_var("$ap_g", Ty::Error, span);
+    let each = core::Expr::Lam(
+        g.clone(),
+        Box::new(app(
+            app(nullary_var("map", span), core::Expr::Var(g, span)),
+            core::Expr::Var(xs.clone(), span),
+        )),
+        span,
+    );
+    let body = app(
+        app(nullary_var("concatMap", span), each),
+        core::Expr::Var(fs.clone(), span),
+    );
+    core::Expr::Lam(
+        fs,
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
+        span,
+    )
+}
+
+/// Whether `ty` is a list type, as `[a]` or as `[] a`.
+fn is_list_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::List(_) => true,
+        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
+        _ => false,
+    }
+}
+
+/// `Control.Monad`'s `ap`, bare or qualified (`Monad.ap`, dlist).
+fn is_control_monad_ap(name: Symbol) -> bool {
+    matches!(name.as_str(), "ap" | "Control.Monad.ap")
+}
+
 fn lower_monadic_ap(
     ctx: &mut LowerContext,
     mf: &hir::Expr,
@@ -7832,6 +7881,54 @@ fn lower_mappend_default(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
     )
 }
 
+/// `mconcat` at a type variable with a `Monoid` dictionary in scope (dlist's
+/// `fold = Monoid.mconcat . toList`, in a `Foldable` method under `Monoid
+/// m`): the dictionary's own `mconcat`. The builtin has no dictionary to
+/// use there.
+fn lower_mconcat_via_dict(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next() != Some("mconcat") {
+        return None;
+    }
+    let monoid = Symbol::intern("Monoid");
+    let Some(occ) = ctx.resolved_expr_ty_opt(span) else {
+        // A builtin class's instance method has no occurrence types (typeck
+        // does not check them): `fold = Monoid.mconcat . toList` in a
+        // `Foldable` instance, whose `Monoid` dictionary is in scope.
+        ctx.current_instance_class()?;
+        let dict = ctx.lookup_dict(monoid)?.clone();
+        return crate::dictionary::select_method(
+            &dict,
+            monoid,
+            Symbol::intern("mconcat"),
+            ctx.class_registry(),
+            span,
+        );
+    };
+    let ty = match fun_arg(&occ)? {
+        Ty::List(e) => *e,
+        Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]") => *e,
+        _ => return None,
+    };
+    if !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let ty = ctx.to_signature_vars_pub(&ty);
+    let method = |ctx: &mut LowerContext, m: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(m), monoid, &ty, span)
+            .or_else(|| {
+                let dict = ctx.lookup_dict(monoid)?.clone();
+                crate::dictionary::select_method(
+                    &dict,
+                    monoid,
+                    Symbol::intern(m),
+                    ctx.class_registry(),
+                    span,
+                )
+            })
+    };
+    method(ctx, "mconcat")
+}
+
 /// `Ordering`'s `Monoid` (base's): `mempty` is `EQ`, and `a <> b` is `a`
 /// unless `a` is `EQ` (data-default's `instance Default Ordering where def =
 /// mempty` had no instance to use). Likewise `IntMap`'s, `IntSet`'s and
@@ -7993,6 +8090,36 @@ fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             if single { "_single" } else { "" }
         );
         return Some(nullary_var(&prim, span));
+    }
+    // `Data.ByteString.foldl' f z bs` (and `foldl`, `foldr`) folds the
+    // bytes: the list fold over `Data.ByteString.unpack bs`
+    // (integer-conversion).
+    if let Some((fold, unpack)) = match name.as_str() {
+        "Data.ByteString.foldl'" => Some(("foldl'", "Data.ByteString.unpack")),
+        "Data.ByteString.foldl" => Some(("foldl", "Data.ByteString.unpack")),
+        "Data.ByteString.foldr" => Some(("foldr", "Data.ByteString.unpack")),
+        _ => None,
+    } {
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let f = ctx.fresh_var("$bsfold_f", Ty::Error, span);
+        let z = ctx.fresh_var("$bsfold_z", Ty::Error, span);
+        let bs = ctx.fresh_var("$bsfold_bs", Ty::Error, span);
+        let body = app(
+            app(
+                app(nullary_var(fold, span), core::Expr::Var(f.clone(), span)),
+                core::Expr::Var(z.clone(), span),
+            ),
+            app(nullary_var(unpack, span), core::Expr::Var(bs.clone(), span)),
+        );
+        return Some(core::Expr::Lam(
+            f,
+            Box::new(core::Expr::Lam(
+                z,
+                Box::new(core::Expr::Lam(bs, Box::new(body), span)),
+                span,
+            )),
+            span,
+        ));
     }
     // `Data.ByteString.splitAt n bs = (take n bs, drop n bs)`, over the
     // builtins (binary's `Get.Internal`). By its full name: bare `splitAt`
@@ -9028,7 +9155,24 @@ fn lower_monadic_traversal_spine_inner(
 ) -> LowerResult<Option<core::Expr>> {
     // `ap mf mx` is `<*>` written through the Monad; codegen has no
     // implementation for it and aborts with `stub: ap not implemented`.
-    if name.as_str() == "ap" && args.len() == 2 {
+    if is_control_monad_ap(name) && args.len() == 2 {
+        // At the list monad, the list's `<*>`.
+        let at_list = ctx
+            .resolved_expr_ty_opt(span)
+            .is_some_and(|t| is_list_ty(&t))
+            || matches!(ctx.resolved_expr_ty_opt(head_ref.span), Some(Ty::Fun(a, _)) if is_list_ty(&a));
+        if at_list {
+            let f = core::Expr::App(
+                Box::new(list_ap_lambda(ctx, span)),
+                Box::new(lower_expr(ctx, args[0])?),
+                span,
+            );
+            return Ok(Some(core::Expr::App(
+                Box::new(f),
+                Box::new(lower_expr(ctx, args[1])?),
+                span,
+            )));
+        }
         return lower_monadic_ap(ctx, args[0], args[1], head_ref.span, span);
     }
     // `void`, `liftM` and `liftM2` are the same shape: bind each action, then

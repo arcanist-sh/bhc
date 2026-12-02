@@ -13,6 +13,7 @@ module Data.Semigroup
     -- The builtin classes' methods by name too, for `-c` importers (parsec's
     -- `Semigroup.<>`, `Semigroup.sconcat`): see Data.Monoid.
   , (<>), sconcat, stimes, mempty, mappend, mconcat
+  , stimesMonoid, stimesIdempotent, stimesIdempotentMonoid
   , Sum(..), Product(..), All(..), Any(..), Dual(..), Endo(..)
   , Min(..), Max(..), First(..), Last(..)
   , Arg(..), ArgMin, ArgMax
@@ -70,3 +71,22 @@ instance Monoid m => Semigroup (WrappedMonoid m) where
 
 instance Monoid m => Monoid (WrappedMonoid m) where
   mempty = WrapMonoid mempty
+
+-- | 'stimes' for a 'Monoid': @n@ copies combined, 'mempty' for zero.
+stimesMonoid :: (Integral b, Monoid a) => b -> a -> a
+stimesMonoid n x
+  | n < 0 = error "stimesMonoid: negative multiplier"
+  | otherwise = foldr mappend mempty (replicate (fromIntegral n) x)
+
+-- | 'stimes' for an idempotent 'Semigroup': the value itself.
+stimesIdempotent :: Integral b => b -> a -> a
+stimesIdempotent n x
+  | n <= 0 = error "stimesIdempotent: positive multiplier expected"
+  | otherwise = x
+
+-- | 'stimes' for an idempotent 'Monoid': 'mempty' for zero, else the value.
+stimesIdempotentMonoid :: (Integral b, Monoid a) => b -> a -> a
+stimesIdempotentMonoid n x = case compare n 0 of
+  LT -> error "stimesIdempotentMonoid: negative multiplier"
+  EQ -> mempty
+  GT -> x

@@ -9349,6 +9349,8 @@ impl TyCtxt {
                         // `fromException` is asked at never reached codegen,
                         // which then answered `Just` for every type.
                         | "fromException"
+                        // `ap`, at any monad (dlist's `(<*>) = Monad.ap`).
+                        | "ap"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"

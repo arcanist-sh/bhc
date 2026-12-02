@@ -1046,6 +1046,21 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
     ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
     ("Data.Ord", "Data.Ord.Down", &["Down", "getDown"]),
+    (
+        "Control.Applicative",
+        "Control.Applicative.Wrapped",
+        &["WrappedMonad", "WrapMonad", "unwrapMonad"],
+    ),
+    (
+        "Data.Word",
+        "Data.Word.ByteSwap",
+        &["byteSwap16", "byteSwap32", "byteSwap64"],
+    ),
+    (
+        "GHC.Word",
+        "Data.Word.ByteSwap",
+        &["byteSwap16", "byteSwap32", "byteSwap64"],
+    ),
     ("GHC.Exts", "Data.Ord.Down", &["Down", "getDown"]),
     (
         "GHC.Stack",

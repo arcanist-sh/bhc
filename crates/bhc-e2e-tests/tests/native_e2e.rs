@@ -4378,3 +4378,49 @@ fn test_tier3_ord_down_native() {
 fn test_tier3_container_length_import_native() {
     run_native_test("tier3_io/container_length_import", Profile::Default);
 }
+
+/// Closure IO model only (GHC.Exts' bundled IsList): an associated type
+/// instance with a parenthesized head, and with `type instance`.
+#[test]
+fn test_tier2_assoc_type_paren_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/assoc_type_paren", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Word.ByteSwap): byteSwap16/32/64.
+#[test]
+fn test_tier3_word_byteswap_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/word_byteswap", Profile::Default);
+}
+
+/// Closure IO model only (bundled companions): WrappedMonad, stimesMonoid.
+#[test]
+fn test_tier3_wrapped_monad_stimes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/wrapped_monad_stimes", Profile::Default);
+}
+
+/// Data.ByteString's folds.
+#[test]
+fn test_tier3_bytestring_folds_native() {
+    run_native_test("tier3_io/bytestring_folds", Profile::Default);
+}
+
+/// Control.Monad's ap, qualified and at the list monad.
+#[test]
+fn test_tier2_qualified_ap_native() {
+    run_native_test("tier2_functions/qualified_ap", Profile::Default);
+}
+
+/// mconcat at a type variable takes the Monoid dictionary in scope.
+#[test]
+fn test_tier2_mconcat_dict_native() {
+    run_native_test("tier2_functions/mconcat_dict", Profile::Default);
+}

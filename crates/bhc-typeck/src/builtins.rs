@@ -977,13 +977,18 @@ impl Builtins {
                 )
             }),
             ("ap", {
-                // ap :: [a -> b] -> [a] -> [b] (same as <*>)
-                let list_fn = Ty::List(Box::new(Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone()))));
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
+                // ap :: Monad m => m (a -> b) -> m a -> m b. It was the
+                // list's, so `(<*>) = Monad.ap` in an instance (dlist's) did
+                // not check.
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let m_of = |t: Ty| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(list_fn, Ty::fun(list_a, list_b)),
+                    vec![m.clone(), a.clone(), b.clone()],
+                    Ty::fun(
+                        m_of(Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone()))),
+                        Ty::fun(m_of(Ty::Var(a.clone())), m_of(Ty::Var(b.clone()))),
+                    ),
                 )
             }),
             ("mapM", {

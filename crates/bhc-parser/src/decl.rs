@@ -3480,6 +3480,14 @@ impl<'src> Parser<'src> {
     fn parse_assoc_type_def(&mut self) -> ParseResult<AssocTypeDef> {
         let start = self.current_span();
         self.expect(&TokenKind::Type)?;
+        // `type instance Item T = …` is allowed in an instance body too.
+        self.eat(&TokenKind::Instance);
+        // The head may be parenthesized: `type (Item ShortText) = Char`
+        // (text-short).
+        let mut parens = 0usize;
+        while self.eat(&TokenKind::LParen) {
+            parens += 1;
+        }
 
         let name = self.parse_conid()?;
 
@@ -3496,8 +3504,14 @@ impl<'src> Parser<'src> {
             {
                 break;
             }
+            if parens > 0 && self.check(&TokenKind::RParen) {
+                break;
+            }
             let arg = self.parse_atype()?;
             args.push(arg);
+        }
+        for _ in 0..parens {
+            self.expect(&TokenKind::RParen)?;
         }
 
         self.expect(&TokenKind::Eq)?;

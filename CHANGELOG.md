@@ -14,6 +14,10 @@ All notable changes to BHC are recorded here. The format follows
 - `?callStack`, the implicit parameter `HasCallStack` stands for, is the
   (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
 - `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- `Data.Word`'s `byteSwap16`/`32`/`64`, `Control.Applicative`'s
+  `WrappedMonad`, `Data.Semigroup`'s `stimesMonoid`, `stimesIdempotent` and
+  `stimesIdempotentMonoid` (closure IO model), and `Data.ByteString`'s
+  `foldl'`, `foldl` and `foldr`. integer-conversion builds.
 - `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): a
   `Typeable` dictionary is passed, and is the type's runtime
   representation, which they compare; decided at compile time where both
@@ -365,6 +369,11 @@ All notable changes to BHC are recorded here. The format follows
   dictionary, the dictionary being sought for the whole field's type; and
   matched in a function's arguments, its fields were bound from the
   dictionary's slot on.
+- An associated type instance with a parenthesized head (`type (Item T) =
+  Char`, text-short) or written `type instance` did not parse.
+- `Control.Monad`'s `ap` was typed at lists only, so `(<*>) = Monad.ap`
+  (qualified) did not check; at the list monad it built a wrong value.
+- `mconcat` at a type variable did not use the `Monoid` dictionary in scope.
 - An unqualified import of a container module's own function named like a
   Prelude one (`import Data.ByteString.Short.Internal (length)` with the
   Prelude's hidden) took the Prelude's `Foldable` function and type, since

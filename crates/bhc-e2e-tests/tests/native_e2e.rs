@@ -4371,3 +4371,10 @@ fn test_tier3_ord_down_native() {
     }
     run_native_test("tier3_io/ord_down", Profile::Default);
 }
+
+/// A container module's own `length`, imported with the Prelude's hidden,
+/// keeps its own type.
+#[test]
+fn test_tier3_container_length_import_native() {
+    run_native_test("tier3_io/container_length_import", Profile::Default);
+}

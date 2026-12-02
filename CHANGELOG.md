@@ -365,6 +365,11 @@ All notable changes to BHC are recorded here. The format follows
   dictionary, the dictionary being sought for the whole field's type; and
   matched in a function's arguments, its fields were bound from the
   dictionary's slot on.
+- An unqualified import of a container module's own function named like a
+  Prelude one (`import Data.ByteString.Short.Internal (length)` with the
+  Prelude's hidden) took the Prelude's `Foldable` function and type, since
+  the aliased-`Data.Foldable` fix: os-string, and everything over it, failed
+  to build again.
 - Empty declarations in an explicit-brace class or instance body (`where
   { ; {-# INLINE f #-} ; … }`) did not parse.
 - `-- ^` doc comments between positional constructor fields stopped the

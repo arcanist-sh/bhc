@@ -7039,7 +7039,25 @@ fn register_standard_module_exports(
             let full = Symbol::intern(&format!("{module_name}.{export}"));
             let full_is_real = ctx.lookup_value(full).is_some_and(|d| !ctx.is_stub(d));
             let keeps_builtin = existing_kind.is_some_and(|k| !k.is_stub());
-            let bare_builtin = keeps_builtin && !full_is_real && is_prelude_export(export);
+            // Only for a module whose export IS the Prelude's function: a
+            // container module's own `length` (`Data.ByteString.Short.Internal
+            // (length)`, os-string) is not Foldable's, and keeping its full
+            // name keeps its own type.
+            let reexports_prelude = matches!(
+                module_name,
+                "Prelude"
+                    | "Data.Foldable"
+                    | "Data.List"
+                    | "Data.OldList"
+                    | "GHC.List"
+                    | "GHC.OldList"
+                    | "Data.Traversable"
+                    | "Control.Monad"
+                    | "Data.Functor"
+                    | "GHC.Base"
+            );
+            let bare_builtin =
+                keeps_builtin && !full_is_real && reexports_prelude && is_prelude_export(export);
             let def_name = if has_typed_sigs && !bare_builtin {
                 full
             } else {

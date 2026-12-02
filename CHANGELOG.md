@@ -327,6 +327,12 @@ All notable changes to BHC are recorded here. The format follows
   word operation on its representation, or failed code generation; it calls
   the instance's definition.
 - `Proxy`, imported through `Data.Data` or `Data.Typeable`, was a stub.
+- A constructor with an existential type variable, imported through an
+  interface (`data Stream m a = forall s. Stream (s -> m (Step s a)) s`),
+  had one state type for the whole importing module, so two streams over
+  different states could not both be built (vector's `concatVectors`,
+  `enumFromTo_small`); and its bare `s` field did not share the stepper's
+  `s`.
 - A module's own top-level function named like a `Foldable` consumer
   (`toList`, `mapM_`, `sum`, …) was rewritten into the builtin over a
   container, and the program crashed (vector's stream `toList`).

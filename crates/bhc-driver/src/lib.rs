@@ -5213,8 +5213,37 @@ impl Compiler {
                     {
                         let mut quantified = con_param_vars.clone();
                         let mut field_tys = Vec::with_capacity(con.fields.len());
-                        for (i, f) in con.fields.iter().enumerate() {
-                            let converted = converter.convert_type(f);
+                        // A field variable that is not a parameter is the
+                        // constructor's existential (`data Stream m a = forall
+                        // s. Stream (s -> m (Step s a)) s`): quantified with
+                        // the parameters, so each use has its own, and kept in
+                        // every field that mentions it. Left free it was one
+                        // variable for the whole importing module, and two
+                        // streams over different states could not both be
+                        // built (vector's `concatVectors`); the bare `s`
+                        // field, given a fresh variable of its own, was not
+                        // even the stepper's `s`.
+                        let converted_fields: Vec<bhc_types::Ty> = con
+                            .fields
+                            .iter()
+                            .map(|f| converter.convert_type(f))
+                            .collect();
+                        let mut existentials: Vec<bhc_types::TyVar> = Vec::new();
+                        for f in &converted_fields {
+                            for v in f.free_vars() {
+                                if !con_param_vars.contains(&v) && !existentials.contains(&v) {
+                                    existentials.push(v);
+                                }
+                            }
+                        }
+                        quantified.extend(existentials.iter().cloned());
+                        for (i, converted) in converted_fields.into_iter().enumerate() {
+                            if !ty_mentions_any(&converted, &con_param_vars)
+                                && ty_mentions_any(&converted, &existentials)
+                            {
+                                field_tys.push(converted);
+                                continue;
+                            }
                             if ty_mentions_any(&converted, &con_param_vars) {
                                 accessor_schemes[i] = Some(bhc_types::Scheme::poly(
                                     con_param_vars.clone(),

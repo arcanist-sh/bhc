@@ -9046,6 +9046,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Applicative.ZipList",
     "Control.Exception.Catches",
     "GHC.Stack.SrcLoc",
+    "Data.Ord.Down",
     "Control.Exception.Masking",
     "Control.DeepSeq.Lifted",
     "Data.Semigroup.Idempotent",
@@ -9265,6 +9266,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "GHC/Stack/SrcLoc.hs",
         include_str!("../../../stdlib/bhc-base/hs/GHC/Stack/SrcLoc.hs"),
+    ),
+    (
+        "Data/Ord/Down.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Ord/Down.hs"),
     ),
     (
         "Control/Exception/Masking.hs",

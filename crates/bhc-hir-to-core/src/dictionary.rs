@@ -474,6 +474,11 @@ impl ClassRegistry {
         if bhc_types::io_closure_mode() && name == "Alternative" {
             return true;
         }
+        // `Typeable`: its dictionary is the type's runtime representation
+        // ([`typeable_rep`]), which `cast` and `gcast1` compare (#185).
+        if name == "Typeable" {
+            return true;
+        }
         matches!(name, "Semigroup" | "Monoid")
             || (!is_builtin_class_name(name) && self.lookup_class(class_name).is_some())
     }
@@ -968,6 +973,10 @@ impl<'a> DictContext<'a> {
         let cache_key = (constraint.class, format!("{:?}", constraint.args));
         if let Some(var) = self.dict_cache.get(&cache_key) {
             return Some(core::Expr::Var(var.clone(), span));
+        }
+        if constraint.class.as_str() == "Typeable" {
+            return typeable_rep(&constraint.args[0], &self.scope_dicts, span)
+                .map(|rep| rep.into_expr(span));
         }
         if let Some(dict) = self.generic_metadata_dict(constraint, span) {
             return Some(dict);
@@ -2951,4 +2960,134 @@ fn eq_dict_fields(dv: &Var, fresh: &mut dyn FnMut(&str) -> Var, span: Span) -> c
         span,
     );
     app(app(app(named_var("(,,)", span), eq), ne), v(dv))
+}
+
+/// A type's runtime representation, a `Typeable` dictionary (#185): an
+/// `Int` hash of its structure, a type constructor's being an FNV-1a hash of
+/// its bare name and an application's a mix of its function's and its
+/// argument's. Known at compile time for a type without variables; a type
+/// variable's comes from its `Typeable` dictionary in scope.
+pub(crate) enum TypeRep {
+    /// Known now.
+    Static(i64),
+    /// Computed at run time.
+    Dynamic(core::Expr),
+}
+
+impl TypeRep {
+    /// The representation as a Core `Int` expression.
+    pub(crate) fn into_expr(self, span: Span) -> core::Expr {
+        match self {
+            Self::Static(n) => int_lit(n, span),
+            Self::Dynamic(e) => e,
+        }
+    }
+}
+
+/// The multiplier mixing a function's representation into an application's.
+pub(crate) const TYPEREP_MIX: i64 = 1_000_003;
+
+fn int_lit(n: i64, span: Span) -> core::Expr {
+    core::Expr::Lit(
+        core::Literal::Int(n),
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        span,
+    )
+}
+
+fn typerep_con(name: &str) -> TypeRep {
+    let name = name.rsplit('.').next().unwrap_or(name);
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    TypeRep::Static(i64::from(hash))
+}
+
+fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
+    match (f, x) {
+        (TypeRep::Static(a), TypeRep::Static(b)) => {
+            TypeRep::Static(a.wrapping_mul(TYPEREP_MIX).wrapping_add(b))
+        }
+        (f, x) => {
+            let var = |n: &str| {
+                core::Expr::Var(
+                    Var {
+                        name: Symbol::intern(n),
+                        id: VarId::new(0),
+                        ty: Ty::Error,
+                        checked_ty: Ty::Error,
+                    },
+                    span,
+                )
+            };
+            let app =
+                |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+            // `f * TYPEREP_MIX + x` on words (`$typerep_app`): the arithmetic
+            // builtins would be retyped by numeric specialization.
+            TypeRep::Dynamic(app(
+                app(var("$typerep_app"), f.into_expr(span)),
+                x.into_expr(span),
+            ))
+        }
+    }
+}
+
+/// The representation of `ty` ([`TypeRep`]), with the `Typeable`
+/// dictionaries in `scope` for its variables. `None` when a variable has
+/// none.
+pub(crate) fn typeable_rep(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Option<TypeRep> {
+    Some(match ty {
+        Ty::Con(c) => match c.name.as_str() {
+            "String" => typerep_app(typerep_con("[]"), typerep_con("Char"), span),
+            name => typerep_con(name),
+        },
+        Ty::App(f, x) => typerep_app(
+            typeable_rep(f, scope, span)?,
+            typeable_rep(x, scope, span)?,
+            span,
+        ),
+        Ty::List(e) => typerep_app(typerep_con("[]"), typeable_rep(e, scope, span)?, span),
+        Ty::Fun(a, b) => {
+            let f = typerep_app(typerep_con("->"), typeable_rep(a, scope, span)?, span);
+            typerep_app(f, typeable_rep(b, scope, span)?, span)
+        }
+        Ty::Tuple(ts) => {
+            let con = if ts.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({})", ",".repeat(ts.len() - 1))
+            };
+            let mut rep = typerep_con(&con);
+            for t in ts {
+                rep = typerep_app(rep, typeable_rep(t, scope, span)?, span);
+            }
+            rep
+        }
+        Ty::Var(v) => {
+            let typeable = Symbol::intern("Typeable");
+            let mut candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
+            let by_var = candidates
+                .clone()
+                .find(|(_, args, _)| matches!(args.first(), Some(Ty::Var(w)) if w.id == v.id));
+            let (_, _, dict) = match by_var {
+                Some(found) => found,
+                // One `Typeable` dictionary recorded without its type: that one.
+                None => {
+                    let only = candidates.next()?;
+                    if candidates.next().is_some() || !only.1.is_empty() {
+                        return None;
+                    }
+                    only
+                }
+            };
+            TypeRep::Dynamic(core::Expr::Var(dict.clone(), span))
+        }
+        _ => return None,
+    })
 }

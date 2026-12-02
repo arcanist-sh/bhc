@@ -1045,6 +1045,8 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
     ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
     ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
+    ("Data.Ord", "Data.Ord.Down", &["Down", "getDown"]),
+    ("GHC.Exts", "Data.Ord.Down", &["Down", "getDown"]),
     (
         "GHC.Stack",
         "GHC.Stack.SrcLoc",

@@ -4350,3 +4350,24 @@ fn test_tier3_srcloc_fields_native() {
     }
     run_native_test("tier3_io/srcloc_fields", Profile::Default);
 }
+
+/// `cast`, `gcast` and `gcast1` through `Typeable` dictionaries (#185).
+#[test]
+fn test_tier3_typeable_cast_native() {
+    run_native_test("tier3_io/typeable_cast", Profile::Default);
+}
+
+/// Empty declarations in an explicit-brace class or instance body.
+#[test]
+fn test_tier2_brace_empty_decls_native() {
+    run_native_test("tier2_functions/brace_empty_decls", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Ord.Down): `Down` and `getDown`.
+#[test]
+fn test_tier3_ord_down_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ord_down", Profile::Default);
+}

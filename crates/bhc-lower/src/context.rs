@@ -1484,6 +1484,11 @@ impl LowerContext {
             // in hir-to-core (`lower_sconcat_stimes`).
             "sconcat",
             "stimes",
+            // `Data.Typeable`'s `gcast`s, lowered by the types at their
+            // occurrence in hir-to-core (`lower_typeable_cast`).
+            "gcast",
+            "gcast1",
+            "gcast2",
             // Strict ByteString handle input, typed by name likewise; bound
             // here so the closure IO model knows them as IO primitives.
             "Data.ByteString.hGetContents",

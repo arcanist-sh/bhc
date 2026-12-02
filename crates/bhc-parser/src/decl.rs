@@ -3151,18 +3151,19 @@ impl<'src> Parser<'src> {
         let mut assoc_types = Vec::new();
 
         if self.eat(&TokenKind::LBrace) {
-            // Explicit braces
-            if !self.check(&TokenKind::RBrace) {
+            // Explicit braces. Empty declarations (`where { ; {-# INLINE f #-}
+            // ; … }`, as vector's CPP macros expand) are allowed: any run of
+            // `;` before an item or the `}`. A doc comment there is not an
+            // item either.
+            loop {
+                while self.eat(&TokenKind::Semi) {}
+                self.skip_doc_comments();
+                if self.check(&TokenKind::RBrace) {
+                    break;
+                }
                 self.parse_class_body_item(&mut methods, &mut assoc_types)?;
-                while self.eat(&TokenKind::Semi) {
-                    // A doc comment at the body's indentation after its last
-                    // item (`  -- | …` before the next top-level
-                    // declaration) is not an item.
-                    self.skip_doc_comments();
-                    if self.check(&TokenKind::RBrace) {
-                        break;
-                    }
-                    self.parse_class_body_item(&mut methods, &mut assoc_types)?;
+                if !self.check(&TokenKind::Semi) {
+                    break;
                 }
             }
             self.expect(&TokenKind::RBrace)?;
@@ -3412,18 +3413,19 @@ impl<'src> Parser<'src> {
         let mut assoc_type_defs = Vec::new();
 
         if self.eat(&TokenKind::LBrace) {
-            // Explicit braces
-            if !self.check(&TokenKind::RBrace) {
+            // Explicit braces. Empty declarations (`where { ; {-# INLINE f #-}
+            // ; … }`, as vector's CPP macros expand) are allowed: any run of
+            // `;` before an item or the `}`. A doc comment there is not an
+            // item either.
+            loop {
+                while self.eat(&TokenKind::Semi) {}
+                self.skip_doc_comments();
+                if self.check(&TokenKind::RBrace) {
+                    break;
+                }
                 self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
-                while self.eat(&TokenKind::Semi) {
-                    // A doc comment at the body's indentation after its last
-                    // item (`  -- | …` before the next top-level
-                    // declaration) is not an item.
-                    self.skip_doc_comments();
-                    if self.check(&TokenKind::RBrace) {
-                        break;
-                    }
-                    self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
+                if !self.check(&TokenKind::Semi) {
+                    break;
                 }
             }
             self.expect(&TokenKind::RBrace)?;

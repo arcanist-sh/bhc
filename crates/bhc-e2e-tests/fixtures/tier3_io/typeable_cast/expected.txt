@@ -1,0 +1,12 @@
+(Just 3,Nothing)
+(Just 'x',Nothing)
+Just (Just 1)
+Nothing
+Just "hi"
+Just [T]
+(Just [5],Nothing)
+Just (Just (Box "ab"))
+Nothing
+Just (Just (Box "x"))
+Nothing
+Just (Just 'c')

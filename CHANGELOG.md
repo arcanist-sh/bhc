@@ -14,6 +14,13 @@ All notable changes to BHC are recorded here. The format follows
 - `?callStack`, the implicit parameter `HasCallStack` stands for, is the
   (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
 - `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): a
+  `Typeable` dictionary is passed, and is the type's runtime
+  representation, which they compare; decided at compile time where both
+  types are known. Where a type variable has no `Typeable` dictionary in
+  scope they still fail to compile rather than guess.
+- `Data.Ord`'s `Down` (also through `GHC.Exts`), with `getDown` (closure
+  IO model). vector builds.
 - `Control.Exception`'s `catches` and `Handler`, and `GHC.Stack`'s `SrcLoc`
   with its fields (closure IO model; HUnit builds).
 - Higher-rank constrained arguments: a constructor field or function
@@ -358,6 +365,8 @@ All notable changes to BHC are recorded here. The format follows
   dictionary, the dictionary being sought for the whole field's type; and
   matched in a function's arguments, its fields were bound from the
   dictionary's slot on.
+- Empty declarations in an explicit-brace class or instance body (`where
+  { ; {-# INLINE f #-} ; … }`) did not parse.
 - `-- ^` doc comments between positional constructor fields stopped the
   field list (vector's `MVector {-# UNPACK #-} !Int -- ^ offset`).
 - A left section of a whole infix expression, `(length v - 1 -)`, did not

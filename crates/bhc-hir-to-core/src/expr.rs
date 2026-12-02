@@ -2048,6 +2048,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_typeable_cast(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_from_exception_via_dict(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -7143,6 +7146,90 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
         "Int8" | "Word8" => Some(8),
         _ => None,
     }
+}
+
+/// `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): the
+/// value itself, in `Just`, when the two types the occurrence relates have
+/// the same representation (`Typeable` dictionaries,
+/// [`crate::dictionary::typeable_rep`]), else `Nothing`; decided here when
+/// both types are known. `None`, leaving the stub, when a type variable has
+/// no dictionary: answering `Nothing` would change what the program does.
+fn lower_typeable_cast(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let (module, bare) = match name.as_str().rsplit_once('.') {
+        Some((m, b)) => (Some(m), b),
+        None => (None, name.as_str()),
+    };
+    if !matches!(bare, "cast" | "gcast" | "gcast1" | "gcast2")
+        || !module.is_none_or(|m| matches!(m, "Data.Typeable" | "Data.Data" | "Data.Dynamic"))
+    {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(from, to) = &occ else {
+        return None;
+    };
+    let Ty::App(_, to) = to.as_ref() else {
+        return None;
+    };
+    // The two types compared: the value's and the result's, or, for the
+    // `gcast`s, the parts of them under `c` (and, for `gcast1`/`gcast2`, the
+    // type constructor applied to the trailing arguments).
+    fn under(ty: &Ty, drop: usize) -> Option<Ty> {
+        let Ty::App(_, inner) = ty else {
+            return None;
+        };
+        let mut t = inner.as_ref().clone();
+        for _ in 0..drop {
+            let Ty::App(f, _) = t else {
+                return None;
+            };
+            t = *f;
+        }
+        Some(t)
+    }
+    let (a, b) = match bare {
+        "cast" => (from.as_ref().clone(), to.as_ref().clone()),
+        "gcast" => (under(from, 0)?, under(to, 0)?),
+        "gcast1" => (under(from, 1)?, under(to, 1)?),
+        _ => (under(from, 2)?, under(to, 2)?),
+    };
+    let scope = ctx.scope_dicts_for_construction_pub();
+    // In the signature's own variables, which its `Typeable` dictionaries
+    // are registered at.
+    let rep = |t: &Ty| {
+        let t = ctx.to_signature_vars_pub(&ctx.expand_type_aliases(t));
+        crate::dictionary::typeable_rep(&t, &scope, span)
+    };
+    let ra = rep(&a)?;
+    let rb = rep(&b)?;
+    let x = ctx.fresh_var("$cast_x", Ty::Error, span);
+    let just = core::Expr::App(
+        Box::new(nullary_var("Just", span)),
+        Box::new(core::Expr::Var(x.clone(), span)),
+        span,
+    );
+    let body = match (ra, rb) {
+        (crate::dictionary::TypeRep::Static(p), crate::dictionary::TypeRep::Static(q)) => {
+            if p == q {
+                just
+            } else {
+                nullary_var("Nothing", span)
+            }
+        }
+        (ra, rb) => {
+            let eq = core::Expr::App(
+                Box::new(core::Expr::App(
+                    Box::new(nullary_var("$typerep_eq", span)),
+                    Box::new(ra.into_expr(span)),
+                    span,
+                )),
+                Box::new(rb.into_expr(span)),
+                span,
+            );
+            make_if_expr(eq, just, nullary_var("Nothing", span), span)
+        }
+    };
+    Some(core::Expr::Lam(x, Box::new(body), span))
 }
 
 /// `fromException` at a type variable with an `Exception` dictionary in

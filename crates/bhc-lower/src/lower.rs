@@ -2211,7 +2211,9 @@ fn register_standard_module_exports(
         // === Data modules ===
         "Data.Functor" => &["<$>", "<$!>", "$>", "<&>", "void", "fmap"],
         "Data.Default" | "Data.Default.Class" => &["Default", "def"],
-        "Data.Typeable" => &["Typeable", "typeOf", "typeRep", "cast", "Proxy"],
+        "Data.Typeable" => &[
+            "Typeable", "typeOf", "typeRep", "cast", "Proxy", "gcast", "gcast1", "gcast2",
+        ],
         // `Data.Data` re-exports `Data.Typeable`, `Proxy (..)` with it.
         "Data.Data" => &[
             "Data",
@@ -2224,6 +2226,9 @@ fn register_standard_module_exports(
             "typeRep",
             "cast",
             "Proxy",
+            "gcast",
+            "gcast1",
+            "gcast2",
         ],
         "Data.Coerce" => &["coerce", "Coercible"],
         "Data.STRef" => &[

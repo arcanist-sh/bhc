@@ -9329,6 +9329,52 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // `bhc_encode_float`); chosen by type in hir-to-core.
             // `fromException` through an `Exception` dictionary, which is the
             // type's handler tag (hir-to-core's `builtin_exception_dict`).
+            // Two `Typeable` representations (`Int` words) compared for
+            // `cast` (#185): a word comparison no type information changes.
+            // An application's `Typeable` representation from its parts':
+            // `f * 1_000_003 + x`, wrapping (hir-to-core's `typerep_app`).
+            "$typerep_app" => {
+                let f = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("typerep app: no f".to_string()))?;
+                let x = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("typerep app: no x".to_string()))?;
+                let f = self.coerce_to_int(f)?;
+                let x = self.coerce_to_int(x)?;
+                let i64_ty = self.type_mapper().i64_type();
+                let err = |e: inkwell::builder::BuilderError| {
+                    CodegenError::Internal(format!("typerep app: {e:?}"))
+                };
+                let scaled = self
+                    .builder()
+                    .build_int_mul(f, i64_ty.const_int(1_000_003, false), "typerep_scaled")
+                    .map_err(err)?;
+                let sum = self
+                    .builder()
+                    .build_int_add(scaled, x, "typerep_app")
+                    .map_err(err)?;
+                Ok(Some(sum.into()))
+            }
+            "$typerep_eq" => {
+                let a = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("typerep eq: no lhs".to_string()))?;
+                let b = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("typerep eq: no rhs".to_string()))?;
+                let a = self.coerce_to_int(a)?;
+                let b = self.coerce_to_int(b)?;
+                let eq = self
+                    .builder()
+                    .build_int_compare(inkwell::IntPredicate::EQ, a, b, "typerep_eq")
+                    .map_err(|e| CodegenError::Internal(format!("typerep eq: {e:?}")))?;
+                let tag = self
+                    .builder()
+                    .build_int_z_extend(eq, self.type_mapper().i64_type(), "typerep_eq_tag")
+                    .map_err(|e| CodegenError::Internal(format!("typerep eq: {e:?}")))?;
+                self.allocate_bool_adt(tag, name)
+            }
             "$from_exception_dyn" => {
                 let tag = self
                     .lower_expr(args[0])?
@@ -70019,6 +70065,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$mem_realloc" => Some(2),
         "$decode_float" | "$decode_float_single" => Some(1),
         "$from_exception_dyn" => Some(2),
+        "$typerep_eq" | "$typerep_app" => Some(2),
         "$encode_float" | "$encode_float_single" => Some(2),
         "$mem_peek" => Some(3),
         "$bs_address" => Some(1),

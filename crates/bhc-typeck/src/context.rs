@@ -3642,6 +3642,37 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // `Data.Typeable`: `gcast :: c a -> Maybe (c b)`, `gcast1 :: c
+                // (t a) -> Maybe (c (t' a))`, `gcast2 :: c (t a b) -> Maybe (c
+                // (t' a b))`. Their `Typeable` constraints are met in
+                // hir-to-core, from the types at the occurrence.
+                "gcast" | "gcast1" | "gcast2" => {
+                    let k1 = Kind::star_to_star();
+                    let c = TyVar::new(0xFFFF_00F5, k1.clone());
+                    let t1 = TyVar::new(0xFFFF_00F6, Kind::Star);
+                    let t2 = TyVar::new(0xFFFF_00F7, Kind::Star);
+                    let x = TyVar::new(0xFFFF_00F8, Kind::Star);
+                    let y = TyVar::new(0xFFFF_00F9, Kind::Star);
+                    let applied = |head: &TyVar| {
+                        let mut t = Ty::Var(head.clone());
+                        let extra: &[&TyVar] = match name {
+                            "gcast" => &[],
+                            "gcast1" => &[&x],
+                            _ => &[&x, &y],
+                        };
+                        for v in extra {
+                            t = Ty::App(Box::new(t), Box::new(Ty::Var((*v).clone())));
+                        }
+                        Ty::App(Box::new(Ty::Var(c.clone())), Box::new(t))
+                    };
+                    let maybe = |t: Ty| {
+                        Ty::App(Box::new(Ty::Con(self.builtins.maybe_con.clone())), Box::new(t))
+                    };
+                    Scheme::poly(
+                        vec![c.clone(), t1.clone(), t2.clone(), x.clone(), y.clone()],
+                        Ty::fun(applied(&t1), maybe(applied(&t2))),
+                    )
+                }
                 // `Data.Bits`: `isSigned :: a -> Bool`, `bitSizeMaybe :: a ->
                 // Maybe Int`.
                 "isSigned" => Scheme::poly(

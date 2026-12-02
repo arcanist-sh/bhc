@@ -2805,6 +2805,11 @@ impl LowerContext {
         }
     }
 
+    /// [`Self::scope_dicts_for_construction`], for the rest of the crate.
+    pub(crate) fn scope_dicts_for_construction_pub(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
+        self.scope_dicts_for_construction()
+    }
+
     /// The dictionaries currently in scope, with the constraint arguments each
     /// is for, in the shape `DictContext` wants for filling superclass slots.
     fn scope_dicts_for_construction(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
@@ -3500,6 +3505,14 @@ impl LowerContext {
         // call to `thr :: Exception e => e -> IO a` lost its argument slot and
         // never threw (#174). The class has no methods here, so its
         // dictionary is the empty one a user instance gets.
+        if constraint.class.as_str() == "Typeable" {
+            if let Some(arg) = constraint.args.first() {
+                let scope = self.scope_dicts_for_construction();
+                let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
+                return crate::dictionary::typeable_rep(&arg, &scope, span)
+                    .map(|rep| rep.into_expr(span));
+            }
+        }
         if let Some(dict) = self.builtin_exception_dict(constraint, span) {
             return Some(dict);
         }
@@ -4681,6 +4694,8 @@ impl LowerContext {
                 && crate::dictionary::builtin_show_dicts_enabled()
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
+            // A type's runtime representation, for `cast` (#185).
+            || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),

@@ -897,6 +897,20 @@ fn ty_to_iface(ty: &TyckTy) -> Option<Type> {
     })
 }
 
+/// Whether a synonym's right-hand side is an application of a type of the
+/// synonym's own name: `type Bundle = M.Bundle Id` (vector's
+/// Data.Vector.Fusion.Bundle). Names are bare here, so the expansion is
+/// expanded once; expanding it again read the imported type as the synonym
+/// and grew `Bundle Id Id Id …` to the depth bound.
+fn self_headed(name: &str, rhs: &Type) -> bool {
+    let mut head = rhs;
+    while let Type::App(f, _) = head {
+        head = f;
+    }
+    let bare = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+    matches!(head, Type::Con(h) if bare(h) == bare(name))
+}
+
 /// Recursively expand type synonyms in an interface `Type` so the emitted
 /// signature is self-contained (references no synonym a consumer might lack).
 /// Handles nullary (`type SourceName = String`) and parameterized
@@ -931,6 +945,9 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
                         for a in &args[params.len()..] {
                             result = Type::App(Box::new(result), Box::new(a.clone()));
                         }
+                        if self_headed(name, rhs) {
+                            return result;
+                        }
                         return expand_synonyms(result, aliases, depth + 1);
                     }
                 }
@@ -942,6 +959,9 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
         Type::Con(ref name) => {
             if let Some((params, rhs)) = aliases.get(name) {
                 if params.is_empty() {
+                    if self_headed(name, rhs) {
+                        return rhs.clone();
+                    }
                     return expand_synonyms(rhs.clone(), aliases, depth + 1);
                 }
             }
@@ -1142,6 +1162,18 @@ thread_local! {
 }
 
 thread_local! {
+    static BYPASSED_QUALIFIED_TYPES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The qualified type names (`(qualifier, name)`) of the module about to
+/// have its interface generated that name a type other than a same-named
+/// synonym in scope, as bhc-lower decided (`qualified_type_bypasses_synonym`).
+pub fn set_bypassed_qualified_types(types: Vec<(String, String)>) {
+    BYPASSED_QUALIFIED_TYPES.with(|b| *b.borrow_mut() = types);
+}
+
+thread_local! {
     /// Whether the module's bare `ByteString` is the lazy one.
     static BARE_BYTESTRING_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1181,6 +1213,18 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
                 .unwrap_or(ident.name.as_str())
                 .to_string(),
         ),
+        // A qualified name bhc-lower kept qualified, as it names a type
+        // other than a synonym of that bare name in scope (vector's
+        // `M.Bundle` beside `type Bundle = M.Bundle Id`): kept here too, so
+        // the synonym is not expanded in its place.
+        bhc_ast::Type::QualCon(module, ident, _)
+            if BYPASSED_QUALIFIED_TYPES.with(|b| {
+                b.borrow()
+                    .contains(&(module.to_string(), ident.name.as_str().to_string()))
+            }) =>
+        {
+            Type::Con(format!("{module}.{}", ident.name.as_str()))
+        }
         bhc_ast::Type::QualCon(_module, ident, _) => Type::Con(ident.name.as_str().to_string()),
         bhc_ast::Type::App(f, x, _) => {
             Type::App(Box::new(convert_ast_type(f)), Box::new(convert_ast_type(x)))

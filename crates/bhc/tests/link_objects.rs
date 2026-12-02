@@ -166,3 +166,251 @@ fn imported_existential_constructor_has_a_state_per_use() {
         "([10,20,30],[1,2,3])\n"
     );
 }
+
+/// A synonym for an imported type of its own name, `type Bundle = M.Bundle
+/// Id` (vector's Data.Vector.Fusion.Bundle), used through the synonym and,
+/// qualified, as the imported type, in its module and in importers. Type
+/// names are bare, so the synonym's expansion read as the synonym again
+/// grew `Bundle Id Id …` until the stack overflowed.
+#[test]
+fn self_referential_synonym_across_modules() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("M.hs"),
+        concat!(
+            "module M (Bundle (..), Id (..), fromList, size) where\n",
+            "\n",
+            "newtype Id a = Id a\n",
+            "\n",
+            "data Bundle m v a = Bundle [a] Int\n",
+            "\n",
+            "fromList :: [a] -> Bundle m v a\n",
+            "fromList xs = Bundle xs (length xs)\n",
+            "\n",
+            "size :: Bundle m v a -> Int\n",
+            "size (Bundle _ n) = n\n",
+        ),
+    )
+    .expect("write M.hs");
+    std::fs::write(
+        root.join("N.hs"),
+        concat!(
+            "module N (Bundle, fromList, size) where\n",
+            "\n",
+            "import M (Id (..))\n",
+            "import qualified M\n",
+            "\n",
+            "type Bundle = M.Bundle Id\n",
+            "\n",
+            "fromList :: [a] -> Bundle v a\n",
+            "fromList = M.fromList\n",
+            "\n",
+            "size :: Bundle v a -> Int\n",
+            "size = M.size\n",
+        ),
+    )
+    .expect("write N.hs");
+    std::fs::write(
+        root.join("P.hs"),
+        concat!(
+            "module P (count, both) where\n",
+            "\n",
+            "import N (Bundle)\n",
+            "import qualified N\n",
+            "import qualified M as MB\n",
+            "\n",
+            "-- The synonym, and the data type through another qualifier.\n",
+            "count :: Bundle v a -> Int\n",
+            "count = N.size\n",
+            "\n",
+            "both :: MB.Bundle m v a -> Int\n",
+            "both = MB.size\n",
+        ),
+    )
+    .expect("write P.hs");
+    std::fs::write(
+        root.join("Main.hs"),
+        concat!(
+            "module Main where\n",
+            "\n",
+            "import qualified N\n",
+            "import qualified M\n",
+            "import P (count, both)\n",
+            "\n",
+            "main :: IO ()\n",
+            "main = do\n",
+            "  print (N.size (N.fromList \"abc\" :: N.Bundle [] Char))\n",
+            "  print (count (N.fromList \"abcd\"))\n",
+            "  print (both (M.fromList \"ab\" :: M.Bundle Maybe [] Char))\n",
+        ),
+    )
+    .expect("write Main.hs");
+    std::fs::create_dir(root.join("o")).expect("odir");
+    bhc(
+        root,
+        &[
+            "-c",
+            "M.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "-c",
+            "N.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "-c",
+            "P.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "-c",
+            "Main.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "o/M.o",
+            "o/N.o",
+            "o/P.o",
+            "o/Main.o",
+            "-o",
+            "prog",
+            "--package-db",
+            "o",
+        ],
+    );
+    let run = Command::new(root.join("prog")).output().expect("prog runs");
+    assert!(run.status.success(), "prog failed: {run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "3\n4\n2\n");
+}
+
+/// A synonym re-exported by another module and used qualified through it
+/// (pandoc's `B.Attr`, Text.Pandoc.Builder's re-export of Definition's
+/// `Attr`) is the synonym and expands: only a synonym for a type of its own
+/// name keeps a qualified use apart.
+#[test]
+fn reexported_synonym_used_qualified_expands() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("Def.hs"),
+        concat!(
+            "module Def (Tag, nullTag) where\n",
+            "type Tag = (String, [String])\n",
+            "nullTag :: Tag\n",
+            "nullTag = (\"\", [])\n",
+        ),
+    )
+    .expect("write Def.hs");
+    std::fs::write(
+        root.join("Bld.hs"),
+        concat!(
+            "module Bld (Tag, nullTag, ident) where\n",
+            "import Def\n",
+            "ident :: Tag -> String\n",
+            "ident (i, _) = i\n",
+        ),
+    )
+    .expect("write Bld.hs");
+    std::fs::write(
+        root.join("Main.hs"),
+        concat!(
+            "module Main where\n",
+            "import qualified Bld as B\n",
+            "data Box = Box B.Tag Int\n",
+            "name :: Box -> String\n",
+            "name (Box (i, cs) n) = i ++ show (length cs + n)\n",
+            "main :: IO ()\n",
+            "main = putStrLn (name (Box (\"x\", [\"a\", \"b\"]) 1)) >> putStrLn (B.ident B.nullTag ++ \"|\")\n",
+        ),
+    )
+    .expect("write Main.hs");
+    std::fs::create_dir(root.join("o")).expect("odir");
+    bhc(
+        root,
+        &[
+            "-c",
+            "Def.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "-c",
+            "Bld.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "-c",
+            "Main.hs",
+            "--odir",
+            "o",
+            "--hidir",
+            "o",
+            "--package-db",
+            "o",
+        ],
+    );
+    bhc(
+        root,
+        &[
+            "o/Def.o",
+            "o/Bld.o",
+            "o/Main.o",
+            "-o",
+            "prog",
+            "--package-db",
+            "o",
+        ],
+    );
+    let run = Command::new(root.join("prog")).output().expect("prog runs");
+    assert!(run.status.success(), "prog failed: {run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "x3\n|\n");
+}

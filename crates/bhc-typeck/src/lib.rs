@@ -1112,6 +1112,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         let result = type_check_module(&module, FileId::new(0));

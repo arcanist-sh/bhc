@@ -851,6 +851,13 @@ impl Compiler {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_string(), *v))
                 .collect();
+            bhc_interface::generate::set_bypassed_qualified_types(
+                lower_ctx
+                    .bypassed_qualified_types
+                    .iter()
+                    .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                    .collect(),
+            );
             let iface = bhc_interface::generate::generate_interface(
                 &module_name,
                 &ast,
@@ -2879,6 +2886,13 @@ impl Compiler {
                     .map(|origin| (name, origin))
             })
             .collect();
+        bhc_interface::generate::set_bypassed_qualified_types(
+            lower_ctx
+                .bypassed_qualified_types
+                .iter()
+                .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                .collect(),
+        );
         let compiled_info = CompiledModuleInfo {
             module_name: module_name.to_string(),
             symbols: compiled_symbols,
@@ -4228,6 +4242,9 @@ impl Compiler {
             if let Some(info) = registry.modules.get(&name) {
                 ctx.interface_type_aliases
                     .extend(info.type_aliases.iter().cloned());
+                for (alias, _, _) in &info.type_aliases {
+                    ctx.note_alias_module(*alias, Symbol::intern(&name));
+                }
             }
         }
 
@@ -5123,6 +5140,7 @@ impl Compiler {
                         let body_ty = converter.convert_type(body);
                         ctx.interface_type_aliases
                             .push((type_name, param_vars, body_ty));
+                        ctx.note_alias_module(type_name, Symbol::intern(module_name));
                         continue; // No constructors
                     }
                 };
@@ -6514,6 +6532,13 @@ impl Compiler {
                             .iter()
                             .map(|(k, v)| (k.as_str().to_string(), *v))
                             .collect();
+                        bhc_interface::generate::set_bypassed_qualified_types(
+                            lower_ctx
+                                .bypassed_qualified_types
+                                .iter()
+                                .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                                .collect(),
+                        );
                         let iface = bhc_interface::generate::generate_interface(
                             mod_name,
                             &ast,

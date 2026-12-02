@@ -1105,9 +1105,24 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
                     }
                 }
 
-                // Build sub-matrix: specialize for this constructor
-                let sub_matrix =
-                    specialize_matrix(ctx, &matrix, col, head, &field_vars, group_rows, row_span);
+                // Build sub-matrix: specialize for this constructor. An
+                // existential constructor's first fields are its dictionaries,
+                // which no source pattern names: the sub-patterns are the
+                // fields after them (`Handler f x` matching `Handler $d f x`
+                // bound `f` to the dictionary).
+                let dict_count = ctx
+                    .lookup_constructor_by_name(*con_name)
+                    .map_or(0, |info| info.existential_dict_count as usize)
+                    .min(field_vars.len());
+                let sub_matrix = specialize_matrix(
+                    ctx,
+                    &matrix,
+                    col,
+                    head,
+                    &field_vars[dict_count..],
+                    group_rows,
+                    row_span,
+                );
 
                 let sub_tree = build_decision_tree(ctx, sub_matrix, row_span);
                 branches.push((AltCon::DataCon(con), field_vars, sub_tree));

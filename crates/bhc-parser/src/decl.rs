@@ -2250,7 +2250,16 @@ impl<'src> Parser<'src> {
     /// Parse constructor argument types.
     fn parse_constr_types(&mut self) -> ParseResult<Vec<Type>> {
         let mut types = Vec::new();
-        while self.is_atype_start() {
+        loop {
+            // A field's `-- ^` comment sits between it and the next field
+            // (vector's `MVector {-# UNPACK #-} !Int -- ^ offset` over
+            // several lines). Skipped only when another field follows.
+            let save = self.pos;
+            self.skip_doc_comments();
+            if !self.is_atype_start() {
+                self.pos = save;
+                break;
+            }
             types.push(self.parse_atype()?);
         }
         Ok(types)

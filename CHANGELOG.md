@@ -14,6 +14,12 @@ All notable changes to BHC are recorded here. The format follows
 - `?callStack`, the implicit parameter `HasCallStack` stands for, is the
   (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
 - `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- Higher-rank constrained arguments: a constructor field or function
+  parameter of type `forall vs. C => t` (vector's `Chunk Int (forall m.
+  (PrimMonad m, Vector v a) => … -> m ())`) takes the constraints'
+  dictionaries where a value is given for it and is passed them where it is
+  used. Its class methods reached code generation as stubs. Within one
+  module for now.
 - The rest of `RealFloat` in the Prelude: `floatRadix`, `floatDigits`,
   `floatRange`, `exponent`, `significand` and `scaleFloat`, at `Double` and
   `Float` (tagged's `RealFloat (Tagged s a)` instance).
@@ -333,6 +339,22 @@ All notable changes to BHC are recorded here. The format follows
   different states could not both be built (vector's `concatVectors`,
   `enumFromTo_small`); and its bare `s` field did not share the stepper's
   `s`.
+- A synonym for an imported type of its own name (`type Bundle = M.Bundle
+  Id`) expanded into itself until the compiler ran out of stack; and a
+  qualified `M.Bundle` beside it, meaning the imported type, was expanded
+  as the synonym, in the module and in its interface.
+- An existential constructor whose variable sits inside a field's type
+  (`forall e. C e => Handler (e -> String) e`) was built without its
+  dictionary, the dictionary being sought for the whole field's type; and
+  matched in a function's arguments, its fields were bound from the
+  dictionary's slot on.
+- `-- ^` doc comments between positional constructor fields stopped the
+  field list (vector's `MVector {-# UNPACK #-} !Int -- ^ offset`).
+- A left section of a whole infix expression, `(length v - 1 -)`, did not
+  parse.
+- A class method under visible type applications (`measure @Box @Char`,
+  vector's `coerce (G.basicLength @MV.MVector @a)`) had no type at its
+  occurrence and reached code generation unresolved.
 - A module's own top-level function named like a `Foldable` consumer
   (`toList`, `mapM_`, `sum`, …) was rewritten into the builtin over a
   container, and the program crashed (vector's stream `toList`).

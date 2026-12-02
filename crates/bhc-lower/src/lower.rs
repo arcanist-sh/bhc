@@ -82,6 +82,20 @@ pub fn lower_module_with_cache(
         module
     };
 
+    // The synonyms this module declares: a qualified use of the same bare
+    // name means an imported type (see `ast::Type::QualCon`).
+    ctx.current_module_name = module.name.as_ref().map(|n| Symbol::intern(&n.to_string()));
+    // Only a synonym for a type of its own name (`type Bundle = M.Bundle
+    // Id`) matters: there a qualified `M.Bundle` means the other type.
+    ctx.local_type_alias_names = module
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            ast::Decl::TypeAlias(a) if ast_type_head_is(&a.ty, a.name.name) => Some(a.name.name),
+            _ => None,
+        })
+        .collect();
+
     // Determine if we should inject an implicit Prelude import.
     // Skip if:
     // 1. The module is the Prelude itself
@@ -290,6 +304,7 @@ pub fn lower_module_with_cache(
         strict_data: has_strict_data,
         overloaded_lists: has_overloaded_lists,
         shadowed_type_names,
+        rank_n_contexts: std::mem::take(&mut ctx.rank_n_contexts),
     })
 }
 
@@ -7541,10 +7556,11 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
     }
 
     // Look up the type signature if one was declared
-    let sig = ctx
-        .lookup_type_signature(name)
-        .cloned()
-        .map(|ty| lower_type_to_scheme(ctx, &ty));
+    let sig_ast = ctx.lookup_type_signature(name).cloned();
+    if let Some(ty) = &sig_ast {
+        record_rank_n_params(ctx, def_id, ty);
+    }
+    let sig = sig_ast.map(|ty| lower_type_to_scheme(ctx, &ty));
 
     Ok(hir::ValueDef {
         id: def_id,
@@ -7553,6 +7569,26 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
         equations,
         span: fun_bind.span,
     })
+}
+
+/// Record a function's higher-rank constrained parameters from its
+/// signature (`apply :: (forall s. Sink s => s -> String) -> String`): the
+/// argument types along the signature's arrows, under its own `forall` and
+/// context.
+fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Type) {
+    let mut ty = sig;
+    while let ast::Type::Paren(inner, _)
+    | ast::Type::Forall(_, inner, _)
+    | ast::Type::Constrained(_, inner, _) = ty
+    {
+        ty = inner;
+    }
+    let mut i = 0;
+    while let ast::Type::Fun(arg, rest, _) = ty {
+        record_rank_n_context(ctx, owner, i, arg);
+        i += 1;
+        ty = rest;
+    }
 }
 
 /// Lower an instance method binding with a specific `DefId`.
@@ -10017,6 +10053,19 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
                     && ctx.qualifier_names_lazy_bytestring(qualifier)
                 {
                     Symbol::intern("LazyByteString")
+                } else if ctx.qualified_type_bypasses_synonym(qualifier, ident.name) {
+                    if !ctx
+                        .bypassed_qualified_types
+                        .contains(&(qualifier, ident.name))
+                    {
+                        ctx.bypassed_qualified_types.push((qualifier, ident.name));
+                    }
+                    // A synonym of this module has the same bare name
+                    // (vector's `type Bundle = M.Bundle Id`): the qualified
+                    // name is the imported type, and keeps its qualifier so
+                    // the synonym is not expanded in its place. Type names
+                    // still unify by bare name.
+                    Symbol::intern(&format!("{qualifier}.{}", ident.name.as_str()))
                 } else {
                     ident.name
                 };
@@ -10453,11 +10502,92 @@ fn lower_data_decl(ctx: &mut LowerContext, data: &ast::DataDecl) -> LowerResult<
     })
 }
 
+/// Whether `ty`'s head is a type constructor of bare name `name`, written
+/// qualified or not (`M.Bundle Id` for `Bundle`).
+fn ast_type_head_is(ty: &ast::Type, name: Symbol) -> bool {
+    let mut head = ty;
+    loop {
+        match head {
+            ast::Type::App(f, _, _) | ast::Type::Paren(f, _) => head = f,
+            ast::Type::Con(ident, _) | ast::Type::QualCon(_, ident, _) => {
+                return ident.name == name;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// A higher-rank constrained type, `forall vars. C => t` (under any
+/// parentheses, with nested contexts flattened): its variables, its
+/// constraints and `t`, lowered. `None` for any other type.
+fn rank_n_context(
+    ctx: &mut LowerContext,
+    ty: &ast::Type,
+) -> Option<(
+    Vec<bhc_types::TyVar>,
+    Vec<bhc_types::Constraint>,
+    bhc_types::Ty,
+)> {
+    let mut ty = ty;
+    while let ast::Type::Paren(inner, _) = ty {
+        ty = inner;
+    }
+    let ast::Type::Forall(vars, inner, _) = ty else {
+        return None;
+    };
+    let mut body = inner.as_ref();
+    while let ast::Type::Paren(inner, _) = body {
+        body = inner;
+    }
+    let mut constraints = Vec::new();
+    while let ast::Type::Constrained(cs, deeper, _) = body {
+        for c in cs {
+            let args: Vec<bhc_types::Ty> = c.args.iter().map(|a| lower_type(ctx, a)).collect();
+            constraints.push(bhc_types::Constraint::new_multi(c.class.name, args, c.span));
+        }
+        body = deeper;
+    }
+    if constraints.is_empty() {
+        return None;
+    }
+    let vars = vars
+        .iter()
+        .map(|v| bhc_types::TyVar::new_star(v.name.name.as_u32()))
+        .collect();
+    Some((vars, constraints, lower_type(ctx, body)))
+}
+
+/// Record argument `arg` of `owner` in the module's higher-rank constrained
+/// arguments when its type is one.
+fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, ty: &ast::Type) {
+    if let Some((vars, constraints, ty)) = rank_n_context(ctx, ty) {
+        ctx.rank_n_contexts.push(hir::RankNContext {
+            owner,
+            arg,
+            vars,
+            constraints,
+            ty,
+        });
+    }
+}
+
 /// Lower a constructor definition.
 fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
     let con_def_id = ctx
         .lookup_constructor(con.name.name)
         .expect("constructor should be pre-bound");
+    match &con.fields {
+        ast::ConFields::Positional(tys) => {
+            for (i, t) in tys.iter().enumerate() {
+                record_rank_n_context(ctx, con_def_id, i, t);
+            }
+        }
+        ast::ConFields::Record(fields) => {
+            for (i, f) in fields.iter().enumerate() {
+                record_rank_n_context(ctx, con_def_id, i, &f.ty);
+            }
+        }
+    }
 
     let fields = match &con.fields {
         ast::ConFields::Positional(tys) => {

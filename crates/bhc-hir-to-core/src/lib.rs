@@ -20,6 +20,7 @@ pub mod deriving;
 pub mod dictionary;
 mod expr;
 mod pattern;
+mod rank_n;
 mod read_desc;
 
 use bhc_core::CoreModule;
@@ -188,7 +189,7 @@ fn reduce_with(
 
 /// First-order match of an equation's argument pattern against a type,
 /// binding the pattern's variables consistently.
-fn match_pattern(
+pub(crate) fn match_pattern(
     pat: &bhc_types::Ty,
     ty: &bhc_types::Ty,
     binds: &mut rustc_hash::FxHashMap<u32, bhc_types::Ty>,
@@ -214,7 +215,7 @@ fn match_pattern(
     }
 }
 
-fn substitute(
+pub(crate) fn substitute(
     ty: &bhc_types::Ty,
     binds: &rustc_hash::FxHashMap<u32, bhc_types::Ty>,
 ) -> bhc_types::Ty {
@@ -536,6 +537,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         let result = lower_module(&module);
@@ -632,6 +634,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Set up type schemes
@@ -821,6 +824,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Lower the module
@@ -979,6 +983,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Set up type schemes
@@ -1168,6 +1173,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Register the myEq method as a variable
@@ -1471,6 +1477,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Lower the module

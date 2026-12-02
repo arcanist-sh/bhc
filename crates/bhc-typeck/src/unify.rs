@@ -75,15 +75,47 @@ fn try_expand_type_alias(ctx: &TyCtxt, ty: &Ty) -> Option<Ty> {
 
     // Look up in user-defined type aliases
     // Try both the full name and the unqualified name (strip module qualifier)
+    let mut by_bare_name = false;
     let (params, rhs) = ctx.type_aliases.get(&head_sym).or_else(|| {
         let name_str = head_sym.as_str();
         if let Some(pos) = name_str.rfind('.') {
             let unqualified = &name_str[pos + 1..];
+            by_bare_name = true;
             ctx.type_aliases.get(&Symbol::intern(unqualified))
         } else {
             None
         }
     })?;
+
+    // A synonym for an imported type of its own name, `type Bundle =
+    // M.Bundle Id` (vector's Data.Vector.Fusion.Bundle). Type constructors
+    // are identified by bare name, so its expansion `Bundle Id …` is an
+    // application of the same name: an application that already begins with
+    // the synonym's own arguments is the expanded form, the imported type,
+    // and expanding it again grew `Bundle Id Id Id …` until the stack ran
+    // out. A bare `Bundle`, with no arguments, is likewise the imported
+    // type's head, split off an application of it.
+    let (rhs_head, rhs_args) = collect_type_app(rhs);
+    let bare = |s: Symbol| {
+        let s = s.as_str();
+        s.rsplit('.').next().unwrap_or(s).to_string()
+    };
+    // So is a head that carries the imported type's kind (`Bundle m v a`
+    // from its interface, `* -> * -> * -> *`): the synonym's own uses are
+    // lowered unkinded.
+    if let Ty::Con(c) = &rhs_head {
+        let imported_head =
+            matches!(&head_name, Ty::Con(h) if matches!(h.kind, bhc_types::Kind::Arrow(..)));
+        if bare(c.name) == bare(head_sym)
+            && (args.is_empty()
+                || by_bare_name
+                || imported_head
+                || (args.len() >= rhs_args.len()
+                    && args.iter().zip(&rhs_args).all(|(a, r)| a == r)))
+        {
+            return None;
+        }
+    }
 
     // We can expand if we have at least as many args as params.
     // Extra args are applied to the result (partial application is fine).

@@ -789,7 +789,18 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     ctx.emit_constraint_multi(constraint.class, substituted_args, constraint.span);
                 }
 
-                substitute(&scheme.ty, &subst)
+                // The base occurrence has this type too: lowering dispatches
+                // a class method by its occurrence's type, and `measure @Box
+                // @Char` (vector's `G.basicLength @MV.MVector @a`) had none,
+                // so the method reached code generation unresolved.
+                let result = substitute(&scheme.ty, &subst);
+                ctx.expr_types.insert(base.span(), result.clone());
+                if let Expr::Var(def_ref) = base {
+                    if let Some(class) = ctx.local_class_methods.get(&def_ref.def_id).copied() {
+                        record_class_method_use(ctx, class, def_ref, &result);
+                    }
+                }
+                result
             } else {
                 // Not a simple var/con — fall back to inferring normally
                 infer_expr(ctx, inner)

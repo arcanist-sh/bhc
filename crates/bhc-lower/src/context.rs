@@ -270,6 +270,18 @@ pub type InterfaceInstanceEntry = (
 
 /// The lowering context, holding all state needed during lowering.
 pub struct LowerContext {
+    /// The module's higher-rank constrained arguments, collected as its
+    /// constructors and signatures are lowered (`hir::Module::rank_n_contexts`).
+    pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
+    /// The type synonyms the module being lowered declares.
+    pub local_type_alias_names: FxHashSet<Symbol>,
+    /// The modules each imported type synonym comes from.
+    alias_modules: FxHashMap<Symbol, Vec<Symbol>>,
+    /// The name of the module being lowered.
+    pub current_module_name: Option<Symbol>,
+    /// The qualified type names lowered with their qualifier kept
+    /// (`qualified_type_bypasses_synonym`), for the interface generator.
+    pub bypassed_qualified_types: Vec<(Symbol, Symbol)>,
     /// Next `DefId` to allocate.
     next_def_id: u32,
     /// Next `HirId` to allocate.
@@ -464,6 +476,11 @@ impl LowerContext {
         // Create root scope
         let root_scope = Scope::new(ScopeId::new(0), None);
         Self {
+            rank_n_contexts: Vec::new(),
+            local_type_alias_names: FxHashSet::default(),
+            alias_modules: FxHashMap::default(),
+            current_module_name: None,
+            bypassed_qualified_types: Vec::new(),
             next_def_id: 0,
             next_hir_id: 0,
             next_scope_id: 1, // 0 is the root scope
@@ -3019,6 +3036,48 @@ impl LowerContext {
             self.lazy_bytestring_qualifiers.insert(alias);
         }
         self.import_aliases.insert(alias, module);
+    }
+
+    /// Record that the imported type synonym `alias` comes from `module`.
+    pub fn note_alias_module(&mut self, alias: Symbol, module: Symbol) {
+        let modules = self.alias_modules.entry(alias).or_default();
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+
+    /// Whether `Qualifier.name` names a type OTHER than a synonym `name` in
+    /// scope: there is such a synonym (the module's own, or imported), and
+    /// the qualifier's module is not where it comes from. vector writes
+    /// `M.Bundle` for the data type and has `type Bundle = M.Bundle Id`.
+    #[must_use]
+    pub fn qualified_type_bypasses_synonym(&self, qualifier: Symbol, name: Symbol) -> bool {
+        let local = self.local_type_alias_names.contains(&name);
+        // Only a synonym for a type of its own name: any other synonym
+        // re-exported under the qualifier (`B.Attr`, Text.Pandoc.Builder's
+        // re-export of Definition's) is the synonym, and expands.
+        let bare = |s: Symbol| s.as_str().rsplit('.').next().unwrap_or("").to_string();
+        let self_headed_import = self.interface_type_aliases.iter().any(|(n, _, body)| {
+            *n == name && {
+                let mut head = body;
+                while let bhc_types::Ty::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, bhc_types::Ty::Con(c) if bare(c.name) == bare(name))
+            }
+        });
+        let imported = self.alias_modules.get(&name).filter(|_| self_headed_import);
+        if !local && imported.is_none() {
+            return false;
+        }
+        let module = self
+            .import_aliases
+            .get(&qualifier)
+            .copied()
+            .unwrap_or(qualifier);
+        let provides = imported.is_some_and(|ms| ms.contains(&module))
+            || (local && Some(module) == self.current_module_name);
+        !provides
     }
 
     /// Whether a qualifier names the lazy Text module: an alias it was

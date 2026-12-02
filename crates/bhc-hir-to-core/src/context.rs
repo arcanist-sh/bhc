@@ -253,6 +253,14 @@ pub struct LowerContext {
     /// a library function must leave alone a program's own definition of the
     /// same name.
     local_value_defs: FxHashSet<DefId>,
+    /// The module's higher-rank constrained arguments by (owner, position),
+    /// and the variables bound from them (see `crate::rank_n`).
+    /// A local existential constructor's dictionary constraints
+    /// (`Exception e` for `forall e. Exception e => Handler (e -> IO a)`),
+    /// with the declaration's type variables, in dictionary order.
+    existential_contexts: FxHashMap<DefId, Vec<Constraint>>,
+    rank_n: FxHashMap<(DefId, usize), bhc_hir::RankNContext>,
+    rank_n_binders: FxHashMap<DefId, bhc_hir::RankNContext>,
 
     /// Head type constructors of instances that arrived through a module
     /// interface, keyed by class — `(Monad, ParsecT)` when compiling a module
@@ -374,6 +382,9 @@ impl LowerContext {
             instance_alias_ty: None,
             local_method_defs: FxHashSet::default(),
             local_value_defs: FxHashSet::default(),
+            existential_contexts: FxHashMap::default(),
+            rank_n: FxHashMap::default(),
+            rank_n_binders: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
             type_aliases: FxHashMap::default(),
             current_instance_class: None,
@@ -6061,6 +6072,14 @@ impl LowerContext {
                 .collect();
             let existential_dict_count = user_existential.len() as u32;
             let existential_classes = user_existential;
+            self.existential_contexts.insert(
+                con.id,
+                con.existential_context
+                    .iter()
+                    .filter(|c| self.is_user_class(c.class))
+                    .cloned()
+                    .collect(),
+            );
             // Arity includes dict fields for existential constructors
             let total_arity = arity + existential_dict_count;
             self.register_constructor(
@@ -6349,6 +6368,53 @@ impl LowerContext {
         Ok(Some(Bind::NonRec(showt_var, Box::new(showt))))
     }
 
+    /// A local existential constructor's dictionary constraints, if known.
+    pub(crate) fn existential_context(&self, con: DefId) -> Option<&Vec<Constraint>> {
+        self.existential_contexts.get(&con)
+    }
+
+    /// The higher-rank constrained argument `arg` of `owner`, if recorded.
+    pub(crate) fn rank_n_context(
+        &self,
+        owner: DefId,
+        arg: usize,
+    ) -> Option<&bhc_hir::RankNContext> {
+        self.rank_n.get(&(owner, arg))
+    }
+
+    /// The record for a variable bound from a higher-rank constrained
+    /// argument, if `def_id` is one.
+    pub(crate) fn rank_n_binder(&self, def_id: DefId) -> Option<bhc_hir::RankNContext> {
+        self.rank_n_binders.get(&def_id).cloned()
+    }
+
+    /// The dictionary for `constraint`, from its instance or the
+    /// dictionaries in scope, with any bindings its construction needs.
+    pub(crate) fn build_dictionary(
+        &mut self,
+        constraint: &Constraint,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let constraint = Constraint::new_multi(
+            constraint.class,
+            constraint
+                .args
+                .iter()
+                .map(|a| self.expand_type_aliases(a))
+                .collect(),
+            span,
+        );
+        let mut dict_ctx =
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+        dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+        dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+        let mut dict = dict_ctx.get_dictionary(&constraint, span)?;
+        for bind in dict_ctx.take_bindings().into_iter().rev() {
+            dict = core::Expr::Let(Box::new(bind), Box::new(dict), span);
+        }
+        Some(dict)
+    }
+
     /// Whether `def_id` is a top-level value the module being lowered defines.
     pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
         self.local_value_defs.contains(&def_id)
@@ -6360,6 +6426,12 @@ impl LowerContext {
         crate::pattern::set_pattern_error_module(module.name);
         // Propagate extension flags
         self.generalized_newtype_deriving = module.generalized_newtype_deriving;
+        self.rank_n = module
+            .rank_n_contexts
+            .iter()
+            .map(|rc| ((rc.owner, rc.arg), rc.clone()))
+            .collect();
+        self.rank_n_binders = crate::rank_n::collect_binders(module, &self.rank_n);
 
         // First pass: collect all top-level definitions and create Core variables
         // We use named_var here to preserve the original names for external visibility

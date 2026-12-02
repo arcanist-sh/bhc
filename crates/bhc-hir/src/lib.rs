@@ -878,6 +878,30 @@ pub struct Module {
     /// Type constructors are identified by bare name, so for these names the
     /// local declaration's kind does not describe every use.
     pub shadowed_type_names: Vec<Symbol>,
+    /// The higher-rank constrained arguments of the module's constructors
+    /// and functions (`Chunk Int (forall m. PrimMonad m => … -> m ())`).
+    /// The type `Ty` has no place for a constraint under a `forall`, so the
+    /// constraints are recorded here: a value built for such an argument
+    /// takes their dictionaries, and a use of one passes them.
+    #[serde(default)]
+    pub rank_n_contexts: Vec<RankNContext>,
+}
+
+/// One higher-rank constrained argument: argument `arg` of `owner` (a
+/// constructor's field, or a function's parameter) has the type `forall
+/// vars. constraints => ty`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RankNContext {
+    /// The constructor or function.
+    pub owner: DefId,
+    /// The argument's position (a field's, counting from 0).
+    pub arg: usize,
+    /// The `forall`'s variables.
+    pub vars: Vec<bhc_types::TyVar>,
+    /// Its constraints, in order: the order of the dictionaries.
+    pub constraints: Vec<bhc_types::Constraint>,
+    /// The type under the constraints.
+    pub ty: Ty,
 }
 
 /// An export specification.

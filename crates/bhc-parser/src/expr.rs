@@ -616,6 +616,56 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// The position of a left section's operator: the token just before
+    /// the `)` closing the parenthesis being parsed (the current token is
+    /// its first content), when that is an operator with an operand before
+    /// it and no top-level comma (a tuple) comes first. Only for an operand
+    /// of more than one token; `(x +)` is parsed below.
+    fn left_section_operator_pos(&self) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match &self.tokens[i].node.kind {
+                TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBracketPipe
+                | TokenKind::TickLBracket
+                | TokenKind::LBrace
+                | TokenKind::VirtualLBrace => depth += 1,
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::PipeRBracket
+                | TokenKind::RBrace
+                | TokenKind::VirtualRBrace => {
+                    if depth == 0 {
+                        if !matches!(self.tokens[i].node.kind, TokenKind::RParen) {
+                            return None;
+                        }
+                        let op = i.checked_sub(1)?;
+                        // At least two operand tokens, the last not itself an
+                        // operator or a backtick (`(x `op`)` is handled below).
+                        if op < self.pos + 2 {
+                            return None;
+                        }
+                        section_operator_ident(&self.tokens[op].node.kind)?;
+                        let before = &self.tokens[op - 1].node.kind;
+                        if section_operator_ident(before).is_some()
+                            || matches!(before, TokenKind::Backtick)
+                        {
+                            return None;
+                        }
+                        return Some(op);
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma | TokenKind::VirtualSemi if depth == 0 => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Parse a parenthesized expression, tuple, or operator section.
     fn parse_paren_expr(&mut self) -> ParseResult<Expr> {
         let start = self.current_span();
@@ -714,6 +764,44 @@ impl<'src> Parser<'src> {
                 section_body_span(span),
             );
             return Ok(Expr::Lam(vec![y_pat], Box::new(body), span));
+        }
+
+        // A left section of a whole infix expression, `(length v - 1 -)`
+        // (vector's `findIndexR`): the operator just before this paren's
+        // `)`. The expression in front is parsed with that operator standing
+        // in for the `)`, so the infix parser stops there.
+        if let Some(op_pos) = self.left_section_operator_pos() {
+            let op = section_operator_ident(&self.tokens[op_pos].node.kind)
+                .expect("checked by left_section_operator_pos");
+            let saved = std::mem::replace(&mut self.tokens[op_pos].node.kind, TokenKind::RParen);
+            let operand = self.parse_expr();
+            let at_op = self.pos == op_pos;
+            self.tokens[op_pos].node.kind = saved;
+            let operand = operand?;
+            if at_op {
+                self.advance(); // the operator
+                let end = self.expect(&TokenKind::RParen)?;
+                let span = start.to(end.span);
+                let y = Ident::from_str("$section_arg");
+                let body = Expr::Infix(
+                    Box::new(operand),
+                    op,
+                    Box::new(Expr::Var(y, Span::DUMMY)),
+                    section_body_span(span),
+                );
+                return Ok(Expr::Lam(
+                    vec![Pat::Var(y, Span::DUMMY)],
+                    Box::new(body),
+                    span,
+                ));
+            }
+            return Err(ParseError::Unexpected {
+                found: self
+                    .current_kind()
+                    .map_or("end of input".to_string(), |k| k.description().to_string()),
+                expected: "operator section".to_string(),
+                span: self.current_span(),
+            });
         }
 
         // For left sections like `(1 +)`, we need to parse without consuming operators
@@ -1897,4 +1985,20 @@ pub(crate) enum Assoc {
     Left,
     Right,
     None,
+}
+
+/// The operator a token stands for in a section, if it is one.
+fn section_operator_ident(kind: &TokenKind) -> Option<Ident> {
+    Some(match kind {
+        TokenKind::Operator(sym) | TokenKind::ConOperator(sym) => Ident::new(*sym),
+        TokenKind::Star => Ident::from_str("*"),
+        TokenKind::Minus => Ident::from_str("-"),
+        TokenKind::Percent => Ident::from_str("%"),
+        TokenKind::Dot => Ident::from_str("."),
+        TokenKind::Bang => Ident::from_str("!"),
+        TokenKind::QualOperator(qual, sym) | TokenKind::QualConOperator(qual, sym) => {
+            Ident::from_str(&format!("{}.{}", qual.as_str(), sym.as_str()))
+        }
+        _ => return None,
+    })
 }

@@ -1492,6 +1492,17 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(bound) = builtin_bound_literal(ctx, def_ref) {
         return Ok(bound);
     }
+    // A variable bound from a higher-rank constrained argument takes the
+    // constraints' dictionaries where it is used (`crate::rank_n`).
+    if let Some(rc) = ctx.rank_n_binder(def_ref.def_id) {
+        let var = lower_var_inner(ctx, def_ref)?;
+        return Ok(crate::rank_n::apply_dictionaries(
+            ctx,
+            &rc,
+            var,
+            def_ref.span,
+        ));
+    }
     let mut expr = lower_var_inner(ctx, def_ref)?;
     // The builtin `read` is dispatched on its result type in codegen
     // (`read "3.25" :: Double`). Its own type is `String -> a`, so give the
@@ -10717,6 +10728,14 @@ fn lower_app(
     // interface rather than local inference.
     propagate_constructor_field_tys(ctx, f, x);
 
+    // An argument of type `forall vs. C => t`: the value takes the
+    // constraints' dictionaries (`crate::rank_n`).
+    if let Some(rc) = crate::rank_n::context_for_arg(ctx, f) {
+        let f_core = lower_expr(ctx, f)?;
+        let x_core = crate::rank_n::lower_abstracted(ctx, &rc, x)?;
+        return Ok(core::Expr::App(Box::new(f_core), Box::new(x_core), span));
+    }
+
     // `liftA2 f ma mb`: typeck leaves nothing on `f`, so a CLASS METHOD there
     // (`liftA2 (<>) one two` — pandoc's `Semigroup (Future s a)`) has no type to
     // dispatch on and reaches codegen as the builtin, which for a user type is a
@@ -12266,8 +12285,18 @@ fn lower_app(
         if let Some(info) = ctx.lookup_constructor(def_ref.def_id).cloned() {
             if info.existential_dict_count > 0 {
                 let mut result = lower_expr(ctx, f)?;
-                // Infer the argument type to construct existential constraints
-                if let Some(arg_ty) = try_infer_arg_type(ctx, x) {
+                // The constraints at the types this construction gives the
+                // existential variables: the declared field types matched
+                // against the constructor's occurrence type. `Handler (\(Boom
+                // s) -> …)` is `Exception Boom`; taken from the whole field's
+                // type (`Boom -> IO a`) it resolved to nothing and the
+                // dictionary was dropped, so a match on the constructor fell
+                // through.
+                if let Some(dicts) = existential_dicts_at(ctx, def_ref, &info) {
+                    for dict in dicts {
+                        result = core::Expr::App(Box::new(result), Box::new(dict), span);
+                    }
+                } else if let Some(arg_ty) = try_infer_arg_type(ctx, x) {
                     for class_name in &info.existential_classes {
                         let constraint = Constraint::new(*class_name, arg_ty.clone(), span);
                         if let Some(dict_expr) = ctx.resolve_dictionary(&constraint, def_ref.span) {
@@ -12285,6 +12314,43 @@ fn lower_app(
     let f_core = lower_expr(ctx, f)?;
     let x_core = lower_expr(ctx, x)?;
     Ok(core::Expr::App(Box::new(f_core), Box::new(x_core), span))
+}
+
+/// The dictionaries an existential constructor takes at this occurrence,
+/// one per constraint of its declared context, instantiated by matching its
+/// declared field types against the occurrence's type. `None` when the
+/// context or a dictionary is not known.
+fn existential_dicts_at(
+    ctx: &mut LowerContext,
+    def_ref: &DefRef,
+    info: &crate::context::ConstructorInfo,
+) -> Option<Vec<core::Expr>> {
+    let constraints = ctx.existential_context(def_ref.def_id)?.clone();
+    if constraints.len() != info.existential_dict_count as usize || info.field_types.is_empty() {
+        return None;
+    }
+    let mut occ = ctx.resolved_expr_ty_opt(def_ref.span)?;
+    let mut binds = rustc_hash::FxHashMap::default();
+    for field in &info.field_types {
+        let Ty::Fun(arg, rest) = occ else {
+            return None;
+        };
+        if !crate::match_pattern(field, &arg, &mut binds) {
+            return None;
+        }
+        occ = *rest;
+    }
+    let mut dicts = Vec::with_capacity(constraints.len());
+    for c in &constraints {
+        let args: Vec<Ty> = c
+            .args
+            .iter()
+            .map(|a| crate::substitute(a, &binds))
+            .collect();
+        let constraint = Constraint::new_multi(c.class, args, def_ref.span);
+        dicts.push(ctx.resolve_dictionary(&constraint, def_ref.span)?);
+    }
+    Some(dicts)
 }
 
 /// Lower a type application expression.

@@ -4295,3 +4295,34 @@ fn test_tier3_data_data_proxy_native() {
 fn test_tier2_user_to_list_native() {
     run_native_test("tier2_functions/user_to_list", Profile::Default);
 }
+
+/// Higher-rank constrained arguments take their dictionaries.
+#[test]
+fn test_tier2_rank_n_constraints_native() {
+    run_native_test("tier2_functions/rank_n_constraints", Profile::Default);
+}
+
+/// `-- ^` doc comments between positional constructor fields.
+#[test]
+fn test_tier2_positional_field_docs_native() {
+    run_native_test("tier2_functions/positional_field_docs", Profile::Default);
+}
+
+/// A left section of a whole infix expression.
+#[test]
+fn test_tier2_left_section_expr_native() {
+    run_native_test("tier2_functions/left_section_expr", Profile::Default);
+}
+
+/// A class method selected by visible type applications.
+#[test]
+fn test_tier2_type_app_method_native() {
+    run_native_test("tier2_functions/type_app_method", Profile::Default);
+}
+
+/// An existential constructor whose variable sits inside a field's type,
+/// built and matched in a function's arguments.
+#[test]
+fn test_tier2_existential_field_dict_native() {
+    run_native_test("tier2_functions/existential_field_dict", Profile::Default);
+}

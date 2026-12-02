@@ -4261,6 +4261,21 @@ fn exception_matches(exc: *mut u8, type_tag: i64) -> bool {
         || (type_tag >= EXC_TAG_USER_BASE && bhc_exc_get_tag(exc) == EXC_TAG_SOME_EXCEPTION)
 }
 
+/// `fromException` at the type whose handler tag is `type_tag`: the value a
+/// handler for that type would be given, or null when such a handler would
+/// not catch `exc` (the same test as `catch`).
+#[no_mangle]
+pub extern "C" fn bhc_from_exception(exc: *mut u8, type_tag: i64) -> *mut u8 {
+    if exc.is_null() {
+        return std::ptr::null_mut();
+    }
+    if exception_matches(exc, type_tag) {
+        exception_value(exc, type_tag)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 /// Allocate a SomeException struct with the given type tag and payload.
 ///
 /// The struct is heap-allocated as 16 bytes: [i64 tag, *mut u8 payload].

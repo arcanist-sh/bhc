@@ -327,6 +327,9 @@ All notable changes to BHC are recorded here. The format follows
   word operation on its representation, or failed code generation; it calls
   the instance's definition.
 - `Proxy`, imported through `Data.Data` or `Data.Typeable`, was a stub.
+- A module's own top-level function named like a `Foldable` consumer
+  (`toList`, `mapM_`, `sum`, …) was rewritten into the builtin over a
+  container, and the program crashed (vector's stream `toList`).
 - An `Int`-valued `case` on a `Bool` compared with `minBound` or `maxBound`
   was taken for a `Bool` and crashed.
 - A wildcard binding `_ = e` (in a `let`, a `do` block's `let`, or a

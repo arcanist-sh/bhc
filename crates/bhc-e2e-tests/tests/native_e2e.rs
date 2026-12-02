@@ -4289,3 +4289,9 @@ fn test_tier3_data_data_proxy_native() {
     }
     run_native_test("tier3_io/data_data_proxy", Profile::Default);
 }
+
+/// A module's own `toList`/`mapM_` are not taken for Foldable's.
+#[test]
+fn test_tier2_user_to_list_native() {
+    run_native_test("tier2_functions/user_to_list", Profile::Default);
+}

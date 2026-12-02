@@ -8635,6 +8635,12 @@ fn lower_foldable_consumer(
     args: &[&hir::Expr],
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    // Not the module's own function of the name: a stream library's
+    // top-level `toList :: Stream m a -> m [a]` was rewritten into the
+    // builtin over a "container", and the program crashed.
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
     // Only the Foldable-generic functions: `Data.Map.toList` (pairs, not
     // values), `Set.elem`, `M.null`, … are the container's own and take it
     // as it is. Rewriting those broke pandoc's baked-in data-file lookup.
@@ -8781,6 +8787,11 @@ fn lower_monadic_traversal_spine(
     args: Vec<&hir::Expr>,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    // A function the module defines itself is called as written, whatever
+    // its name (a user `toList`, `mapM_`).
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
     let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
         return Ok(None);
     };

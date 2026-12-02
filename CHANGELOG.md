@@ -369,6 +369,10 @@ All notable changes to BHC are recorded here. The format follows
   dictionary, the dictionary being sought for the whole field's type; and
   matched in a function's arguments, its fields were bound from the
   dictionary's slot on.
+- A class method with type variables of its own (`fromGFinite :: f a ->
+  Integer`) was checked bare in an instance, so a literal in it defaulted
+  to `Int` before meeting the class's type (random).
+- bytestring's `PS` constructor and pattern (pointer, offset, length).
 - An associated type instance with a parenthesized head (`type (Item T) =
   Char`, text-short) or written `type instance` did not parse.
 - `Control.Monad`'s `ap` was typed at lists only, so `(<*>) = Monad.ap`

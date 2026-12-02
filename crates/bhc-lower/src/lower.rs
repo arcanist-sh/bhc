@@ -9854,6 +9854,10 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
         // bytestring's `BS :: ForeignPtr Word8 -> Int -> ByteString`
         // (Data.ByteString.Internal.View); its pattern views a pair.
         "BS" => ("bsFromForeignPtr#", "bsToForeignPtr#"),
+        // Its older `PS :: ForeignPtr Word8 -> Int -> Int -> ByteString`
+        // (pointer, offset, length), still a pattern synonym in bytestring
+        // (random's `System.Random.Array`).
+        "PS" => ("bsFromPS#", "bsToPS#"),
         // text's `Text :: Array -> Int -> Int -> Text` (Data.Text.Internal.View).
         "Text" => ("textFromArray#", "textToArray#"),
         // GHC.Num.Integer's constructors (GHC.Num.Integer.View); each matches

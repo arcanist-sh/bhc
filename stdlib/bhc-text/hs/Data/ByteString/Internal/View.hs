@@ -16,6 +16,8 @@
 module Data.ByteString.Internal.View
   ( bsFromForeignPtr#
   , bsToForeignPtr#
+  , bsFromPS#
+  , bsToPS#
   ) where
 
 import Data.ByteString (ByteString, pack)
@@ -54,3 +56,27 @@ bsToForeignPtr# bs = unsafePerformIO (unsafeUseAsCStringLen bs (\(src, n) -> do
   withForeignPtr fp (\dst -> copyBytes dst (castPtr src) n)
   return (fp, n)))
 {-# NOINLINE bsToForeignPtr# #-}
+
+-- | @PS fp off n@: the @n@ bytes at @off@ past the pointer, copied.
+--
+-- ==== __Complexity__
+--
+-- * Time: O(n)
+bsFromPS# :: ForeignPtr Word8 -> Int -> Int -> ByteString
+bsFromPS# fp off n = unsafePerformIO (withForeignPtr fp (\p -> fmap pack (go p (off + n - 1) [])))
+  where
+    go p i acc
+      | i < off = return acc
+      | otherwise = do
+          w <- peekByteOff p i :: IO Word8
+          go p (i - 1) (w : acc)
+{-# NOINLINE bsFromPS# #-}
+
+-- | The pattern @PS fp off n@: a copy of the bytes at offset 0.
+--
+-- ==== __Complexity__
+--
+-- * Time: O(n)
+bsToPS# :: ByteString -> (ForeignPtr Word8, Int, Int)
+bsToPS# bs = case bsToForeignPtr# bs of
+  (fp, n) -> (fp, 0, n)

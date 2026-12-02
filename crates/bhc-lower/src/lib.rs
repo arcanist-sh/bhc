@@ -881,6 +881,8 @@ fn is_view_helper(name: &str) -> bool {
                 | "sbsToByteArray#"
                 | "bsFromForeignPtr#"
                 | "bsToForeignPtr#"
+                | "bsFromPS#"
+                | "bsToPS#"
                 | "textFromArray#"
                 | "textToArray#"
                 | "integerFromIS#"
@@ -957,7 +959,12 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "Data.ByteString.Internal",
         "Data.ByteString.Internal.View",
-        &["bsFromForeignPtr#", "bsToForeignPtr#"],
+        &[
+            "bsFromForeignPtr#",
+            "bsToForeignPtr#",
+            "bsFromPS#",
+            "bsToPS#",
+        ],
     ),
     (
         "Data.Text.Internal",

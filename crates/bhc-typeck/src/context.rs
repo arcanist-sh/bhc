@@ -10088,12 +10088,14 @@ impl TyCtxt {
                 // `guide_instance_method_type`) rather than as a plain one.
                 match self
                     .ground_instance_method_type(instance, method)
-                    .map(|t| own.apply(&t))
-                {
+                    .map(|sc| Scheme {
+                        ty: own.apply(&sc.ty),
+                        ..sc
+                    }) {
                     Some(expected) => {
                         let earlier = self.diag.take_diagnostics();
                         let mut typed = method.clone();
-                        typed.sig = Some(Scheme::mono(expected));
+                        typed.sig = Some(expected);
                         self.check_value_def(&typed);
                         let here = self.diag.take_diagnostics();
                         let failed = here
@@ -10387,20 +10389,50 @@ impl TyCtxt {
     /// ground and the class method has no variables beyond the class's: the
     /// class's method type at the instance. `None` otherwise (and when
     /// either is unknown or the method has its own signature).
-    fn ground_instance_method_type(&self, instance: &InstanceDef, method: &ValueDef) -> Option<Ty> {
+    fn ground_instance_method_type(
+        &self,
+        instance: &InstanceDef,
+        method: &ValueDef,
+    ) -> Option<Scheme> {
         if method.sig.is_some() {
             return None;
         }
         let class = self.env.lookup_class(instance.class)?;
         let scheme = class.methods.get(&method.name)?;
-        if class.params.len() != instance.types.len()
-            || scheme
-                .vars
-                .iter()
-                .any(|v| !class.params.iter().any(|p| p.id == v.id))
-        {
+        if class.params.len() != instance.types.len() {
             return None;
         }
+        // The method's own variables (`a` in GFinite's `fromGFinite :: f a ->
+        // Integer`, random) stay quantified, with the method's constraints on
+        // them: checked against that, `fromGFinite = const 0` has its `0` at
+        // `Integer`, where checked bare the literal had defaulted to `Int`.
+        let own_vars: Vec<TyVar> = scheme
+            .vars
+            .iter()
+            .filter(|v| !class.params.iter().any(|p| p.id == v.id))
+            .cloned()
+            .collect();
+        // Only for an instance without a context: with one, the method body's
+        // scoped head variables must keep tracing to the context's
+        // dictionaries (`sumSize :: Tagged a` under `(GSum arity a, …) =>`),
+        // which checking against a quantified signature loses.
+        if !own_vars.is_empty() && !instance.constraints.is_empty() {
+            return None;
+        }
+        let own_constraints: Vec<Constraint> = scheme
+            .constraints
+            .iter()
+            .filter(|c| {
+                !c.args.is_empty()
+                    && c.args.iter().all(|a| {
+                        a.free_vars()
+                            .iter()
+                            .all(|v| own_vars.iter().any(|o| o.id == v.id))
+                    })
+            })
+            .cloned()
+            .collect();
+        // Constraints mentioning the class's own variables are the class's.
         let mut subst = Subst::new();
         for (p, t) in class.params.iter().zip(&instance.types) {
             subst.insert(p, t.clone());
@@ -10410,10 +10442,30 @@ impl TyCtxt {
         // them to this instance's copies.
         let ty = subst.apply(&scheme.ty);
         let head_vars: Vec<TyVar> = instance.types.iter().flat_map(|t| t.free_vars()).collect();
-        ty.free_vars()
-            .iter()
-            .all(|v| head_vars.iter().any(|h| h.id == v.id))
-            .then_some(ty)
+        let only_known = ty.free_vars().iter().all(|v| {
+            head_vars.iter().any(|h| h.id == v.id) || own_vars.iter().any(|o| o.id == v.id)
+        });
+        // A constraint on a method variable that also involves other ones is
+        // not modelled here: leave the method to be checked bare.
+        let constraints_whole = scheme.constraints.iter().all(|c| {
+            own_constraints.contains(c)
+                || c.args.iter().all(|a| {
+                    a.free_vars()
+                        .iter()
+                        .all(|v| !own_vars.iter().any(|o| o.id == v.id))
+                })
+        });
+        // Constrained method variables (`walkM :: Monad m => …`) are left
+        // to the bare check too: a quantified signature with a constraint
+        // changes how the method takes its dictionary (eager IO model).
+        if !own_constraints.is_empty() {
+            return None;
+        }
+        (only_known && constraints_whole).then_some(Scheme {
+            vars: own_vars,
+            constraints: own_constraints,
+            ty,
+        })
     }
 
     fn guide_instance_method_type(&mut self, instance: &InstanceDef, method: &ValueDef) {

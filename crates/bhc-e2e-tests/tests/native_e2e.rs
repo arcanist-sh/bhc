@@ -4424,3 +4424,20 @@ fn test_tier2_qualified_ap_native() {
 fn test_tier2_mconcat_dict_native() {
     run_native_test("tier2_functions/mconcat_dict", Profile::Default);
 }
+
+/// A class method with variables of its own is checked at the class's type
+/// in an instance.
+#[test]
+fn test_tier2_instance_method_own_vars_native() {
+    run_native_test("tier2_functions/instance_method_own_vars", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.ByteString.Internal.View): the `PS`
+/// constructor and pattern.
+#[test]
+fn test_tier3_bytestring_ps_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_ps", Profile::Default);
+}

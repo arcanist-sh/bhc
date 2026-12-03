@@ -251,7 +251,7 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // (`retarget_multi_local`): its variables do not denote the image.
     let mut kept: FxHashSet<u32> = FxHashSet::default();
     if !is_imported {
-        multi_local_vars(&body, &own, spans, &mut kept);
+        several_types_vars(&body, &own, spans, ctx.sig_var_origins, &image, &mut kept);
         kept.remove(&tv.id);
     }
     let is_kept = |v: &TyVar| kept.contains(&signature_var(v.id, ctx.sig_var_origins));
@@ -401,12 +401,14 @@ fn signature_var(mut id: u32, origins: &FxHashMap<u32, u32>) -> u32 {
     id
 }
 
-/// The variables of each non-recursive local of `body` quantified over
+/// The variables of each local of `body` quantified over
 /// several, all of whose occurrences have a concrete type under `own`.
-fn multi_local_vars(
+fn several_types_vars(
     body: &Expr,
     own: &Subst,
     resolved: &FxHashMap<Span, Ty>,
+    origins: &FxHashMap<u32, u32>,
+    image: &Ty,
     out: &mut FxHashSet<u32>,
 ) {
     let mut locals: FxHashMap<VarId, Ty> = FxHashMap::default();
@@ -414,19 +416,47 @@ fn multi_local_vars(
     locals.retain(|_, t| {
         let mut vars = Vec::new();
         collect_tyvars(t, &mut vars);
-        vars.len() > 1
+        !vars.is_empty()
     });
+    // A one-variable local is kept when a use is at another type than the
+    // enclosing function's image: mapped to the image like the rest, it
+    // otherwise already has the right types.
+    let mut differs: FxHashSet<VarId> = FxHashSet::default();
     visit_occurrences(body, &mut |v, span| {
-        let concrete = resolved
-            .get(&span)
-            .is_some_and(|t| !has_free_tyvar(&own.apply(t)));
-        if !concrete {
+        let Some(local_ty) = locals.get(&v.id) else {
+            return;
+        };
+        let mut quantified = Vec::new();
+        collect_tyvars(local_ty, &mut quantified);
+        let fits = resolved.get(&span).is_some_and(|t| {
+            // Concrete, or a recursive use at the local's own variables.
+            let mut free = Vec::new();
+            collect_tyvars(&own.apply(t), &mut free);
+            free.iter().all(|f| {
+                let sig = signature_var(f.id, origins);
+                quantified.iter().any(|q| q.id == sig)
+            })
+        });
+        if !fits {
             locals.remove(&v.id);
+            return;
+        }
+        let mut m = Subst::new();
+        let used_at = resolved.get(&span).map(|t| expand_string(&own.apply(t)));
+        if let Some(used_at) = used_at.filter(|t| !has_free_tyvar(t)) {
+            if match_ty(&expand_string(local_ty), &used_at, &mut m)
+                && quantified.iter().any(|q| m.get(q) != Some(image))
+            {
+                differs.insert(v.id);
+            }
         }
     });
-    for t in locals.values() {
+    for (id, t) in &locals {
         let mut vars = Vec::new();
         collect_tyvars(t, &mut vars);
+        if vars.len() == 1 && !differs.contains(id) {
+            continue;
+        }
         out.extend(vars.iter().map(|v| v.id));
     }
 }
@@ -1252,24 +1282,31 @@ fn type_arg(x: &mut Expr, p: &Ty, env: &mut FxHashMap<VarId, Ty>) {
 /// A let-bound class-polymorphic function (`let f x = x * x in map f xs` at
 /// `Integer`): give it a specialized copy, bound right after it, for each
 /// concrete type its uses in the body need, and point those uses at the copy.
-/// Non-recursive lets only.
+/// A self-recursive one calls its own copy; mutually recursive ones are left.
 fn specialize_local_let(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
     let Expr::Let(bind, body, span) = e else {
         return;
     };
-    let Bind::NonRec(v, rhs) = bind.as_ref() else {
-        return;
+    let (v, rhs, is_rec): (&Var, &Expr, bool) = match bind.as_ref() {
+        Bind::NonRec(v, rhs) => (v, rhs, false),
+        // A self-recursive helper; a mutually recursive group is left alone.
+        Bind::Rec(bs) => match bs.as_slice() {
+            [(v, rhs)] => (v, rhs, true),
+            _ => return,
+        },
     };
     let mut vars: Vec<TyVar> = Vec::new();
     collect_tyvars(&v.ty, &mut vars);
     if vars.is_empty() || !uses_class_builtin(rhs) {
         return;
     }
-    let (v, rhs) = (v.clone(), (**rhs).clone());
+    let (v, rhs) = (v.clone(), rhs.clone());
     // image (as a string key) -> copy binder; new lets to add.
     let mut copies: FxHashMap<String, Var> = FxHashMap::default();
     let mut new_binds: Vec<(Var, Expr)> = Vec::new();
-    if let [tv] = vars.as_slice() {
+    // Inside a copy, a one-variable local still has its variable only when its
+    // uses differ (`several_types_vars` kept it).
+    if let ([tv], None) = (vars.as_slice(), subst) {
         retarget_local(body, &v, tv, &rhs, subst, ctx, &mut copies, &mut new_binds);
     } else {
         let local = MultiLocal {
@@ -1285,13 +1322,58 @@ fn specialize_local_let(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
     }
     let mut inner = std::mem::replace(body.as_mut(), Expr::Type(Ty::Error, *span));
     for (cv, cr) in new_binds.into_iter().rev() {
-        inner = Expr::Let(
-            Box::new(Bind::NonRec(cv, Box::new(cr))),
-            Box::new(inner),
-            *span,
-        );
+        let copy = if is_rec {
+            Bind::Rec(vec![(cv, Box::new(cr))])
+        } else {
+            Bind::NonRec(cv, Box::new(cr))
+        };
+        inner = Expr::Let(Box::new(copy), Box::new(inner), *span);
     }
     **body = inner;
+}
+
+/// In the body of a self-recursive local's copy `cv`, the local `v` is the
+/// copy. (Recursion at another type, which takes a signature, would be
+/// miscalled; it keeps the generic binding when its type says so.)
+fn call_the_copy(e: &mut Expr, v: &Var, cv: &Var) {
+    match e {
+        Expr::Var(occ, _) if occ.id == v.id => {
+            if has_free_tyvar(&occ.ty)
+                || matches!(occ.ty, Ty::Error)
+                || expand_string(&occ.ty) == expand_string(&cv.ty)
+            {
+                *occ = cv.clone();
+            }
+        }
+        Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+        Expr::App(f, x, _) => {
+            call_the_copy(f, v, cv);
+            call_the_copy(x, v, cv);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => call_the_copy(f, v, cv),
+        Expr::Let(bind, body, _) => {
+            match bind.as_mut() {
+                Bind::NonRec(_, r) => call_the_copy(r, v, cv),
+                Bind::Rec(bs) => {
+                    for (_, r) in bs {
+                        call_the_copy(r, v, cv);
+                    }
+                }
+            }
+            call_the_copy(body, v, cv);
+        }
+        Expr::Case(sc, alts, _, _) => {
+            call_the_copy(sc, v, cv);
+            for a in alts {
+                call_the_copy(&mut a.rhs, v, cv);
+            }
+        }
+    }
 }
 
 /// A local binding quantified over several type variables, as
@@ -1361,6 +1443,7 @@ fn retarget_multi_local(
                 let name = Symbol::intern(&format!("{}$$num{}", local.v.name.as_str(), id.index()));
                 let cv = Var::new(name, id, s2.apply(&local.v.ty));
                 let mut copy = substitute(&retyped, &s2);
+                call_the_copy(&mut copy, local.v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());
                 propagate(&mut copy, &mut FxHashMap::default());
                 redirect(&mut copy, Some(&s2), ctx);
@@ -1463,6 +1546,7 @@ fn retarget_local(
                 let name = Symbol::intern(&format!("{}$$num{}", v.name.as_str(), id.index()));
                 let cv = Var::new(name, id, s2.apply(&v.ty));
                 let mut copy = substitute(rhs, &s2);
+                call_the_copy(&mut copy, v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());
                 propagate(&mut copy, &mut FxHashMap::default());
                 redirect(&mut copy, Some(&s2), ctx);

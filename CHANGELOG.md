@@ -323,6 +323,9 @@ All notable changes to BHC are recorded here. The format follows
 - A local function polymorphic in several numeric types (`go :: (Integral a,
   Num b) => a -> b`) used at two of them in one function answered addresses
   and garbage doubles.
+- A self-recursive local function used at a numeric type other than `Int`, or
+  at several (`pw b k = if k == 0 then 1 else b * pw b (k - 1)` at `Integer`),
+  crashed or answered addresses.
 - A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
   also over several lines and in case alternatives) did not parse.
 - With ScopedTypeVariables an instance head's variables scope over its

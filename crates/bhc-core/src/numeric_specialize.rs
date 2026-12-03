@@ -51,6 +51,7 @@ pub fn specialize_numeric(
     resolved: &FxHashMap<Span, Ty>,
     sig_var_origins: &FxHashMap<u32, u32>,
     imported: &FxHashMap<String, (Var, Expr)>,
+    imported_types: &FxHashMap<String, std::sync::Arc<ModuleTypes>>,
 ) -> usize {
     if std::env::var_os("BHC_NO_NUMSPEC").is_some() {
         return 0;
@@ -68,9 +69,13 @@ pub fn specialize_numeric(
             }
         }
     }
+    let no_types = ModuleTypes::default();
     let mut ctx = Ctx {
         top,
         imported,
+        imported_types,
+        no_types: &no_types,
+        own: (resolved, sig_var_origins),
         resolved,
         sig_var_origins,
         memo: FxHashMap::default(),
@@ -98,10 +103,67 @@ pub fn specialize_numeric(
     created
 }
 
+/// What a module's checker recorded about its class-polymorphic bindings,
+/// saved with their bodies so that a copy made in another module has it
+/// ([`numeric_types`]).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModuleTypes {
+    /// The checker's type of each occurrence in those bindings, by span.
+    pub resolved: FxHashMap<Span, Ty>,
+    /// `TypedModule::sig_var_origins`, for the variables in `resolved`.
+    pub sig_var_origins: FxHashMap<u32, u32>,
+}
+
+/// The [`ModuleTypes`] of `bindings`: only the bindings that are quantified
+/// and use a class-sensitive builtin, which are the ones copied.
+#[must_use]
+pub fn numeric_types(
+    bindings: &[Bind],
+    resolved: &FxHashMap<Span, Ty>,
+    sig_var_origins: &FxHashMap<u32, u32>,
+) -> ModuleTypes {
+    let mut out = ModuleTypes::default();
+    let mut add = |v: &Var, body: &Expr| {
+        let mut vars = Vec::new();
+        collect_tyvars(&v.ty, &mut vars);
+        if vars.is_empty() || !uses_class_builtin(body) {
+            return;
+        }
+        visit_occurrences(body, &mut |_, span| {
+            let Some(t) = resolved.get(&span) else { return };
+            let mut named = Vec::new();
+            collect_tyvars(t, &mut named);
+            for tv in named {
+                let mut id = tv.id;
+                while let Some(&next) = sig_var_origins.get(&id) {
+                    if next == id || out.sig_var_origins.insert(id, next).is_some() {
+                        break;
+                    }
+                    id = next;
+                }
+            }
+            out.resolved.insert(span, t.clone());
+        });
+    };
+    for bind in bindings {
+        match bind {
+            Bind::NonRec(v, e) => add(v, e),
+            Bind::Rec(bs) => bs.iter().for_each(|(v, e)| add(v, e)),
+        }
+    }
+    out
+}
+
 struct Ctx<'a> {
     top: FxHashMap<VarId, (Var, Expr)>,
     /// Imported bindings by name (`.bhc` sidecars); see the module docs.
     imported: &'a FxHashMap<String, (Var, Expr)>,
+    /// The checker's types for the imported bindings, by name.
+    imported_types: &'a FxHashMap<String, std::sync::Arc<ModuleTypes>>,
+    no_types: &'a ModuleTypes,
+    /// This module's own `resolved` and `sig_var_origins`. The fields of
+    /// those names are the ones of the module whose body is being copied.
+    own: (&'a FxHashMap<Span, Ty>, &'a FxHashMap<u32, u32>),
     resolved: &'a FxHashMap<Span, Ty>,
     /// The type checker's map from a signature's checking copy's variables
     /// to the signature's own (`TypedModule::sig_var_origins`).
@@ -172,6 +234,22 @@ fn redirect(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
 /// The specialized copy of `v`'s binding for the concrete occurrence type
 /// `occ`, when it needs one.
 fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
+    let caller = (ctx.resolved, ctx.sig_var_origins);
+    let is_own = ctx.top.get(&v.id).is_some_and(|(o, _)| o.name == v.name);
+    (ctx.resolved, ctx.sig_var_origins) = if is_own {
+        ctx.own
+    } else {
+        let types = ctx.imported_types.get(v.name.as_str());
+        let types = types.map_or(ctx.no_types, |t| t.as_ref());
+        (&types.resolved, &types.sig_var_origins)
+    };
+    let spec = specialize_from_home(v, occ, ctx);
+    (ctx.resolved, ctx.sig_var_origins) = caller;
+    spec
+}
+
+/// [`specialize_at`], with the checker's types of the binding's own module.
+fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // By id, validated by name (inside a copy of an imported body the ids
     // are the source module's); else an imported binding by name.
     let local = ctx
@@ -187,13 +265,13 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     let mut vars: Vec<TyVar> = Vec::new();
     collect_tyvars(&orig.ty, &mut vars);
     if vars.len() > 1 {
-        // Several quantified variables: only for this module's own bindings,
-        // whose occurrences have resolved types to copy from.
-        return if is_imported {
-            None
-        } else {
-            specialize_multi(&orig, &body, &vars, occ, ctx)
-        };
+        // Several quantified variables: only with the checker's types of the
+        // body's occurrences to copy from. An imported body must use a
+        // class-sensitive builtin itself (see below).
+        if is_imported && (ctx.resolved.is_empty() || !uses_class_builtin(&body)) {
+            return None;
+        }
+        return specialize_multi(&orig, &body, &vars, occ, is_imported, ctx);
     }
     let [tv] = vars.as_slice() else { return None };
     let mut m = Subst::new();
@@ -238,22 +316,23 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     let mut own = Subst::new();
     own.insert(tv, image.clone());
     // And the checker's copies of it, which `checked_ty`s are written in.
-    // (An imported body has none: `checked_ty` is not serialized.)
     for (copy_id, sig_id) in ctx.sig_var_origins {
         if *sig_id == tv.id {
             own.insert(&TyVar::new(*copy_id, tv.kind.clone()), image.clone());
         }
     }
-    // An imported body's spans are another file's: they say nothing here.
-    let no_spans = FxHashMap::default();
-    let spans = if is_imported { &no_spans } else { ctx.resolved };
     // A local helper of several variables gets copies of its own
     // (`retarget_multi_local`): its variables do not denote the image.
     let mut kept: FxHashSet<u32> = FxHashSet::default();
-    if !is_imported {
-        several_types_vars(&body, &own, spans, ctx.sig_var_origins, &image, &mut kept);
-        kept.remove(&tv.id);
-    }
+    several_types_vars(
+        &body,
+        &own,
+        ctx.resolved,
+        ctx.sig_var_origins,
+        &image,
+        &mut kept,
+    );
+    kept.remove(&tv.id);
     let is_kept = |v: &TyVar| kept.contains(&signature_var(v.id, ctx.sig_var_origins));
     let mut subst = Subst::new();
     for bv in body_vars {
@@ -261,7 +340,7 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
             subst.insert(&bv, image.clone());
         }
     }
-    keep_checked_types(&body, &mut subst, spans, &kept, ctx.sig_var_origins);
+    keep_checked_types(&body, &mut subst, ctx.resolved, &kept, ctx.sig_var_origins);
     subst.insert(tv, image.clone());
     for (copy_id, sig_id) in ctx.sig_var_origins {
         if *sig_id == tv.id {
@@ -538,6 +617,7 @@ fn specialize_multi(
     body: &Expr,
     vars: &[TyVar],
     occ: &Ty,
+    is_imported: bool,
     ctx: &mut Ctx,
 ) -> Option<Var> {
     let mut m = Subst::new();
@@ -550,6 +630,12 @@ fn specialize_multi(
         .collect::<Option<_>>()?;
     if images.iter().any(has_free_tyvar)
         || !images.iter().any(|image| copy_needed(image, body, ctx))
+    {
+        return None;
+    }
+    if is_imported
+        && !images.iter().any(is_numeric)
+        && !(images.iter().any(is_machine_int) && converts_from_variable(body))
     {
         return None;
     }

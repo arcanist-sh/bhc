@@ -430,6 +430,9 @@ fn report_diagnostics(module: &str, diagnostics: &[bhc_diagnostics::Diagnostic],
     }
 }
 
+/// The checker's types saved with imported bodies, by binding name.
+type ImportedTypes = FxHashMap<String, std::sync::Arc<bhc_core::numeric_specialize::ModuleTypes>>;
+
 /// Warnings shown unless a flag turns them off: what bhc printed before
 /// warnings had flags.
 const DEFAULT_WARNINGS: &[&str] = &[
@@ -2103,6 +2106,11 @@ impl Compiler {
                 &newtypes,
                 &imports,
                 &core.constructors,
+                &bhc_core::numeric_specialize::numeric_types(
+                    &core.bindings,
+                    &typed.resolved_expr_types,
+                    &typed.sig_var_origins,
+                ),
             );
         }
         // Monomorphization can only fire if some occurrence has a GROUND result
@@ -2124,11 +2132,12 @@ impl Compiler {
             .resolved_expr_types
             .values()
             .any(Self::mentions_numeric_ty);
+        let mut loaded_types = ImportedTypes::default();
         let mut loaded_bodies: Option<FxHashMap<String, (bhc_core::Var, Expr)>> = None;
         let mono = if maybe_concrete_monad && std::env::var_os("BHC_NO_MONO").is_none() {
             // Load the transported bodies and type expansions of imported modules,
             // so the pass can specialize an imported writer at an imported newtype.
-            let (imported_bodies, imported_newtypes, imported_cons) =
+            let (imported_bodies, imported_newtypes, imported_cons, imported_types) =
                 self.load_imported_core_bodies(hir);
             for (name, def) in imported_newtypes {
                 newtypes.entry(name).or_insert(def);
@@ -2150,6 +2159,7 @@ impl Compiler {
                 &newtypes,
             );
             loaded_bodies = Some(imported_bodies);
+            loaded_types = imported_types;
             n
         } else {
             0
@@ -2168,7 +2178,7 @@ impl Compiler {
         if loaded_bodies.is_none()
             && (mentions_numeric || Self::calls_imported_show_poly(&core, lower_ctx))
         {
-            let (bodies, _, imported_cons) = self.load_imported_core_bodies(hir);
+            let (bodies, _, imported_cons, imported_types) = self.load_imported_core_bodies(hir);
             // A copy may build the source module's private constructors.
             for con in imported_cons {
                 if !core.constructors.iter().any(|c| c.name == con.name) {
@@ -2176,12 +2186,14 @@ impl Compiler {
                 }
             }
             loaded_bodies = Some(bodies);
+            loaded_types = imported_types;
         }
         let numspec = bhc_core::numeric_specialize::specialize_numeric(
             &mut core,
             &typed.resolved_expr_types,
             &typed.sig_var_origins,
             &loaded_bodies.unwrap_or_default(),
+            &loaded_types,
         );
         if numspec > 0 {
             debug!(specialized = numspec, "numeric specialization complete");
@@ -2245,14 +2257,20 @@ impl Compiler {
         newtypes: &FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)>,
         imports: &[String],
         constructors: &[bhc_core::CoreConstructor],
+        types: &bhc_core::numeric_specialize::ModuleTypes,
     ) {
         let expansions: Vec<(bhc_intern::Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)> = newtypes
             .iter()
             .map(|(name, (params, ty))| (*name, params.clone(), ty.clone()))
             .collect();
-        let Ok(bytes) = bincode::serialize(&(bindings, &expansions, imports, constructors)) else {
+        let Ok(mut bytes) = bincode::serialize(&(bindings, &expansions, imports, constructors))
+        else {
             return;
         };
+        // Appended: a reader without it, and a file without it, still work.
+        if let Ok(types) = bincode::serialize(types) {
+            bytes.extend(types);
+        }
         if let Some(hidir) = hidir {
             let path = Self::core_sidecar_path(hidir, module_name);
             if let Some(parent) = path.parent() {
@@ -2472,6 +2490,7 @@ impl Compiler {
         FxHashMap<String, (bhc_core::Var, Expr)>,
         FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)>,
         Vec<bhc_core::CoreConstructor>,
+        ImportedTypes,
     ) {
         type Sidecar = (
             Vec<Bind>,
@@ -2483,6 +2502,7 @@ impl Compiler {
         let mut expansions: FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)> =
             FxHashMap::default();
         let mut constructors: Vec<bhc_core::CoreConstructor> = Vec::new();
+        let mut types = ImportedTypes::default();
         let mut dirs: Vec<&Utf8PathBuf> = Vec::new();
         if let Some(ref hidir) = self.session.options.output_interface_dir {
             dirs.push(hidir);
@@ -2514,10 +2534,14 @@ impl Compiler {
                 }
             }
             let Some(bytes) = found else { continue };
-            let Ok((mut binds, nts, imports, cons)) = bincode::deserialize::<Sidecar>(&bytes)
+            let mut rest: &[u8] = &bytes;
+            let Ok((mut binds, nts, imports, cons)) =
+                bincode::deserialize_from::<_, Sidecar>(&mut rest)
             else {
                 continue;
             };
+            let module_types: std::sync::Arc<bhc_core::numeric_specialize::ModuleTypes> =
+                std::sync::Arc::new(bincode::deserialize_from(&mut rest).unwrap_or_default());
             constructors.extend(cons);
             for imp in imports {
                 if !visited.contains(&imp) {
@@ -2532,20 +2556,28 @@ impl Compiler {
             // codegen (which keys functions by VarId) never confuses an imported
             // body's internal var with a local one.
             bhc_core::monomorphize::refresh_var_ids(&mut binds);
+            let mut add = |v: bhc_core::Var, e: Expr| {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    out.entry(v.name.to_string())
+                {
+                    if !module_types.resolved.is_empty() {
+                        types.insert(v.name.to_string(), std::sync::Arc::clone(&module_types));
+                    }
+                    slot.insert((v, e));
+                }
+            };
             for b in binds {
                 match b {
-                    Bind::NonRec(v, e) => {
-                        out.entry(v.name.to_string()).or_insert((v, *e));
-                    }
+                    Bind::NonRec(v, e) => add(v, *e),
                     Bind::Rec(bs) => {
                         for (v, e) in bs {
-                            out.entry(v.name.to_string()).or_insert((v, *e));
+                            add(v, *e);
                         }
                     }
                 }
             }
         }
-        (out, expansions, constructors)
+        (out, expansions, constructors, types)
     }
 
     fn check_escape_analysis(&self, core: &CoreModule) -> CompileResult<()> {

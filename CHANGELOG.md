@@ -326,6 +326,9 @@ All notable changes to BHC are recorded here. The format follows
 - A self-recursive local function used at a numeric type other than `Int`, or
   at several (`pw b k = if k == 0 then 1 else b * pw b (k - 1)` at `Integer`),
   crashed or answered addresses.
+- The same for functions imported from a library: a module's `.bhc` body file
+  now carries the checker's types of its class-polymorphic functions, and an
+  imported function of several type variables is copied at numeric types.
 - A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
   also over several lines and in case alternatives) did not parse.
 - With ScopedTypeVariables an instance head's variables scope over its

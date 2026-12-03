@@ -414,3 +414,64 @@ fn reexported_synonym_used_qualified_expands() {
     assert!(run.status.success(), "prog failed: {run:?}");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "x3\n|\n");
 }
+
+/// Class-polymorphic numeric functions of a separately compiled module, at
+/// `Integer`, `Int` and `Double`: a copy made in the importing module takes
+/// its types from the library's saved checker types. Arithmetic at the result
+/// type, two type variables, and a recursive local helper went wrong.
+#[test]
+fn imported_numeric_functions_at_several_types() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("NumLib.hs"),
+        concat!(
+            "module NumLib where\n",
+            "\n",
+            "plus :: Integral i => i -> Int\n",
+            "plus n = fromIntegral n + 1\n",
+            "\n",
+            "dbl :: Integral i => i -> Double\n",
+            "dbl n = fromIntegral n\n",
+            "\n",
+            "conv :: (Integral a, Num b) => a -> b\n",
+            "conv x = fromIntegral x * 2\n",
+            "\n",
+            "pw :: Num a => a -> Int -> a\n",
+            "pw b k = go b k\n",
+            "  where\n",
+            "    go c j = if j == 0 then 1 else c * go c (j - 1)\n",
+        ),
+    )
+    .expect("write NumLib.hs");
+    std::fs::write(
+        root.join("Main.hs"),
+        concat!(
+            "module Main where\n",
+            "\n",
+            "import NumLib\n",
+            "\n",
+            "main :: IO ()\n",
+            "main = do\n",
+            "  print (plus (5 :: Integer), plus (5 :: Int))\n",
+            "  print (dbl (5 :: Int), dbl (5 :: Integer))\n",
+            "  print (conv (5 :: Integer) :: Int, conv (5 :: Int) :: Double)\n",
+            "  print (pw (2 :: Integer) 70, pw (1.5 :: Double) 2)\n",
+        ),
+    )
+    .expect("write Main.hs");
+    std::fs::create_dir(root.join("o")).expect("odir");
+    let dirs = ["--odir", "o", "--hidir", "o", "--package-db", "o"];
+    bhc(root, &[&["-c", "NumLib.hs"], &dirs[..]].concat());
+    bhc(root, &[&["-c", "Main.hs"], &dirs[..]].concat());
+    bhc(
+        root,
+        &["o/NumLib.o", "o/Main.o", "-o", "prog", "--package-db", "o"],
+    );
+    let run = Command::new(root.join("prog")).output().expect("prog runs");
+    assert!(run.status.success(), "prog failed: {run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "(6,6)\n(5.0,5.0)\n(10,10.0)\n(1180591620717411303424,2.25)\n"
+    );
+}

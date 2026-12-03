@@ -3646,6 +3646,25 @@ impl TyCtxt {
                 // (t a) -> Maybe (c (t' a))`, `gcast2 :: c (t a b) -> Maybe (c
                 // (t' a b))`. Their `Typeable` constraints are met in
                 // hir-to-core, from the types at the occurrence.
+                // `Data.List`'s `generic*`: `Integral i`, which bhc's scheme
+                // leaves off as `fromIntegral`'s does.
+                "genericLength" | "genericTake" | "genericDrop" | "genericSplitAt"
+                | "genericIndex" | "genericReplicate" => {
+                    let elem = Ty::Var(a.clone());
+                    let i = Ty::Var(b.clone());
+                    let list = Ty::List(Box::new(elem.clone()));
+                    let ty = match name {
+                        "genericLength" => Ty::fun(list, i),
+                        "genericSplitAt" => Ty::fun(
+                            i,
+                            Ty::fun(list.clone(), Ty::Tuple(vec![list.clone(), list])),
+                        ),
+                        "genericIndex" => Ty::fun(list, Ty::fun(i, elem)),
+                        "genericReplicate" => Ty::fun(i, Ty::fun(elem, list)),
+                        _ => Ty::fun(i, Ty::fun(list.clone(), list)),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone()], ty)
+                }
                 "gcast" | "gcast1" | "gcast2" => {
                     let k1 = Kind::star_to_star();
                     let c = TyVar::new(0xFFFF_00F5, k1.clone());

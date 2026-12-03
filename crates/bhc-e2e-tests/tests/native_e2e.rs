@@ -4281,6 +4281,37 @@ fn test_tier2_semigroup_stimes_native() {
     run_native_test("tier2_functions/semigroup_stimes", Profile::Default);
 }
 
+/// An `SCC` pragma before an expression, and a parenthesised infix definition
+/// with further arguments.
+#[test]
+fn test_tier2_parse_scc_paren_infix_native() {
+    run_native_test("tier2_functions/parse_scc_paren_infix", Profile::Default);
+}
+
+/// `import M qualified as X`, and a `(.., P)` export subspecification.
+#[test]
+fn test_tier2_import_qualified_post_native() {
+    run_native_test("tier2_functions/import_qualified_post", Profile::Default);
+}
+
+/// `sconcat` at a type variable with a `Semigroup` dictionary in scope.
+#[test]
+fn test_tier2_sconcat_at_variable_native() {
+    run_native_test("tier2_functions/sconcat_at_variable", Profile::Default);
+}
+
+/// `Data.List`'s `generic*` functions at known integral types.
+#[test]
+fn test_tier2_data_list_generic_native() {
+    run_native_test("tier2_functions/data_list_generic", Profile::Default);
+}
+
+/// The Prelude's folds through a qualified `Data.Foldable`.
+#[test]
+fn test_tier2_data_foldable_qualified_native() {
+    run_native_test("tier2_functions/data_foldable_qualified", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

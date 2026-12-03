@@ -203,6 +203,23 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_prefix_expr_guarded(&mut self) -> ParseResult<Expr> {
+        // A cost-centre annotation on an expression, `{-# SCC "f" #-} do …`
+        // (base64-bytestring), says nothing to bhc.
+        while let Some(TokenKind::Pragma(content)) = self.current_kind() {
+            let word = content
+                .trim_start_matches("{-#")
+                .trim_start()
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if !matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SCC" | "CORE" | "GENERATED"
+            ) {
+                break;
+            }
+            self.advance();
+        }
         if let Some(tok) = self.current() {
             // Handle prefix negation - lexer produces TokenKind::Minus for standalone `-`
             let is_minus = matches!(&tok.node.kind, TokenKind::Minus)

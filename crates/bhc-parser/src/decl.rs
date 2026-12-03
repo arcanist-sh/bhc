@@ -530,6 +530,14 @@ impl<'src> Parser<'src> {
         self.expect(&TokenKind::LParen)?;
 
         if self.eat(&TokenKind::DotDot) {
+            // `(.., P)`: all the constructors, with pattern synonyms bundled
+            // (resourcet's `ReleaseType (.., ReleaseException)`).
+            while self.eat(&TokenKind::Comma) {
+                if self.check(&TokenKind::RParen) {
+                    break;
+                }
+                self.parse_ident_or_con()?;
+            }
             self.expect(&TokenKind::RParen)?;
             return Ok(vec![]); // (..) means all
         }
@@ -615,7 +623,7 @@ impl<'src> Parser<'src> {
             self.advance();
         }
 
-        let qualified = self.eat(&TokenKind::Qualified);
+        let mut qualified = self.eat(&TokenKind::Qualified);
 
         // PackageImports: `import [qualified] "pkg-name" Module`. BHC resolves
         // modules by name, so skip the package-name string literal.
@@ -624,6 +632,9 @@ impl<'src> Parser<'src> {
         }
 
         let module = self.parse_module_name()?;
+
+        // ImportQualifiedPost: `import Data.List qualified as L`.
+        qualified |= self.eat(&TokenKind::Qualified);
 
         // Check for "as Alias" - 'as' is a context-sensitive keyword
         let alias = if self.eat_ident_str("as") {
@@ -1011,6 +1022,13 @@ impl<'src> Parser<'src> {
                         | TokenKind::Tilde
                     );
                 if is_pattern_start {
+                    // `` (r `mkQ` br) a = … `` (syb): an infix definition in
+                    // parentheses, with further arguments.
+                    let saved = self.pos;
+                    if let Some((op_name, pats)) = self.try_paren_infix_lhs() {
+                        return self.finish_paren_infix_def(start, doc.clone(), op_name, pats);
+                    }
+                    self.pos = saved;
                     // Could be a pattern binding `(a, b) = expr` OR an infix
                     // operator definition whose first operand is parenthesized,
                     // e.g. `(W a) <> (W b) = rhs`. Speculatively parse the
@@ -1341,6 +1359,60 @@ impl<'src> Parser<'src> {
     /// that both `W a <> W b = ...` and `(W a) <> (W b) = ...` are handled
     /// identically (previously the parenthesized form was misparsed as a
     /// pattern binding, which broke `where`/`let` scoping in the body).
+    /// The left-hand side of an infix definition in parentheses with at
+    /// least one further argument, `` (x `op` y) z … ``: the operator and all
+    /// the patterns. `None` (the position left wherever) when it is not one.
+    fn try_paren_infix_lhs(&mut self) -> Option<(Ident, Vec<Pat>)> {
+        if !self.eat(&TokenKind::LParen) {
+            return None;
+        }
+        let left = self.parse_pattern().ok()?;
+        if !self.is_infix_var_op_start() {
+            return None;
+        }
+        let op_name = self.parse_infix_op().ok()?;
+        let right = self.parse_pattern().ok()?;
+        if !self.eat(&TokenKind::RParen) || !self.is_apat_start() {
+            return None;
+        }
+        let mut pats = vec![left, right];
+        while self.is_apat_start() {
+            pats.push(self.parse_atom_pattern().ok()?);
+        }
+        // Only a definition has a right-hand side next.
+        matches!(self.current_kind(), Some(TokenKind::Eq | TokenKind::Pipe))
+            .then_some((op_name, pats))
+    }
+
+    /// The rest of a definition whose left-hand side [`Self::try_paren_infix_lhs`]
+    /// read.
+    fn finish_paren_infix_def(
+        &mut self,
+        start: Span,
+        doc: Option<DocComment>,
+        op_name: Ident,
+        pats: Vec<Pat>,
+    ) -> ParseResult<Decl> {
+        let rhs = self.parse_binding_rhs()?;
+        let wheres = if self.eat(&TokenKind::Where) {
+            self.parse_local_decls()?
+        } else {
+            vec![]
+        };
+        let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
+        Ok(Decl::FunBind(FunBind {
+            doc,
+            name: op_name,
+            clauses: vec![Clause {
+                pats,
+                rhs,
+                wheres,
+                span,
+            }],
+            span,
+        }))
+    }
+
     fn finish_infix_op_def(
         &mut self,
         start: Span,

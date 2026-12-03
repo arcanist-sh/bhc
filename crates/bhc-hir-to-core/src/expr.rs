@@ -2048,6 +2048,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_generic_list_fn(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
             if let Some(e) = lower_typeable_cast(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -7197,6 +7200,119 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
     }
 }
 
+/// `Data.List`'s `generic*` functions over the `Int` ones, the count (or the
+/// length) converted from or to the integral type the occurrence is at.
+/// They were bound and typed but had no implementation (split's
+/// `genericSplitAt`).
+fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let (module, bare) = match name.as_str().rsplit_once('.') {
+        Some((m, b)) => (Some(m), b),
+        None => (None, name.as_str()),
+    };
+    if !module.is_none_or(|m| matches!(m, "Data.List" | "Data.OldList"))
+        || !matches!(
+            bare,
+            "genericLength"
+                | "genericTake"
+                | "genericDrop"
+                | "genericSplitAt"
+                | "genericIndex"
+                | "genericReplicate"
+        )
+    {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span);
+    // The integral type: the count's, or `genericLength`'s result.
+    let count_ty = occ.as_ref().and_then(|t| match bare {
+        "genericLength" => fun_result(t),
+        "genericIndex" => fun_result(t).and_then(|r| fun_arg(&r)),
+        _ => fun_arg(t),
+    });
+    let is_con =
+        |names: &[&str]| matches!(&count_ty, Some(Ty::Con(c)) if names.contains(&c.name.as_str()));
+    // At a type variable (`Integral i =>`) there is no conversion to call:
+    // leave the stub, whose use is a compile error, not a wrong answer.
+    let fixed = [
+        "Int", "Int8", "Int16", "Int32", "Int64", "Word", "Word8", "Word16", "Word32", "Word64",
+        "Integer",
+    ];
+    if !is_con(&fixed) && !(bare == "genericLength" && is_con(&["Double", "Float"])) {
+        return None;
+    }
+    let (int_ty, integer_ty) = (
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star)),
+    );
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let typed = |n: &str, from: &Ty, to: &Ty| {
+        let ty = Ty::fun(from.clone(), to.clone());
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: ty.clone(),
+                checked_ty: ty,
+            },
+            span,
+        )
+    };
+    let to_int = |e: core::Expr| {
+        if is_con(&["Integer"]) {
+            app(typed("fromIntegral", &integer_ty, &int_ty), e)
+        } else {
+            e
+        }
+    };
+    // The function underneath carries the occurrence's type with the count at
+    // `Int`, and the binders theirs: `show` and friends read them, and an
+    // untyped `take 2 "abc"` printed a list of numbers or an address.
+    let arg = |t: &Option<Ty>| t.as_ref().and_then(fun_arg).unwrap_or(Ty::Error);
+    let res = |t: &Option<Ty>| t.as_ref().and_then(fun_result);
+    let arg1 = arg(&occ);
+    let rest = res(&occ);
+    if bare == "genericLength" {
+        let xs = ctx.fresh_var("$gen_xs", arg1.clone(), span);
+        let len = app(
+            typed("length", &arg1, &int_ty),
+            core::Expr::Var(xs.clone(), span),
+        );
+        let body = match &count_ty {
+            Some(t) if !is_con(&["Int"]) => app(typed("fromIntegral", &int_ty, t), len),
+            _ => len,
+        };
+        return Some(core::Expr::Lam(xs, Box::new(body), span));
+    }
+    let arg2 = arg(&rest);
+    let result = res(&rest).unwrap_or(Ty::Error);
+    let (count_first, under) = match bare {
+        "genericTake" => (true, "take"),
+        "genericDrop" => (true, "drop"),
+        "genericSplitAt" => (true, "splitAt"),
+        "genericReplicate" => (true, "replicate"),
+        _ => (false, "!!"),
+    };
+    let x = ctx.fresh_var("$gen_x", arg1.clone(), span);
+    let y = ctx.fresh_var("$gen_y", arg2.clone(), span);
+    let (xe, ye) = (
+        core::Expr::Var(x.clone(), span),
+        core::Expr::Var(y.clone(), span),
+    );
+    let (f, a1, a2) = if count_first {
+        let f = typed(under, &int_ty, &Ty::fun(arg2, result));
+        (f, to_int(xe), ye)
+    } else {
+        let f = typed(under, &arg1, &Ty::fun(int_ty.clone(), result));
+        (f, xe, to_int(ye))
+    };
+    let body = app(app(f, a1), a2);
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+        span,
+    ))
+}
+
 /// `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): the
 /// value itself, in `Just`, when the two types the occurrence relates have
 /// the same representation (`Typeable` dictionaries,
@@ -7715,21 +7831,11 @@ fn lower_instance_some_many(
     Some(core::Expr::Var(method, span))
 }
 
-/// base's default `stimes n x`, as `foldr1 (<>) (replicate n x)` over the
-/// `<>` of `ty`'s `Semigroup` instance or of the dictionary in scope for it:
-/// the same value, and like base an error for `n <= 0`. Only for a count
-/// that is a machine word (`Int`, or a type left open, which bhc passes as
-/// one); an `Integer` count is left to the stub.
-fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Option<core::Expr> {
-    let count_ty = fun_arg(occ)?;
-    if !matches!(&count_ty, Ty::Var(_) | Ty::Error)
-        && !matches!(&count_ty, Ty::Con(c) if c.name.as_str() == "Int")
-    {
-        return None;
-    }
+/// `<>` at `ty`: its instance's, or at a type variable the `Semigroup`
+/// dictionary in scope's.
+fn semigroup_op(ctx: &mut LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
     let semigroup = Symbol::intern("Semigroup");
-    let op = ctx
-        .resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, ty, span)
+    ctx.resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, ty, span)
         .or_else(|| {
             // At a variable the occurrence's type names afresh (an instance
             // method's body, `Semigroup a =>`): the one `Semigroup` dictionary
@@ -7745,7 +7851,22 @@ fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Opti
                 ctx.class_registry(),
                 span,
             )
-        })?;
+        })
+}
+
+/// base's default `stimes n x`, as `foldr1 (<>) (replicate n x)` over the
+/// `<>` of `ty`'s `Semigroup` instance or of the dictionary in scope for it:
+/// the same value, and like base an error for `n <= 0`. Only for a count
+/// that is a machine word (`Int`, or a type left open, which bhc passes as
+/// one); an `Integer` count is left to the stub.
+fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let count_ty = fun_arg(occ)?;
+    if !matches!(&count_ty, Ty::Var(_) | Ty::Error)
+        && !matches!(&count_ty, Ty::Con(c) if c.name.as_str() == "Int")
+    {
+        return None;
+    }
+    let op = semigroup_op(ctx, ty, span)?;
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
     let n = ctx.fresh_var("$stimes_n", Ty::Error, span);
     let x = ctx.fresh_var("$stimes_x", ty.clone(), span);
@@ -7790,21 +7911,25 @@ fn lower_sconcat_stimes(ctx: &mut LowerContext, name: Symbol, span: Span) -> Opt
         // At a type variable (tagged's `stimes n (Tagged a) = Tagged (stimes
         // n a)` under `Semigroup a`): base's default over the `<>` of the
         // dictionary in scope.
-        return if bare == "stimes" && matches!(ty, Ty::Var(_)) {
-            default_stimes(ctx, &occ, &ty, span)
-        } else {
-            None
-        };
+        if !matches!(ty, Ty::Var(_)) {
+            return None;
+        }
+        if bare == "stimes" {
+            return default_stimes(ctx, &occ, &ty, span);
+        }
+        // `sconcat` there (parsec's `fmap Semigroup.sconcat . sequence`) is
+        // the fold below, over the same `<>`.
+    } else {
+        // The instance's own, given its context's dictionaries (`instance
+        // Semigroup a => Semigroup (Tagged s a)`'s method takes `Semigroup a`).
+        if let Some(own) = ctx.instance_own_method(semigroup, Symbol::intern(bare), &ty, span) {
+            return Some(own);
+        }
+        if bare != "sconcat" {
+            return default_stimes(ctx, &occ, &ty, span);
+        }
     }
-    // The instance's own, given its context's dictionaries (`instance
-    // Semigroup a => Semigroup (Tagged s a)`'s method takes `Semigroup a`).
-    if let Some(own) = ctx.instance_own_method(semigroup, Symbol::intern(bare), &ty, span) {
-        return Some(own);
-    }
-    if bare != "sconcat" {
-        return default_stimes(ctx, &occ, &ty, span);
-    }
-    let op = ctx.resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, &ty, span)?;
+    let op = semigroup_op(ctx, &ty, span)?;
     let ne = ctx.fresh_var("$sconcat_ne", Ty::Error, span);
     // bhc's builtin `sconcat` takes the elements as a list: fold it.
     if arg_is_list {

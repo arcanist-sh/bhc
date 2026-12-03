@@ -8,6 +8,15 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Added
 
+- `import M qualified as X` (ImportQualifiedPost), an `SCC` pragma before an
+  expression, a `(.., P)` export or import subspecification, and a
+  parenthesised infix definition with further arguments, ``(x `op` y) z =``.
+- `Data.List`'s `genericLength`, `genericTake`, `genericDrop`,
+  `genericSplitAt`, `genericIndex` and `genericReplicate`, where the integral
+  type is known; at a type variable they still fail to compile.
+- `sconcat` at a type variable, and `foldr1`, `foldl1`, `any`, `all`, `and`,
+  `or`, `find`, `concat`, `concatMap`, `notElem`, `maximumBy` and `minimumBy`
+  through a qualified `Data.Foldable`.
 - `-DNAME(args)=body` defines a function-like macro, so a package manager
   can pass `MIN_VERSION_<pkg>(major1,major2,minor)` for each dependency (hx
   does, hx#90).

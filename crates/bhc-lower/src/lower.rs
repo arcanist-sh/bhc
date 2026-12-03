@@ -6597,9 +6597,12 @@ fn register_standard_module_exports(
                 // The Prelude's folds reach a user `Foldable` instance too;
                 // `F.sum` (primitive's SmallArray, under `import qualified
                 // Data.Foldable as F`) was a stub that failed codegen.
-                ("Data.Foldable", "sum" | "product" | "maximum" | "minimum" | "elem") => {
-                    Some(export)
-                }
+                (
+                    "Data.Foldable",
+                    "sum" | "product" | "maximum" | "minimum" | "elem" | "notElem" | "any" | "all"
+                    | "and" | "or" | "concat" | "concatMap" | "find" | "foldl1" | "foldr1"
+                    | "maximumBy" | "minimumBy",
+                ) => Some(export),
                 // `length` and `null` are the Prelude's builtins:
                 // `Data.Foldable.length` had no implementation, and
                 // primitive's `length ary` (under `import Data.Foldable as

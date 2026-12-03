@@ -475,3 +475,76 @@ fn imported_numeric_functions_at_several_types() {
         "(6,6)\n(5.0,5.0)\n(10,10.0)\n(1180591620717411303424,2.25)\n"
     );
 }
+
+/// Derived instances of types from a separately compiled module. The
+/// interface did not list the derived `show`s, so `print` of such a value
+/// printed its payload or a blank line.
+#[test]
+fn imported_derived_instances() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("Lib.hs"),
+        concat!(
+            "{-# LANGUAGE GeneralizedNewtypeDeriving #-}\n",
+            "module Lib where\n",
+            "\n",
+            "newtype W a = W a deriving Show\n",
+            "newtype I = I Int deriving (Show, Eq, Ord)\n",
+            "newtype R = R { unR :: Int } deriving Show\n",
+            "newtype N = N Int deriving (Show, Eq, Ord, Num)\n",
+            "data D a = D a deriving Show\n",
+            "data E = E1 [Int] | E2 { ea :: String, eb :: Int } deriving (Show, Eq, Ord)\n",
+            "data C = C1 | C2 | C3 deriving (Show, Eq, Ord, Enum, Bounded)\n",
+        ),
+    )
+    .expect("write Lib.hs");
+    std::fs::write(
+        root.join("Main.hs"),
+        concat!(
+            "module Main where\n",
+            "\n",
+            "import Lib\n",
+            "\n",
+            "main :: IO ()\n",
+            "main = do\n",
+            "  print (W (7 :: Int), W 'c', W (1.5 :: Double))\n",
+            "  print (I 3)\n",
+            "  print (Just (I 3), [R 4])\n",
+            "  print (D (5 :: Int))\n",
+            "  print (E1 [1, 2], E2 {ea = \"x\", eb = -3})\n",
+            "  print (I 3 == I 3, compare (I 1) (I 2), E1 [2] < E2 \"\" 0)\n",
+            "  print ([minBound .. maxBound :: C], C1 < C2)\n",
+            "  print (fromEnum C3, succ C1, E1 [1] == E1 [1])\n",
+            "  print (clamp 5 (N 9), clamp 5 (N (-3)))\n",
+            "\n",
+            "clamp :: Int -> N -> N\n",
+            "clamp hi n = max 0 $ min (N hi) n\n",
+        ),
+    )
+    .expect("write Main.hs");
+    std::fs::create_dir(root.join("o")).expect("odir");
+    let dirs = ["--odir", "o", "--hidir", "o", "--package-db", "o"];
+    bhc(root, &[&["-c", "Lib.hs"], &dirs[..]].concat());
+    bhc(root, &[&["-c", "Main.hs"], &dirs[..]].concat());
+    bhc(
+        root,
+        &["o/Lib.o", "o/Main.o", "-o", "prog", "--package-db", "o"],
+    );
+    let run = Command::new(root.join("prog")).output().expect("prog runs");
+    assert!(run.status.success(), "prog failed: {run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        concat!(
+            "(W 7,W 'c',W 1.5)\n",
+            "I 3\n",
+            "(Just (I 3),[R {unR = 4}])\n",
+            "D 5\n",
+            "(E1 [1,2],E2 {ea = \"x\", eb = -3})\n",
+            "(True,LT,True)\n",
+            "([C1,C2,C3],True)\n",
+            "(2,C2,True)\n",
+            "(N 5,N 0)\n",
+        )
+    );
+}

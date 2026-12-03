@@ -329,6 +329,12 @@ All notable changes to BHC are recorded here. The format follows
 - The same for functions imported from a library: a module's `.bhc` body file
   now carries the checker's types of its class-polymorphic functions, and an
   imported function of several type variables is copied at numeric types.
+- Derived instances of a type from a module compiled with `-c`: `show` printed
+  the payload, an address or a blank line, `==` compared addresses, and an
+  enumeration crashed. Interfaces now list the derived methods (used where one
+  module only has a type of that name).
+- `max`/`min` of a literal and a value of a newtype with a derived `Ord` did not
+  compile where the `compare` was imported.
 - A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
   also over several lines and in case alternatives) did not parse.
 - With ScopedTypeVariables an instance head's variables scope over its

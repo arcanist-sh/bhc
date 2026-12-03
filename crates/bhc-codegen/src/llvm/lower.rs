@@ -37822,6 +37822,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_int_compare(inkwell::IntPredicate::NE, tag, gt, "minmax_a_le_b")
             .map_err(|e| CodegenError::Internal(format!("min/max le: {:?}", e)))?;
+        // As above: a literal is an unboxed scalar (pandoc's `max 0 $ min …` at
+        // a newtype deriving `Num`).
+        let (lhs, rhs) = if lhs.get_type() == rhs.get_type() {
+            (lhs, rhs)
+        } else {
+            (
+                self.value_to_ptr(lhs)?.into(),
+                self.value_to_ptr(rhs)?.into(),
+            )
+        };
         let (on_le, on_gt) = if want_max { (rhs, lhs) } else { (lhs, rhs) };
         let selected = self
             .builder()

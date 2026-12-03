@@ -1003,8 +1003,11 @@ impl Compiler {
             // Instance-method implementations are Core binds named
             // `$instance_{method}_{TypeEnc}` — record them (name + arity)
             // so consumers can declare externs for imported instances.
+            // Derived methods (`$derived_show_T_N`) likewise: codegen finds a
+            // type's by these names, and `==`, `print` or an enumeration of a
+            // type imported under `-c` went by its payload or its address.
             for (name, arity) in &arities {
-                if name.starts_with("$instance_") {
+                if name.starts_with("$instance_") || name.starts_with("$derived_") {
                     iface
                         .instance_methods
                         .push(bhc_interface::InstanceMethodImpl {
@@ -1051,8 +1054,31 @@ impl Compiler {
             .on_phase_start(CompilePhase::Codegen, &unit.module_name);
         let mut seen_symbols = FxHashSet::default();
         let mut imported_symbols: Vec<CompiledSymbol> = Vec::new();
+        // Codegen keys derived methods by the bare type name. Where two modules
+        // have a type of one name (pandoc's two `Cell`s), neither's methods are
+        // declared: one type's would run on the other's values.
+        let derived_type = |name: &str| -> Option<String> {
+            let rest = name.strip_prefix("$derived_")?;
+            let (_, ty) = rest.split_once('_')?;
+            let (ty, counter) = ty.rsplit_once('_')?;
+            counter
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| ty.to_string())
+        };
+        let mut type_owners: FxHashMap<String, FxHashSet<&str>> = FxHashMap::default();
+        for (name, origin, _) in &lower_ctx.interface_symbols {
+            if let Some(ty) = derived_type(name.as_str()) {
+                type_owners.entry(ty).or_default().insert(origin.as_str());
+            }
+        }
+        let ambiguous = |name: &str| {
+            derived_type(name)
+                .and_then(|ty| type_owners.get(&ty))
+                .is_some_and(|owners| owners.len() > 1)
+        };
         for (name, origin, arity) in &lower_ctx.interface_symbols {
-            if seen_symbols.insert(*name) {
+            if !ambiguous(name.as_str()) && seen_symbols.insert(*name) {
                 // A name the loader already qualified (two interfaces export
                 // it) is its own LLVM symbol; qualifying again would produce
                 // `Mod.Mod.name`.

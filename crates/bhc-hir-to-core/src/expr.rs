@@ -1372,7 +1372,19 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     let Some(resolved) = ctx.resolved_expr_ty_opt(span) else {
         return;
     };
+    // Named by the signature's own type variables, so a copy specialized at
+    // `i := Integer` finds them: the checker's `t1 -> t2` named nothing the
+    // specializer substitutes, and `toI :: Integral i => i -> Int; toI n =
+    // fromIntegral n` returned the bignum's address. Codegen acts only where
+    // both sides are concrete, so an unspecialized body is unchanged.
+    let resolved = ctx.to_signature_vars_pub(&resolved);
     if let Ty::Fun(a, r) = &resolved {
+        let simple = |t: &Ty| matches!(t, Ty::Con(_) | Ty::Var(_));
+        let has_var = [a, r].iter().any(|t| matches!(t.as_ref(), Ty::Var(_)));
+        if has_var && simple(a) && simple(r) {
+            v.ty = resolved.clone();
+            return;
+        }
         let is_con = |t: &Ty, name: Option<&str>| matches!(t, Ty::Con(c) if name.is_none_or(|n| c.name.as_str() == n));
         let floating = |t: &Ty| is_con(t, Some("Double")) || is_con(t, Some("Float"));
         if (is_con(a, Some("Integer")) && is_con(r, None))

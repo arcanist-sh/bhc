@@ -4312,6 +4312,13 @@ fn test_tier2_data_foldable_qualified_native() {
     run_native_test("tier2_functions/data_foldable_qualified", Profile::Default);
 }
 
+/// `fromIntegral`, `toInteger` and `realToFrac` at a type variable, in copies
+/// specialized at `Integer` and at `Int`.
+#[test]
+fn test_tier2_polymorphic_conversions_native() {
+    run_native_test("tier2_functions/polymorphic_conversions", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

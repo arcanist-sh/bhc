@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `fromIntegral`, `toInteger` and `realToFrac` at a type variable, within a
+  module: `f :: Integral i => i -> Int; f n = fromIntegral n` returned a
+  heap address at `Integer`, its `Double` counterpart read the integer's
+  bits as a double, and `toInteger` crashed at `Int`.
 - A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
   also over several lines and in case alternatives) did not parse.
 - With ScopedTypeVariables an instance head's variables scope over its

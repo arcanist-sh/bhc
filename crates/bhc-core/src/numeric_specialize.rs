@@ -78,6 +78,7 @@ pub fn specialize_numeric(
         new_bindings: Vec::new(),
         sensitive_ids: FxHashSet::default(),
         sensitive_names: FxHashSet::default(),
+        converting_ids: FxHashSet::default(),
     };
     compute_sensitive(&mut ctx);
     let mut bindings = std::mem::take(&mut module.bindings);
@@ -115,6 +116,9 @@ struct Ctx<'a> {
     /// compiled once at its type variable, and called `md`'s generic body.
     sensitive_ids: FxHashSet<VarId>,
     sensitive_names: FxHashSet<String>,
+    /// Top-level bindings that convert from a type variable, or call one that
+    /// does (see [`needs_conversion_copy`]).
+    converting_ids: FxHashSet<VarId>,
 }
 
 /// Redirect occurrences in `e`. `subst` is `Some` inside a copy being built:
@@ -210,7 +214,10 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // `newTVarWith` counts ids) was copied at `Integer` and the copy broke.
     if !copy_needed(&image, &body, ctx)
         || (is_imported && !uses_class_builtin(&body))
-        || (is_imported && !is_numeric(&image) && !uses_show(&body))
+        || (is_imported
+            && !is_numeric(&image)
+            && !uses_show(&body)
+            && !(is_machine_int(&image) && converts_from_variable(&body)))
     {
         return None;
     }
@@ -232,6 +239,10 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     for bv in body_vars {
         subst.insert(&bv, image.clone());
     }
+    // An imported body's spans are another file's: they say nothing here.
+    let no_spans = FxHashMap::default();
+    let spans = if is_imported { &no_spans } else { ctx.resolved };
+    keep_checked_types(&body, &mut subst, spans);
     subst.insert(tv, image.clone());
     // And the checker's copies of it, which `checked_ty`s are written in.
     // (An imported body has none: `checked_ty` is not serialized.)
@@ -291,6 +302,113 @@ fn substitute_var_ty(v: &Var, subst: &Subst) -> Ty {
         }
     }
     subst.apply(&v.ty)
+}
+
+/// Map a body type variable to the concrete type the checker solved it to at
+/// its occurrence, where there is one: it does not denote the quantified
+/// variable. In `f :: Integral i => i -> Int; f n = fromIntegral n + 1` the
+/// `+` is at `Int`; mapped to the image like the rest, a copy at `Integer`
+/// added machine integers as bignums.
+fn keep_checked_types(body: &Expr, subst: &mut Subst, resolved: &FxHashMap<Span, Ty>) {
+    // A local binding's own variables, from its occurrences: `go`, generalized
+    // to `b -> o`, is used at `i -> Int`, so `o` is `Int`. One variable solved
+    // to different types (a local used at two) is left as it was.
+    let mut locals: FxHashMap<VarId, Ty> = FxHashMap::default();
+    let_binder_types(body, &mut locals);
+    let mut solved_to: FxHashMap<u32, (TyVar, Option<Ty>)> = FxHashMap::default();
+    visit_occurrences(body, &mut |v, span| {
+        let checked = std::iter::once(&v.checked_ty).chain(resolved.get(&span));
+        let pats = std::iter::once(&v.ty).chain(locals.get(&v.id));
+        for (pat, checked) in pats.flat_map(|p| checked.clone().map(move |c| (p, c))) {
+            let mut vars = Vec::new();
+            collect_tyvars(pat, &mut vars);
+            let mut solved = Subst::new();
+            if vars.is_empty() || !match_ty(pat, checked, &mut solved) {
+                continue;
+            }
+            for tv in vars {
+                let Some(t @ Ty::Con(_)) = solved.get(&tv) else {
+                    continue;
+                };
+                solved_to
+                    .entry(tv.id)
+                    .and_modify(|(_, known)| {
+                        if known.as_ref() != Some(t) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert_with(|| (tv.clone(), Some(t.clone())));
+            }
+        }
+    });
+    for (tv, t) in solved_to.into_values() {
+        if let Some(t) = t {
+            subst.insert(&tv, t);
+        }
+    }
+}
+
+/// The types of `e`'s `let` binders, by id.
+fn let_binder_types(e: &Expr, out: &mut FxHashMap<VarId, Ty>) {
+    match e {
+        Expr::App(f, x, _) => {
+            let_binder_types(f, out);
+            let_binder_types(x, out);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => let_binder_types(f, out),
+        Expr::Let(bind, body, _) => {
+            match bind.as_ref() {
+                Bind::NonRec(v, r) => {
+                    out.insert(v.id, v.ty.clone());
+                    let_binder_types(r, out);
+                }
+                Bind::Rec(bs) => {
+                    for (v, r) in bs {
+                        out.insert(v.id, v.ty.clone());
+                        let_binder_types(r, out);
+                    }
+                }
+            }
+            let_binder_types(body, out);
+        }
+        Expr::Case(s, alts, _, _) => {
+            let_binder_types(s, out);
+            for a in alts {
+                let_binder_types(&a.rhs, out);
+            }
+        }
+        Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+    }
+}
+
+/// Whether `e` converts from a type variable to a type that is not a machine
+/// integer (`toInteger n`, `fromIntegral n :: Double`): the conversion does
+/// something at a machine integer too, so a copy is needed even there.
+fn converts_from_variable(e: &Expr) -> bool {
+    let mut found = false;
+    visit_vars(e, &mut |v| {
+        let bare = v.name.as_str().rsplit('.').next().unwrap_or("");
+        if matches!(bare, "fromIntegral" | "toInteger" | "realToFrac") {
+            if let Ty::Fun(a, r) = &v.ty {
+                found |= matches!(a.as_ref(), Ty::Var(_))
+                    && (is_numeric(r) || matches!(r.as_ref(), Ty::Var(_)));
+            }
+        }
+    });
+    found
+}
+
+/// The machine integers: types a copy is made at only for a conversion
+/// ([`converts_from_variable`]).
+fn is_machine_int(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(c.name.as_str(),
+        "Int" | "Int8" | "Int16" | "Int32" | "Int64"
+            | "Word" | "Word8" | "Word16" | "Word32" | "Word64"))
 }
 
 /// [`specialize_at`] for a binding of this module quantified over several
@@ -604,7 +722,17 @@ fn uses_show(e: &Expr) -> bool {
 fn copy_needed(image: &Ty, body: &Expr, ctx: &Ctx) -> bool {
     !has_free_tyvar(image)
         && (uses_class_builtin(body) || calls_sensitive(body, ctx))
-        && (needs_copy(image) || uses_show(body))
+        && (needs_copy(image)
+            || uses_show(body)
+            || (is_machine_int(image) && needs_conversion_copy(body, ctx)))
+}
+
+/// Whether `body` converts from its type variable, or calls a binding of this
+/// module that does.
+fn needs_conversion_copy(body: &Expr, ctx: &Ctx) -> bool {
+    let mut found = converts_from_variable(body);
+    visit_vars(body, &mut |v| found |= ctx.converting_ids.contains(&v.id));
+    found
 }
 
 /// Whether `e` calls a binding in [`Ctx::sensitive_ids`]/`sensitive_names`.
@@ -620,33 +748,38 @@ fn calls_sensitive(e: &Expr, ctx: &Ctx) -> bool {
 
 /// Call `f` on every variable occurrence in `e`.
 fn visit_vars(e: &Expr, f: &mut dyn FnMut(&Var)) {
+    visit_occurrences(e, &mut |v, _| f(v));
+}
+
+/// Call `f` on every variable occurrence in `e`, with its span.
+fn visit_occurrences(e: &Expr, f: &mut dyn FnMut(&Var, Span)) {
     match e {
-        Expr::Var(v, _) => f(v),
+        Expr::Var(v, span) => f(v, *span),
         Expr::App(a, b, _) => {
-            visit_vars(a, f);
-            visit_vars(b, f);
+            visit_occurrences(a, f);
+            visit_occurrences(b, f);
         }
         Expr::TyApp(a, _, _)
         | Expr::Lam(_, a, _)
         | Expr::TyLam(_, a, _)
         | Expr::Lazy(a, _)
         | Expr::Cast(a, _, _)
-        | Expr::Tick(_, a, _) => visit_vars(a, f),
+        | Expr::Tick(_, a, _) => visit_occurrences(a, f),
         Expr::Let(bind, body, _) => {
             match bind.as_ref() {
-                Bind::NonRec(_, r) => visit_vars(r, f),
+                Bind::NonRec(_, r) => visit_occurrences(r, f),
                 Bind::Rec(bs) => {
                     for (_, r) in bs {
-                        visit_vars(r, f);
+                        visit_occurrences(r, f);
                     }
                 }
             }
-            visit_vars(body, f);
+            visit_occurrences(body, f);
         }
         Expr::Case(scrut, alts, _, _) => {
-            visit_vars(scrut, f);
+            visit_occurrences(scrut, f);
             for a in alts {
-                visit_vars(&a.rhs, f);
+                visit_occurrences(&a.rhs, f);
             }
         }
         Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
@@ -674,6 +807,12 @@ fn compute_sensitive(ctx: &mut Ctx) {
             }
             if uses_class_builtin(body) || calls_sensitive(body, ctx) {
                 ctx.sensitive_ids.insert(*id);
+                changed = true;
+            }
+        }
+        for (id, body) in &bodies {
+            if !ctx.converting_ids.contains(id) && needs_conversion_copy(body, ctx) {
+                ctx.converting_ids.insert(*id);
                 changed = true;
             }
         }
@@ -1113,6 +1252,7 @@ fn retarget_local(
                 for bv in body_vars {
                     s2.insert(&bv, image.clone());
                 }
+                keep_checked_types(rhs, &mut s2, ctx.resolved);
                 s2.insert(tv, image.clone());
                 let id = fresh_var_id();
                 let name = Symbol::intern(&format!("{}$$num{}", v.name.as_str(), id.index()));

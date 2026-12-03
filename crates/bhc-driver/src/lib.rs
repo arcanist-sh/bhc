@@ -46,6 +46,7 @@
 
 mod cpp;
 mod report;
+mod type_identity;
 
 pub use report::ComprehensiveKernelReport;
 
@@ -603,6 +604,8 @@ pub struct Compiler {
     /// this compiler, by module name — the in-memory counterpart of the `.bhc`
     /// files, so a whole-program build can monomorphize across its modules.
     core_sidecars: std::sync::Mutex<FxHashMap<String, Vec<u8>>>,
+    /// Renames of same-named types, by source path (see [`type_identity`]).
+    type_renames: std::sync::Mutex<FxHashMap<Utf8PathBuf, type_identity::ModuleRenames>>,
 }
 
 /// A class method's declared scheme restricted to its OWN constraints (the
@@ -703,6 +706,7 @@ impl Compiler {
             session,
             callbacks: Arc::new(NoopCallbacks),
             core_sidecars: std::sync::Mutex::new(FxHashMap::default()),
+            type_renames: std::sync::Mutex::new(FxHashMap::default()),
         })
     }
 
@@ -1582,8 +1586,18 @@ impl Compiler {
             unit.source.clone()
         };
 
-        let (mut maybe_module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+        let renames = self
+            .type_renames
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&unit.path).cloned())
+            .unwrap_or_default();
+        let references = renames.references.iter().map(|(k, v)| (*k, *v)).collect();
+        let (mut maybe_module, diagnostics) = bhc_parser::with_type_renames(references, || {
+            bhc_parser::parse_module(&source, file_id)
+        });
         if let Some(m) = maybe_module.as_mut() {
+            type_identity::rename_heads(m, &renames);
             bhc_lower::add_companion_imports(m);
         }
         // Named as lowering names the HIR module (`Main` without a header).
@@ -6480,6 +6494,46 @@ impl Compiler {
         Ok(found)
     }
 
+    /// Record the renames of types that two of `paths` declare under one name
+    /// (spec/BHC-BRIEF-0012), which [`Self::parse`] then applies.
+    fn rename_same_named_types(&self, paths: &[Utf8PathBuf]) -> CompileResult<()> {
+        // The names as written: parsing applies what is recorded.
+        if let Ok(mut by_path) = self.type_renames.lock() {
+            by_path.clear();
+        }
+        if paths.len() < 2 {
+            return Ok(());
+        }
+        let mut modules = Vec::with_capacity(paths.len());
+        for path in paths {
+            let unit = CompilationUnit::from_path(path.clone())?;
+            // A file that does not parse is reported when it is compiled.
+            let Ok(ast) = self.parse(&unit, FileId::new(0)) else {
+                return Ok(());
+            };
+            let name = ast.name.as_ref().map_or_else(
+                || "Main".to_string(),
+                |n| {
+                    n.parts
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                },
+            );
+            modules.push((name, ast));
+        }
+        let mut renames = type_identity::renames(&modules);
+        if let Ok(mut by_path) = self.type_renames.lock() {
+            for (path, (name, _)) in paths.iter().zip(&modules) {
+                if let Some(r) = renames.remove(name) {
+                    by_path.insert(path.clone(), r);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Compile multiple source files in dependency order.
     ///
     /// This method parses all files to extract import dependencies, computes a
@@ -6500,6 +6554,12 @@ impl Compiler {
             .into_iter()
             .map(|p| p.as_ref().to_path_buf())
             .collect();
+
+        // Same-named types of the given modules get names of their own, unless
+        // each is compiled to be imported by others later (`-c`).
+        if !self.session.options.compile_only {
+            self.rename_same_named_types(&paths)?;
+        }
 
         // The transformers library (closure IO model) is source the user did
         // not list: add the library modules the given files import.
@@ -7577,6 +7637,7 @@ impl Compiler {
         &self,
         paths: &[Utf8PathBuf],
     ) -> CompileResult<Vec<(String, Result<(), CompileError>)>> {
+        self.rename_same_named_types(paths)?;
         self.check_files_ordered_reporting(paths, None)
     }
 

@@ -4337,6 +4337,12 @@ fn test_tier2_local_recursive_helper_types_native() {
     );
 }
 
+/// Types of one name from two modules (BHC-BRIEF-0012).
+#[test]
+fn test_tier2_same_named_types_native() {
+    run_native_test("tier2_functions/same_named_types", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

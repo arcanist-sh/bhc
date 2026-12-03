@@ -331,7 +331,7 @@ impl<'src> Parser<'src> {
             }
 
             TokenKind::ConId(sym) => {
-                let ident = Ident::new(*sym);
+                let ident = Ident::new(crate::renamed_type(None, *sym));
                 let span = tok.span;
                 self.advance();
                 Ok(Type::Con(ident, span))
@@ -342,7 +342,7 @@ impl<'src> Parser<'src> {
                     parts: vec![*qualifier],
                     span: tok.span,
                 };
-                let ident = Ident::new(*name);
+                let ident = Ident::new(crate::renamed_type(Some(*qualifier), *name));
                 let span = tok.span;
                 self.advance();
                 Ok(Type::QualCon(module_name, ident, span))

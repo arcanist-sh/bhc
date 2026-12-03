@@ -652,7 +652,7 @@ impl<'src> Parser<'src> {
         match pat {
             // Uppercase names parse as (possibly applied) constructor patterns.
             Pat::Con(name, args, span) => {
-                let mut ty = Type::Con(*name, *span);
+                let mut ty = Type::Con(Ident::new(crate::renamed_type(None, name.name)), *span);
                 for arg in args {
                     let arg_ty = Self::pat_to_type(arg)?;
                     let sp = ty.span().to(arg_ty.span());

@@ -602,6 +602,32 @@ fn add_library_reexport_imports(module: &mut Module) {
     module.imports.extend(extra);
 }
 
+/// Type references to rename, by qualifier (none when bare) and name.
+pub type TypeRenames =
+    std::collections::HashMap<(Option<bhc_intern::Symbol>, bhc_intern::Symbol), bhc_intern::Symbol>;
+
+thread_local! {
+    static TYPE_RENAMES: std::cell::RefCell<TypeRenames> =
+        std::cell::RefCell::new(TypeRenames::new());
+}
+
+/// Run `f` (a parse) with the type references in `renames` built under their
+/// new names (spec/BHC-BRIEF-0012).
+pub fn with_type_renames<T>(renames: TypeRenames, f: impl FnOnce() -> T) -> T {
+    let before = TYPE_RENAMES.with(|r| r.replace(renames));
+    let out = f();
+    TYPE_RENAMES.with(|r| r.replace(before));
+    out
+}
+
+/// The name a type reference is built under.
+pub(crate) fn renamed_type(
+    qualifier: Option<bhc_intern::Symbol>,
+    name: bhc_intern::Symbol,
+) -> bhc_intern::Symbol {
+    TYPE_RENAMES.with(|r| r.borrow().get(&(qualifier, name)).copied().unwrap_or(name))
+}
+
 /// Parse a module from source code.
 pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnostic>) {
     let mut parser = Parser::new(src, file_id);

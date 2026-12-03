@@ -1,0 +1,8 @@
+X1 4
+X2 Sym 'k'
+Box TB (Sym 'z')
+(True,False)
+[3,0]
+(2,TA 5)
+[Sym 'x',Num 3][TA 5,TB]
+(Sym 'x',True)

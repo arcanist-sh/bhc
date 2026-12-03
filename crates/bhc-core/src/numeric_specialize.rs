@@ -235,17 +235,34 @@ fn specialize_at(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // Core occurrences carry their own fresh copies of it).
     let mut body_vars = Vec::new();
     collect_body_tyvars(&body, &mut body_vars);
-    let mut subst = Subst::new();
-    for bv in body_vars {
-        subst.insert(&bv, image.clone());
+    let mut own = Subst::new();
+    own.insert(tv, image.clone());
+    // And the checker's copies of it, which `checked_ty`s are written in.
+    // (An imported body has none: `checked_ty` is not serialized.)
+    for (copy_id, sig_id) in ctx.sig_var_origins {
+        if *sig_id == tv.id {
+            own.insert(&TyVar::new(*copy_id, tv.kind.clone()), image.clone());
+        }
     }
     // An imported body's spans are another file's: they say nothing here.
     let no_spans = FxHashMap::default();
     let spans = if is_imported { &no_spans } else { ctx.resolved };
-    keep_checked_types(&body, &mut subst, spans);
+    // A local helper of several variables gets copies of its own
+    // (`retarget_multi_local`): its variables do not denote the image.
+    let mut kept: FxHashSet<u32> = FxHashSet::default();
+    if !is_imported {
+        multi_local_vars(&body, &own, spans, &mut kept);
+        kept.remove(&tv.id);
+    }
+    let is_kept = |v: &TyVar| kept.contains(&signature_var(v.id, ctx.sig_var_origins));
+    let mut subst = Subst::new();
+    for bv in body_vars {
+        if !is_kept(&bv) {
+            subst.insert(&bv, image.clone());
+        }
+    }
+    keep_checked_types(&body, &mut subst, spans, &kept, ctx.sig_var_origins);
     subst.insert(tv, image.clone());
-    // And the checker's copies of it, which `checked_ty`s are written in.
-    // (An imported body has none: `checked_ty` is not serialized.)
     for (copy_id, sig_id) in ctx.sig_var_origins {
         if *sig_id == tv.id {
             subst.insert(&TyVar::new(*copy_id, tv.kind.clone()), image.clone());
@@ -309,13 +326,20 @@ fn substitute_var_ty(v: &Var, subst: &Subst) -> Ty {
 /// variable. In `f :: Integral i => i -> Int; f n = fromIntegral n + 1` the
 /// `+` is at `Int`; mapped to the image like the rest, a copy at `Integer`
 /// added machine integers as bignums.
-fn keep_checked_types(body: &Expr, subst: &mut Subst, resolved: &FxHashMap<Span, Ty>) {
+fn keep_checked_types(
+    body: &Expr,
+    subst: &mut Subst,
+    resolved: &FxHashMap<Span, Ty>,
+    kept: &FxHashSet<u32>,
+    origins: &FxHashMap<u32, u32>,
+) {
     // A local binding's own variables, from its occurrences: `go`, generalized
     // to `b -> o`, is used at `i -> Int`, so `o` is `Int`. One variable solved
     // to different types (a local used at two) is left as it was.
     let mut locals: FxHashMap<VarId, Ty> = FxHashMap::default();
     let_binder_types(body, &mut locals);
     let mut solved_to: FxHashMap<u32, (TyVar, Option<Ty>)> = FxHashMap::default();
+    let mut links: Vec<(TyVar, TyVar)> = Vec::new();
     visit_occurrences(body, &mut |v, span| {
         let checked = std::iter::once(&v.checked_ty).chain(resolved.get(&span));
         let pats = std::iter::once(&v.ty).chain(locals.get(&v.id));
@@ -327,13 +351,23 @@ fn keep_checked_types(body: &Expr, subst: &mut Subst, resolved: &FxHashMap<Span,
                 continue;
             }
             for tv in vars {
-                let Some(t @ Ty::Con(_)) = solved.get(&tv) else {
-                    continue;
+                // A concrete type, a variable of a local that is kept, or a
+                // variable with a type of its own (`links`).
+                let t = match solved.get(&tv) {
+                    Some(t @ Ty::Con(_)) => t.clone(),
+                    Some(Ty::Var(w)) if kept.contains(&signature_var(w.id, origins)) => {
+                        Ty::Var(TyVar::new(signature_var(w.id, origins), w.kind.clone()))
+                    }
+                    Some(Ty::Var(w)) if w.id != tv.id => {
+                        links.push((tv.clone(), w.clone()));
+                        continue;
+                    }
+                    _ => continue,
                 };
                 solved_to
                     .entry(tv.id)
                     .and_modify(|(_, known)| {
-                        if known.as_ref() != Some(t) {
+                        if known.as_ref() != Some(&t) {
                             *known = None;
                         }
                     })
@@ -341,10 +375,59 @@ fn keep_checked_types(body: &Expr, subst: &mut Subst, resolved: &FxHashMap<Span,
             }
         }
     });
+    // `x / 4`'s own variable is solved to the local's, which is `Double`.
+    for (tv, to) in links {
+        let known = solved_to.get(&to.id).and_then(|(_, t)| t.clone());
+        if let (Some(t), false) = (known, solved_to.contains_key(&tv.id)) {
+            solved_to.insert(tv.id, (tv, Some(t)));
+        }
+    }
     for (tv, t) in solved_to.into_values() {
-        if let Some(t) = t {
+        if let Some(t) = t.filter(|_| !kept.contains(&tv.id)) {
             subst.insert(&tv, t);
         }
+    }
+}
+
+/// The signature's variable `id` is a copy of, through copies of copies
+/// (itself when it is none).
+fn signature_var(mut id: u32, origins: &FxHashMap<u32, u32>) -> u32 {
+    for _ in 0..16 {
+        match origins.get(&id) {
+            Some(&next) if next != id => id = next,
+            _ => break,
+        }
+    }
+    id
+}
+
+/// The variables of each non-recursive local of `body` quantified over
+/// several, all of whose occurrences have a concrete type under `own`.
+fn multi_local_vars(
+    body: &Expr,
+    own: &Subst,
+    resolved: &FxHashMap<Span, Ty>,
+    out: &mut FxHashSet<u32>,
+) {
+    let mut locals: FxHashMap<VarId, Ty> = FxHashMap::default();
+    let_binder_types(body, &mut locals);
+    locals.retain(|_, t| {
+        let mut vars = Vec::new();
+        collect_tyvars(t, &mut vars);
+        vars.len() > 1
+    });
+    visit_occurrences(body, &mut |v, span| {
+        let concrete = resolved
+            .get(&span)
+            .is_some_and(|t| !has_free_tyvar(&own.apply(t)));
+        if !concrete {
+            locals.remove(&v.id);
+        }
+    });
+    for t in locals.values() {
+        let mut vars = Vec::new();
+        collect_tyvars(t, &mut vars);
+        out.extend(vars.iter().map(|v| v.id));
     }
 }
 
@@ -1179,15 +1262,24 @@ fn specialize_local_let(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
     };
     let mut vars: Vec<TyVar> = Vec::new();
     collect_tyvars(&v.ty, &mut vars);
-    let [tv] = vars.as_slice() else { return };
-    if !uses_class_builtin(rhs) {
+    if vars.is_empty() || !uses_class_builtin(rhs) {
         return;
     }
-    let (v, rhs, tv) = (v.clone(), (**rhs).clone(), tv.clone());
+    let (v, rhs) = (v.clone(), (**rhs).clone());
     // image (as a string key) -> copy binder; new lets to add.
     let mut copies: FxHashMap<String, Var> = FxHashMap::default();
     let mut new_binds: Vec<(Var, Expr)> = Vec::new();
-    retarget_local(body, &v, &tv, &rhs, subst, ctx, &mut copies, &mut new_binds);
+    if let [tv] = vars.as_slice() {
+        retarget_local(body, &v, tv, &rhs, subst, ctx, &mut copies, &mut new_binds);
+    } else {
+        let local = MultiLocal {
+            v: &v,
+            vars: &vars,
+            rhs: &rhs,
+            subst,
+        };
+        retarget_multi_local(body, &local, ctx, &mut copies, &mut new_binds);
+    }
     if new_binds.is_empty() {
         return;
     }
@@ -1200,6 +1292,113 @@ fn specialize_local_let(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
         );
     }
     **body = inner;
+}
+
+/// A local binding quantified over several type variables, as
+/// [`retarget_multi_local`] copies it.
+struct MultiLocal<'a> {
+    v: &'a Var,
+    vars: &'a [TyVar],
+    rhs: &'a Expr,
+    /// The enclosing copy's substitution, when inside one.
+    subst: Option<&'a Subst>,
+}
+
+/// [`retarget_local`] for several type variables (`go :: (Integral a, Num b)
+/// => a -> b`, used at two types), each occurrence of the copy's body typed
+/// as in [`specialize_multi`].
+fn retarget_multi_local(
+    e: &mut Expr,
+    local: &MultiLocal<'_>,
+    ctx: &mut Ctx,
+    copies: &mut FxHashMap<String, Var>,
+    new_binds: &mut Vec<(Var, Expr)>,
+) {
+    match e {
+        Expr::Var(occ, span) if occ.id == local.v.id => {
+            let Some(occ_ty) = ctx.resolved.get(span) else {
+                return;
+            };
+            let occ_ty = match local.subst {
+                Some(s) => s.apply(occ_ty),
+                None => occ_ty.clone(),
+            };
+            let mut m = Subst::new();
+            if !match_ty(&expand_string(&local.v.ty), &expand_string(&occ_ty), &mut m) {
+                return;
+            }
+            let Some(images) = local
+                .vars
+                .iter()
+                .map(|v| m.get(v).cloned())
+                .collect::<Option<Vec<Ty>>>()
+            else {
+                return;
+            };
+            if images.iter().any(has_free_tyvar)
+                || !images.iter().any(|i| copy_needed(i, local.rhs, ctx))
+            {
+                return;
+            }
+            let key = format!("{images:?}");
+            let copy_var = if let Some(c) = copies.get(&key) {
+                c.clone()
+            } else {
+                let mut s2 = local.subst.cloned().unwrap_or_else(Subst::new);
+                for (v, image) in local.vars.iter().zip(&images) {
+                    s2.insert(v, image.clone());
+                }
+                for copy_id in ctx.sig_var_origins.keys() {
+                    let sig_id = signature_var(*copy_id, ctx.sig_var_origins);
+                    let found = local.vars.iter().zip(&images).find(|(v, _)| v.id == sig_id);
+                    if let Some((v, image)) = found {
+                        s2.insert(&TyVar::new(*copy_id, v.kind.clone()), image.clone());
+                    }
+                }
+                let mut retyped = local.rhs.clone();
+                retype_occurrences(&mut retyped, &s2, ctx.resolved);
+                let id = fresh_var_id();
+                let name = Symbol::intern(&format!("{}$$num{}", local.v.name.as_str(), id.index()));
+                let cv = Var::new(name, id, s2.apply(&local.v.ty));
+                let mut copy = substitute(&retyped, &s2);
+                freshen_binders(&mut copy, &mut FxHashMap::default());
+                propagate(&mut copy, &mut FxHashMap::default());
+                redirect(&mut copy, Some(&s2), ctx);
+                copies.insert(key, cv.clone());
+                new_binds.push((cv.clone(), copy));
+                cv
+            };
+            *e = Expr::Var(copy_var, *span);
+        }
+        Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+        Expr::App(f, x, _) => {
+            retarget_multi_local(f, local, ctx, copies, new_binds);
+            retarget_multi_local(x, local, ctx, copies, new_binds);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => retarget_multi_local(f, local, ctx, copies, new_binds),
+        Expr::Let(bind, body, _) => {
+            match bind.as_mut() {
+                Bind::NonRec(_, r) => retarget_multi_local(r, local, ctx, copies, new_binds),
+                Bind::Rec(bs) => {
+                    for (_, r) in bs {
+                        retarget_multi_local(r, local, ctx, copies, new_binds);
+                    }
+                }
+            }
+            retarget_multi_local(body, local, ctx, copies, new_binds);
+        }
+        Expr::Case(sc, alts, _, _) => {
+            retarget_multi_local(sc, local, ctx, copies, new_binds);
+            for a in alts {
+                retarget_multi_local(&mut a.rhs, local, ctx, copies, new_binds);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1252,7 +1451,13 @@ fn retarget_local(
                 for bv in body_vars {
                     s2.insert(&bv, image.clone());
                 }
-                keep_checked_types(rhs, &mut s2, ctx.resolved);
+                keep_checked_types(
+                    rhs,
+                    &mut s2,
+                    ctx.resolved,
+                    &FxHashSet::default(),
+                    ctx.sig_var_origins,
+                );
                 s2.insert(tv, image.clone());
                 let id = fresh_var_id();
                 let name = Symbol::intern(&format!("{}$$num{}", v.name.as_str(), id.index()));

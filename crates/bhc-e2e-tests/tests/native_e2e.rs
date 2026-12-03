@@ -4319,6 +4319,15 @@ fn test_tier2_polymorphic_conversions_native() {
     run_native_test("tier2_functions/polymorphic_conversions", Profile::Default);
 }
 
+/// A local helper polymorphic in several types, used at two in one function.
+#[test]
+fn test_tier2_local_helper_several_types_native() {
+    run_native_test(
+        "tier2_functions/local_helper_several_types",
+        Profile::Default,
+    );
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

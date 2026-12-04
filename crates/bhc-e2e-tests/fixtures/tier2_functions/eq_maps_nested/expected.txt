@@ -1,0 +1,7 @@
+(True,False,True,False,True)
+(True,True)
+(True,False)
+(True,[True,False,False,True],[True,False,False,True])
+([[1,2],[]],[Just "a",Nothing],[(Red,1),(Green,1)])
+(True,Just 1,True)
+(2,[LT,GT])

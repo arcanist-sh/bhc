@@ -4359,6 +4359,13 @@ fn test_tier2_derived_synonym_fields_native() {
     run_native_test("tier2_functions/derived_synonym_fields", Profile::Default);
 }
 
+/// `==` reaching maps, sets, `Ordering` and `Bool` inside other types, and
+/// `nub`/`elem`/`lookup` over structured elements (output from GHC).
+#[test]
+fn test_tier2_eq_maps_nested_native() {
+    run_native_test("tier2_functions/eq_maps_nested", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

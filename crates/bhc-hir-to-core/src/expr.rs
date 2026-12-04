@@ -282,6 +282,10 @@ fn type_equality_operator(
         // strings by address (`TagOpen n ~== TagOpen p` in a function with a
         // guarded clause, under the eager IO model).
         list
+    } else if let Some(t) = ground_structured_operands(ctx, a, x) {
+        // `Just m1 == Just m2`, `x == y` over a comprehension's `Ordering`s:
+        // codegen compares these by their contents only when it knows the type.
+        t
     } else {
         return e;
     };
@@ -309,6 +313,26 @@ fn type_equality_operator(
         },
         other => other,
     }
+}
+
+/// The type both operands of an (in)equality are resolved at, when it is the
+/// same ground type on each side and one codegen compares by its contents: a
+/// tuple, an applied type (`Maybe Color`, `Map Int [Int]`), `Ordering` or
+/// `Bool`.
+fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) -> Option<Ty> {
+    let structured = |o: &hir::Expr| -> Option<Ty> {
+        let t = ctx.resolved_expr_ty_opt(o.span())?;
+        if has_type_variables(&t) {
+            return None;
+        }
+        match &t {
+            Ty::Tuple(_) | Ty::App(..) => Some(t),
+            Ty::Con(c) if matches!(c.name.as_str(), "Ordering" | "Bool") => Some(t),
+            _ => None,
+        }
+    };
+    let lhs = structured(a)?;
+    (structured(x)? == lhs).then_some(lhs)
 }
 
 /// The list type both operands of an (in)equality are resolved at, when it

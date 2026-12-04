@@ -6860,6 +6860,84 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// constructors in declaration order, and two values of the same
     /// constructor by what they carry. `payloads` gives, for each constructor
     /// that carries a value, its tag and that value's type.
+    /// [`Self::ord_of_sum`]'s equality: the same constructor, and for one
+    /// that carries a value, equal values by their type. 1 or 0.
+    fn eq_of_sum(
+        &mut self,
+        lhs: PointerValue<'ctx>,
+        rhs: PointerValue<'ctx>,
+        payloads: &[(u64, Ty)],
+    ) -> CodegenResult<IntValue<'ctx>> {
+        let i64_ty = self.type_mapper().i64_type();
+        let internal = |step: &str, e: &dyn std::fmt::Debug| {
+            CodegenError::Internal(format!("sum equality: {step}: {e:?}"))
+        };
+        let by_tags = self.ord_of_constructor_tags(lhs, rhs)?;
+        let tag = self.extract_adt_tag(lhs)?;
+        let start = self
+            .builder()
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::Internal("sum equality: no block".to_string()))?;
+        let current_fn = start
+            .get_parent()
+            .ok_or_else(|| CodegenError::Internal("sum equality: no function".to_string()))?;
+        let same = self.llvm_ctx.append_basic_block(current_fn, "sum_eq_same");
+        let done = self.llvm_ctx.append_basic_block(current_fn, "sum_eq_done");
+        let same_constructor = self
+            .builder()
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                by_tags,
+                i64_ty.const_int(1, false),
+                "sum_eq_same_constructor",
+            )
+            .map_err(|e| internal("compare", &e))?;
+        self.builder()
+            .build_conditional_branch(same_constructor, same, done)
+            .map_err(|e| internal("branch", &e))?;
+        let mut incoming: Vec<(IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
+            vec![(i64_ty.const_int(0, false), start)];
+        let blocks: Vec<_> = payloads
+            .iter()
+            .map(|(constructor, _)| {
+                (
+                    i64_ty.const_int(*constructor, false),
+                    self.llvm_ctx
+                        .append_basic_block(current_fn, "sum_eq_payload"),
+                )
+            })
+            .collect();
+        self.builder().position_at_end(same);
+        // A constructor that carries nothing: equal.
+        self.builder()
+            .build_switch(tag, done, &blocks)
+            .map_err(|e| internal("switch", &e))?;
+        incoming.push((i64_ty.const_int(1, false), same));
+        for ((_, payload_ty), (_, block)) in payloads.iter().zip(&blocks) {
+            self.builder().position_at_end(*block);
+            let l = self.extract_adt_field(lhs, 1, 0)?;
+            let r = self.extract_adt_field(rhs, 1, 0)?;
+            let equal = self.eq_by_type(payload_ty, l.into(), r.into())?;
+            let end = self
+                .builder()
+                .get_insert_block()
+                .ok_or_else(|| CodegenError::Internal("sum equality: no block".to_string()))?;
+            self.builder()
+                .build_unconditional_branch(done)
+                .map_err(|e| internal("branch", &e))?;
+            incoming.push((equal, end));
+        }
+        self.builder().position_at_end(done);
+        let result = self
+            .builder()
+            .build_phi(i64_ty, "sum_eq")
+            .map_err(|e| internal("phi", &e))?;
+        for (value, block) in &incoming {
+            result.add_incoming(&[(value, *block)]);
+        }
+        Ok(result.as_basic_value().into_int_value())
+    }
+
     fn ord_of_sum(
         &mut self,
         lhs: PointerValue<'ctx>,
@@ -7336,8 +7414,37 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let equal = self.value_to_ptr(equal)?;
                 self.extract_bool_tag(equal)
             }
-            // `Maybe Color`, `Map Int Color`, `Tree Int`: by the type's
-            // descriptor, as an `Eq` dictionary compares it.
+            t if Self::container_of_ty(t).is_some() => {
+                let l = as_ptr(self, lhs)?;
+                let r = as_ptr(self, rhs)?;
+                self.container_eq_flag(t, [l, r])
+            }
+            t if self.is_maybe_type(t).is_some() || self.is_either_type(t).is_some() => {
+                // The constructors that carry a value, by tag, compared by
+                // the value's own type: `Just m1 == Just m2` of maps.
+                let payloads: Vec<(u64, Ty)> = match (self.is_maybe_type(t), self.is_either_type(t))
+                {
+                    (Some(a), _) => vec![(1, a.clone())],
+                    (_, Some((a, b))) => vec![(0, a.clone()), (1, b.clone())],
+                    _ => Vec::new(),
+                };
+                let l = as_ptr(self, lhs)?;
+                let r = as_ptr(self, rhs)?;
+                self.eq_of_sum(l, r, &payloads)
+            }
+            t if Self::is_ordering_type(t) => {
+                let l = self.nullary_tag_of(lhs, 2)?;
+                let r = self.nullary_tag_of(rhs, 2)?;
+                let c = self
+                    .builder()
+                    .build_int_compare(inkwell::IntPredicate::EQ, l, r, "ordering_eq")
+                    .map_err(|e| CodegenError::Internal(format!("ordering eq: {e:?}")))?;
+                self.builder()
+                    .build_int_z_extend(c, i64_ty, "ordering_eq_ext")
+                    .map_err(|e| CodegenError::Internal(format!("ordering eq ext: {e:?}")))
+            }
+            // `Maybe Color`, `Tree Int`: by the type's descriptor, as an `Eq`
+            // dictionary compares it.
             t @ Ty::App(..) if t.free_vars().is_empty() && self.descriptor_from_ty(t).is_some() => {
                 let desc = self
                     .descriptor_from_ty(t)
@@ -39810,18 +39917,75 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .ok_or_else(|| CodegenError::Internal("string eq closure: void".to_string()))?;
             return Ok(Some(closure.into_pointer_value()));
         }
-        let Ty::Con(con) = &elem else {
-            return Ok(None);
+        if let Ty::Con(con) = &elem {
+            if let Some(eq_fn) = self
+                .derived_eq_fns
+                .get(con.name.as_str())
+                .and_then(|id| self.functions.get(id))
+                .copied()
+            {
+                return Ok(Some(self.code_closure(eq_fn)?));
+            }
+        }
+        // Lists, tuples, `Maybe`, … of anything: by `eq_by_type`. `nub` over
+        // `[[Int]]` kept duplicates, as it compared the inner lists' addresses.
+        if self.compared_by_contents(&elem) {
+            return Ok(Some(self.equality_closure(&elem)?));
+        }
+        Ok(None)
+    }
+
+    /// Whether [`Self::eq_by_type`] compares values of `ty` by their contents
+    /// rather than as machine words.
+    fn compared_by_contents(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Tuple(_) => true,
+            Ty::Var(_) | Ty::Error => false,
+            t => {
+                self.is_text_type(t)
+                    || self.is_list_type(t)
+                    || self.is_string_type(t)
+                    || self.is_integer_type(t)
+                    || self.is_double_type(t)
+                    || self.is_float_type(t)
+                    || self.is_bool_type(t)
+                    || Self::is_ordering_type(t)
+                    || Self::container_of_ty(t).is_some()
+                    || matches!(t, Ty::Con(c) if self.derived_eq_fns.contains_key(c.name.as_str()))
+                    || (matches!(t, Ty::App(..)) && t.free_vars().is_empty())
+            }
+        }
+    }
+
+    /// An equality closure, `(a, b) -> Bool` (a tagged 0/1), over
+    /// [`Self::eq_by_type`] at `ty`.
+    fn equality_closure(&mut self, ty: &Ty) -> CodegenResult<PointerValue<'ctx>> {
+        let ptr_type = self.type_mapper().ptr_type();
+        let saved_block = self.builder().get_insert_block();
+        let name = format!("{}_eq", self.next_closure_name());
+        let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+        let eq_fn = self.module.add_internal_function(&name, fn_type);
+        let entry = self.llvm_context().append_basic_block(eq_fn, "entry");
+        self.builder().position_at_end(entry);
+        let operand = |index: u32| {
+            eq_fn.get_nth_param(index).ok_or_else(|| {
+                CodegenError::Internal("equality closure: missing parameter".to_string())
+            })
         };
-        let Some(eq_fn) = self
-            .derived_eq_fns
-            .get(con.name.as_str())
-            .and_then(|id| self.functions.get(id))
-            .copied()
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.code_closure(eq_fn)?))
+        let equal = self.eq_by_type(ty, operand(1)?, operand(2)?)?;
+        // A `Bool` value, as the RTS's `bool_of` reads it in either value
+        // representation.
+        let equal = self
+            .allocate_bool_adt(equal, "closure_equal")?
+            .ok_or_else(|| CodegenError::Internal("equality closure: no Bool".to_string()))?
+            .into_pointer_value();
+        self.builder()
+            .build_return(Some(&equal))
+            .map_err(|e| CodegenError::Internal(format!("equality closure return: {e:?}")))?;
+        if let Some(block) = saved_block {
+            self.builder().position_at_end(block);
+        }
+        self.alloc_closure_with_arity(eq_fn.as_global_value().as_pointer_value(), &[], 2)
     }
 
     /// Whether [`Self::element_eq_closure`] would give a closure, without
@@ -39835,7 +39999,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         while let Ty::Fun(param, rest) = fn_ty {
             if let Ty::List(e) = param.as_ref() {
                 available = self.is_string_type(e)
-                    || matches!(e.as_ref(), Ty::Con(c) if self.derived_eq_fns.contains_key(c.name.as_str()));
+                    || matches!(e.as_ref(), Ty::Con(c) if self.derived_eq_fns.contains_key(c.name.as_str()))
+                    || self.compared_by_contents(e);
             }
             fn_ty = rest;
         }
@@ -63124,6 +63289,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     // `Just Red == Just Red` was False. Only at a known type.
                     let by_contents = |this: &Self, t: &Ty| {
                         matches!(t, Ty::Tuple(_))
+                            || this.is_bool_type(t)
+                            || Self::is_ordering_type(t)
                             || ((this.is_maybe_type(t).is_some()
                                 || this.is_either_type(t).is_some())
                                 && t.free_vars().is_empty())
@@ -63708,35 +63875,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
-    /// `==` or `/=` on two maps or two sets, through the RTS.
-    ///
-    /// They are objects the containers library owns, and `==` fell through
-    /// to the comparison of their addresses: two maps with the same entries
-    /// were unequal unless they were the same map.
-    ///
-    /// A map's values are compared with their type's own equality where
-    /// code generation has one to hand (`String`, a type with a derived
-    /// `Eq`), and as machine words otherwise, which is right for `Int`,
-    /// `Char` and the like but not for every boxed type.
-    fn lower_container_equality(
+    /// `==` on two maps or two sets (forced pointers) of type `container_ty`,
+    /// through the RTS: 1 or 0.
+    fn container_eq_flag(
         &mut self,
-        op: PrimOp,
-        args: &[&Expr],
         container_ty: &Ty,
-    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        operands: [PointerValue<'ctx>; 2],
+    ) -> CodegenResult<IntValue<'ctx>> {
         let ptr_type = self.type_mapper().ptr_type();
         let i64_type = self.type_mapper().i64_type();
         let internal = |step: &str, e: &dyn std::fmt::Debug| {
             CodegenError::Internal(format!("container equality: {step}: {e:?}"))
         };
-        let mut operands = Vec::with_capacity(2);
-        for arg in &args[..2] {
-            let value = self.lower_expr(arg)?.ok_or_else(|| {
-                CodegenError::Internal("container equality: no value".to_string())
-            })?;
-            let value = self.value_to_ptr(value)?;
-            operands.push(self.build_force(value.into())?.into_pointer_value());
-        }
         let is_map = Self::container_of_ty(container_ty) == Some(true);
         let flag = if is_map {
             // The value type is the container's last argument.
@@ -63762,7 +63912,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         })?
                         .into_pointer_value()
                 }
-                Some(Ty::Con(con)) => {
+                Some(Ty::Con(con)) if self.derived_eq_fns.contains_key(con.name.as_str()) => {
                     let derived = self
                         .derived_eq_fns
                         .get(con.name.as_str())
@@ -63773,6 +63923,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         None => ptr_type.const_null(),
                     }
                 }
+                // `Map Int [Int]`, `Map k (Maybe Color)`: by `eq_by_type`.
+                Some(ty) if self.compared_by_contents(&ty) => self.equality_closure(&ty)?,
                 _ => ptr_type.const_null(),
             };
             let eq_fn = match self.module.get_function("bhc_map_eq") {
@@ -63801,11 +63953,42 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .build_call(eq_fn, &[operands[0].into(), operands[1].into()], "set_eq")
                 .map_err(|e| internal("call", &e))?
         };
-        let flag = flag
+        Ok(flag
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CodegenError::Internal("container equality: void".to_string()))?
-            .into_int_value();
+            .into_int_value())
+    }
+
+    /// `==` or `/=` on two maps or two sets, through the RTS.
+    ///
+    /// They are objects the containers library owns, and `==` fell through
+    /// to the comparison of their addresses: two maps with the same entries
+    /// were unequal unless they were the same map.
+    ///
+    /// A map's values are compared with their type's own equality where
+    /// code generation has one to hand (`String`, a type with a derived
+    /// `Eq`), and as machine words otherwise, which is right for `Int`,
+    /// `Char` and the like but not for every boxed type.
+    fn lower_container_equality(
+        &mut self,
+        op: PrimOp,
+        args: &[&Expr],
+        container_ty: &Ty,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let i64_type = self.type_mapper().i64_type();
+        let internal = |step: &str, e: &dyn std::fmt::Debug| {
+            CodegenError::Internal(format!("container equality: {step}: {e:?}"))
+        };
+        let mut operands = Vec::with_capacity(2);
+        for arg in &args[..2] {
+            let value = self.lower_expr(arg)?.ok_or_else(|| {
+                CodegenError::Internal("container equality: no value".to_string())
+            })?;
+            let value = self.value_to_ptr(value)?;
+            operands.push(self.build_force(value.into())?.into_pointer_value());
+        }
+        let flag = self.container_eq_flag(container_ty, [operands[0], operands[1]])?;
         let result = if matches!(op, PrimOp::Ne) {
             self.builder()
                 .build_xor(flag, i64_type.const_int(1, false), "container_ne")
@@ -63915,6 +64098,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 || self.is_string_type(t)
                 || self.is_integer_type(t)
                 || self.is_bool_type(t)
+                || Self::is_ordering_type(t)
+                || Self::container_of_ty(t).is_some()
                 || self.is_double_type(t)
                 || self.is_float_type(t)
                 || self.eq_function(t).is_some()

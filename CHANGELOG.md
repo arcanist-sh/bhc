@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `nub`, `elem`, `lookup`, `group` and the like over lists, tuples, `Maybe`,
+  maps or sets compared elements by address; maps and sets inside other types,
+  a map's structured values, and `Ordering` and `Bool` values from a list
+  comprehension likewise. Checked against GHC 9.8.4: 282 more expressions agree.
 - `==` inside a container: `[Red] == [Red]`, `(1, Red) == (1, Red)`, `Just Red ==
   Just Red` and the same at `Either`, and lists of `Bool`, compared addresses and
   were False. Elements now compare by their own instance.

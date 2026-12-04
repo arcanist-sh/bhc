@@ -1,0 +1,9 @@
+Box (Sym 'z') (Num 1) (1,Num 3) [Num 4]
+True
+LT
+Rec {name = "n", count = 2, opt = Just (Sym 'q'), table = fromList [("k",1)], deep = Num 9}
+(True,False,True)
+(Wrap (Sym 'w'),True,True)
+WrapP (1,Num 2)
+(Par (Just 'a') ('b',Sym 'c'),True)
+(Late (Num 5),True)

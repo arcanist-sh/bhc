@@ -4343,6 +4343,22 @@ fn test_tier2_same_named_types_native() {
     run_native_test("tier2_functions/same_named_types", Profile::Default);
 }
 
+/// `==` at lists, tuples, `Maybe` and `Either` of types with an `Eq`
+/// instance. Closure IO model only: the eager one leaves some untyped.
+#[test]
+fn test_tier2_eq_in_containers_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/eq_in_containers", Profile::Default);
+}
+
+/// Derived instances of types with fields written as type synonyms.
+#[test]
+fn test_tier2_derived_synonym_fields_native() {
+    run_native_test("tier2_functions/derived_synonym_fields", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

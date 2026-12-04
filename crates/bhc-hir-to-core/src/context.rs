@@ -277,6 +277,9 @@ pub struct LowerContext {
     /// (`MarkdownParser m a`); dictionary resolution expands them before
     /// matching against constructor-shaped occurrence types.
     type_aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
+    /// The synonyms a program declares, without [`APPROXIMATED_TYPES`]: the
+    /// ones deriving sees through.
+    declared_aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
     /// Depth of superclass-dispatched bind operand lowering (see
     /// `select_method_via_superclass` and expr.rs Case 3a').
     superclass_bind_depth: usize,
@@ -386,6 +389,7 @@ impl LowerContext {
             rank_n_binders: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
             type_aliases: FxHashMap::default(),
+            declared_aliases: FxHashMap::default(),
             current_instance_class: None,
             current_instance_context: Vec::new(),
             instance_alias_span: None,
@@ -4370,6 +4374,11 @@ impl LowerContext {
 
     /// Install the type-synonym definitions threaded from typeck.
     pub fn set_type_aliases(&mut self, aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>) {
+        self.declared_aliases = aliases
+            .iter()
+            .filter(|(name, _)| !APPROXIMATED_TYPES.contains(&name.as_str()))
+            .map(|(name, def)| (*name, def.clone()))
+            .collect();
         self.type_aliases = aliases;
     }
 
@@ -4378,6 +4387,32 @@ impl LowerContext {
     /// is replaced by the alias body with its parameters substituted.
     pub(crate) fn expand_type_aliases(&self, ty: &Ty) -> Ty {
         expand_aliases_in(&self.type_aliases, ty, 0, true)
+    }
+
+    /// `data_def` with the type synonyms in its fields expanded, for deriving:
+    /// a field written `Syn` (`type Syn = Uniq`) was shown and compared as a
+    /// type nothing is known of, an address. `String` stays as it is.
+    fn with_expanded_fields(&self, data_def: &bhc_hir::DataDef) -> bhc_hir::DataDef {
+        let mut def = data_def.clone();
+        for con in &mut def.cons {
+            self.expand_con_fields(&mut con.fields);
+        }
+        def
+    }
+
+    /// [`Self::with_expanded_fields`] for a newtype.
+    fn with_expanded_field(&self, newtype_def: &bhc_hir::NewtypeDef) -> bhc_hir::NewtypeDef {
+        let mut def = newtype_def.clone();
+        self.expand_con_fields(&mut def.con.fields);
+        def
+    }
+
+    fn expand_con_fields(&self, fields: &mut bhc_hir::ConFields) {
+        let expand = |t: &mut Ty| *t = expand_aliases_in(&self.declared_aliases, t, 0, false);
+        match fields {
+            bhc_hir::ConFields::Positional(tys) => tys.iter_mut().for_each(expand),
+            bhc_hir::ConFields::Named(fs) => fs.iter_mut().for_each(|f| expand(&mut f.ty)),
+        }
     }
 
     /// Whether the reference at `span` is a whole-body instance method alias.
@@ -6462,6 +6497,23 @@ impl LowerContext {
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
         self.module_name = module.name;
+        // A synonym this module itself declares is one, whatever its name;
+        // a data type of a synonym's name is not.
+        for item in &module.items {
+            match item {
+                Item::TypeAlias(alias) => {
+                    self.declared_aliases
+                        .insert(alias.name, (alias.params.clone(), alias.ty.clone()));
+                }
+                Item::Data(d) => {
+                    self.declared_aliases.remove(&d.name);
+                }
+                Item::Newtype(n) => {
+                    self.declared_aliases.remove(&n.name);
+                }
+                _ => {}
+            }
+        }
         crate::pattern::set_pattern_error_module(module.name);
         // Propagate extension flags
         self.generalized_newtype_deriving = module.generalized_newtype_deriving;
@@ -6642,7 +6694,10 @@ impl LowerContext {
                                 match &clause.strategy {
                                     bhc_hir::DerivingStrategy::Stock
                                     | bhc_hir::DerivingStrategy::Default => deriv_ctx
-                                        .derive_for_data(data_def, class_name)
+                                        .derive_for_data(
+                                            &self.with_expanded_fields(data_def),
+                                            class_name,
+                                        )
                                         .or_else(|| {
                                             self.try_derive_any_class(
                                                 data_def.name,
@@ -6668,16 +6723,19 @@ impl LowerContext {
                                         }),
                                     bhc_hir::DerivingStrategy::Newtype => {
                                         // Newtype strategy on a data type: fall back to stock
-                                        deriv_ctx.derive_for_data(data_def, class_name).or_else(
-                                            || {
+                                        deriv_ctx
+                                            .derive_for_data(
+                                                &self.with_expanded_fields(data_def),
+                                                class_name,
+                                            )
+                                            .or_else(|| {
                                                 self.try_derive_any_class(
                                                     data_def.name,
                                                     &data_def.params,
                                                     class_name,
                                                     data_def.span,
                                                 )
-                                            },
-                                        )
+                                            })
                                     }
                                 }
                             })
@@ -6727,7 +6785,10 @@ impl LowerContext {
                                     bhc_hir::DerivingStrategy::Stock => {
                                         // Stock: use built-in newtype derivation
                                         deriv_ctx
-                                            .derive_for_newtype(newtype_def, class_name)
+                                            .derive_for_newtype(
+                                                &self.with_expanded_field(newtype_def),
+                                                class_name,
+                                            )
                                             .or_else(|| {
                                                 self.try_derive_any_class(
                                                     newtype_def.name,
@@ -6773,7 +6834,10 @@ impl LowerContext {
                                     bhc_hir::DerivingStrategy::Default => {
                                         // Default heuristic: try stock first, then anyclass
                                         deriv_ctx
-                                            .derive_for_newtype(newtype_def, class_name)
+                                            .derive_for_newtype(
+                                                &self.with_expanded_field(newtype_def),
+                                                class_name,
+                                            )
                                             .or_else(|| {
                                                 self.try_derive_any_class(
                                                     newtype_def.name,
@@ -7034,8 +7098,12 @@ impl LowerContext {
                     for other_item in &module.items {
                         match other_item {
                             Item::Data(data_def) if data_def.name == type_name => {
-                                if let Some(derived) =
-                                    deriv_ctx.derive_for_data(data_def, class_name).or_else(|| {
+                                if let Some(derived) = deriv_ctx
+                                    .derive_for_data(
+                                        &self.with_expanded_fields(data_def),
+                                        class_name,
+                                    )
+                                    .or_else(|| {
                                         self.try_derive_any_class(
                                             data_def.name,
                                             &data_def.params,
@@ -7051,7 +7119,10 @@ impl LowerContext {
                             }
                             Item::Newtype(newtype_def) if newtype_def.name == type_name => {
                                 if let Some(derived) = deriv_ctx
-                                    .derive_for_newtype(newtype_def, class_name)
+                                    .derive_for_newtype(
+                                        &self.with_expanded_field(newtype_def),
+                                        class_name,
+                                    )
                                     .or_else(|| {
                                         self.try_derive_any_class(
                                             newtype_def.name,
@@ -8862,6 +8933,30 @@ fn ty_compatible(inst: &Ty, want: &Ty) -> bool {
 /// head of an application spine naming an alias with enough arguments is
 /// replaced by the alias body with its parameters substituted. With
 /// `expand_string`, the language's own `String` becomes `[Char]` too.
+/// The names the type checker registers as synonyms without a declaration
+/// (`bhc-typeck`'s `lib.rs`): a library's, or an approximation (`Seq a` as a
+/// list). As a field's type one of these may as well be a data type of its
+/// own, here or in an imported module, so deriving leaves it.
+const APPROXIMATED_TYPES: &[&str] = &[
+    "Attr",
+    "Attribute",
+    "CString",
+    "CStringLen",
+    "ColSpec",
+    "Html",
+    "Markup",
+    "NonEmpty",
+    "Parsec",
+    "ReadS",
+    "Seq",
+    "ShowS",
+    "SourceLine",
+    "String",
+    "SyntaxMap",
+    "Target",
+    "Token",
+];
+
 fn expand_aliases_in(
     aliases: &FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
     ty: &Ty,

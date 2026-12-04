@@ -6722,8 +6722,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let cmp_fn = self.derived_ord_function(t).ok_or_else(|| {
                     CodegenError::Internal("ordering: derived compare vanished".to_string())
                 })?;
-                let l = as_ptr(self, lhs)?;
-                let r = as_ptr(self, rhs)?;
+                // Not forced here: a newtype over `Int` is a bare word.
+                let l = self.value_to_ptr(lhs)?;
+                let r = self.value_to_ptr(rhs)?;
                 let null = self.type_mapper().ptr_type().const_null();
                 let ordering = self
                     .builder()
@@ -6793,6 +6794,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             || Self::is_ordering_type(ty)
             || self.is_maybe_type(ty).is_some()
             || self.is_either_type(ty).is_some()
+    }
+
+    /// The `(==)` of the unapplied data type `ty`, if its instance is known
+    /// here. Only `(env, lhs, rhs)`: one that takes dictionaries has more
+    /// parameters.
+    fn eq_function(&self, ty: &Ty) -> Option<FunctionValue<'ctx>> {
+        let Ty::Con(con) = ty else {
+            return None;
+        };
+        self.derived_eq_fns
+            .get(con.name.as_str())
+            .and_then(|id| self.functions.get(id))
+            .copied()
+            .filter(|function| function.count_params() == 3)
     }
 
     /// The derived `compare` of the data type at the head of `ty`, if it has
@@ -7284,6 +7299,67 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.builder()
                     .build_int_z_extend(c, i64_ty, "bool_eq_ext")
                     .map_err(|e| CodegenError::Internal(format!("bool eq ext: {:?}", e)))
+            }
+            t if self.is_double_type(t) || self.is_float_type(t) => {
+                // As numbers: `0.0 == -0.0`, and a NaN equals nothing.
+                let l = self.coerce_to_f64(lhs)?;
+                let r = self.coerce_to_f64(rhs)?;
+                let c = self
+                    .builder()
+                    .build_float_compare(inkwell::FloatPredicate::OEQ, l, r, "float_eq")
+                    .map_err(|e| CodegenError::Internal(format!("float eq: {e:?}")))?;
+                self.builder()
+                    .build_int_z_extend(c, i64_ty, "float_eq_ext")
+                    .map_err(|e| CodegenError::Internal(format!("float eq ext: {e:?}")))
+            }
+            t if self.eq_function(t).is_some() => {
+                // A type with an `Eq` instance (`Color`): its `(==)`, derived
+                // or written, `$derived_eq_T(env, lhs, rhs)`. Compared as a
+                // word, `[Red 1] == [Red 1]` was False.
+                let eq_fn = self
+                    .eq_function(t)
+                    .ok_or_else(|| CodegenError::Internal("eq function vanished".to_string()))?;
+                // Not forced here: a newtype over `Int` is a bare word. The
+                // instance's own match forces.
+                let l = self.value_to_ptr(lhs)?;
+                let r = self.value_to_ptr(rhs)?;
+                let null = self.type_mapper().ptr_type().const_null();
+                let equal = self
+                    .builder()
+                    .build_call(eq_fn, &[null.into(), l.into(), r.into()], "instance_eq")
+                    .map_err(|e| CodegenError::Internal(format!("instance eq: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal("instance eq: void".to_string()))?;
+                // A `True`/`False` constructor or a tagged 0/1: not forced,
+                // which would dereference the latter.
+                let equal = self.value_to_ptr(equal)?;
+                self.extract_bool_tag(equal)
+            }
+            // `Maybe Color`, `Map Int Color`, `Tree Int`: by the type's
+            // descriptor, as an `Eq` dictionary compares it.
+            t @ Ty::App(..) if t.free_vars().is_empty() && self.descriptor_from_ty(t).is_some() => {
+                let desc = self
+                    .descriptor_from_ty(t)
+                    .ok_or_else(|| CodegenError::Internal("eq descriptor vanished".to_string()))?;
+                let eq_fn = *self.functions.get(&VarId::new(1_000_514)).ok_or_else(|| {
+                    CodegenError::Internal("bhc_eq_with_targs not declared".to_string())
+                })?;
+                let l = as_ptr(self, lhs)?;
+                let r = as_ptr(self, rhs)?;
+                let null = self.type_mapper().ptr_type().const_null();
+                let equal = self
+                    .builder()
+                    .build_call(
+                        eq_fn,
+                        &[l.into(), r.into(), desc.into(), null.into()],
+                        "desc_eq",
+                    )
+                    .map_err(|e| CodegenError::Internal(format!("descriptor eq: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal("descriptor eq: void".to_string()))?;
+                Ok(equal.into_int_value())
             }
             _ => {
                 let l = self.coerce_to_int(lhs)?;
@@ -63044,13 +63120,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // Falling through compared the two tuple boxes by address, so
                 // `(3, 9) == (3, 9)` was False.
                 if matches!(op, PrimOp::Eq | PrimOp::Ne) {
+                    // `Maybe Color` and `Either a b` likewise, by descriptor:
+                    // `Just Red == Just Red` was False. Only at a known type.
+                    let by_contents = |this: &Self, t: &Ty| {
+                        matches!(t, Ty::Tuple(_))
+                            || ((this.is_maybe_type(t).is_some()
+                                || this.is_either_type(t).is_some())
+                                && t.free_vars().is_empty())
+                    };
                     let tuple_ty = match op_ty {
-                        Ty::Fun(a, _) if matches!(a.as_ref(), Ty::Tuple(_)) => {
-                            Some(a.as_ref().clone())
-                        }
+                        Ty::Fun(a, _) if by_contents(self, a) => Some(a.as_ref().clone()),
                         _ => [args[0].ty(), args[1].ty()]
                             .into_iter()
-                            .find(|t| matches!(t, Ty::Tuple(_)))
+                            .find(|t| by_contents(self, t))
                             .or_else(|| {
                                 // Types erased (eager model): a literal tuple
                                 // on either side still gives the arity; the
@@ -63832,6 +63914,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 || self.is_list_type(t)
                 || self.is_string_type(t)
                 || self.is_integer_type(t)
+                || self.is_bool_type(t)
+                || self.is_double_type(t)
+                || self.is_float_type(t)
+                || self.eq_function(t).is_some()
+                || (matches!(t, Ty::App(..))
+                    && t.free_vars().is_empty()
+                    && self.descriptor_from_ty(t).is_some())
         });
         let tm = self.type_mapper();
         let ptr_type = tm.ptr_type();

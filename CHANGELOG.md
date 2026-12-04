@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `==` inside a container: `[Red] == [Red]`, `(1, Red) == (1, Red)`, `Just Red ==
+  Just Red` and the same at `Either`, and lists of `Bool`, compared addresses and
+  were False. Elements now compare by their own instance.
+- A derived instance of a type with a field written as a type synonym showed an
+  address and compared False.
 - Types of one name declared by two modules of a whole-program build (or a
   multi-file `check`) are two types: the checker accepted one for the other, and
   `show` and `==` ran the other type's code. Not yet under `-c`

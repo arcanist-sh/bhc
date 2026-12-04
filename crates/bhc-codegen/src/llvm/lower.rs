@@ -6594,6 +6594,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             || self.is_integer_type(ty)
             || self.is_double_type(ty)
             || self.is_float_type(ty)
+            || self.has_targs_compare(ty)
+    }
+
+    /// Whether `ty` is a parameterized user type at known arguments (`P Int
+    /// Char`, `Tree Int`) whose `compare` takes its arguments' descriptors
+    /// (`$derived_comparet_T`, BHC-BRIEF-0009).
+    fn has_targs_compare(&self, ty: &Ty) -> bool {
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f.as_ref();
+        }
+        matches!(ty, Ty::App(..))
+            && ty.free_vars().is_empty()
+            && matches!(head, Ty::Con(c) if self.derived_comparet_fns.contains_key(c.name.as_str()))
     }
 
     /// The `Ordering` tag (0 = LT, 1 = EQ, 2 = GT) for "less" and "greater".
@@ -6715,6 +6729,33 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let l = as_ptr(self, lhs)?;
                 let r = as_ptr(self, rhs)?;
                 self.ord_of_sum(l, r, &payloads)
+            }
+            t if self.has_targs_compare(t) => {
+                // `P Int Char`: its `compare` with its arguments' descriptors,
+                // as `<` at that type goes.
+                let desc = self
+                    .descriptor_from_ty(t)
+                    .ok_or_else(|| CodegenError::Internal("ordering: no descriptor".to_string()))?;
+                let cmp_fn = *self.functions.get(&VarId::new(1_000_515)).ok_or_else(|| {
+                    CodegenError::Internal("bhc_compare_with_targs not declared".to_string())
+                })?;
+                let l = self.value_to_ptr(lhs)?;
+                let r = self.value_to_ptr(rhs)?;
+                let null = self.type_mapper().ptr_type().const_null();
+                Ok(self
+                    .builder()
+                    .build_call(
+                        cmp_fn,
+                        &[l.into(), r.into(), desc.into(), null.into()],
+                        "targs_ord",
+                    )
+                    .map_err(|e| internal("compare with targs", &e))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| {
+                        CodegenError::Internal("ordering: compare with targs void".to_string())
+                    })?
+                    .into_int_value())
             }
             t if self.derived_ord_function(t).is_some() => {
                 // A type with a derived `Ord` (`Color`, `Tree Int`): its

@@ -1,0 +1,4 @@
+(P 1 1,P 1 1,GT)
+([P (-2) 'a',P 1 'a',P 1 'b',Q],Q,P (-2) 'a')
+([L,N L E2 L,N (N L E1 L) E1 L],Just (P 'x' E1))
+([True,False],[(P 'a' E2,1),(P 'b' E1,2)])

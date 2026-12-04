@@ -260,12 +260,16 @@ fn type_equality_operator(
     let Expr::Var(dr) = op.as_ref() else {
         return e;
     };
-    let is_eq = ctx
+    // `compare` likewise: over a comprehension's values it was LT whatever
+    // they were.
+    let Some(op_name) = ctx
         .lookup_var(dr.def_id)
-        .is_some_and(|v| matches!(v.name.as_str(), "==" | "/="));
-    if !is_eq {
+        .map(|v| v.name)
+        .filter(|n| matches!(n.as_str(), "==" | "/=" | "compare"))
+    else {
         return e;
-    }
+    };
+    let is_eq = matches!(op_name.as_str(), "==" | "/=");
     // Only `Text`, and only when BOTH operands say so: a scalar operand typed
     // `Char` made codegen force a raw character as a boxed object, and a
     // desugared section's operand carries a synthetic span whose recorded
@@ -289,14 +293,16 @@ fn type_equality_operator(
     } else {
         return e;
     };
-    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let result = if is_eq {
+        Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star))
+    } else {
+        Ty::Con(TyCon::new(Symbol::intern("Ordering"), Kind::Star))
+    };
     match e {
         core::Expr::App(g, rhs, sp) => match *g {
             core::Expr::App(head, lhs, sp2) => match *head {
-                core::Expr::Var(mut v, vs)
-                    if !is_fully_concrete_ty(&v.ty) && matches!(v.name.as_str(), "==" | "/=") =>
-                {
-                    v.ty = Ty::fun(t.clone(), Ty::fun(t, bool_ty));
+                core::Expr::Var(mut v, vs) if !is_fully_concrete_ty(&v.ty) && v.name == op_name => {
+                    v.ty = Ty::fun(t.clone(), Ty::fun(t, result));
                     core::Expr::App(
                         Box::new(core::Expr::App(Box::new(core::Expr::Var(v, vs)), lhs, sp2)),
                         rhs,
@@ -316,9 +322,9 @@ fn type_equality_operator(
 }
 
 /// The type both operands of an (in)equality are resolved at, when it is the
-/// same ground type on each side and one codegen compares by its contents: a
-/// tuple, an applied type (`Maybe Color`, `Map Int [Int]`), `Ordering` or
-/// `Bool`.
+/// same ground type on each side and one codegen compares by more than its
+/// machine word: a tuple, an applied type (`Maybe Color`, `Map Int [Int]`),
+/// `Ordering`, `Bool`, `Integer`, a floating type or `Text`.
 fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) -> Option<Ty> {
     let structured = |o: &hir::Expr| -> Option<Ty> {
         let t = ctx.resolved_expr_ty_opt(o.span())?;
@@ -327,7 +333,15 @@ fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) 
         }
         match &t {
             Ty::Tuple(_) | Ty::App(..) => Some(t),
-            Ty::Con(c) if matches!(c.name.as_str(), "Ordering" | "Bool") => Some(t),
+            // Values compared by more than their machine word.
+            Ty::Con(c)
+                if matches!(
+                    c.name.as_str(),
+                    "Ordering" | "Bool" | "Integer" | "Double" | "Float" | "Text"
+                ) =>
+            {
+                Some(t)
+            }
             _ => None,
         }
     };

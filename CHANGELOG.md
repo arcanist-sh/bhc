@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `max`, `min`, `sort`, `maximum` and `minimum` at a parameterized user type
+  (`P Integer Char`, `Tree Int`), alone or inside a tuple or `Maybe`, compared
+  addresses; and `compare x y` over values whose type only the operands give
+  (a list comprehension's) answered LT. Checked against GHC 9.8.4: 41 more
+  ordering expressions agree.
 - `nub`, `elem`, `lookup`, `group` and the like over lists, tuples, `Maybe`,
   maps or sets compared elements by address; maps and sets inside other types,
   a map's structured values, and `Ordering` and `Bool` values from a list

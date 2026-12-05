@@ -4378,6 +4378,15 @@ fn test_tier2_ord_maps_sets_native() {
     run_native_test("tier2_functions/ord_maps_sets", Profile::Default);
 }
 
+/// Derived Eq and Ord of parameterized newtypes (output from GHC).
+#[test]
+fn test_tier2_newtype_parameterized_ord_native() {
+    run_native_test(
+        "tier2_functions/newtype_parameterized_ord",
+        Profile::Default,
+    );
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

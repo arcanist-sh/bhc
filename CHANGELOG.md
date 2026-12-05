@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A derived `Eq` or `Ord` of a parameterized newtype (`newtype WP a = WP (a,
+  Int)`) compared its field by address: `WP ('a', 1) == WP ('a', 1)` was False.
+  It is derived as for the one-constructor data type. Checked against GHC
+  9.8.4: 71 more expressions agree.
 - `compare`, `<`, `max`, `sort` and the like on maps and sets compared their
   addresses. They compare the ascending `(key, value)` and element lists, as
   base does (RTS `bhc_map_compare`, `bhc_set_compare`). Checked against GHC

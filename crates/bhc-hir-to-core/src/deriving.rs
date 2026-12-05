@@ -238,6 +238,22 @@ impl DerivingContext {
         class_name: Symbol,
     ) -> Option<DerivedInstance> {
         let class_str = class_name.as_str();
+        // A parameterized newtype compares as the one-constructor data type it
+        // is laid out as, whose derived `==`/`compare` take the type
+        // arguments' descriptors: its field (`(a, Int)`) has no type of its
+        // own, and `WP ('a', 1) == WP ('a', 1)` compared two tuples' addresses.
+        if matches!(class_str, "Eq" | "Ord") && !newtype_def.params.is_empty() {
+            let as_data = DataDef {
+                id: newtype_def.id,
+                name: newtype_def.name,
+                params: newtype_def.params.clone(),
+                cons: vec![newtype_def.con.clone()],
+                is_gadt: false,
+                deriving: newtype_def.deriving.clone(),
+                span: newtype_def.span,
+            };
+            return self.derive_for_data(&as_data, class_name);
+        }
         match class_str {
             "Eq" => self.derive_eq_newtype(newtype_def),
             "Ord" => self.derive_ord_newtype(newtype_def),

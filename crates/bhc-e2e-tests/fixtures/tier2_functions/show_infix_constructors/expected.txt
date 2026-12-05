@@ -1,0 +1,5 @@
+(OP 1 :+: OP 2,OP 1 :+: (OP (-2) :+: OP 3),(OP 1 :+: OP 2) :+: OP 3)
+(1 :* Z,(-1) :* (2 :* Z),Just (3 :* Z),[Z,4 :* Z])
+(P 1 :^ Just 2,P (-1) :^ Nothing,Just NZ)
+((LZ :- 1) :- 2,(LZ :- (-3),'c'),"(1 :* Z)")
+(Just 0,Just 2)

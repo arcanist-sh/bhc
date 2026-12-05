@@ -64,6 +64,9 @@ pub struct DerivingContext {
     /// the type's parameters. A field whose type mentions them is compared
     /// through `$eq_field` / `$compare_field`.
     cmp_targs: Option<(Var, Vec<TyVar>)>,
+    /// The module's fixity declarations, by operator: an infix constructor's
+    /// derived `show` parenthesizes its operands by them.
+    fixities: FxHashMap<Symbol, u8>,
 }
 
 impl DerivingContext {
@@ -78,7 +81,13 @@ impl DerivingContext {
             compare_vars: FxHashMap::default(),
             show_targs: None,
             cmp_targs: None,
+            fixities: FxHashMap::default(),
         }
+    }
+
+    /// Record the module's operator fixities (`infixr 5 :+:`).
+    pub fn set_fixities(&mut self, fixities: FxHashMap<Symbol, u8>) {
+        self.fixities = fixities;
     }
 
     /// Record which types derive `Eq`/`Ord` in this module. Must be called
@@ -1799,6 +1808,16 @@ impl DerivingContext {
             let show_expr = if field_count == 0 {
                 // Just the constructor name
                 self.make_string(con.name.as_str(), span)
+            } else if con.name.as_str().starts_with(':') && field_count == 2 {
+                // An infix constructor, as base derives it: `l :+: r`, each
+                // operand at the constructor's precedence plus one.
+                let fixities: String = data_def
+                    .cons
+                    .iter()
+                    .filter(|c| c.name.as_str().starts_with(':'))
+                    .map(|c| format!("{} {}\n", c.name.as_str(), self.fixity_of(c.name)))
+                    .collect();
+                self.generate_show_infix(con.name, &fields, &fixities, span)
             } else if let ConFields::Named(named) = &con.fields {
                 // Record syntax, as GHC derives it (#49)
                 let names: Vec<Symbol> = named.iter().map(|f| f.name).collect();
@@ -1840,6 +1859,50 @@ impl DerivingContext {
         }
 
         result
+    }
+
+    /// The precedence of an infix constructor: its fixity declaration's, or 9.
+    fn fixity_of(&self, op: Symbol) -> u8 {
+        self.fixities.get(&op).copied().unwrap_or(9)
+    }
+
+    /// `l :+: r` for an infix constructor of two fields.
+    fn generate_show_infix(
+        &mut self,
+        con_name: Symbol,
+        fields: &[Var],
+        fixities: &str,
+        span: Span,
+    ) -> core::Expr {
+        let prec = i64::from(self.fixity_of(con_name)) + 1;
+        let operand = |this: &mut Self, field: &Var| {
+            let shown = this.make_show_call(field, span);
+            let helper = core::Expr::Var(
+                Var {
+                    name: Symbol::intern("$show_infix_operand"),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            );
+            let app =
+                |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+            app(
+                app(
+                    app(
+                        helper,
+                        core::Expr::Lit(core::Literal::Int(prec), Ty::Error, span),
+                    ),
+                    this.make_string(fixities, span),
+                ),
+                shown,
+            )
+        };
+        let left = operand(self, &fields[0]);
+        let right = operand(self, &fields[1]);
+        let middle = self.make_string(&format!(" {} ", con_name.as_str()), span);
+        self.make_append(left, self.make_append(middle, right, span), span)
     }
 
     /// `Con {f0 = <show a0>, f1 = <show a1>}`: a record shows its fields at
@@ -1908,9 +1971,27 @@ impl DerivingContext {
             span,
         );
         let cond = self.make_if(needs, parened, s_ref(), span);
-        core::Expr::Let(
-            Box::new(Bind::NonRec(s, Box::new(shown))),
+        let fallback = core::Expr::Let(
+            Box::new(Bind::NonRec(s, Box::new(shown.clone()))),
             Box::new(cond),
+            span,
+        );
+        // Native code decides as base's `showsPrec 11` does
+        // (`bhc_show_infix_operand`): by the text's top-level spaces and
+        // operators, so `(-1) :+: Z` is parenthesized though it starts with
+        // a bracket. The heuristic above is for the WASM backend.
+        let arg = core::Expr::Var(
+            Var {
+                name: Symbol::intern("$show_arg"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        core::Expr::App(
+            Box::new(core::Expr::App(Box::new(arg), Box::new(fallback), span)),
+            Box::new(shown),
             span,
         )
     }

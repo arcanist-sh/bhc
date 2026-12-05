@@ -6601,6 +6601,17 @@ impl LowerContext {
         // Second pass: lower all items
         let mut bindings = Vec::new();
         let mut deriv_ctx = DerivingContext::new();
+        deriv_ctx.set_fixities(
+            module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Fixity(f) => Some(f),
+                    _ => None,
+                })
+                .flat_map(|f| f.ops.iter().map(move |op| (*op, f.precedence)))
+                .collect(),
+        );
 
         // Pre-scan which data types derive Eq/Ord (stock-style) so a derived
         // comparison can recurse into a field of a sibling user ADT via that

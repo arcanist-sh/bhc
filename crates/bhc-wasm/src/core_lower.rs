@@ -4919,6 +4919,16 @@ impl<'a> WasmLowering<'a> {
                 self.emit_show_to_pstr(value, instrs, locals, local_count)?;
             }
 
+            // A derived infix constructor's operand: this backend shows it as it
+            // is, without the parentheses its precedence may call for.
+            Some("$show_infix_operand") if args.len() == 3 => {
+                self.lower_expr(args[2], instrs, locals, local_count, false)?;
+            }
+            // A derived show's field: the text heuristic it carries.
+            Some("$show_arg") if args.len() == 2 => {
+                self.lower_expr(args[0], instrs, locals, local_count, false)?;
+            }
+
             // `fromIntegral`/`realToFrac` used outside a float-consumption site:
             // pass the value through unchanged (Int stays an i32; a Double stays
             // boxed). Float contexts intercept `fromIntegral` earlier and

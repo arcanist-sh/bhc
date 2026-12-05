@@ -3119,9 +3119,10 @@ unsafe fn show_any_prec(ptr: *const u8, desc: &ShowTypeDesc, prec: i32) -> Strin
         // precedence, a nullary one ("Red") does not — detect via a space.
         // A user type shown as a negative number (a newtype over one, like
         // `CInt`) is parenthesized too, as GHC's `showsPrec` gives it.
+        // A space at the top level, not just anywhere: an infix constructor's
+        // `(-1) :+: Z` starts with a bracket and still needs them.
         let adt_needs_parens = (matches!(desc.tag, 14 | 19)
-            && (s.contains(' ') || (s.starts_with('-') && prec > 6))
-            && !s.starts_with('('))
+            && (has_top_level_space(&s) || (s.starts_with('-') && prec > 6)))
             || matches!(desc.tag, 16 | 17);
         // A negative number is shown in parentheses above precedence 6, as
         // GHC's `showsPrec` does (`Just (-3)`, not `Just -3`).
@@ -3349,6 +3350,114 @@ pub extern "C" fn bhc_show_with_targs_prec(
     let prec = i32::try_from(prec).unwrap_or(i32::MAX);
     let result = unsafe { show_any_prec(ptr, &*desc, prec) };
     CString::new(result).unwrap().into_raw()
+}
+
+/// An operand of a derived infix constructor's `show`, shown at precedence
+/// `prec` (the constructor's fixity plus one), as base's derived `showsPrec`
+/// does: parenthesized when it is itself an infix application binding less
+/// tightly than `prec`, or a negative number and `prec` is above 6.
+///
+/// `shown` is the operand's plain `show`. `fixities` lists the infix
+/// constructors of the type being shown as `op prec` pairs, one per line; a
+/// top-level operator not listed is taken to be `infixl 9`.
+///
+/// # Safety
+///
+/// `shown` and `fixities` are NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_infix_operand(
+    shown: *const c_char,
+    prec: i64,
+    fixities: *const c_char,
+) -> *mut c_char {
+    // SAFETY: the caller guarantees NUL-terminated strings.
+    let text = unsafe { std::ffi::CStr::from_ptr(shown) }
+        .to_string_lossy()
+        .into_owned();
+    let table = unsafe { std::ffi::CStr::from_ptr(fixities) }
+        .to_string_lossy()
+        .into_owned();
+    let fixity_of = |op: &str| -> i64 {
+        table
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(o, _)| *o == op)
+            .and_then(|(_, p)| p.trim().parse().ok())
+            .unwrap_or(9)
+    };
+    // An application (`Just 1`, `fromList [..]`, a record) at precedence 11.
+    let applied = prec > 10 && has_top_level_space(&text);
+    let needs = (prec > 6 && text.starts_with('-'))
+        || applied
+        || top_level_operator_fixity(&text).is_some_and(|op| fixity_of(&op) < prec);
+    let out = if needs { format!("({text})") } else { text };
+    CString::new(out).unwrap_or_default().into_raw()
+}
+
+/// Whether `text` has a space outside brackets and literals.
+fn has_top_level_space(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '"' | '\'' => {
+                let quote = c;
+                while let Some(d) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == quote {
+                        break;
+                    }
+                }
+            }
+            ' ' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The first operator at the top level of `text` (outside brackets and
+/// literals), between spaces, that starts with `:` or is a backquoted name.
+fn top_level_operator_fixity(text: &str) -> Option<String> {
+    let mut depth = 0i32;
+    let mut chars = text.char_indices().peekable();
+    let mut at_space = false;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '"' | '\'' => {
+                // Skip the literal, with its escapes.
+                let quote = c;
+                while let Some((_, d)) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == quote {
+                        break;
+                    }
+                }
+            }
+            ':' | '`' if depth == 0 && at_space => {
+                let rest = &text[i..];
+                let op: String = if c == '`' {
+                    rest.chars().take_while(|&d| d != ' ').collect()
+                } else {
+                    rest.chars()
+                        .take_while(|d| "!#$%&*+./<=>?@\\^|-~:".contains(*d))
+                        .collect()
+                };
+                if rest[op.len()..].starts_with(' ') {
+                    return Some(op);
+                }
+            }
+            _ => {}
+        }
+        at_space = c == ' ';
+    }
+    None
 }
 
 // ----------------------------------------------------------------------------

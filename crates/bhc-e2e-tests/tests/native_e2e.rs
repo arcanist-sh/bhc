@@ -4387,6 +4387,13 @@ fn test_tier2_newtype_parameterized_ord_native() {
     );
 }
 
+/// Derived Show of infix constructors, and lookup at Bool and Integer keys
+/// (output from GHC).
+#[test]
+fn test_tier2_show_infix_constructors_native() {
+    run_native_test("tier2_functions/show_infix_constructors", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

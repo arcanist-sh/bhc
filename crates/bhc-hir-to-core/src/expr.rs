@@ -10493,9 +10493,11 @@ fn try_lower_structural_lookup(
     };
     let structural = match &key_ty {
         Ty::Tuple(_) | Ty::List(_) | Ty::App(..) => true,
+        // Not `Bool` (a boxed constructor) or `Integer` (a bignum): compared
+        // as words, `lookup True [(True, 0)]` was Nothing.
         Ty::Con(tc) => !matches!(
             tc.name.as_str(),
-            "Int" | "Char" | "Bool" | "Word" | "Double" | "Float" | "Integer"
+            "Int" | "Char" | "Word" | "Double" | "Float"
         ),
         _ => false,
     };

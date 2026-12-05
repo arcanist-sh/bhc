@@ -9483,6 +9483,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "maximum" => self.lower_builtin_maximum(args[0]),
             "$null_targs" => Ok(Some(self.type_mapper().ptr_type().const_null().into())),
             "$show_field" => self.lower_show_field(args[0], args[1]),
+            "$show_infix_operand" => self.lower_show_infix_operand(args[0], args[1], args[2]),
+            // A derived show's field at precedence 11; the first argument is
+            // the WASM backend's fallback.
+            "$show_arg" => {
+                let span = bhc_span::Span::default();
+                let prec = Expr::Lit(Literal::Int(11), Ty::Error, span);
+                let none = Expr::Lit(Literal::String(Symbol::intern("")), Ty::Error, span);
+                self.lower_show_infix_operand(&prec, &none, args[1])
+            }
             "$show_field_prec" => self.lower_show_field_prec(args[0], args[1], args[2]),
             "$eq_field" | "$compare_field" => {
                 self.lower_eq_field(name == "$eq_field", args[0], args[1], args[2])
@@ -34232,6 +34241,57 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// `$show_field targs f`: show a field of a parameterized type's derived
     /// show whose type mentions the type's parameters (`$targ<i>`, #59), by a
     /// descriptor template the RTS fills from `targs`.
+    /// `$show_infix_operand prec fixities shown`: an operand of a derived infix
+    /// constructor's `show`, parenthesized as base's `showsPrec prec` would
+    /// (RTS `bhc_show_infix_operand`).
+    fn lower_show_infix_operand(
+        &mut self,
+        prec: &Expr,
+        fixities: &Expr,
+        shown: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let ptr_type = self.type_mapper().ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let Expr::Lit(Literal::Int(prec), _, _) = prec else {
+            return Err(CodegenError::Internal(
+                "$show_infix_operand: precedence is not a literal".to_string(),
+            ));
+        };
+        let mut texts = Vec::with_capacity(2);
+        for e in [fixities, shown] {
+            let list = self.lower_expr(e)?.ok_or_else(|| {
+                CodegenError::Internal("$show_infix_operand: no value".to_string())
+            })?;
+            let list = self.value_to_ptr(list)?;
+            texts.push(self.char_list_to_cstring(list)?);
+        }
+        let function = match self.module.get_function("bhc_show_infix_operand") {
+            Some(f) => f,
+            None => self.module.add_function(
+                "bhc_show_infix_operand",
+                ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false),
+            ),
+        };
+        let cstr = self
+            .builder()
+            .build_call(
+                function,
+                &[
+                    texts[1].into(),
+                    i64_type.const_int(*prec as u64, true).into(),
+                    texts[0].into(),
+                ],
+                "show_infix_operand",
+            )
+            .map_err(|e| CodegenError::Internal(format!("$show_infix_operand: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("$show_infix_operand: void".to_string()))?;
+        Ok(Some(
+            self.cstring_to_char_list(cstr.into_pointer_value())?.into(),
+        ))
+    }
+
     fn lower_show_field(
         &mut self,
         targs_expr: &Expr,
@@ -70193,6 +70253,8 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         // Derived show of a parameterized type (#59)
         "$null_targs" => Some(0),
         "$show_field" => Some(2),
+        "$show_infix_operand" => Some(3),
+        "$show_arg" => Some(2),
         "$show_field_prec" => Some(3),
         "$eq_field" | "$compare_field" => Some(3),
         "$type_desc" => Some(1),

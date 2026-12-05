@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A derived `Show` of an infix constructor printed it prefix (`:+: 1 Z`); it is
+  `1 :+: Z`, with operands parenthesized by the constructor's fixity as base
+  does. `lookup` at `Bool` and `Integer` keys compared words and missed. A
+  field or `Just` payload is parenthesized by a space at its top level, so
+  `Just ((-1) :+: Z)` keeps its parentheses.
 - A derived `Eq` or `Ord` of a parameterized newtype (`newtype WP a = WP (a,
   Int)`) compared its field by address: `WP ('a', 1) == WP ('a', 1)` was False.
   It is derived as for the one-constructor data type. Checked against GHC

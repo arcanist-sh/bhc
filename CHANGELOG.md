@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `isPrefixOf`, `isSuffixOf`, `isInfixOf` and `stripPrefix` over lists, tuples,
+  `Maybe` or user types compared elements as words (RTS `bhc_list_*_by`), and
+  `show` of a `maximumBy`/`minimumBy`/`head`/`last` call inside a tuple printed
+  an address.
 - Map keys and set elements of types a machine word does not order (`Integer`,
   `Bool`, tuples, lists, `Maybe`, user types) were ordered by address: equal
   keys did not meet, lookups missed and `toList` came out in allocation order.

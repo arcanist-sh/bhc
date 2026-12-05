@@ -1355,6 +1355,19 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         }
         return;
     }
+    if matches!(
+        v.name.as_str(),
+        "maximumBy" | "minimumBy" | "Data.List.maximumBy" | "Data.List.minimumBy"
+    ) {
+        // Their result is an element of the list: `show` of it reads the type
+        // from here, and printed an address for one it did not know.
+        if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
+            if !has_type_variables(&resolved) {
+                v.ty = resolved;
+            }
+        }
+        return;
+    }
     if matches!(v.name.as_str(), "show" | "print") {
         // Codegen otherwise picks a Show instance from the argument's shape,
         // which an `if` whose branches mix a literal and a variable defeats

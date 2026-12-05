@@ -9970,6 +9970,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "deleteBy" => self.lower_builtin_delete_by(args[0], args[1], args[2]),
             "unionBy" => self.lower_builtin_union_by(args[0], args[1], args[2]),
             "intersectBy" => self.lower_builtin_intersect_by(args[0], args[1], args[2]),
+            "stripPrefix" if self.element_eq_closure_available() => {
+                let eq = self.element_eq_closure()?.ok_or_else(|| {
+                    CodegenError::Internal("stripPrefix: no equality".to_string())
+                })?;
+                Ok(Some(self.call_list_by(
+                    "bhc_list_strip_prefix_by",
+                    eq,
+                    &[args[0], args[1]],
+                    false,
+                )?))
+            }
             "stripPrefix" => self.lower_builtin_strip_prefix(args[0], args[1]),
             "insert" => self.lower_builtin_insert(args[0], args[1]),
             "mapAccumL" => self.lower_builtin_map_accum_l(args[0], args[1], args[2]),
@@ -9991,6 +10002,24 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // E.16: New list operations
             "elemIndex" => self.lower_builtin_elem_index(args[0], args[1]),
             "findIndex" => self.lower_builtin_find_index(args[0], args[1]),
+            // Elements compared by more than their word (lists, tuples,
+            // `Maybe`, user types): the RTS under an equality closure. The
+            // loops below compared them as words.
+            "isPrefixOf" | "isSuffixOf" | "isInfixOf" if self.element_eq_closure_available() => {
+                let eq = self.element_eq_closure()?.ok_or_else(|| {
+                    CodegenError::Internal("list comparison: no equality".to_string())
+                })?;
+                let rts = match name {
+                    "isPrefixOf" => "bhc_list_is_prefix_of_by",
+                    "isSuffixOf" => "bhc_list_is_suffix_of_by",
+                    _ => "bhc_list_is_infix_of_by",
+                };
+                let flag = self
+                    .call_list_by(rts, eq, &[args[0], args[1]], true)?
+                    .into_int_value();
+                // A flag, as `elem`'s closure path answers it.
+                Ok(Some(self.int_to_ptr(flag)?.into()))
+            }
             "isPrefixOf" => self.lower_builtin_is_prefix_of(args[0], args[1]),
             "isSuffixOf" => self.lower_builtin_is_suffix_of(args[0], args[1]),
             "isInfixOf" => self.lower_builtin_is_infix_of(args[0], args[1]),
@@ -33664,6 +33693,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Infer the show coercion from the expression structure when type info is unavailable.
     fn infer_show_from_expr(&self, expr: &Expr) -> Option<(ShowCoerce, usize, &'static str)> {
+        if let Some(elem) = self.list_element_result_ty(expr) {
+            return self.infer_show_from_expr(&Self::ty_only_expr(elem));
+        }
         // A tuple of 3 or more components shows through the descriptor path
         // that 2-tuples use (`build_show_descriptor` makes it an N-tuple).
         if Self::tuple_n_con_args(expr).is_some() || Self::tuple_n_types(&expr.ty()).is_some() {
@@ -34063,7 +34095,39 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     /// Build a recursive show descriptor from a ShowCoerce + expression.
+    /// The type of a call to a function returning an element of its list
+    /// argument (`maximumBy cmp xs`, `head xs`) when the call's own type is
+    /// unknown: the list's element type. Its type here is the function's
+    /// result with its variable unsolved, and `show` printed an address.
+    fn list_element_result_ty(&self, expr: &Expr) -> Option<Ty> {
+        if !matches!(expr.ty(), Ty::Var(_) | Ty::Error) {
+            return None;
+        }
+        let head = self.app_head_var_name(expr)?;
+        let bare = head.rsplit('.').next().unwrap_or(head);
+        if !matches!(
+            bare,
+            "maximumBy" | "minimumBy" | "maximum" | "minimum" | "head" | "last"
+        ) {
+            return None;
+        }
+        let Expr::App(_, list, _) = expr else {
+            return None;
+        };
+        let elem = match list.ty() {
+            Ty::List(e) => *e,
+            Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]") => *e,
+            _ => return None,
+        };
+        (elem.free_vars().is_empty() && !matches!(elem, Ty::Error)).then_some(elem)
+    }
+
     fn build_show_descriptor(&mut self, expr: &Expr) -> PointerValue<'ctx> {
+        if let Some(elem) = self.list_element_result_ty(expr) {
+            if let Some(desc) = self.descriptor_from_ty(&elem) {
+                return desc;
+            }
+        }
         // `$targ<i>`: type parameter `i` of the enclosing derived show (#59).
         if let Ty::Con(c) = expr.ty() {
             if let Some(Ok(i)) = c.name.as_str().strip_prefix("$targ").map(str::parse::<u64>) {

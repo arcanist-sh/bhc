@@ -523,6 +523,82 @@ pub unsafe extern "C" fn bhc_list_elem_by(eq_fn: *mut u8, val: *mut u8, list: *m
     )
 }
 
+/// Whether two element slices are equal under an equality closure.
+unsafe fn slices_equal_by(eq_fn: *mut u8, xs: &[*mut u8], ys: &[*mut u8]) -> bool {
+    xs.len() == ys.len()
+        && xs
+            .iter()
+            .zip(ys)
+            .all(|(&x, &y)| call_eq_closure(eq_fn, x, y))
+}
+
+/// `isPrefixOf` under an equality closure. Returns 1 or 0.
+///
+/// # Safety
+///
+/// As for [`bhc_list_nub_by`].
+#[no_mangle]
+pub unsafe extern "C" fn bhc_list_is_prefix_of_by(
+    eq_fn: *mut u8,
+    prefix: *mut u8,
+    list: *mut u8,
+) -> i64 {
+    let (p, l) = (list_to_vec(prefix), list_to_vec(list));
+    i64::from(p.len() <= l.len() && slices_equal_by(eq_fn, &p, &l[..p.len()]))
+}
+
+/// `isSuffixOf` under an equality closure. Returns 1 or 0.
+///
+/// # Safety
+///
+/// As for [`bhc_list_nub_by`].
+#[no_mangle]
+pub unsafe extern "C" fn bhc_list_is_suffix_of_by(
+    eq_fn: *mut u8,
+    suffix: *mut u8,
+    list: *mut u8,
+) -> i64 {
+    let (s, l) = (list_to_vec(suffix), list_to_vec(list));
+    i64::from(s.len() <= l.len() && slices_equal_by(eq_fn, &s, &l[l.len() - s.len()..]))
+}
+
+/// `isInfixOf` under an equality closure. Returns 1 or 0.
+///
+/// # Safety
+///
+/// As for [`bhc_list_nub_by`].
+#[no_mangle]
+pub unsafe extern "C" fn bhc_list_is_infix_of_by(
+    eq_fn: *mut u8,
+    needle: *mut u8,
+    list: *mut u8,
+) -> i64 {
+    let (n, l) = (list_to_vec(needle), list_to_vec(list));
+    if n.is_empty() {
+        return 1;
+    }
+    i64::from(l.len() >= n.len() && l.windows(n.len()).any(|w| slices_equal_by(eq_fn, &n, w)))
+}
+
+/// `stripPrefix` under an equality closure: `Just` the rest, or `Nothing`.
+///
+/// # Safety
+///
+/// As for [`bhc_list_nub_by`].
+#[no_mangle]
+pub unsafe extern "C" fn bhc_list_strip_prefix_by(
+    eq_fn: *mut u8,
+    prefix: *mut u8,
+    list: *mut u8,
+) -> *mut u8 {
+    let (p, l) = (list_to_vec(prefix), list_to_vec(list));
+    if p.len() <= l.len() && slices_equal_by(eq_fn, &p, &l[..p.len()]) {
+        alloc_just(vec_to_list(&l[p.len()..]))
+    } else {
+        alloc_nothing()
+    }
+}
+
 /// `xs \\ ys` under an equality closure: each element of `ys` removes the
 /// first equal element of `xs`.
 ///

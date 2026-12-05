@@ -4400,6 +4400,16 @@ fn test_tier2_container_keys_by_ord_native() {
     run_native_test("tier2_functions/container_keys_by_ord", Profile::Default);
 }
 
+/// isPrefixOf and its family over structured elements (output from GHC).
+/// Closure IO model only: the eager one leaves list literals untyped.
+#[test]
+fn test_tier2_list_prefix_structured_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/list_prefix_structured", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

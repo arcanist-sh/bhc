@@ -6595,6 +6595,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             || self.is_double_type(ty)
             || self.is_float_type(ty)
             || self.has_targs_compare(ty)
+            || Self::container_of_ty(ty).is_some()
     }
 
     /// Whether `ty` is a parameterized user type at known arguments (`P Int
@@ -6729,6 +6730,57 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let l = as_ptr(self, lhs)?;
                 let r = as_ptr(self, rhs)?;
                 self.ord_of_sum(l, r, &payloads)
+            }
+            t if Self::container_of_ty(t).is_some() => {
+                // Maps and sets in ascending order (base's `Ord`): through the
+                // RTS. Compared as words, they were ordered by address.
+                let l = as_ptr(self, lhs)?;
+                let r = as_ptr(self, rhs)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let (name, args): (&str, Vec<inkwell::values::BasicMetadataValueEnum<'ctx>>) =
+                    if Self::container_of_ty(t) == Some(true) {
+                        let value_ty = match t {
+                            Ty::App(_, value) => Some(value.as_ref().clone()),
+                            _ => None,
+                        };
+                        let value_cmp = match value_ty {
+                            Some(v) if self.is_ordered_by_contents(&v) => {
+                                self.ordering_closure(&v)?
+                            }
+                            Some(v) if self.derived_ord_function(&v).is_some() => {
+                                let cmp_fn = self.derived_ord_function(&v).ok_or_else(|| {
+                                    CodegenError::Internal("map ordering: compare".to_string())
+                                })?;
+                                self.code_closure(cmp_fn)?
+                            }
+                            _ => ptr_type.const_null(),
+                        };
+                        (
+                            "bhc_map_compare",
+                            vec![l.into(), r.into(), value_cmp.into()],
+                        )
+                    } else {
+                        ("bhc_set_compare", vec![l.into(), r.into()])
+                    };
+                let function = match self.module.get_function(name) {
+                    Some(f) => f,
+                    None => {
+                        let params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
+                            args.iter().map(|_| ptr_type.into()).collect();
+                        self.module
+                            .add_function(name, i64_ty.fn_type(&params, false))
+                    }
+                };
+                Ok(self
+                    .builder()
+                    .build_call(function, &args, "container_ord")
+                    .map_err(|e| internal("container compare", &e))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| {
+                        CodegenError::Internal("ordering: container compare void".to_string())
+                    })?
+                    .into_int_value())
             }
             t if self.has_targs_compare(t) => {
                 // `P Int Char`: its `compare` with its arguments' descriptors,
@@ -30785,6 +30837,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 || self.is_text_type(t)
                 || self.is_ordered_by_constructors(t)
                 || self.derived_ord_function(t).is_some()
+                || Self::container_of_ty(t).is_some()
         }) {
             // `compare` does not make its operands agree in the type
             // checker, so under OverloadedStrings one can be a `Text` and
@@ -63299,7 +63352,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // then by what the constructor carries.
                 if matches!(op, PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge) {
                     let by_contents = |this: &Self, t: &Ty| {
-                        matches!(t, Ty::Tuple(_)) || this.is_ordered_by_constructors(t)
+                        matches!(t, Ty::Tuple(_))
+                            || this.is_ordered_by_constructors(t)
+                            || Self::container_of_ty(t).is_some()
                     };
                     let tuple_ty = match op_ty {
                         Ty::Fun(a, _) if by_contents(self, a) => Some(a.as_ref().clone()),

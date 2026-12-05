@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `compare`, `<`, `max`, `sort` and the like on maps and sets compared their
+  addresses. They compare the ascending `(key, value)` and element lists, as
+  base does (RTS `bhc_map_compare`, `bhc_set_compare`). Checked against GHC
+  9.8.4: 106 more ordering expressions agree.
 - `max`, `min`, `sort`, `maximum` and `minimum` at a parameterized user type
   (`P Integer Char`, `Tree Int`), alone or inside a tuple or `Maybe`, compared
   addresses; and `compare x y` over values whose type only the operands give

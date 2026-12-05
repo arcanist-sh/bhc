@@ -485,6 +485,117 @@ pub unsafe extern "C" fn bhc_set_eq(set1: *mut u8, set2: *mut u8) -> i64 {
     i64::from(equal)
 }
 
+/// The `Ordering` a comparison closure returned: the tag in the word (0 = LT,
+/// 1 = EQ, 2 = GT) or an `Ordering` object.
+unsafe fn closure_ordering(result: *mut u8) -> Ordering {
+    let word = result as usize;
+    let tag = if word <= 2 {
+        word
+    } else {
+        // SAFETY: anything else is a pointer to an `Ordering` constructor.
+        unsafe { bhc_rts_alloc::object::tag(result) as usize }
+    };
+    match tag {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    }
+}
+
+/// The `Ordering` tag of `o` (0 = LT, 1 = EQ, 2 = GT).
+fn ordering_tag(o: Ordering) -> i64 {
+    match o {
+        Ordering::Less => 0,
+        Ordering::Equal => 1,
+        Ordering::Greater => 2,
+    }
+}
+
+/// `compare` on two maps: their ascending `(key, value)` lists compared
+/// lexicographically, as base's `Ord (Map k v)`. Returns the `Ordering` tag.
+///
+/// Values are compared with `value_cmp`, a two-argument closure returning an
+/// `Ordering`, or as the scalars they are when it is null.
+///
+/// # Safety
+///
+/// As for [`bhc_map_eq`], with `value_cmp` null or a closure of two
+/// arguments returning an `Ordering`.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_map_compare(map1: *mut u8, map2: *mut u8, value_cmp: *mut u8) -> i64 {
+    let empty = RtsMap::new();
+    // SAFETY: the caller guarantees maps from this crate.
+    let (m1, m2) = unsafe {
+        (
+            if map1.is_null() {
+                &empty
+            } else {
+                &*payload::<RtsMap>(map1)
+            },
+            if map2.is_null() {
+                &empty
+            } else {
+                &*payload::<RtsMap>(map2)
+            },
+        )
+    };
+    let mut left = m1.iter();
+    let mut right = m2.iter();
+    loop {
+        let step = match (left.next(), right.next()) {
+            (None, None) => return ordering_tag(Ordering::Equal),
+            (None, Some(_)) => return ordering_tag(Ordering::Less),
+            (Some(_), None) => return ordering_tag(Ordering::Greater),
+            (Some((k1, v1)), Some((k2, v2))) => k1.cmp(k2).then_with(|| {
+                if value_cmp.is_null() {
+                    // SAFETY: a map's values are value words.
+                    return unsafe {
+                        bhc_rts_alloc::object::order_key(*v1)
+                            .cmp(&bhc_rts_alloc::object::order_key(*v2))
+                    };
+                }
+                // SAFETY: the caller guarantees a closure of two arguments.
+                unsafe {
+                    let code: extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8 =
+                        std::mem::transmute(bhc_rts_alloc::object::closure_code(value_cmp));
+                    closure_ordering(code(value_cmp, *v1, *v2))
+                }
+            }),
+        };
+        if step != Ordering::Equal {
+            return ordering_tag(step);
+        }
+    }
+}
+
+/// `compare` on two sets: their ascending element lists compared
+/// lexicographically. Returns the `Ordering` tag.
+///
+/// # Safety
+///
+/// As for [`bhc_set_eq`].
+#[no_mangle]
+pub unsafe extern "C" fn bhc_set_compare(set1: *mut u8, set2: *mut u8) -> i64 {
+    let empty = RtsSet::new();
+    // SAFETY: the caller guarantees sets from this crate.
+    let (s1, s2) = unsafe {
+        (
+            if set1.is_null() {
+                &empty
+            } else {
+                &*payload::<RtsSet>(set1)
+            },
+            if set2.is_null() {
+                &empty
+            } else {
+                &*payload::<RtsSet>(set2)
+            },
+        )
+    };
+    // Lexicographic, a shorter prefix first, as `[a]`'s `compare`.
+    ordering_tag(s1.iter().cmp(s2.iter()))
+}
+
 // ========================================================================
 // Data.Map operations
 // ========================================================================

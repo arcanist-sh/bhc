@@ -4372,6 +4372,12 @@ fn test_tier2_ord_parameterized_native() {
     run_native_test("tier2_functions/ord_parameterized", Profile::Default);
 }
 
+/// Ordering of maps and sets (output from GHC).
+#[test]
+fn test_tier2_ord_maps_sets_native() {
+    run_native_test("tier2_functions/ord_maps_sets", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

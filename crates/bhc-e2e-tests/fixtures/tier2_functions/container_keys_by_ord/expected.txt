@@ -9,3 +9,5 @@ fromList [((1,Red),2),((1,Blue),4)]
 (1,fromList [UA 1,UA 3])
 (fromList [("a",2),("b",1)],fromList [Red,Green,Blue],[1,3])
 ([2,4],[UA 6])
+[(fromList [],2),(fromList [(1,-2),(2,30)],3),(fromList [(1,1)],5)]
+(fromList [fromList "",fromList "a",fromList "ab"],True)

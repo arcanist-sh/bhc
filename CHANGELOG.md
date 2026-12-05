@@ -322,6 +322,8 @@ All notable changes to BHC are recorded here. The format follows
   They compare through the type's descriptor (key kind 5,
   `bhc_container_key_comparator`). `insert` on an equal key keeps the new key,
   as base does. Checked against GHC 9.8.4: 460 more expressions agree.
+- Maps and sets as keys, or inside `Maybe` and lists, compared by address in
+  the RTS's descriptor comparison; they compare by their ascending lists.
 - A derived `Show` of an infix constructor printed it prefix (`:+: 1 Z`); it is
   `1 :+: Z`, with operands parenthesized by the constructor's fixity as base
   does. `lookup` at `Bool` and `Integer` keys compared words and missed. A

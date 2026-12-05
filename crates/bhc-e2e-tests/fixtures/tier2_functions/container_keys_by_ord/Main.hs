@@ -25,3 +25,7 @@ main = do
   print (S.size (S.fromList [10 ^ (20 :: Int), 10 ^ (20 :: Int) :: Integer]), S.union (S.fromList [UA 3]) (S.fromList [UA 1, UA 3]))
   print (M.fromList [("b", 1 :: Int), ("a", 2)], S.fromList [Blue, Red, Green], M.keys (M.fromList [(3 :: Int, 'c'), (1, 'a')]))
   print (S.toList (S.map (\x -> x `div` 2) (S.fromList [4, 5, 9 :: Integer])), S.elems (S.delete (UA 5) (S.fromList [UA 5, UA 6])))
+  let ma = M.fromList [(1 :: Int, 1 :: Int)]
+      mb = M.fromList [(1 :: Int, -2), (2, 30)]
+  print (M.toList (M.fromListWith (+) (zip [ma, M.empty, mb, ma] [1 :: Int ..])))
+  print (S.fromList [S.fromList "ba", S.empty, S.fromList "a"], S.member (S.fromList [2, 1 :: Int]) (S.fromList [S.fromList [1, 2]]))

@@ -3567,6 +3567,13 @@ unsafe fn compare_any_with(
                 Ordering::Equal
             }
             14 | 19 => compare_user(a, b, desc, eq_only),
+            // A map or set: its ascending list, as base orders them. Compared
+            // as words, a `Map (Map Int Int) v` was ordered by address.
+            16 | 17 => {
+                let to_list: extern "C" fn(*const u8) -> *const u8 =
+                    std::mem::transmute(desc.child2 as *const ());
+                compare_lists(to_list(a), to_list(b), &*desc.child1, eq_only)
+            }
             21 => match bhc_rational_compare(a.cast_mut(), b.cast_mut()) {
                 -1 => Ordering::Less,
                 0 => Ordering::Equal,

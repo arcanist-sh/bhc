@@ -92,6 +92,38 @@ unsafe fn payload_mut<T: Kinded>(object: *mut u8) -> *mut T {
 struct Key {
     raw: i64,
     content: Option<Arc<[u8]>>,
+    /// The comparison of a key compared by its type ([`KIND_COMPARED`]).
+    compared: Option<Comparator>,
+}
+
+/// How keys of one type compare: `cmp(a, b, desc, null)` answers the
+/// `Ordering` tag (0 = LT, 1 = EQ, 2 = GT). The RTS's `bhc_compare_with_targs`
+/// and the type's descriptor, as compiled code passes them; held as
+/// addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Comparator {
+    cmp: usize,
+    desc: usize,
+}
+
+impl Comparator {
+    fn compare(self, a: i64, b: i64) -> Ordering {
+        type CmpFn = extern "C" fn(*const u8, *const u8, *const u8, *const u8) -> i64;
+        // SAFETY: `cmp` is the address of a function of that type, and `a`
+        // and `b` are values of the type `desc` describes (see
+        // `bhc_container_key_comparator`).
+        let f: CmpFn = unsafe { std::mem::transmute(self.cmp) };
+        match f(
+            a as *const u8,
+            b as *const u8,
+            self.desc as *const u8,
+            std::ptr::null(),
+        ) {
+            0 => Ordering::Less,
+            1 => Ordering::Equal,
+            _ => Ordering::Greater,
+        }
+    }
 }
 
 impl Key {
@@ -106,12 +138,32 @@ impl Key {
         } else {
             None
         };
-        Key { raw, content }
+        let compared = if ANY_COMPARED.load(AtomicOrdering::Acquire) {
+            let guard = match COMPARED_KEYS.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.as_ref().and_then(|t| t.get(&raw).copied())
+        } else {
+            None
+        };
+        Key {
+            raw,
+            content,
+            compared,
+        }
     }
 }
 
 impl Ord for Key {
     fn cmp(&self, other: &Self) -> Ordering {
+        // Keys of one container are of one type, so either key's comparator
+        // decides: each call site has a descriptor of its own, and a key
+        // compiled code could not type (`M.lookup (UA 1) m`, its constructor
+        // untyped by then) has none.
+        if let Some(c) = self.compared.or(other.compared) {
+            return c.compare(self.raw, other.raw);
+        }
         match (&self.content, &other.content) {
             (Some(a), Some(b)) => a.cmp(b).then(self.raw.cmp(&other.raw)),
             // Keys without content order as the scalars they are (an `Int`,
@@ -164,6 +216,37 @@ static INTERNED_CONTENT: Mutex<Option<HashMap<i64, Arc<[u8]>>>> = Mutex::new(Non
 /// Whether any key has been interned; until then no key has content and
 /// [`Key::of`] skips the table.
 static ANY_INTERNED: AtomicBool = AtomicBool::new(false);
+
+/// The key kind of keys compared by their type: [`bhc_container_key`] records
+/// the key with the comparator compiled code set last
+/// ([`bhc_container_key_comparator`]).
+const KIND_COMPARED: i64 = 5;
+
+/// The comparator for the next keys of [`KIND_COMPARED`].
+static PENDING_COMPARATOR: Mutex<Option<Comparator>> = Mutex::new(None);
+
+/// Keys compared by their type, by machine word.
+static COMPARED_KEYS: Mutex<Option<HashMap<i64, Comparator>>> = Mutex::new(None);
+
+/// Whether any key has been recorded in [`COMPARED_KEYS`].
+static ANY_COMPARED: AtomicBool = AtomicBool::new(false);
+
+/// Set the comparator for the keys compiled code passes next with kind
+/// [`KIND_COMPARED`]: `cmp` is the RTS's `bhc_compare_with_targs`, `desc` the
+/// key type's descriptor. A map or set of keys ordered by more than their
+/// machine word (`Integer`, tuples, user types) was ordered by address, so
+/// equal keys did not meet and `toList` came out in allocation order.
+#[no_mangle]
+pub extern "C" fn bhc_container_key_comparator(cmp: *const u8, desc: *const u8) {
+    let mut guard = match PENDING_COMPARATOR.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = (!cmp.is_null() && !desc.is_null()).then_some(Comparator {
+        cmp: cmp as usize,
+        desc: desc as usize,
+    });
+}
 
 /// Read the active bytes of a `BhcText`.
 unsafe fn text_key_bytes(text: *const u8) -> Vec<u8> {
@@ -283,6 +366,23 @@ unsafe fn enum_key_bytes(p: *const u8) -> Vec<u8> {
 /// its bits) do not dereference.
 #[no_mangle]
 pub unsafe extern "C" fn bhc_container_key(kind: i64, raw: i64) -> i64 {
+    if kind == KIND_COMPARED {
+        let pending = match PENDING_COMPARATOR.lock() {
+            Ok(g) => *g,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        if let Some(comparator) = pending {
+            let mut guard = match COMPARED_KEYS.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .get_or_insert_with(HashMap::new)
+                .insert(raw, comparator);
+            ANY_COMPARED.store(true, AtomicOrdering::Release);
+        }
+        return raw;
+    }
     if kind & ENUM_KIND_MASK == 4 {
         // `0.0` and `-0.0` are equal, and `0.0` (the word 0) stays as it is.
         if raw == 0 || raw == i64::MIN {

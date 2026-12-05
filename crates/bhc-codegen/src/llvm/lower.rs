@@ -69,6 +69,10 @@ use bhc_types::Ty;
 /// Above every id the front end can produce, so a synthetic variable never
 /// collides with a real one — and above the builtin range, so
 /// `is_saturated_builtin` does not mistake one for a compiled function.
+/// The container key kind of keys compared through their type's descriptor
+/// (the containers library's `KIND_COMPARED`).
+const COMPARED_KEY_KIND: u64 = 5;
+
 const SYNTHETIC_BUILTIN_BASE: usize = 900_000_000;
 
 /// The RTS exception tag of `ErrorCall` (`EXC_TAG_ERROR_CALL` in `bhc-rts`).
@@ -533,6 +537,9 @@ pub struct Lowering<'ctx, 'm> {
     /// resolved (`sortOn fst pairs`: the key type). Set for a saturated
     /// builtin application; `Ty::Error` otherwise.
     current_builtin_checked_ty: Ty,
+    /// The key type [`Self::key_kind_of_ty`] last answered kind 5 (compared by
+    /// its type) for: its descriptor goes to the RTS with the key.
+    compared_key_ty: std::cell::RefCell<Option<Ty>>,
     /// The arity a builtin expects of a function argument it is about to
     /// lower, keyed by the address of the argument's expression. `lower_expr`
     /// adapts the closure it produces for such an expression; see
@@ -660,6 +667,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
             current_builtin_checked_ty: Ty::Error,
+            compared_key_ty: std::cell::RefCell::new(None),
             expected_fn_arity: FxHashMap::default(),
             overloaded_strings: false,
             thunked_vars: FxHashSet::default(),
@@ -730,6 +738,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
             current_builtin_checked_ty: Ty::Error,
+            compared_key_ty: std::cell::RefCell::new(None),
             expected_fn_arity: FxHashMap::default(),
             overloaded_strings: false,
             thunked_vars: FxHashSet::default(),
@@ -21006,9 +21015,81 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // A `Double` or `Float`: as machine words, negative keys sorted
             // in reverse (#157).
             4
+        } else if let Some(kind) = self.enum_key_kind(ty) {
+            kind
+        } else if self.is_compared_key_ty(ty) {
+            *self.compared_key_ty.borrow_mut() = Some(ty.clone());
+            COMPARED_KEY_KIND
         } else {
-            self.enum_key_kind(ty).unwrap_or_default()
+            0
         }
+    }
+
+    /// Whether keys of `ty` are ordered by more than their machine word, and
+    /// compared through the type's descriptor (kind [`COMPARED_KEY_KIND`]):
+    /// `Integer`, `Bool`, tuples, lists, `Maybe`, user types. Not the types a
+    /// word orders (`Int`, `Char`, the sized integers), nor an unknown type.
+    fn is_compared_key_ty(&self, ty: &Ty) -> bool {
+        if ty.free_vars().len() > 0 || matches!(ty, Ty::Error | Ty::Var(_) | Ty::Fun(..)) {
+            return false;
+        }
+        match ty {
+            Ty::Tuple(ts) => !ts.is_empty(),
+            Ty::List(_) | Ty::App(..) => true,
+            Ty::Con(c) => !matches!(
+                c.name.as_str().rsplit('.').next().unwrap_or(""),
+                "Int"
+                    | "Char"
+                    | "Word"
+                    | "Int8"
+                    | "Int16"
+                    | "Int32"
+                    | "Int64"
+                    | "Word8"
+                    | "Word16"
+                    | "Word32"
+                    | "Word64"
+                    | "Double"
+                    | "Float"
+                    | "Text"
+                    | "String"
+                    | "ByteString"
+                    | "LazyText"
+                    | "LazyByteString"
+                    | "Natural"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Before handing kind [`COMPARED_KEY_KIND`] to the RTS: set its comparator
+    /// to the key type's descriptor and `bhc_compare_with_targs`.
+    fn emit_key_comparator(&mut self, kind: u64) -> CodegenResult<()> {
+        if kind != COMPARED_KEY_KIND {
+            return Ok(());
+        }
+        let ptr_type = self.type_mapper().ptr_type();
+        let ty = self.compared_key_ty.borrow().clone();
+        let desc = ty
+            .and_then(|t| self.descriptor_from_ty(&t))
+            .unwrap_or_else(|| ptr_type.const_null());
+        let cmp = self.functions.get(&VarId::new(1_000_515)).map_or_else(
+            || ptr_type.const_null(),
+            |f| f.as_global_value().as_pointer_value(),
+        );
+        let set = match self.module.get_function("bhc_container_key_comparator") {
+            Some(f) => f,
+            None => self.module.add_function(
+                "bhc_container_key_comparator",
+                self.type_mapper()
+                    .void_type()
+                    .fn_type(&[ptr_type.into(), ptr_type.into()], false),
+            ),
+        };
+        self.builder()
+            .build_call(set, &[cmp.into(), desc.into()], "")
+            .map_err(|e| CodegenError::Internal(format!("key comparator: {e:?}")))?;
+        Ok(())
     }
 
     /// The container key kind for a data type whose field-less constructors
@@ -21250,6 +21331,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if kind == 0 {
             return Ok(());
         }
+        self.emit_key_comparator(kind)?;
         let id = if is_set { 1000198 } else { 1000197 };
         let rts_fn = *self
             .functions
@@ -21272,6 +21354,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if kind == 0 {
             return Ok(key);
         }
+        self.emit_key_comparator(kind)?;
         let rts_fn = *self
             .functions
             .get(&VarId::new(1000199))
@@ -47830,6 +47913,30 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         ]);
 
         self.builder().position_at_end(loop_exit);
+        // The mapped elements are new keys: re-key them by the result's
+        // element type (`S.map (`div` 2)` over `Integer`s kept duplicates).
+        let result_kind = {
+            let mut t = &self.current_builtin_ty;
+            while let Ty::Forall(_, body) = t {
+                t = body;
+            }
+            while let Ty::Fun(_, r) = t {
+                t = r;
+            }
+            let t = t.clone();
+            let from_result = self
+                .container_key_ty(&t)
+                .cloned()
+                .map_or(0, |k| self.key_kind_of_ty(&k));
+            // Else the input set's, right when `f` keeps the element type.
+            if from_result != 0 {
+                from_result
+            } else {
+                self.container_key_kind(None, Some(set_expr))
+            }
+        };
+        let result = acc_phi.as_basic_value().into_pointer_value();
+        self.emit_container_canon(result, result_kind, true)?;
         Ok(Some(acc_phi.as_basic_value()))
     }
 

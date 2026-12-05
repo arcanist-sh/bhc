@@ -1,0 +1,11 @@
+(fromList [-3,7,100000000000000000000],True)
+(fromList [False,True],[LT,EQ,GT])
+(fromList [(1,'z'),(2,'a'),(2,'b')],fromList [[],[2],[3,1]])
+(fromList [Nothing,Just 'a',Just 'x'],fromList [UA (-1),UA 5,UB 'c' "s"])
+(fromList [H 2 "z",H 1 "b"],fromList [L,N L 'a' L,N L 'b' L])
+(fromList [(UA 1,"one"),(UA 2,"two"),(UB 'x' "y","b")],Just "one",True,Nothing)
+[(Nothing,"n"),(Just Red,"!r")]
+fromList [((1,Red),2),((1,Blue),4)]
+(1,fromList [UA 1,UA 3])
+(fromList [("a",2),("b",1)],fromList [Red,Green,Blue],[1,3])
+([2,4],[UA 6])

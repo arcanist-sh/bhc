@@ -4394,6 +4394,12 @@ fn test_tier2_show_infix_constructors_native() {
     run_native_test("tier2_functions/show_infix_constructors", Profile::Default);
 }
 
+/// Map keys and set elements ordered by their type's Ord (output from GHC).
+#[test]
+fn test_tier2_container_keys_by_ord_native() {
+    run_native_test("tier2_functions/container_keys_by_ord", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

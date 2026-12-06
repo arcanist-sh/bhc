@@ -4443,6 +4443,12 @@ fn test_tier2_integer_compare_bound_native() {
     run_native_test("tier2_functions/integer_compare_bound", Profile::Default);
 }
 
+/// Foldable functions over `Maybe` and `Either`.
+#[test]
+fn test_tier2_foldable_maybe_either_native() {
+    run_native_test("tier2_functions/foldable_maybe_either", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

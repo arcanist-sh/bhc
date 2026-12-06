@@ -2444,17 +2444,21 @@ impl Builtins {
                 )
             }),
             ("find", {
-                // find :: (a -> Bool) -> [a] -> Maybe a
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                // find :: Foldable t => (a -> Bool) -> t a -> Maybe a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
                 let maybe_a = Ty::App(
                     Box::new(Ty::Con(self.maybe_con.clone())),
                     Box::new(Ty::Var(a.clone())),
                 );
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![t, a.clone()],
                     Ty::fun(
                         Ty::fun(Ty::Var(a.clone()), self.bool_ty.clone()),
-                        Ty::fun(list_a, maybe_a),
+                        Ty::fun(t_a, maybe_a),
                     ),
                 )
             }),

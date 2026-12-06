@@ -4084,16 +4084,18 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // foldl1, foldr1 :: Foldable t => (a -> a -> a) -> t a -> a
                 "foldl1" | "foldr1" => {
-                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
+                    let ta = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
                     Scheme::poly(
-                        vec![a.clone()],
+                        vec![a.clone(), t],
                         Ty::fun(
                             Ty::fun(
                                 Ty::Var(a.clone()),
                                 Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                             ),
-                            Ty::fun(list_a, Ty::Var(a.clone())),
+                            Ty::fun(ta, Ty::Var(a.clone())),
                         ),
                     )
                 }

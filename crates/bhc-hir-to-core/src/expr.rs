@@ -8999,29 +8999,55 @@ fn foldable_list(
         Ok(list) => return Some(typed_list(ctx, elem_ty, list, span)),
         Err(container) => *container,
     };
-    let list = if head.as_deref() == Some("Maybe") {
+    // `Maybe` and `Either e` have no instance in the class registry: their
+    // one-or-none element is read off the constructor (`Nothing`/`Left _`
+    // give `[]`, `Just x`/`Right x` give `[x]`).
+    let builtin_shape = match head.as_deref() {
+        Some("Maybe") => Some(("Maybe", ("Nothing", 0), ("Just", 1))),
+        Some("Either") => Some(("Either", ("Left", 1), ("Right", 1))),
+        _ => None,
+    };
+    let list = if let Some((type_name, (empty_con, empty_arity), (full_con, _))) = builtin_shape {
         let x = ctx.fresh_var("$foldable_x", Ty::Error, span);
-        let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::Star);
+        let ty_con = TyCon::new(Symbol::intern(type_name), Kind::Star);
         let con = |name: &str, tag, arity| {
             AltCon::DataCon(DataCon {
                 name: Symbol::intern(name),
-                ty_con: maybe.clone(),
+                ty_con: ty_con.clone(),
                 tag,
                 arity,
             })
         };
+        // `[]` typed `[elem]`: with a known constructor the simplifier keeps
+        // only this alternative, and `toList (Left 3 :: Either Int Char)`
+        // printed `[]` for `""`.
+        let nil = || {
+            let list_ty = Ty::List(Box::new(elem_ty.as_ref().clone()));
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern("[]"),
+                    id: VarId::new(0),
+                    ty: crate::context::canonical_list_spelling(&list_ty),
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
         let singleton = app(
             app(nullary_var(":", span), core::Expr::Var(x.clone(), span)),
-            nullary_var("[]", span),
+            nil(),
         );
+        let ignored: Vec<Var> = (0..empty_arity)
+            .map(|_| ctx.fresh_var("$foldable_none", Ty::Error, span))
+            .collect();
         let alts = vec![
             Alt {
-                con: con("Nothing", 0, 0),
-                binders: vec![],
-                rhs: nullary_var("[]", span),
+                con: con(empty_con, 0, empty_arity),
+                binders: ignored,
+                rhs: nil(),
             },
             Alt {
-                con: con("Just", 1, 1),
+                con: con(full_con, 1, 1),
                 binders: vec![x],
                 rhs: singleton,
             },
@@ -9138,6 +9164,7 @@ fn lower_foldable_consumer(
     let container_pos = match (bare, args.len()) {
         ("sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList", 1) => 0,
         ("elem" | "notElem" | "any" | "all" | "mapM_" | "traverse_", 2) => 1,
+        ("maximumBy" | "minimumBy" | "foldr1" | "foldl1" | "concatMap" | "find", 2) => 1,
         ("forM_" | "for_", 2) => 0,
         ("foldl" | "foldl'", 3) => 2,
         ("foldMap", 2) => 1,
@@ -9209,6 +9236,21 @@ fn lower_user_foldr(
         || (ctx.is_newtype_name(con) && !defines_fold_map(ctx, &con_ty))
     {
         return Ok(None);
+    }
+    // `Maybe`/`Either e`: the list's `foldr` over their one-or-none element
+    // list. The builtin walked `Just 'a'` as a cons cell and crashed.
+    if matches!(con.as_str(), "Maybe" | "Either") {
+        let Some(container_ty) = call_arg_ty(ctx, head_ref, args, 2) else {
+            return Ok(None);
+        };
+        let container = lower_expr(ctx, args[2])?;
+        let Some(list) = foldable_list(ctx, &container_ty, container, span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        return Ok(Some(app(app(app(nullary_var("foldr", span), f), z), list)));
     }
     // An instance with `foldMap` but no `foldr`: the list's `foldr` over the
     // list `foldMap` builds.

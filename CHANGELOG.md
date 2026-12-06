@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `foldr`, `minimum`, `maximum`, `length`, `maximumBy`, `minimumBy` and the
+  other `Foldable` functions over `Maybe` and `Either` crashed (the
+  container was walked as a list); they now fold its zero or one element.
+  `find`, `foldr1` and `foldl1` take any `Foldable`, and `toList` of an
+  empty `Maybe Char`/`Either e Char` shows as `""`.
 - `compare`, `min`, `max`, `gcd`, `lcm`, `divMod` and `quotRem` of
   `Integer`s bound by a lambda or a comprehension's generators
   (`[compare x y | x <- xs, y <- xs]`) compared the bignums' addresses or

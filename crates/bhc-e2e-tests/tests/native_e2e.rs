@@ -4436,6 +4436,13 @@ fn test_tier2_shows_prec_set_keys_native() {
     run_native_test("tier2_functions/shows_prec_set_keys", Profile::Default);
 }
 
+/// `compare`/`min`/`max`/`gcd`/`divMod` of lambda-bound `Integer`s, and
+/// `min`/`max` passed as values at `Integer`.
+#[test]
+fn test_tier2_integer_compare_bound_native() {
+    run_native_test("tier2_functions/integer_compare_bound", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

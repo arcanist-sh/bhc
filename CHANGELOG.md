@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `compare`, `min`, `max`, `gcd`, `lcm`, `divMod` and `quotRem` of
+  `Integer`s bound by a lambda or a comprehension's generators
+  (`[compare x y | x <- xs, y <- xs]`) compared the bignums' addresses or
+  crashed; `foldr min 0 xs` over `[Integer]` likewise. They now take the
+  type from the operator when the operands do not carry it.
 - `showsPrec d` of a derived infix constructor left out parentheses when
   the text began with one (`showsPrec 11 ((-1) :+: Z)`) and ignored the
   constructor's fixity (`showsPrec 6` of an `infixr 5` value); it now

@@ -9200,7 +9200,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "odd" => self.lower_builtin_odd(args[0]),
 
             // Integer operations via RTS
-            "gcd" | "lcm" if self.is_integer_expr(args[0]) || self.is_integer_expr(args[1]) => {
+            "gcd" | "lcm"
+                if self.is_integer_expr(args[0])
+                    || self.is_integer_expr(args[1])
+                    || self.builtin_first_param_is_integer() =>
+            {
                 let symbol = if name == "gcd" {
                     "bhc_integer_gcd"
                 } else {
@@ -9214,7 +9218,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
             // Division with tuples
             "divMod" | "quotRem"
-                if self.is_integer_expr(args[0]) || self.is_integer_expr(args[1]) =>
+                if self.is_integer_expr(args[0])
+                    || self.is_integer_expr(args[1])
+                    || self.builtin_first_param_is_integer() =>
             {
                 let (first, second) = if name == "divMod" {
                     ("bhc_integer_div", "bhc_integer_mod")
@@ -30930,8 +30936,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // Arbitrary-precision Integer: bhc_integer_compare answers the
-        // Ordering tag directly (0 = LT, 1 = EQ, 2 = GT).
-        if self.is_integer_expr(a_expr) || self.is_integer_expr(b_expr) {
+        // Ordering tag directly (0 = LT, 1 = EQ, 2 = GT). Lambda-bound
+        // operands (`[compare x y | x <- xs, y <- xs]`) say nothing; the
+        // operator's type then does, or two bignums were compared as words.
+        if self.is_integer_expr(a_expr)
+            || self.is_integer_expr(b_expr)
+            || self.builtin_first_param_is_integer()
+        {
             let mut operands = Vec::with_capacity(2);
             for e in [a_expr, b_expr] {
                 let v = self
@@ -38243,12 +38254,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // A type ordered by its contents (a string, list, tuple, `Text`,
         // `Integer`, `Double`, `Bool`, `Ordering`, `Maybe`, `Either`): the
         // word is an address, or bits that do not order as the value does.
-        let operand_ty = match &self.current_builtin_ty {
-            Ty::Fun(a, _) if self.is_ordered_by_contents(a) => Some(a.as_ref().clone()),
-            _ => [a_expr.ty(), b_expr.ty()]
-                .into_iter()
-                .find(|t| self.is_ordered_by_contents(t)),
+        // The occurrence's type, its checked type (lambda-bound operands in
+        // a comprehension leave the first a variable), or an operand's.
+        let param = |t: &Ty| match t {
+            Ty::Fun(a, _) => Some(a.as_ref().clone()),
+            _ => None,
         };
+        let operand_ty = [
+            param(&self.current_builtin_ty),
+            param(&self.current_builtin_checked_ty),
+            Some(a_expr.ty()),
+            Some(b_expr.ty()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|t| self.is_ordered_by_contents(t));
         if let Some(ty) = operand_ty {
             let lhs = self
                 .lower_expr(a_expr)?
@@ -54827,6 +54847,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether the builtin being lowered takes an `Integer` first, by its
+    /// occurrence type or its checked type: lambda-bound operands
+    /// (`[gcd x y | x <- xs, y <- xs]`) say nothing themselves.
+    fn builtin_first_param_is_integer(&self) -> bool {
+        [&self.current_builtin_ty, &self.current_builtin_checked_ty]
+            .into_iter()
+            .any(|t| {
+                let mut t = t;
+                while let Ty::Forall(_, body) = t {
+                    t = body;
+                }
+                matches!(t, Ty::Fun(a, _) if self.is_integer_type(a))
+            })
+    }
+
     /// Whether the builtin being lowered is `fromIntegral`/`fromInteger` at
     /// `Integer -> Double|Float` (machine-int sources already convert).
     fn is_integer_to_floating(&self) -> bool {
@@ -59087,16 +59122,41 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 _ => return None,
             },
+            // Passed as a value at a type ordered by its contents (`foldr min
+            // 0 (xs :: [Integer])`): the untyped wrapper compared bignums'
+            // addresses.
+            "min" | "max" | "compare" | "gcd" | "lcm" => {
+                let first = |t: &Ty| match t {
+                    Ty::Fun(a, _) => Some(a.as_ref().clone()),
+                    _ => None,
+                };
+                let typed = first(&var.ty)
+                    .into_iter()
+                    .chain(first(&var.checked_ty))
+                    .any(|a| self.is_integer_type(&a) || self.is_ordered_by_contents(&a));
+                if !typed {
+                    return None;
+                }
+                2
+            }
             _ => return None,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 3_000_000);
         let span = bhc_span::Span::default();
-        // `even`/`odd` parameters carry the occurrence's argument types; the
-        // `fmap` ones stay untyped (the head's type alone picks the functor).
-        let typed_params = arity == 1;
+        // `even`/`odd` parameters carry the occurrence's argument types, and
+        // the comparisons' too; the `fmap` ones stay untyped (the head's type
+        // alone picks the functor).
+        let typed_params =
+            arity == 1 || matches!(var.name.as_str(), "min" | "max" | "compare" | "gcd" | "lcm");
         let mut params = Vec::with_capacity(arity);
-        let mut ty = &var.ty;
+        // The occurrence's type, or its checked type when that is the one
+        // naming the operands.
+        let ty_source = match (&var.ty, &var.checked_ty) {
+            (Ty::Fun(a, _), Ty::Fun(..)) if !a.free_vars().is_empty() => &var.checked_ty,
+            _ => &var.ty,
+        };
+        let mut ty = ty_source;
         for _ in 0..arity {
             let (param_ty, rest) = match ty {
                 Ty::Fun(a, r) if typed_params => (a.as_ref().clone(), r.as_ref()),

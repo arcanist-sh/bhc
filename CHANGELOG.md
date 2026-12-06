@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A list comprehension's guard and generator variable are typed by the
+  checker: the `[]` of a guard shared the guard expression's span and the
+  generator's lambda the outer `concatMap`'s, so under the eager IO model
+  `[x | x <- ws, x > 10]` over `[Word64]` compared signed.
+
 - `Word` and `Word64` are unsigned: `maxBound` is 18446744073709551615 and
   `minBound` 0; comparisons, `compare`, `min`/`max`, `div`/`mod`/`quot`/`rem`,
   `sort`/`maximum`/`minimum`, `Map`/`Set` keys and derived `Ord` order them

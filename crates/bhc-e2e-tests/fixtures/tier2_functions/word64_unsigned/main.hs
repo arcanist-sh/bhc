@@ -41,4 +41,5 @@ main = do
   print (fromIntegral (-1 :: Int) :: Word64, toInteger big + 1)
   print (big == maxBound - 3, show big, maxBound `quot` (2 :: Word))
   print (filter (> 10) xs, filter (\x -> x > 10) xs, filter gt xs)
+  print [x | x <- xs, x > 10]
   print (map (`div` 2) xs)

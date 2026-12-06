@@ -364,6 +364,15 @@ fn build_warnings_fixture(file: &str, flags: &[&str]) -> (bool, String) {
     )
 }
 
+/// A generated record-field selector draws no non-exhaustive warning, as in
+/// GHC: `width` of `Circle d | Rect { width, height }` warned W0040.
+#[test]
+fn test_record_selectors_no_warning() {
+    let (ok, text) = build_warnings_fixture("record_selectors.hs", &[]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("W0040"), "{text}");
+}
+
 /// The `-W` flags, read as GHC reads them: `-Wno-<name>` turns a warning
 /// off, `-w` turns them all off, a later flag overrides an earlier one, and
 /// `-Werror` fails the build when a warning is shown (#146).
@@ -4470,6 +4479,14 @@ fn test_tier2_local_recursion_native() {
 #[test]
 fn test_tier2_bytestring_text_uncons_native() {
     run_native_test("tier2_functions/bytestring_text_uncons", Profile::Default);
+}
+
+/// `toEnum` at the type it is used at: `Char`, `Int`, or one of two derived
+/// enums, applied or passed to `map` (it called the module's one derived
+/// `toEnum`, or failed with "bad argument").
+#[test]
+fn test_tier2_to_enum_result_type_native() {
+    run_native_test("tier2_functions/to_enum_result_type", Profile::Default);
 }
 
 /// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,

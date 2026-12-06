@@ -38131,10 +38131,36 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        // If there's exactly one user enum with derived Enum, use it
-        if self.derived_to_enum_fns.len() == 1 {
-            let (type_name, &var_id) = self.derived_to_enum_fns.iter().next().unwrap();
-            let type_name = type_name.clone();
+        // The result type of the occurrence, when the checker resolved it:
+        // `toEnum 66 :: Char` in a module deriving `Enum` for one type of its
+        // own called that type's `toEnum` (a runtime "bad argument").
+        let result_ty = [
+            self.current_builtin_ty.clone(),
+            self.current_builtin_checked_ty.clone(),
+        ]
+        .iter()
+        .map(|t| Self::result_after_args(t, 1))
+        .find(|t| !matches!(t, Ty::Error | Ty::Var(_)));
+        let derived = match &result_ty {
+            Some(Ty::Con(con)) => match self.derived_to_enum_fns.get(con.name.as_str()) {
+                Some(&var_id) => Some(var_id),
+                // A type without a derived `toEnum` here (`Char`, `Int`):
+                // the machine value is the code itself.
+                None if self.is_char_type(result_ty.as_ref().unwrap())
+                    || self.is_int_type(result_ty.as_ref().unwrap()) =>
+                {
+                    return self.lower_expr(expr);
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        // Otherwise, if there's exactly one user enum with derived Enum, use it
+        let derived = derived.or_else(|| {
+            (self.derived_to_enum_fns.len() == 1)
+                .then(|| *self.derived_to_enum_fns.values().next().unwrap())
+        });
+        if let Some(var_id) = derived {
             if let Some(fn_val) = self.functions.get(&var_id).copied() {
                 let val = self
                     .lower_expr(expr)?
@@ -38160,7 +38186,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         "derived_to_enum",
                     )
                     .map_err(|e| CodegenError::Internal(format!("toEnum call: {:?}", e)))?;
-                let _ = type_name;
                 return Ok(result.try_as_basic_value().basic());
             }
         }
@@ -58782,7 +58807,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// converts. The generic wrapper closure has no types and returned its
     /// argument unchanged, so an `Int` was read back as a `Double`'s bits.
     fn typed_conversion_lambda(name: &str, var: &Var) -> Option<Expr> {
-        if !matches!(name, "fromIntegral" | "fromInteger" | "toInteger") {
+        // `toEnum` too: `map toEnum codes :: String` went through a generic
+        // wrapper with no result type and called a derived `toEnum` of the
+        // module's own enum ("bad argument").
+        if !matches!(
+            name,
+            "fromIntegral" | "fromInteger" | "toInteger" | "toEnum"
+        ) {
             return None;
         }
         let Ty::Fun(arg_ty, result_ty) = &var.ty else {

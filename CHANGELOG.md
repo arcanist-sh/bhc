@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `toEnum` ignored the type it was used at: in a module deriving `Enum` for
+  one type, `toEnum 66 :: Char` and `map toEnum codes :: String` called that
+  type's `toEnum` and failed with "bad argument".
+- A generated record-field selector of a type with several constructors
+  drew a non-exhaustive pattern warning; GHC gives none by default.
 - `Data.Text.unsnoc` printed addresses (it was implemented in code
   generation but reached it as a stub); `Data.ByteString.Char8.uncons` did
   not compile, and `Data.ByteString.uncons`/`unsnoc` and

@@ -740,8 +740,13 @@ pub fn compile_match_to_expr(
     // Build the decision tree
     let tree = build_decision_tree(ctx, matrix, value_def.span);
 
-    // Check exhaustiveness
-    check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str(), value_def.span);
+    // Check exhaustiveness. A record field's selector, which bhc-lower
+    // generates, is partial whenever another constructor lacks the field;
+    // GHC does not warn about it (that is `-Wpartial-fields`, off by
+    // default, and it is reported at the declaration, not as a match).
+    if !is_generated_field_selector(value_def) {
+        check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str(), value_def.span);
+    }
 
     // Check for redundant equations. The tree is built from PATTERNS alone, so
     // an equation reached only when an earlier guard fails looks unreachable
@@ -1527,6 +1532,19 @@ pub(crate) fn alts_leave_values_uncovered(ctx: &LowerContext, alts: &[Alt]) -> b
         Some(AltCon::Lit(_)) => true,
         _ => false,
     }
+}
+
+/// Whether `def` is a record field selector bhc-lower generated
+/// (`field (Con _ .. _field_val .. _) = _field_val`, one equation per
+/// constructor with the field).
+fn is_generated_field_selector(def: &hir::ValueDef) -> bool {
+    !def.equations.is_empty()
+        && def.equations.iter().all(|eq| {
+            matches!(eq.pats.as_slice(), [hir::Pat::Con(_, fields, _)]
+            if fields.iter().any(|p| {
+                matches!(p, hir::Pat::Var(name, _, _) if name.as_str() == "_field_val")
+            }))
+        })
 }
 
 /// Check the decision tree for non-exhaustive patterns and emit warnings.

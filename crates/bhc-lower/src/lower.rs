@@ -1996,6 +1996,8 @@ fn register_standard_module_exports(
             "snoc",
             "append",
             "head",
+            "uncons",
+            "unsnoc",
             "tail",
             "last",
             "init",
@@ -2060,6 +2062,7 @@ fn register_standard_module_exports(
             "putStrLn",
             "reverse",
             "uncons",
+            "unsnoc",
             "ByteString",
             "pack",
             "unpack",
@@ -11397,6 +11400,8 @@ fn implemented_bytestring_export(module: &str, export: &str) -> bool {
                 | "length"
                 | "head"
                 | "last"
+                | "uncons"
+                | "unsnoc"
                 | "tail"
                 | "init"
                 | "append"

@@ -1635,6 +1635,17 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
         if v.name.as_str() == "Data.ByteString.map" {
             return Ok(bytestring_map(ctx, def_ref.span));
         }
+        if matches!(
+            v.name.as_str(),
+            "Data.ByteString.uncons" | "Data.ByteString.unsnoc"
+        ) {
+            let unsnoc = v.name.as_str().ends_with("unsnoc");
+            return Ok(crate::list_library::lower_bytestring_uncons(
+                ctx,
+                def_ref.span,
+                unsnoc,
+            ));
+        }
         // As a value (`mapM_ BC.putStrLn xs`, `BC.putStrLn . f`) the action
         // builtin has no wrapper; under a lambda the call is saturated.
         if matches!(
@@ -1819,6 +1830,8 @@ fn char8_is_strict_primitive(op: &str) -> bool {
             | "putStr"
             | "putStrLn"
             | "map"
+            | "uncons"
+            | "unsnoc"
     )
 }
 

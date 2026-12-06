@@ -316,6 +316,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.Text.unsnoc` printed addresses (it was implemented in code
+  generation but reached it as a stub); `Data.ByteString.Char8.uncons` did
+  not compile, and `Data.ByteString.uncons`/`unsnoc` and
+  `Data.ByteString.Char8.unsnoc` were not in scope.
 - WASM: a recursive local function (`where`/`let`) trapped with an indirect
   call type mismatch: its closure captured its own binder before the binder
   held it. The closures of a recursive group are now patched once they all

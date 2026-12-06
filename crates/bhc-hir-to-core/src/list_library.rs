@@ -575,3 +575,64 @@ pub(crate) fn lower_list_library_fn(
     };
     Some(b.lam(vars, body))
 }
+
+/// `uncons`/`unsnoc` of the strict `ByteString` (and `Data.ByteString.Char8`,
+/// which hir-to-core renames to it), over the primitives the backend has:
+///
+/// ```text
+/// uncons b = if null b then Nothing else Just (head b, tail b)
+/// unsnoc b = if null b then Nothing else Just (init b, last b)
+/// ```
+///
+/// The pair is let-bound at the occurrence's result type, so `show` prints a
+/// `Char8` element as a character and a `Data.ByteString` one as a number.
+pub(crate) fn lower_bytestring_uncons(
+    ctx: &mut LowerContext,
+    span: Span,
+    unsnoc: bool,
+) -> core::Expr {
+    let b = Build { span };
+    let (params, result) = split_fun(ctx.resolved_expr_ty_opt(span), 1);
+    let bytes = ctx.fresh_var("$bs_uncons", params[0].clone(), span);
+    let pair_ty = match &result {
+        Ty::App(_, pair) => pair.as_ref().clone(),
+        _ => Ty::Error,
+    };
+    let (first, second) = if unsnoc {
+        ("Data.ByteString.init", "Data.ByteString.last")
+    } else {
+        ("Data.ByteString.head", "Data.ByteString.tail")
+    };
+    let component = |i: usize| match &pair_ty {
+        Ty::Tuple(ts) if ts.len() == 2 => ts[i].clone(),
+        _ => Ty::Error,
+    };
+    let part = |name: &str, ty: Ty| {
+        let f = b.typed_named(name, Ty::fun(params[0].clone(), ty));
+        b.app(f, [b.var(&bytes)])
+    };
+    let pair = b.tuple(vec![part(first, component(0)), part(second, component(1))]);
+    let just = b.call("Just", [pair]);
+    let just = if result.free_vars().is_empty() && !matches!(result, Ty::Error) {
+        let r = ctx.fresh_var("$bs_uncons_result", result.clone(), span);
+        core::Expr::Let(
+            Box::new(Bind::NonRec(r.clone(), Box::new(just))),
+            Box::new(b.var(&r)),
+            span,
+        )
+    } else {
+        just
+    };
+    let null = b.app(
+        b.typed_named(
+            "Data.ByteString.null",
+            Ty::fun(
+                params[0].clone(),
+                Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star)),
+            ),
+        ),
+        [b.var(&bytes)],
+    );
+    let body = b.if_(null, b.named("Nothing"), just);
+    b.lam(vec![bytes], body)
+}

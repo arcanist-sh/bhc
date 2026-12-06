@@ -1313,6 +1313,7 @@ impl LowerContext {
             "Data.Text.all",
             "Data.Text.takeWhile",
             "Data.Text.uncons",
+            "Data.Text.unsnoc",
             "Data.Text.span",
             "Data.Text.break",
             "Data.Text.unwords",
@@ -1884,7 +1885,7 @@ impl LowerContext {
             (11238, "Data.Text.Encoding.encodeUtf8"),
             (11239, "Data.Text.Encoding.decodeUtf8"),
             // Predicate/scan/build primops (codegen + RTS already wired; see the
-            // name list above). Free DefId block 11240-11249.
+            // name list above). DefId block 11240-11249 (full).
             (11240, "Data.Text.any"),
             (11241, "Data.Text.all"),
             (11242, "Data.Text.takeWhile"),
@@ -1894,6 +1895,7 @@ impl LowerContext {
             (11246, "Data.Text.unwords"),
             (11247, "Data.Text.unlines"),
             (11248, "Data.Text.stripSuffix"),
+            (11249, "Data.Text.unsnoc"),
         ];
 
         for &(id, name) in e20_text_builtins {

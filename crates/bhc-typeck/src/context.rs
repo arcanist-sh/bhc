@@ -3162,9 +3162,9 @@ impl TyCtxt {
                 // are handled separately below — don't normalize them.
                 match fn_name {
                     "pack" | "unpack" | "head" | "last" | "singleton" | "cons" | "snoc"
-                    | "uncons" | "map" | "filter" | "elem" | "notElem" | "find" | "intercalate"
-                    | "concatMap" | "any" | "all" | "foldr" | "foldl" | "foldr'" | "foldl'"
-                    | "index" => raw_name,
+                    | "uncons" | "unsnoc" | "map" | "filter" | "elem" | "notElem" | "find"
+                    | "intercalate" | "concatMap" | "any" | "all" | "foldr" | "foldl"
+                    | "foldr'" | "foldl'" | "index" => raw_name,
                     _ => {
                         normalized_name =
                             raw_name.replacen("Data.ByteString.Char8.", "Data.ByteString.", 1);
@@ -5191,6 +5191,14 @@ impl TyCtxt {
                         self.builtins.text_ty.clone(),
                     ])),
                 )),
+                // Data.Text: Text -> Maybe (Text, Char) — unsnoc
+                "Data.Text.unsnoc" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    self.builtins.maybe_of(Ty::Tuple(vec![
+                        self.builtins.text_ty.clone(),
+                        self.builtins.char_ty.clone(),
+                    ])),
+                )),
                 // Data.Text: [Text] -> Text — unlines, unwords
                 "Data.Text.unlines" | "Data.Text.unwords" => Scheme::mono(Ty::fun(
                     Ty::List(Box::new(self.builtins.text_ty.clone())),
@@ -5530,6 +5538,25 @@ impl TyCtxt {
                         Box::new(pair),
                     );
                     Scheme::mono(Ty::fun(self.builtins.bytestring_ty.clone(), maybe_pair))
+                }
+                // uncons :: ByteString -> Maybe (Word8, ByteString), unsnoc
+                // :: ByteString -> Maybe (ByteString, Word8) (and at `Char`
+                // for `Data.ByteString.Char8.unsnoc`); a byte is an `Int`.
+                "Data.ByteString.uncons"
+                | "Data.ByteString.unsnoc"
+                | "Data.ByteString.Char8.unsnoc" => {
+                    let elem = if name == "Data.ByteString.Char8.unsnoc" {
+                        self.builtins.char_ty.clone()
+                    } else {
+                        self.builtins.int_ty.clone()
+                    };
+                    let bytes = self.builtins.bytestring_ty.clone();
+                    let pair = if name.ends_with("unsnoc") {
+                        Ty::Tuple(vec![bytes.clone(), elem])
+                    } else {
+                        Ty::Tuple(vec![elem, bytes.clone()])
+                    };
+                    Scheme::mono(Ty::fun(bytes, self.builtins.maybe_of(pair)))
                 }
                 // Data.ByteString: [Int] -> ByteString
                 "Data.ByteString.pack" => Scheme::mono(Ty::fun(

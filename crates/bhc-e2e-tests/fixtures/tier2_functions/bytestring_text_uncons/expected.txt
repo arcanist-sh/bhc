@@ -1,0 +1,8 @@
+Just ('x',"y")
+Just ("xy",'z')
+(Nothing,Nothing)
+Just (1,"\STX\ETX")
+Just ("\a",8)
+h|ello
+[Just ('a',"b"),Nothing]
+(Just ("ab",'c'),Nothing)

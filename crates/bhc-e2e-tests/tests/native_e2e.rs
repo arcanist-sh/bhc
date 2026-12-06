@@ -4465,6 +4465,13 @@ fn test_tier2_local_recursion_native() {
     run_native_test("tier2_functions/local_recursion", Profile::Default);
 }
 
+/// `uncons`/`unsnoc` of the strict `ByteString` (`Word8` and `Char8`) and of
+/// `Text`.
+#[test]
+fn test_tier2_bytestring_text_uncons_native() {
+    run_native_test("tier2_functions/bytestring_text_uncons", Profile::Default);
+}
+
 /// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,
 /// containers, sections and a polymorphic `Integral` function.
 #[test]

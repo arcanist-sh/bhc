@@ -804,19 +804,22 @@ fn expand_string(ty: &Ty) -> Ty {
     }
 }
 
-/// The numeric types whose representation is not a machine int: the ones an
-/// imported binding is copied at.
+/// The numeric types whose operations differ from the signed machine-int
+/// default: the ones an imported binding is copied at. `Word`/`Word64` share
+/// `Int`'s representation but order, divide and show unsigned.
 fn is_numeric(ty: &Ty) -> bool {
-    matches!(ty, Ty::Con(c) if matches!(c.name.as_str(), "Integer" | "Double" | "Float" | "Rational"))
+    matches!(ty, Ty::Con(c) if matches!(c.name.as_str(),
+        "Integer" | "Double" | "Float" | "Rational" | "Word" | "Word64"))
 }
 
 /// Types whose representation differs from the machine-int default, where a
-/// class method's implementation depends on the type.
+/// class method's implementation depends on the type (`Word`/`Word64`: the
+/// unsigned operations).
 fn needs_copy(ty: &Ty) -> bool {
     match ty {
         Ty::Con(c) => matches!(
             c.name.as_str(),
-            "Integer" | "Double" | "Float" | "Rational" | "Text" | "String"
+            "Integer" | "Double" | "Float" | "Rational" | "Text" | "String" | "Word" | "Word64"
         ),
         Ty::List(_) => true,
         Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),

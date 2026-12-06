@@ -316,6 +316,18 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Word` and `Word64` are unsigned: `maxBound` is 18446744073709551615 and
+  `minBound` 0; comparisons, `compare`, `min`/`max`, `div`/`mod`/`quot`/`rem`,
+  `sort`/`maximum`/`minimum`, `Map`/`Set` keys and derived `Ord` order them
+  unsigned; `show` (also inside lists, tuples, `Maybe` and records),
+  `toInteger` and conversion to `Double` read the full word. They were signed
+  throughout, so `maxBound :: Word64` printed 9223372036854775807 and a
+  wrapped subtraction printed a negative number. Sections and lambdas over
+  `[Word64]`, and polymorphic `Integral` functions used at `Word64`, take the
+  unsigned operations too.
+- Under `--target=wasi`, `print` of a computed `String` (`takeWhile p s`)
+  showed only its first character.
+
 - `insertBy`, `deleteFirstsBy`, `dropWhileEnd`, `findIndices`,
   `elemIndices`, `isSubsequenceOf`, `uncons`, `subsequences` and `zip4`
   from `Data.List` were stubs, so a program using one did not compile; they

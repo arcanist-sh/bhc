@@ -1759,7 +1759,9 @@ impl<'a> WasmLowering<'a> {
         // A String value renders quoted and escaped (`show "a\"b" == "\"a\\\"b\""`),
         // not as a list of characters — so handle it before the list paths.
         if is_string_expr(arg) {
-            self.lower_expr(arg, instrs, locals, local_count, false)?;
+            // A computed String can be a cons `[Char]` (`takeWhile p s`), which
+            // `show_string` would read as a pstr (it showed the first char).
+            self.emit_string_as_pstr(arg, instrs, locals, local_count)?;
             instrs.push(WasmInstr::Call(self.runtime.show_string_idx));
             return Ok(());
         }

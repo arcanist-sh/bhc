@@ -4457,6 +4457,13 @@ fn test_tier2_list_library_functions_native() {
     run_native_test("tier2_functions/list_library_functions", Profile::Default);
 }
 
+/// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,
+/// containers, sections and a polymorphic `Integral` function.
+#[test]
+fn test_tier2_word64_unsigned_native() {
+    run_native_test("tier2_functions/word64_unsigned", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

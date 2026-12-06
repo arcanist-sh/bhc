@@ -2857,6 +2857,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .llvm_module()
             .add_function("bhc_show_int", i64_to_ptr, None);
         self.functions.insert(VarId::new(1000072), show_int);
+        // bhc_show_word64(i64) -> *i8: a `Word`/`Word64` shown unsigned.
+        let show_word64 =
+            self.module
+                .llvm_module()
+                .add_function("bhc_show_word64", i64_to_ptr, None);
+        self.functions.insert(VarId::new(1000620), show_word64);
 
         // bhc_show_double(f64) -> *i8
         let f64_to_ptr = i8_ptr_type.fn_type(&[f64_type.into()], false);
@@ -3736,6 +3742,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000600), int_from_i64);
+        // bhc_integer_from_u64(i64) -> ptr: a `Word`/`Word64` read unsigned.
+        let int_from_u64 = self.module.llvm_module().add_function(
+            "bhc_integer_from_u64",
+            ptr_type.fn_type(&[i64_type.into()], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000621), int_from_u64);
         // bhc_integer_from_str(ptr) -> ptr
         let int_from_str = self.module.llvm_module().add_function(
             "bhc_integer_from_str",
@@ -6891,13 +6904,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             _ => {
                 let l = self.coerce_to_int(lhs)?;
                 let r = self.coerce_to_int(rhs)?;
+                // `Word`/`Word64` order unsigned.
+                let (lt, gt) = if Self::is_word64_type(ty) {
+                    (inkwell::IntPredicate::ULT, inkwell::IntPredicate::UGT)
+                } else {
+                    (inkwell::IntPredicate::SLT, inkwell::IntPredicate::SGT)
+                };
                 let is_lt = self
                     .builder()
-                    .build_int_compare(inkwell::IntPredicate::SLT, l, r, "ord_lt")
+                    .build_int_compare(lt, l, r, "ord_lt")
                     .map_err(|e| internal("compare", &e))?;
                 let is_gt = self
                     .builder()
-                    .build_int_compare(inkwell::IntPredicate::SGT, l, r, "ord_gt")
+                    .build_int_compare(gt, l, r, "ord_gt")
                     .map_err(|e| internal("compare", &e))?;
                 self.ordering_tag(is_lt, is_gt)
             }
@@ -9155,10 +9174,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     CodegenError::Internal("fromIntegral: no argument value".to_string())
                 })?;
                 let i = self.coerce_to_int(v)?;
-                let f = self
-                    .builder()
-                    .build_signed_int_to_float(i, self.type_mapper().f64_type(), "int_to_double")
-                    .map_err(|e| CodegenError::Internal(format!("fromIntegral: {e:?}")))?;
+                let f64_type = self.type_mapper().f64_type();
+                let f = if self.builtin_first_param_is_word64() {
+                    self.builder()
+                        .build_unsigned_int_to_float(i, f64_type, "word_to_double")
+                } else {
+                    self.builder()
+                        .build_signed_int_to_float(i, f64_type, "int_to_double")
+                }
+                .map_err(|e| CodegenError::Internal(format!("fromIntegral: {e:?}")))?;
                 Ok(Some(f.into()))
             }
             "fromIntegral" | "toInteger" if self.is_machine_int_to_integer() => {
@@ -9168,6 +9192,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // The source is a machine integer, possibly pointer-encoded;
                 // `promote_to_integer` would take a pointer for a bignum.
                 let i = self.coerce_to_int(v)?;
+                if self.builtin_first_param_is_word64() {
+                    let from_u64 = *self.functions.get(&VarId::new(1000621)).ok_or_else(|| {
+                        CodegenError::Internal("bhc_integer_from_u64 not declared".to_string())
+                    })?;
+                    let i = self.widen_to_i64(i)?;
+                    return self
+                        .builder()
+                        .build_call(from_u64, &[i.into()], "word_to_integer")
+                        .map_err(|e| CodegenError::Internal(format!("toInteger: {e:?}")))?
+                        .try_as_basic_value()
+                        .basic()
+                        .map(Some)
+                        .ok_or_else(|| CodegenError::Internal("toInteger: void".to_string()));
+                }
                 Ok(Some(self.promote_to_integer(i.into())?))
             }
             "fromIntegral" | "toInteger" => self.lower_expr(args[0]),
@@ -20560,6 +20598,35 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether `ty` is `Word` or `Word64`: a full 64-bit word read unsigned.
+    /// The narrower `WordN` types are kept zero-extended in an `i64`
+    /// (`narrow_sized_int`), so signed operations already order and show
+    /// them right; these two need the unsigned instructions.
+    fn is_word64_type(ty: &Ty) -> bool {
+        match ty {
+            Ty::Con(c) => matches!(
+                c.name.as_str().rsplit('.').next().unwrap_or(""),
+                "Word" | "Word64"
+            ),
+            Ty::Prim(bhc_types::PrimTy::U64) => true,
+            Ty::Forall(_, body) => Self::is_word64_type(body),
+            _ => false,
+        }
+    }
+
+    /// Whether an operation is at `Word`/`Word64`: by its own type's first
+    /// parameter, the builtin's, or either operand's type.
+    fn op_at_word64(&self, op_ty: &Ty, args: &[&Expr]) -> bool {
+        let first_param = |t: &Ty| {
+            let mut t = t;
+            while let Ty::Forall(_, body) = t {
+                t = body;
+            }
+            matches!(t, Ty::Fun(a, _) if Self::is_word64_type(a))
+        };
+        first_param(op_ty) || args.iter().any(|a| Self::is_word64_type(&a.ty()))
+    }
+
     /// E.45: Check if a type is the Integer (arbitrary precision) type.
     fn is_integer_type(&self, ty: &Ty) -> bool {
         match ty {
@@ -21080,8 +21147,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Whether keys of `ty` are ordered by more than their machine word, and
     /// compared through the type's descriptor (kind [`COMPARED_KEY_KIND`]):
-    /// `Integer`, `Bool`, tuples, lists, `Maybe`, user types. Not the types a
-    /// word orders (`Int`, `Char`, the sized integers), nor an unknown type.
+    /// `Integer`, `Bool`, tuples, lists, `Maybe`, user types, and `Word`/
+    /// `Word64` (unsigned, descriptor tag 22). Not the types a signed word
+    /// orders (`Int`, `Char`, the narrower sized integers), nor an unknown
+    /// type.
     fn is_compared_key_ty(&self, ty: &Ty) -> bool {
         if ty.free_vars().len() > 0 || matches!(ty, Ty::Error | Ty::Var(_) | Ty::Fun(..)) {
             return false;
@@ -21094,7 +21163,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 c.name.as_str().rsplit('.').next().unwrap_or(""),
                 "Int"
                     | "Char"
-                    | "Word"
                     | "Int8"
                     | "Int16"
                     | "Int32"
@@ -21102,7 +21170,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     | "Word8"
                     | "Word16"
                     | "Word32"
-                    | "Word64"
                     | "Double"
                     | "Float"
                     | "Text"
@@ -31065,12 +31132,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         } else {
             let a_int = self.coerce_to_int(a_val)?;
             let b_int = self.coerce_to_int(b_val)?;
+            // `Word`/`Word64` compare unsigned (`compare maxBound 5` was LT).
+            let builtin_ty = self.current_builtin_ty.clone();
+            let (lt, gt) = if self.op_at_word64(&builtin_ty, &[a_expr, b_expr]) {
+                (inkwell::IntPredicate::ULT, inkwell::IntPredicate::UGT)
+            } else {
+                (inkwell::IntPredicate::SLT, inkwell::IntPredicate::SGT)
+            };
             (
                 self.builder()
-                    .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "cmp_lt")
+                    .build_int_compare(lt, a_int, b_int, "cmp_lt")
                     .map_err(|e| CodegenError::Internal(format!("compare: slt: {:?}", e)))?,
                 self.builder()
-                    .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "cmp_gt")
+                    .build_int_compare(gt, a_int, b_int, "cmp_gt")
                     .map_err(|e| CodegenError::Internal(format!("compare: sgt: {:?}", e)))?,
             )
         };
@@ -33649,6 +33723,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     ShowCoerce::Integer,
                 );
             }
+            if Self::is_word64_type(&ty) {
+                return self.lower_builtin_show_typed(
+                    expr,
+                    1000620,
+                    "show_word64",
+                    ShowCoerce::Int,
+                );
+            }
             if self.is_int_type(&ty) {
                 return self.lower_builtin_show_typed(expr, 1000072, "show_int", ShowCoerce::Int);
             }
@@ -34194,6 +34276,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // and showed its address inside a list, tuple or `Just`.
         if self.is_rational_type(&expr.ty()) || self.is_rational_expr(expr) {
             return self.get_primitive_show_desc(21);
+        }
+        // A `Word`/`Word64` (runtime tag 22): shown and ordered unsigned.
+        if Self::is_word64_type(&expr.ty()) {
+            return self.get_primitive_show_desc(22);
         }
         // First determine the coerce type
         let coerce = if let Some((c, _, _)) = self.infer_show_from_expr(expr) {
@@ -38388,9 +38474,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("min: b has no value".to_string()))?;
         let a_int = self.coerce_to_int(a_val)?;
         let b_int = self.coerce_to_int(b_val)?;
+        // `Word`/`Word64` order unsigned.
+        let builtin_ty = self.current_builtin_ty.clone();
+        let pred = if self.op_at_word64(&builtin_ty, &[a_expr, b_expr]) {
+            inkwell::IntPredicate::ULT
+        } else {
+            inkwell::IntPredicate::SLT
+        };
         let cmp = self
             .builder()
-            .build_int_compare(inkwell::IntPredicate::SLT, a_int, b_int, "min_cmp")
+            .build_int_compare(pred, a_int, b_int, "min_cmp")
             .map_err(|e| CodegenError::Internal(format!("min cmp: {:?}", e)))?;
         let result = self
             .builder()
@@ -38469,9 +38562,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("max: b has no value".to_string()))?;
         let a_int = self.coerce_to_int(a_val)?;
         let b_int = self.coerce_to_int(b_val)?;
+        // `Word`/`Word64` order unsigned.
+        let builtin_ty = self.current_builtin_ty.clone();
+        let pred = if self.op_at_word64(&builtin_ty, &[a_expr, b_expr]) {
+            inkwell::IntPredicate::UGT
+        } else {
+            inkwell::IntPredicate::SGT
+        };
         let cmp = self
             .builder()
-            .build_int_compare(inkwell::IntPredicate::SGT, a_int, b_int, "max_cmp")
+            .build_int_compare(pred, a_int, b_int, "max_cmp")
             .map_err(|e| CodegenError::Internal(format!("max cmp: {:?}", e)))?;
         let result = self
             .builder()
@@ -40206,7 +40306,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Elements ordered by their contents (strings, lists, tuples, Text,
         // Integer, Double): `sort ["pear", "apple"]` left them in place, as
         // it compared addresses.
-        if self.is_ordered_by_contents(&elem) {
+        // `Word`/`Word64` too, unsigned: the RTS's sort compares signed words.
+        if self.is_ordered_by_contents(&elem) || Self::is_word64_type(&elem) {
             return Ok(Some(self.ordering_closure(&elem)?));
         }
         let Ty::Con(con) = elem else {
@@ -54862,6 +54963,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             })
     }
 
+    /// Whether the builtin being lowered takes a `Word`/`Word64` first.
+    fn builtin_first_param_is_word64(&self) -> bool {
+        let mut t = &self.current_builtin_ty;
+        while let Ty::Forall(_, body) = t {
+            t = body;
+        }
+        matches!(t, Ty::Fun(a, _) if Self::is_word64_type(a))
+    }
+
     /// Whether the builtin being lowered is `fromIntegral`/`fromInteger` at
     /// `Integer -> Double|Float` (machine-int sources already convert).
     fn is_integer_to_floating(&self) -> bool {
@@ -63494,6 +63604,45 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     /// Lower a primitive operation to LLVM instructions.
+    /// An ordering or division at `Word`/`Word64`, with the unsigned
+    /// instruction. Comparisons answer 0/1 as `lower_comparison` does.
+    fn lower_word64_primop(
+        &mut self,
+        op: PrimOp,
+        args: &[&Expr],
+    ) -> CodegenResult<BasicValueEnum<'ctx>> {
+        use inkwell::IntPredicate;
+        let mut operands = Vec::with_capacity(2);
+        for a in &args[..2] {
+            let v = self
+                .lower_expr(a)?
+                .ok_or_else(|| CodegenError::Internal("Word64 op: no operand".to_string()))?;
+            let i = self.coerce_to_int(v)?;
+            operands.push(self.widen_to_i64(i)?);
+        }
+        let (l, r) = (operands[0], operands[1]);
+        let pred = match op {
+            PrimOp::Lt => Some(IntPredicate::ULT),
+            PrimOp::Le => Some(IntPredicate::ULE),
+            PrimOp::Gt => Some(IntPredicate::UGT),
+            PrimOp::Ge => Some(IntPredicate::UGE),
+            _ => None,
+        };
+        let b = self.builder();
+        let result = match (pred, op) {
+            (Some(p), _) => {
+                let c = b
+                    .build_int_compare(p, l, r, "word_cmp")
+                    .map_err(|e| CodegenError::Internal(format!("Word64 cmp: {e:?}")))?;
+                b.build_int_z_extend(c, self.type_mapper().i64_type(), "word_cmp_ext")
+            }
+            (None, PrimOp::Div | PrimOp::Quot) => b.build_int_unsigned_div(l, r, "word_div"),
+            (None, _) => b.build_int_unsigned_rem(l, r, "word_rem"),
+        }
+        .map_err(|e| CodegenError::Internal(format!("Word64 op: {e:?}")))?;
+        Ok(result.into())
+    }
+
     fn lower_primop(
         &mut self,
         op: PrimOp,
@@ -63620,6 +63769,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 _ => {}
             }
+        }
+
+        // `Word`/`Word64` order and divide unsigned: signed, `maxBound > 1`
+        // was False and `maxBound `div` 2` was 0 or negative.
+        if args.len() == 2
+            && matches!(
+                op,
+                PrimOp::Lt
+                    | PrimOp::Le
+                    | PrimOp::Gt
+                    | PrimOp::Ge
+                    | PrimOp::Div
+                    | PrimOp::Mod
+                    | PrimOp::Quot
+                    | PrimOp::Rem
+            )
+            && self.op_at_word64(op_ty, args)
+        {
+            return self.lower_word64_primop(op, args).map(Some);
         }
 
         match op {

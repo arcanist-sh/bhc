@@ -1255,16 +1255,27 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
                 "+" | "-" | "*" | "/" | "negate" | "abs" | "signum"
             ) && matches!(&resolved, Ty::Fun(a, _)
                     if matches!(a.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "Double" | "Float")));
-            if integer || ground_list_eq || floating {
+            // Ordering and division at `Word`/`Word64` are unsigned; a
+            // comprehension's binder (`[x | x <- ws, x > 10]`) carries no type.
+            let word = matches!(
+                v.name.as_str(),
+                "<" | "<=" | ">" | ">=" | "div" | "mod" | "quot" | "rem"
+            ) && matches!(&resolved, Ty::Fun(a, _)
+                    if matches!(a.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "Word" | "Word64")));
+            if integer || ground_list_eq || floating || word {
                 v.ty = resolved;
-            } else if matches!(
+            } else if (matches!(
                 v.name.as_str(),
                 "+" | "-" | "*" | "div" | "mod" | "quot" | "rem"
-            ) && matches!(&resolved, Ty::Con(c) if c.name.as_str() == "Integer")
+            ) && matches!(&resolved, Ty::Con(c) if c.name.as_str() == "Integer"))
+                || (matches!(v.name.as_str(), "div" | "mod" | "quot" | "rem")
+                    && matches!(&resolved, Ty::Con(c)
+                        if matches!(c.name.as_str(), "Word" | "Word64")))
             {
                 // An infix application can record its span for the operator,
                 // so the type found there is the RESULT (`[x * x | x <- xs]`,
                 // #51). These operators' operands share the result's type.
+                // A `Word`/`Word64` division likewise, to divide unsigned.
                 v.ty = Ty::fun(resolved.clone(), Ty::fun(resolved.clone(), resolved));
             } else if matches!(v.name.as_str(), "negate" | "abs" | "signum")
                 && matches!(&resolved, Ty::Con(c)
@@ -1337,6 +1348,7 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     }
     // `sort`/`maximum`/`minimum` over a user type: codegen calls its derived
     // `compare` instead of comparing raw words (addresses, for a boxed value).
+    // A `Word`/`Word64` element likewise, to be ordered unsigned.
     if matches!(v.name.as_str(), "sort" | "maximum" | "minimum") {
         let resolved = ctx
             .resolved_expr_ty_opt(span)
@@ -1344,7 +1356,7 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         if let Some(resolved @ Ty::Fun(..)) = resolved {
             let user_elem = matches!(&resolved, Ty::Fun(a, _) if matches!(a.as_ref(),
                 Ty::List(e) if matches!(e.as_ref(), Ty::Con(c) if !matches!(c.name.as_str(),
-                    "Int" | "Integer" | "Double" | "Float" | "Char" | "Bool" | "Word"
+                    "Int" | "Integer" | "Double" | "Float" | "Char" | "Bool"
                         | "Text" | "String" | "Ordering"))));
             if user_elem {
                 v.ty = resolved;
@@ -1558,9 +1570,9 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         "Int32" => Literal::Int(i64::from(if is_max { i32::MAX } else { i32::MIN })),
         "Int16" => Literal::Int(i64::from(if is_max { i16::MAX } else { i16::MIN })),
         "Int8" => Literal::Int(i64::from(if is_max { i8::MAX } else { i8::MIN })),
-        // The narrower unsigned types fit the 64-bit word; `Word`/`Word64`'s
-        // maximum does not (it is stored as -1 and would show signed), so it
-        // is left as it was.
+        // `Word`/`Word64`'s maximum is the all-ones word, which codegen
+        // shows, orders and converts unsigned.
+        "Word" | "Word64" => Literal::Int(if is_max { -1 } else { 0 }),
         "Word32" => Literal::Int(if is_max { i64::from(u32::MAX) } else { 0 }),
         "Word16" => Literal::Int(if is_max { i64::from(u16::MAX) } else { 0 }),
         "Word8" => Literal::Int(if is_max { i64::from(u8::MAX) } else { 0 }),
@@ -13054,8 +13066,10 @@ fn lower_lambda(
                 Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
                 _ => false,
             };
+            // A `Word`/`Word64` too: it orders, divides and shows unsigned
+            // (`filter (> 10)` over `[Word64]` dropped `maxBound`).
             if matches!(arg_ty.as_ref(), Ty::Con(c)
-                if matches!(c.name.as_str(), "Integer" | "Double" | "Float"))
+                if matches!(c.name.as_str(), "Integer" | "Double" | "Float" | "Word" | "Word64"))
                 || is_ratio(arg_ty.as_ref())
             {
                 crate::binding::retype_pattern_binders(ctx, pat, arg_ty.as_ref());

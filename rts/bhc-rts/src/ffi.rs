@@ -1962,6 +1962,13 @@ pub extern "C" fn bhc_show_int(n: i64) -> *mut c_char {
     c_string.into_raw()
 }
 
+/// Show a `Word`/`Word64`: the 64-bit word read unsigned.
+#[no_mangle]
+pub extern "C" fn bhc_show_word64(n: i64) -> *mut c_char {
+    let c_string = std::ffi::CString::new((n as u64).to_string()).unwrap();
+    c_string.into_raw()
+}
+
 /// Show Bool - returns "True" or "False" as a heap-allocated string.
 /// Takes the ADT tag: 0 = False, 1 = True.
 #[no_mangle]
@@ -2978,6 +2985,8 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                 // Int: pointer-as-integer
                 format!("{}", object::int_of(ptr))
             }
+            // Word/Word64: the word read unsigned.
+            22 => format!("{}", object::int_of(ptr) as u64),
             1 => {
                 // Double in a value word
                 format_double(object::double_of(ptr))
@@ -3574,6 +3583,7 @@ unsafe fn compare_any_with(
                     std::mem::transmute(desc.child2 as *const ());
                 compare_lists(to_list(a), to_list(b), &*desc.child1, eq_only)
             }
+            22 => (object::int_of(a) as u64).cmp(&(object::int_of(b) as u64)),
             21 => match bhc_rational_compare(a.cast_mut(), b.cast_mut()) {
                 -1 => Ordering::Less,
                 0 => Ordering::Equal,
@@ -6539,6 +6549,12 @@ unsafe fn integer<'a>(ptr: *const u8) -> &'a BigInt {
 #[no_mangle]
 pub extern "C" fn bhc_integer_from_i64(n: i64) -> *mut u8 {
     new_integer(BigInt::from(n))
+}
+
+/// Create an `Integer` from a `Word`/`Word64`: the word read unsigned.
+#[no_mangle]
+pub extern "C" fn bhc_integer_from_u64(n: i64) -> *mut u8 {
+    new_integer(BigInt::from(n as u64))
 }
 
 /// `getPOSIXTime`: seconds since the Unix epoch, with the fraction, as the

@@ -182,10 +182,11 @@ pub(crate) fn lower_list_library_fn(
         .strip_prefix("Data.List.")
         .unwrap_or(name.as_str());
     let arity = match base {
+        "zipWith4" => 5,
         "zip4" => 4,
         "insertBy" | "deleteFirstsBy" => 3,
-        "dropWhileEnd" | "findIndices" | "elemIndices" | "isSubsequenceOf" => 2,
-        "uncons" | "subsequences" => 1,
+        "dropWhileEnd" | "findIndices" | "elemIndices" | "isSubsequenceOf" | "iterate'" => 2,
+        "uncons" | "unsnoc" | "subsequences" | "permutations" | "singleton" => 1,
         _ => return None,
     };
     let span = def_ref.span;
@@ -193,8 +194,14 @@ pub(crate) fn lower_list_library_fn(
     let (params, result) = split_fun(ctx.resolved_expr_ty_opt(span), arity);
     // Another library's function of the same name (`Data.ByteString.Short`'s
     // `uncons`, say) is typed at its own container; only a use whose last
-    // argument is a list is the `Data.List` one.
-    if !is_list_ty(&params[arity - 1]) {
+    // argument is a list is the `Data.List` one; `singleton` and `iterate'`
+    // take no list, so their result is what must be one.
+    let list_side = if matches!(base, "singleton" | "iterate'") {
+        &result
+    } else {
+        &params[arity - 1]
+    };
+    if !is_list_ty(list_side) {
         return None;
     }
     let vars: Vec<Var> = params
@@ -367,6 +374,181 @@ pub(crate) fn lower_list_library_fn(
             );
             let f = b.lam(vec![a, bb, cd], quad);
             b.call("zipWith3", [f, p(0), p(1), b.call("zip", [p(2), p(3)])])
+        }
+        // zipWith4 f as bs cs ds = zipWith3 (\a b (c, d) -> f a b c d) as bs (zip cs ds)
+        "zipWith4" => {
+            let elems: Vec<Ty> = params[1..].iter().map(elem_of).collect();
+            let a = ctx.fresh_var("$zw4_a", elems[0].clone(), span);
+            let bb = ctx.fresh_var("$zw4_b", elems[1].clone(), span);
+            let cd = ctx.fresh_var(
+                "$zw4_cd",
+                Ty::Tuple(vec![elems[2].clone(), elems[3].clone()]),
+                span,
+            );
+            let c = ctx.fresh_var("$zw4_c", elems[2].clone(), span);
+            let d = ctx.fresh_var("$zw4_d", elems[3].clone(), span);
+            let applied = b.case(
+                b.var(&cd),
+                vec![Build::alt(
+                    "(,)",
+                    "(,)",
+                    0,
+                    vec![c.clone(), d.clone()],
+                    b.app(p(0), [b.var(&a), b.var(&bb), b.var(&c), b.var(&d)]),
+                )],
+            );
+            let f = b.lam(vec![a, bb, cd], applied);
+            b.call("zipWith3", [f, p(1), p(2), b.call("zip", [p(3), p(4)])])
+        }
+        // singleton x = [x]
+        "singleton" => b.cons(p(0), b.nil(&params[0])),
+        // iterate' = iterate (the elements are forced as they are shown)
+        "iterate'" => b.call("iterate", [p(0), p(1)]),
+        // unsnoc [] = Nothing; unsnoc xs = Just (init xs, last xs)
+        "unsnoc" => {
+            let elem = elem_of(&params[0]);
+            let y = ctx.fresh_var("$unsnoc_y", elem, span);
+            let ys = ctx.fresh_var("$unsnoc_ys", params[0].clone(), span);
+            b.case(
+                p(0),
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![y, ys],
+                        b.call(
+                            "Just",
+                            [b.tuple(vec![b.call("init", [p(0)]), b.call("last", [p(0)])])],
+                        ),
+                    ),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        }
+        // GHC's `permutations`, with its `interleave'` pair unfolded (the
+        // pair's first component is always `xs ++ ts`):
+        //   go xs = xs : perms xs []
+        //   perms []     _  = []
+        //   perms (t:ts) is = foldr (\xs r -> il t ts [] xs r) (perms ts (t:is)) (go is)
+        //   il t ts pre []     r = r
+        //   il t ts pre (y:ys) r = (pre ++ t : y : ys ++ ts) : il t ts (pre ++ [y]) ys r
+        "permutations" => {
+            let elem = elem_of(&params[0]);
+            let list = params[0].clone();
+            let lists = if matches!(result, Ty::Error) {
+                Ty::List(Box::new(list.clone()))
+            } else {
+                result.clone()
+            };
+            let nil_lists = || b.typed_named("[]", crate::context::canonical_list_spelling(&lists));
+            let go = ctx.fresh_var("$perm_go", Ty::fun(list.clone(), lists.clone()), span);
+            let perms = ctx.fresh_var(
+                "$perm_perms",
+                Ty::fun(list.clone(), Ty::fun(list.clone(), lists.clone())),
+                span,
+            );
+            let il = ctx.fresh_var(
+                "$perm_il",
+                Ty::fun(
+                    elem.clone(),
+                    Ty::fun(
+                        list.clone(),
+                        Ty::fun(
+                            list.clone(),
+                            Ty::fun(list.clone(), Ty::fun(lists.clone(), lists.clone())),
+                        ),
+                    ),
+                ),
+                span,
+            );
+            // go
+            let gx = ctx.fresh_var("$perm_gx", list.clone(), span);
+            let go_rhs = b.lam(
+                vec![gx.clone()],
+                b.cons(b.var(&gx), b.app(b.var(&perms), [b.var(&gx), b.nil(&elem)])),
+            );
+            // perms
+            let lst = ctx.fresh_var("$perm_lst", list.clone(), span);
+            let is = ctx.fresh_var("$perm_is", list.clone(), span);
+            let t = ctx.fresh_var("$perm_t", elem.clone(), span);
+            let ts = ctx.fresh_var("$perm_ts", list.clone(), span);
+            let sx = ctx.fresh_var("$perm_sx", list.clone(), span);
+            let sr = ctx.fresh_var("$perm_sr", lists.clone(), span);
+            let step = b.lam(
+                vec![sx.clone(), sr.clone()],
+                b.app(
+                    b.var(&il),
+                    [b.var(&t), b.var(&ts), b.nil(&elem), b.var(&sx), b.var(&sr)],
+                ),
+            );
+            let perms_cons = b.call(
+                "foldr",
+                [
+                    step,
+                    b.app(b.var(&perms), [b.var(&ts), b.cons(b.var(&t), b.var(&is))]),
+                    b.app(b.var(&go), [b.var(&is)]),
+                ],
+            );
+            let perms_rhs = b.lam(
+                vec![lst.clone(), is.clone()],
+                b.case(
+                    b.var(&lst),
+                    vec![
+                        Build::alt("List", ":", 1, vec![t.clone(), ts.clone()], perms_cons),
+                        Build::default(nil_lists()),
+                    ],
+                ),
+            );
+            // il
+            let it = ctx.fresh_var("$perm_it", elem.clone(), span);
+            let its = ctx.fresh_var("$perm_its", list.clone(), span);
+            let pre = ctx.fresh_var("$perm_pre", list.clone(), span);
+            let xs = ctx.fresh_var("$perm_xs", list.clone(), span);
+            let r = ctx.fresh_var("$perm_r", lists.clone(), span);
+            let y = ctx.fresh_var("$perm_y", elem.clone(), span);
+            let ys = ctx.fresh_var("$perm_ys", list.clone(), span);
+            let built = b.call(
+                "++",
+                [
+                    b.var(&pre),
+                    b.cons(
+                        b.var(&it),
+                        b.cons(b.var(&y), b.call("++", [b.var(&ys), b.var(&its)])),
+                    ),
+                ],
+            );
+            let rest = b.app(
+                b.var(&il),
+                [
+                    b.var(&it),
+                    b.var(&its),
+                    b.call("++", [b.var(&pre), b.cons(b.var(&y), b.nil(&elem))]),
+                    b.var(&ys),
+                    b.var(&r),
+                ],
+            );
+            let il_rhs = b.lam(
+                vec![it, its, pre, xs.clone(), r.clone()],
+                b.case(
+                    b.var(&xs),
+                    vec![
+                        Build::alt("List", ":", 1, vec![y, ys], b.cons(built, rest)),
+                        Build::default(b.var(&r)),
+                    ],
+                ),
+            );
+            core::Expr::Let(
+                Box::new(Bind::Rec(vec![
+                    (go.clone(), Box::new(go_rhs)),
+                    (perms.clone(), Box::new(perms_rhs)),
+                    (il, Box::new(il_rhs)),
+                ])),
+                // `go xs` unfolded: a cons headed by the typed input is
+                // typed for `show`, the call of the local `go` is not.
+                Box::new(b.cons(p(0), b.app(b.var(&perms), [p(0), b.nil(&elem)]))),
+                span,
+            )
         }
         _ => return None,
     };

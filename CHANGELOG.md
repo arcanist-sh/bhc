@@ -316,6 +316,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.List`'s `permutations` (in GHC's order), `singleton`, `unsnoc`,
+  `zipWith4` and `iterate'` compile; `permutations` type-checked but had
+  no code generation, the others were not in scope. A qualified use of the
+  `Data.List` functions bhc defines over the list builtins (`L.zip4`) no
+  longer warns that it is a stub.
 - A list comprehension's guard and generator variable are typed by the
   checker: the `[]` of a guard shared the guard expression's span and the
   generator's lambda the outer `concatMap`'s, so under the eager IO model

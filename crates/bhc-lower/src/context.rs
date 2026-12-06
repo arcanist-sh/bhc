@@ -2878,9 +2878,12 @@ impl LowerContext {
                 );
             // The `Data.List` functions hir-to-core writes over the list
             // builtins (`bhc_hir_to_core::list_library`).
+            // Tested on the definition's own name: the name as written may
+            // carry an import alias (`L.zip4`).
+            let def_name = info.name.as_str();
             let list_library = info.kind == DefKind::StubValue
                 && matches!(
-                    name.strip_prefix("Data.List.").unwrap_or(name),
+                    def_name.strip_prefix("Data.List.").unwrap_or(def_name),
                     "insertBy"
                         | "deleteFirstsBy"
                         | "dropWhileEnd"
@@ -2890,6 +2893,10 @@ impl LowerContext {
                         | "uncons"
                         | "subsequences"
                         | "zip4"
+                        | "zipWith4"
+                        | "singleton"
+                        | "unsnoc"
+                        | "iterate'"
                 );
             if info.kind.is_stub() && !implemented && !list_library {
                 let kind = match info.kind {

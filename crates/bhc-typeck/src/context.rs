@@ -7578,7 +7578,7 @@ impl TyCtxt {
                     );
                     Scheme::poly(vec![a.clone()], Ty::fun(list_a, maybe_pair))
                 }
-                "subsequences" => {
+                "subsequences" | "permutations" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(vec![a.clone()], Ty::fun(list_a.clone(), Ty::List(Box::new(list_a))))
                 }
@@ -7597,6 +7597,42 @@ impl TyCtxt {
                         Ty::fun(
                             list(&a),
                             Ty::fun(list(&b), Ty::fun(list(&c), Ty::fun(list(&d), Ty::List(Box::new(quad))))),
+                        ),
+                    )
+                }
+                "zipWith4" => {
+                    let c = TyVar::new_star(0xFFFF_0003);
+                    let d = TyVar::new_star(0xFFFF_0004);
+                    let e = TyVar::new_star(0xFFFF_0005);
+                    let var = |v: &TyVar| Ty::Var(v.clone());
+                    let list = |v: &TyVar| Ty::List(Box::new(Ty::Var(v.clone())));
+                    let f = Ty::fun(
+                        var(&a),
+                        Ty::fun(var(&b), Ty::fun(var(&c), Ty::fun(var(&d), var(&e)))),
+                    );
+                    Scheme::poly(
+                        vec![a.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
+                        Ty::fun(
+                            f,
+                            Ty::fun(
+                                list(&a),
+                                Ty::fun(list(&b), Ty::fun(list(&c), Ty::fun(list(&d), list(&e)))),
+                            ),
+                        ),
+                    )
+                }
+                "unsnoc" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let pair = Ty::Tuple(vec![list_a.clone(), Ty::Var(a.clone())]);
+                    Scheme::poly(vec![a.clone()], Ty::fun(list_a, self.builtins.maybe_of(pair)))
+                }
+                "iterate'" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                            Ty::fun(Ty::Var(a.clone()), list_a),
                         ),
                     )
                 }

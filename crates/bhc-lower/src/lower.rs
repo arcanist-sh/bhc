@@ -1060,6 +1060,10 @@ fn register_standard_module_exports(
             "genericSplitAt",
             "genericIndex",
             "zip4",
+            "zipWith4",
+            "singleton",
+            "unsnoc",
+            "iterate'",
             "foldl1'",
         ],
         "Data.Maybe" => &[

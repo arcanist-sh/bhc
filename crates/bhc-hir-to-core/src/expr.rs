@@ -449,7 +449,19 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
                 }
             }
             // Type annotations are erased in Core (types are tracked separately)
-            lower_expr(ctx, expr)
+            let lowered = lower_expr(ctx, expr)?;
+            // A list literal's cons cells carry no type, so `([Just 1,
+            // Nothing] :: [Maybe Int])` reached `sortOn`/`isPrefixOf` with
+            // none and its elements compared as words. Stamp the annotation's
+            // ground element type on the spine.
+            if matches!(expr.as_ref(), Expr::List(..)) {
+                if let Ty::List(elem) = ctx.expand_type_aliases(ty) {
+                    if elem.free_vars().is_empty() {
+                        return Ok(stamp_list_spine(lowered, &elem));
+                    }
+                }
+            }
+            Ok(lowered)
         }
 
         Expr::TypeApp(expr, ty, span) => lower_type_app(ctx, expr, ty, *span),
@@ -14166,6 +14178,40 @@ fn lower_tuple(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> Lower
 }
 
 /// Lower a list expression to Core.
+/// Type the `(:)`/`[]` spine of a lowered list literal at `[elem]`, leaving
+/// any other expression as it is.
+fn stamp_list_spine(expr: core::Expr, elem: &Ty) -> core::Expr {
+    let list = Ty::List(Box::new(elem.clone()));
+    match expr {
+        core::Expr::App(cons_app, rest, span) => match *cons_app {
+            core::Expr::App(cons, head, cspan)
+                if matches!(cons.as_ref(), core::Expr::Var(v, _) if v.name.as_str() == ":"
+                    && matches!(v.ty, Ty::Error)) =>
+            {
+                let core::Expr::Var(mut v, vspan) = *cons else {
+                    unreachable!("matched a Var above")
+                };
+                v.ty = Ty::fun(elem.clone(), Ty::fun(list.clone(), list.clone()));
+                core::Expr::App(
+                    Box::new(core::Expr::App(
+                        Box::new(core::Expr::Var(v, vspan)),
+                        head,
+                        cspan,
+                    )),
+                    Box::new(stamp_list_spine(*rest, elem)),
+                    span,
+                )
+            }
+            other => core::Expr::App(Box::new(other), rest, span),
+        },
+        core::Expr::Var(mut v, span) if v.name.as_str() == "[]" && matches!(v.ty, Ty::Error) => {
+            v.ty = list;
+            core::Expr::Var(v, span)
+        }
+        other => other,
+    }
+}
+
 fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerResult<core::Expr> {
     // Build list from right to left: [a,b,c] = a : (b : (c : []))
     let nil_var = Var {

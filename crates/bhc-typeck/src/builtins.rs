@@ -6121,22 +6121,66 @@ impl Builtins {
                 "foldr'",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
-            (
-                "foldl1",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "foldr1",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "maximumBy",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "minimumBy",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("foldl1", {
+                // foldl1 :: Foldable t => (a -> a -> a) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("foldr1", {
+                // foldr1 :: Foldable t => (a -> a -> a) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("maximumBy", {
+                // maximumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone())),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("minimumBy", {
+                // minimumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone())),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
             (
                 "fromString",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
@@ -7038,33 +7082,63 @@ impl Builtins {
                     Ty::fun(list_a.clone(), Ty::List(Box::new(list_a.clone()))),
                 ),
             );
-            // maximumBy :: (a -> a -> Ordering) -> [a] -> a
+            // maximumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
             env.register_value(
                 DefId::new(10807),
                 Symbol::intern("maximumBy"),
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![
+                        TyVar::new(
+                            BUILTIN_TYVAR_TRAV,
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ),
+                        a.clone(),
+                    ],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(a.clone()),
                             Ty::fun(Ty::Var(a.clone()), ordering_ty.clone()),
                         ),
-                        Ty::fun(list_a.clone(), Ty::Var(a.clone())),
+                        Ty::fun(
+                            Ty::App(
+                                Box::new(Ty::Var(TyVar::new(
+                                    BUILTIN_TYVAR_TRAV,
+                                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                                ))),
+                                Box::new(Ty::Var(a.clone())),
+                            ),
+                            Ty::Var(a.clone()),
+                        ),
                     ),
                 ),
             );
-            // minimumBy :: (a -> a -> Ordering) -> [a] -> a
+            // minimumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
             env.register_value(
                 DefId::new(10808),
                 Symbol::intern("minimumBy"),
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![
+                        TyVar::new(
+                            BUILTIN_TYVAR_TRAV,
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ),
+                        a.clone(),
+                    ],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(a.clone()),
                             Ty::fun(Ty::Var(a.clone()), ordering_ty.clone()),
                         ),
-                        Ty::fun(list_a.clone(), Ty::Var(a.clone())),
+                        Ty::fun(
+                            Ty::App(
+                                Box::new(Ty::Var(TyVar::new(
+                                    BUILTIN_TYVAR_TRAV,
+                                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                                ))),
+                                Box::new(Ty::Var(a.clone())),
+                            ),
+                            Ty::Var(a.clone()),
+                        ),
                     ),
                 ),
             );

@@ -9438,6 +9438,11 @@ impl TyCtxt {
                         | "isInfixOf"
                         | "tails"
                         | "inits"
+                        // `import Data.List (maximumBy)` rebinds it to a fresh
+                        // DefId; typed fresh, `print (maximumBy cmp xs)` had
+                        // no element type and printed an address.
+                        | "maximumBy"
+                        | "minimumBy"
                         | "transpose"
                         | "foldl'"
                         | "insert"

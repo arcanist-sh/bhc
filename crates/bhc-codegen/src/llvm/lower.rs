@@ -532,6 +532,10 @@ pub struct Lowering<'ctx, 'm> {
     /// block in `IO`. The operator's own type can: `>>=` is a `Ty::Fun`, and
     /// those reach Core.
     current_builtin_ty: Ty,
+    /// The argument types of the builtin call being lowered, for a builtin
+    /// whose occurrence type kept a variable its arguments resolve
+    /// (`isPrefixOf [Nothing] ms` typed `[Maybe v] -> [Maybe v] -> Bool`).
+    current_builtin_arg_tys: Vec<Ty>,
     /// The type checker's type for the same occurrence (`Var::checked_ty`).
     /// `current_builtin_ty` can still hold type variables where this one is
     /// resolved (`sortOn fst pairs`: the key type). Set for a saturated
@@ -666,6 +670,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             show_desc_counter: 0,
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
+            current_builtin_arg_tys: Vec::new(),
             current_builtin_checked_ty: Ty::Error,
             compared_key_ty: std::cell::RefCell::new(None),
             expected_fn_arity: FxHashMap::default(),
@@ -737,6 +742,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             show_desc_counter: 0,
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
+            current_builtin_arg_tys: Vec::new(),
             current_builtin_checked_ty: Ty::Error,
             compared_key_ty: std::cell::RefCell::new(None),
             expected_fn_arity: FxHashMap::default(),
@@ -40185,20 +40191,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// string closure) or a user type with a derived `Eq` (a closure over
     /// `$derived_eq_T`). `nub`, `group`, `elem`, … compared those by address.
     fn element_eq_closure(&mut self) -> CodegenResult<Option<PointerValue<'ctx>>> {
-        let mut fn_ty = &self.current_builtin_ty;
-        while let Ty::Forall(_, body) = fn_ty {
-            fn_ty = body;
-        }
-        // The LAST list parameter: `delete :: a -> [a] -> [a]` at `String`
-        // has a list as its first parameter too.
-        let mut elem = None;
-        while let Ty::Fun(param, rest) = fn_ty {
-            if let Ty::List(e) = param.as_ref() {
-                elem = Some(e.as_ref().clone());
-            }
-            fn_ty = rest;
-        }
-        let Some(elem) = elem else {
+        let Some(elem) = self.builtin_list_element_ty() else {
             return Ok(None);
         };
         let ptr_type = self.type_mapper().ptr_type();
@@ -40292,20 +40285,42 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Whether [`Self::element_eq_closure`] would give a closure, without
     /// emitting one.
     fn element_eq_closure_available(&self) -> bool {
+        self.builtin_list_element_ty().is_some_and(|e| {
+            self.is_string_type(&e)
+                || matches!(&e, Ty::Con(c) if self.derived_eq_fns.contains_key(c.name.as_str()))
+                || self.compared_by_contents(&e)
+        })
+    }
+
+    /// The element type of the builtin's LAST list parameter (`delete ::
+    /// a -> [a] -> [a]` at `String` has a list as its first parameter too).
+    /// When the occurrence type left a variable in it, the element type of
+    /// a list argument whose own type is ground: the equality closure for
+    /// `Maybe v` compared `Nothing` with `Nothing` as unequal.
+    fn builtin_list_element_ty(&self) -> Option<Ty> {
         let mut fn_ty = &self.current_builtin_ty;
         while let Ty::Forall(_, body) = fn_ty {
             fn_ty = body;
         }
-        let mut available = false;
+        let mut elem = None;
         while let Ty::Fun(param, rest) = fn_ty {
             if let Ty::List(e) = param.as_ref() {
-                available = self.is_string_type(e)
-                    || matches!(e.as_ref(), Ty::Con(c) if self.derived_eq_fns.contains_key(c.name.as_str()))
-                    || self.compared_by_contents(e);
+                elem = Some(e.as_ref().clone());
             }
             fn_ty = rest;
         }
-        available
+        if elem.as_ref().is_some_and(|e| !e.free_vars().is_empty()) {
+            let from_args = self.current_builtin_arg_tys.iter().rev().find_map(|t| match t {
+                Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => {
+                    Some(e.as_ref().clone())
+                }
+                _ => None,
+            });
+            if from_args.is_some() {
+                return from_args;
+            }
+        }
+        elem
     }
 
     /// A closure capturing nothing whose code is `f`, a top-level function
@@ -44125,8 +44140,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // by a comparison of the keys instead.
         // sortOn :: (a -> key) -> [a] -> [a], by whichever of the builtin's
         // two types names the key.
+        // A key type with a variable the list's element type resolves:
+        // `sortOn (\x -> (x, x))` keyed by `(v, v)` compared `v` as a word.
+        let list_elem = match list_expr.ty() {
+            Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => {
+                Some(*e)
+            }
+            _ => None,
+        };
         let key_of = |sort_on: &Ty| match sort_on {
             Ty::Fun(key_fn, _) => match key_fn.as_ref() {
+                Ty::Fun(param, key) if !key.free_vars().is_empty() => {
+                    let resolved = list_elem.as_ref().and_then(|elem| {
+                        let mut subst = bhc_types::Subst::new();
+                        bhc_types::types_match_with_subst(param, elem, &mut subst)
+                            .then(|| subst.apply(key))
+                            .filter(|k| k.free_vars().is_empty())
+                    });
+                    Some(resolved.unwrap_or_else(|| key.as_ref().clone()))
+                }
                 Ty::Fun(_, key) => Some(key.as_ref().clone()),
                 _ => None,
             },
@@ -44135,10 +44167,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let key_ty = [
             key_of(&self.current_builtin_ty),
             key_of(&self.current_builtin_checked_ty),
-            match key_expr.ty() {
-                Ty::Fun(_, key) => Some(key.as_ref().clone()),
-                _ => None,
-            },
+            key_of(&Ty::fun(key_expr.ty(), Ty::Error)),
         ]
         .into_iter()
         .flatten()
@@ -65204,9 +65233,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             };
             let saved = std::mem::replace(&mut self.current_builtin_ty, head_ty);
             let saved_checked = std::mem::replace(&mut self.current_builtin_checked_ty, checked_ty);
+            let arg_tys = builtin_args.iter().map(|a| a.ty()).collect();
+            let saved_arg_tys = std::mem::replace(&mut self.current_builtin_arg_tys, arg_tys);
             let result = self.lower_builtin(name, &builtin_args);
             self.current_builtin_ty = saved;
             self.current_builtin_checked_ty = saved_checked;
+            self.current_builtin_arg_tys = saved_arg_tys;
             return result;
         }
 
@@ -65350,8 +65382,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     } else if n_provided == arity {
                         // Exact application through builtin dispatch
                         let saved = std::mem::replace(&mut self.current_builtin_ty, var.ty.clone());
+                        let arg_tys = args.iter().map(|a| a.ty()).collect();
+                        let saved_arg_tys =
+                            std::mem::replace(&mut self.current_builtin_arg_tys, arg_tys);
                         let result = self.lower_builtin(name, &args);
                         self.current_builtin_ty = saved;
+                        self.current_builtin_arg_tys = saved_arg_tys;
                         return result;
                     } else {
                         // Over-application: call the builtin with its expected args,

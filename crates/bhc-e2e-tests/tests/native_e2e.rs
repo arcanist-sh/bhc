@@ -4410,6 +4410,18 @@ fn test_tier2_list_prefix_structured_native() {
     run_native_test("tier2_functions/list_prefix_structured", Profile::Default);
 }
 
+/// maximumBy/minimumBy imported by name from Data.List, printed directly;
+/// sortOn by a tuple key and isPrefixOf with an unannotated first list
+/// (output from GHC). Closure IO model only: the eager one leaves list
+/// literals untyped.
+#[test]
+fn test_tier2_maximum_by_imported_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/maximum_by_imported", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

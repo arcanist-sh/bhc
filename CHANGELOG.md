@@ -316,6 +316,18 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `maximumBy` and `minimumBy` imported by name (`import Data.List
+  (maximumBy)`) had no type, so `print (maximumBy cmp xs)` printed an
+  address and `not (maximumBy compare [1 :: Int])` type-checked. They take
+  the builtin's scheme, now `Foldable t => (a -> a -> Ordering) -> t a -> a`;
+  `foldl1` and `foldr1` lose a `forall a. a` placeholder the same way.
+- `sortOn` by a key mentioning the element (`sortOn (\x -> (x, x))`) over
+  lists, `Maybe`s or `Integer`s compared the key's parts as words, and
+  `isPrefixOf [Nothing] ms` (the first list unannotated) compared `Maybe`s
+  that way: the call's type kept a variable its arguments resolve.
+- A list literal under a type annotation (`([Just 1, Nothing] :: [Maybe
+  Int])`) had no type in Core, so the functions above compared its elements
+  as words; the annotation's element type now types its spine.
 - `isPrefixOf`, `isSuffixOf`, `isInfixOf` and `stripPrefix` over lists, tuples,
   `Maybe` or user types compared elements as words (RTS `bhc_list_*_by`), and
   `show` of a `maximumBy`/`minimumBy`/`head`/`last` call inside a tuple printed

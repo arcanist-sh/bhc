@@ -204,6 +204,14 @@ pub(crate) fn lower_list_library_fn(
     if !is_list_ty(list_side) {
         return None;
     }
+    // iterate' = iterate (the elements are forced as they are shown). The
+    // builtin itself, typed at the occurrence, not a wrapper: the WASM
+    // backend unrolls `take n (iterate f x)` by the head's name.
+    if base == "iterate'" {
+        return ctx
+            .resolved_expr_ty_opt(span)
+            .map(|ty| b.typed_named("iterate", ty));
+    }
     let vars: Vec<Var> = params
         .iter()
         .enumerate()
@@ -402,8 +410,6 @@ pub(crate) fn lower_list_library_fn(
         }
         // singleton x = [x]
         "singleton" => b.cons(p(0), b.nil(&params[0])),
-        // iterate' = iterate (the elements are forced as they are shown)
-        "iterate'" => b.call("iterate", [p(0), p(1)]),
         // unsnoc [] = Nothing; unsnoc xs = Just (init xs, last xs)
         "unsnoc" => {
             let elem = elem_of(&params[0]);

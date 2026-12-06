@@ -1310,6 +1310,26 @@ impl<'a> WasmLowering<'a> {
 
             Expr::Let(bind, body, _) => {
                 match bind.as_ref() {
+                    Bind::NonRec(var, rhs) if var.name.as_str().starts_with("$fallthru") => {
+                        // A pattern match's resume point (hir-to-core's
+                        // `$fallthru<i>`) is lazy: it holds the remaining
+                        // alternatives, often a recursive call or the
+                        // match-failure error, and runs only where an
+                        // alternative falls through. Evaluated here, `go 0 acc
+                        // = acc; go n acc = go (n - 1) …` as a local function
+                        // recursed forever. Lowered at each use instead.
+                        let prev = self.subst.insert(var.id, (**rhs).clone());
+                        let result = self.lower_expr(body, instrs, locals, local_count, is_main);
+                        match prev {
+                            Some(e) => {
+                                self.subst.insert(var.id, e);
+                            }
+                            None => {
+                                self.subst.remove(&var.id);
+                            }
+                        }
+                        result?;
+                    }
                     Bind::NonRec(var, rhs) => {
                         if is_bottom_rhs(rhs) {
                             // Lazy bottom binding (`let x = error …`): don't
@@ -1349,11 +1369,39 @@ impl<'a> WasmLowering<'a> {
                             instrs.push(WasmInstr::I32Const(0));
                             instrs.push(WasmInstr::LocalSet(local_idx));
                         }
-                        // Then evaluate and store each binding
+                        // Then evaluate and store each binding. A lambda
+                        // becomes a closure that snapshots its free variables,
+                        // the group's own binders among them, which still
+                        // hold 0: remember what each closure captured.
+                        let mut closures: Vec<(u32, Vec<Var>)> = Vec::new();
                         for (var, rhs) in bindings {
-                            self.lower_expr(rhs, instrs, locals, local_count, false)?;
                             let local_idx = locals[&var.id];
+                            if let Expr::Lam(param, body, _) = rhs.as_ref() {
+                                let captured = self.lower_closure_capturing(
+                                    param,
+                                    body,
+                                    instrs,
+                                    locals,
+                                    local_count,
+                                )?;
+                                closures.push((local_idx, captured));
+                            } else {
+                                self.lower_expr(rhs, instrs, locals, local_count, false)?;
+                            }
                             instrs.push(WasmInstr::LocalSet(local_idx));
+                        }
+                        // Tie the knot: a captured slot naming a binder of the
+                        // group gets the binder's closure (a call through the
+                        // stale 0 was an indirect call of table entry 0).
+                        for (closure_local, captured) in &closures {
+                            for (i, fv) in captured.iter().enumerate() {
+                                if !bindings.iter().any(|(v, _)| v.id == fv.id) {
+                                    continue;
+                                }
+                                instrs.push(WasmInstr::LocalGet(*closure_local));
+                                instrs.push(WasmInstr::LocalGet(locals[&fv.id]));
+                                instrs.push(WasmInstr::I32Store(2, ((i + 1) * 4) as u32));
+                            }
                         }
                         // Evaluate body
                         self.lower_expr(body, instrs, locals, local_count, is_main)?;
@@ -3167,6 +3215,20 @@ impl<'a> WasmLowering<'a> {
         locals: &mut FxHashMap<VarId, u32>,
         local_count: &mut u32,
     ) -> WasmResult<()> {
+        self.lower_closure_capturing(param, body, instrs, locals, local_count)
+            .map(|_| ())
+    }
+
+    /// `lower_closure`, returning the free variables the closure captured, in
+    /// slot order (slot `i` is at offset `(i + 1) * 4`).
+    fn lower_closure_capturing(
+        &mut self,
+        param: &Var,
+        body: &Expr,
+        instrs: &mut Vec<WasmInstr>,
+        locals: &mut FxHashMap<VarId, u32>,
+        local_count: &mut u32,
+    ) -> WasmResult<Vec<Var>> {
         let captured = self.closure_free_vars(param, body, locals);
         let func_idx = self.lift_lambda(param, body, &captured)?;
 
@@ -3190,7 +3252,7 @@ impl<'a> WasmLowering<'a> {
         }
 
         instrs.push(WasmInstr::LocalGet(ptr));
-        Ok(())
+        Ok(captured)
     }
 
     /// Lower a partial application `func a_0 .. a_{k-1}` (where `func` has
@@ -6382,6 +6444,8 @@ const LIST_PRELUDE_NAMES: &[&str] = &[
     "null",
     "head",
     "tail",
+    "init",
+    "last",
     "product",
     "zipWith",
     "zip",
@@ -8525,6 +8589,52 @@ fn build_list_fn(name: &str, id: &mut usize) -> Option<(Var, Expr)> {
             let body = pcase(
                 pev(&xs),
                 vec![palt(":", 1, 2, vec![y, ys.clone()], pev(&ys))],
+            );
+            plam(xs.clone(), body)
+        }
+        // last (y:ys) = case ys of { [] -> y; _ -> last ys }
+        "last" => {
+            let xs = pv("xs", fresh(id));
+            let y = pv("y", fresh(id));
+            let ys = pv("ys", fresh(id));
+            let z = pv("z", fresh(id));
+            let zs = pv("zs", fresh(id));
+            let rest = pcase(
+                pev(&ys),
+                vec![
+                    palt("[]", 0, 0, vec![], pev(&y)),
+                    palt(":", 1, 2, vec![z, zs], papp(pref("last", id), pev(&ys))),
+                ],
+            );
+            let body = pcase(
+                pev(&xs),
+                vec![palt(":", 1, 2, vec![y.clone(), ys.clone()], rest)],
+            );
+            plam(xs.clone(), body)
+        }
+        // init (y:ys) = case ys of { [] -> []; _ -> y : init ys }
+        "init" => {
+            let xs = pv("xs", fresh(id));
+            let y = pv("y", fresh(id));
+            let ys = pv("ys", fresh(id));
+            let z = pv("z", fresh(id));
+            let zs = pv("zs", fresh(id));
+            let rest = pcase(
+                pev(&ys),
+                vec![
+                    palt("[]", 0, 0, vec![], pref("[]", id)),
+                    palt(
+                        ":",
+                        1,
+                        2,
+                        vec![z, zs],
+                        papp2(pref(":", id), pev(&y), papp(pref("init", id), pev(&ys))),
+                    ),
+                ],
+            );
+            let body = pcase(
+                pev(&xs),
+                vec![palt(":", 1, 2, vec![y.clone(), ys.clone()], rest)],
             );
             plam(xs.clone(), body)
         }

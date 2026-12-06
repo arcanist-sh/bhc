@@ -88,6 +88,14 @@ fn test_tier2_mutual_recursion_wasm() {
     run_wasm_test("tier2_functions/mutual_recursion", Profile::Default);
 }
 
+/// Recursive local functions: a closure that captures its own binder (or a
+/// binder of its group) gets the finished closure, and a multi-clause local
+/// function's fall-through is evaluated only when taken.
+#[test]
+fn test_tier2_local_recursion_wasm() {
+    run_wasm_test("tier2_functions/local_recursion", Profile::Default);
+}
+
 // =============================================================================
 // Tier 3: IO Tests
 // =============================================================================

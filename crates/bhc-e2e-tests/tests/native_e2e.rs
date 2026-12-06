@@ -4451,10 +4451,18 @@ fn test_tier2_foldable_maybe_either_native() {
 
 /// `Data.List` functions written over the list builtins: `insertBy`,
 /// `deleteFirstsBy`, `dropWhileEnd`, `findIndices`, `elemIndices`,
-/// `isSubsequenceOf`, `uncons`, `subsequences`, `zip4`.
+/// `isSubsequenceOf`, `uncons`, `subsequences`, `zip4`, `zipWith4`, `unsnoc`,
+/// `singleton`, `iterate'`, `permutations`.
 #[test]
 fn test_tier2_list_library_functions_native() {
     run_native_test("tier2_functions/list_library_functions", Profile::Default);
+}
+
+/// Recursive local functions (self- and mutually recursive, multi-clause,
+/// called from a closure); `init` and `last`.
+#[test]
+fn test_tier2_local_recursion_native() {
+    run_native_test("tier2_functions/local_recursion", Profile::Default);
 }
 
 /// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,

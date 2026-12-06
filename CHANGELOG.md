@@ -316,6 +316,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- WASM: a recursive local function (`where`/`let`) trapped with an indirect
+  call type mismatch: its closure captured its own binder before the binder
+  held it. The closures of a recursive group are now patched once they all
+  exist. A multi-clause local function's fall-through to its next clause is
+  evaluated only when taken (`go 0 acc = acc; go n acc = go (n - 1) …`
+  recursed without end). `init` and `last` are implemented, and
+  `take n (iterate' f x)` is unrolled like `iterate`.
 - `Data.List`'s `permutations` (in GHC's order), `singleton`, `unsnoc`,
   `zipWith4` and `iterate'` compile; `permutations` type-checked but had
   no code generation, the others were not in scope. A qualified use of the

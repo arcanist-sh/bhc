@@ -316,6 +316,24 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `showsPrec d` of a derived infix constructor left out parentheses when
+  the text began with one (`showsPrec 11 ((-1) :+: Z)`) and ignored the
+  constructor's fixity (`showsPrec 6` of an `infixr 5` value); it now
+  parenthesizes as base does.
+- `M.fromListWith` merged every `Set` key into one, comparing the sets by
+  their elements' type, and `()` keys built by `zip` stayed apart; both
+  now compare by content, as with `M.fromList`.
+- Sized integers (`Int8` … `Int32`, `Word8` … `Word32`) wrap at their
+  width as in GHC. `(250 :: Word8) + 7` gave 257, `fromIntegral (-3 ::
+  Int) :: Word8` gave -3 and `sum`, `product`, `lcm` and polymorphic `Num`
+  functions at `Word8` overflowed; the constant folder, builtins, primitive
+  operations and calls now reduce a result to its type's range.
+- `fromIntegral` of an `Integer` beyond 64 bits to `Double` gave `0.0`; it
+  now rounds the whole bignum (`2^70` is `1.1805916207174113e21`), and to
+  `Int` it keeps the low 64 bits.
+- An annotation on one element of a list literal (`[Nothing :: Maybe Int]`,
+  `[7, 250 :: Word8]`) now types the whole list, so `isPrefixOf [Nothing]
+  [Nothing :: Maybe Int]` is `True`.
 - `maximumBy` and `minimumBy` imported by name (`import Data.List
   (maximumBy)`) had no type, so `print (maximumBy cmp xs)` printed an
   address and `not (maximumBy compare [1 :: Int])` type-checked. They take

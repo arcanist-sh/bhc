@@ -3750,6 +3750,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000602), int_to_i64);
+        // bhc_integer_to_f64(ptr) -> f64
+        let int_to_f64 = self.module.llvm_module().add_function(
+            "bhc_integer_to_f64",
+            self.type_mapper()
+                .f64_type()
+                .fn_type(&[ptr_type.into()], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000619), int_to_f64);
         // bhc_integer_add(ptr, ptr) -> ptr
         let int_add = self.module.llvm_module().add_function(
             "bhc_integer_add",
@@ -9507,6 +9516,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let none = Expr::Lit(Literal::String(Symbol::intern("")), Ty::Error, span);
                 self.lower_show_infix_operand(&prec, &none, args[1])
             }
+            // `showsPrec d x`'s text (the first argument is the WASM
+            // backend's heuristic).
+            "$show_prec_text" => self.lower_show_infix_operand(args[1], args[2], args[3]),
             "$show_field_prec" => self.lower_show_field_prec(args[0], args[1], args[2]),
             "$eq_field" | "$compare_field" => {
                 self.lower_eq_field(name == "$eq_field", args[0], args[1], args[2])
@@ -21069,7 +21081,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             return false;
         }
         match ty {
-            Ty::Tuple(ts) => !ts.is_empty(),
+            // `()` too: its values need not share an address.
+            Ty::Tuple(_) => true,
             Ty::List(_) | Ty::App(..) => true,
             Ty::Con(c) => !matches!(
                 c.name.as_str().rsplit('.').next().unwrap_or(""),
@@ -21289,7 +21302,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// The key kind for a list of key/value pairs (`Data.Map.fromList`) or of
     /// keys (`Data.Set.fromList`), read from the list's element type.
     fn assoc_list_key_kind(&self, list: &Expr, pair: bool) -> u64 {
-        let elem = match list.ty() {
+        // A call (`zip ks vs`) can keep its callee's variables; its
+        // arguments' types fill them in.
+        let list_ty = match list.ty() {
+            t if t.free_vars().is_empty() && !matches!(t, Ty::Error) => t,
+            t => Self::resolved_application_ty(list).unwrap_or(t),
+        };
+        let elem = match list_ty {
             Ty::List(e) => Some(*e),
             Ty::App(f, a) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]") => {
                 Some(*a)
@@ -34405,10 +34424,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         let ptr_type = self.type_mapper().ptr_type();
         let i64_type = self.type_mapper().i64_type();
-        let Expr::Lit(Literal::Int(prec), _, _) = prec else {
-            return Err(CodegenError::Internal(
-                "$show_infix_operand: precedence is not a literal".to_string(),
-            ));
+        let prec = match prec {
+            Expr::Lit(Literal::Int(n), _, _) => i64_type.const_int(*n as u64, true),
+            other => {
+                let v = self.lower_expr(other)?.ok_or_else(|| {
+                    CodegenError::Internal("$show_infix_operand: no precedence".to_string())
+                })?;
+                self.coerce_to_int(v)?
+            }
         };
         let mut texts = Vec::with_capacity(2);
         for e in [fixities, shown] {
@@ -34429,11 +34452,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_call(
                 function,
-                &[
-                    texts[1].into(),
-                    i64_type.const_int(*prec as u64, true).into(),
-                    texts[0].into(),
-                ],
+                &[texts[1].into(), prec.into(), texts[0].into()],
                 "show_infix_operand",
             )
             .map_err(|e| CodegenError::Internal(format!("$show_infix_operand: {e:?}")))?
@@ -40310,12 +40329,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             fn_ty = rest;
         }
         if elem.as_ref().is_some_and(|e| !e.free_vars().is_empty()) {
-            let from_args = self.current_builtin_arg_tys.iter().rev().find_map(|t| match t {
-                Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => {
-                    Some(e.as_ref().clone())
-                }
-                _ => None,
-            });
+            let from_args = self
+                .current_builtin_arg_tys
+                .iter()
+                .rev()
+                .find_map(|t| match t {
+                    Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => {
+                        Some(e.as_ref().clone())
+                    }
+                    _ => None,
+                });
             if from_args.is_some() {
                 return from_args;
             }
@@ -44143,9 +44166,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // A key type with a variable the list's element type resolves:
         // `sortOn (\x -> (x, x))` keyed by `(v, v)` compared `v` as a word.
         let list_elem = match list_expr.ty() {
-            Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => {
-                Some(*e)
-            }
+            Ty::List(e) if e.free_vars().is_empty() && !matches!(e.as_ref(), Ty::Error) => Some(*e),
             _ => None,
         };
         let key_of = |sort_on: &Ty| match sort_on {
@@ -50733,7 +50754,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         fn_expr: &Expr,
         list_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let kind = self.assoc_list_key_kind(list_expr, true);
         let fn_val = self
             .lower_expr(fn_expr)?
             .ok_or_else(|| CodegenError::Internal("map_fromListWith: no function".to_string()))?;
@@ -50742,6 +50762,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .lower_expr(list_expr)?
             .ok_or_else(|| CodegenError::Internal("map_fromListWith: no list".to_string()))?;
         let list_ptr = self.value_to_ptr(list_val)?;
+        // After the list is lowered, as `fromList` does: lowering its keys
+        // (`S.fromList [True]`) records their own element type as the
+        // compared key type, and `Set Bool` keys were compared as `Bool`s,
+        // so every set collapsed into one key.
+        let kind = self.assoc_list_key_kind(list_expr, true);
 
         let tm = self.type_mapper();
         let ptr_type = tm.ptr_type();
@@ -54828,25 +54853,41 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 && matches!(r.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "Double" | "Float")))
     }
 
-    /// An `Integer` as a double: read back through `bhc_integer_to_i64`,
-    /// then `sitofp` (a bignum beyond 64 bits loses its high part). Without
-    /// this the bignum's pointer was converted.
+    /// An `Integer` as a double. A bignum goes through `bhc_integer_to_f64`,
+    /// which rounds the whole value (`2^70` stays `1.18e21`); a literal
+    /// lowered unboxed is converted with `sitofp`.
     fn lower_integer_to_floating(
         &mut self,
         arg: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let Some(v) = self.lower_integer_to_i64(arg)? else {
-            return Ok(None);
-        };
-        let f = self
+        let v = self
+            .lower_expr(arg)?
+            .ok_or_else(|| CodegenError::Internal("fromInteger: no argument value".to_string()))?;
+        if v.is_int_value() {
+            let f = self
+                .builder()
+                .build_signed_int_to_float(
+                    v.into_int_value(),
+                    self.type_mapper().f64_type(),
+                    "integer_to_double",
+                )
+                .map_err(|e| CodegenError::Internal(format!("Integer to Double: {:?}", e)))?;
+            return Ok(Some(f.into()));
+        }
+        let ptr = self.value_to_ptr(v)?;
+        let forced = self.build_force(ptr.into())?;
+        let to_f64 = *self
+            .functions
+            .get(&VarId::new(1000619))
+            .ok_or_else(|| CodegenError::Internal("bhc_integer_to_f64 not declared".to_string()))?;
+        let r = self
             .builder()
-            .build_signed_int_to_float(
-                v.into_int_value(),
-                self.type_mapper().f64_type(),
-                "integer_to_double",
-            )
-            .map_err(|e| CodegenError::Internal(format!("Integer to Double: {:?}", e)))?;
-        Ok(Some(f.into()))
+            .build_call(to_f64, &[forced.into()], "integer_to_double")
+            .map_err(|e| CodegenError::Internal(format!("integer_to_f64: {:?}", e)))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("integer_to_f64 returned void".to_string()))?;
+        Ok(Some(r))
     }
 
     /// Read an `Integer` back as an `i64` (`bhc_integer_to_i64`).
@@ -65196,6 +65237,66 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// The type a function of type `ty` returns after `n` arguments
+    /// (`Ty::Error` when `ty` has fewer arrows).
+    fn result_after_args(ty: &Ty, n: usize) -> Ty {
+        let mut t = ty;
+        while let Ty::Forall(_, body) = t {
+            t = body;
+        }
+        for _ in 0..n {
+            match t {
+                Ty::Fun(_, r) => t = r,
+                _ => return Ty::Error,
+            }
+        }
+        t.clone()
+    }
+
+    /// Bring an unboxed integer result back into its sized type's range.
+    ///
+    /// Sized integers (`Int8` … `Word32`) live in an `i64`, kept canonical:
+    /// sign-extended for `IntN`, zero-extended for `WordN`. Arithmetic
+    /// computes in 64 bits, so `(250 :: Word8) + 7` gave 257 and
+    /// `fromIntegral (-3 :: Int) :: Word8` gave -3 until the result is
+    /// truncated to the type's width and extended again here. Other types,
+    /// boxed values and the 64-bit types pass through unchanged.
+    fn narrow_sized_int(
+        &mut self,
+        ty: &Ty,
+        v: BasicValueEnum<'ctx>,
+    ) -> CodegenResult<BasicValueEnum<'ctx>> {
+        let Ty::Con(c) = ty else {
+            return Ok(v);
+        };
+        let (bits, signed) = match c.name.as_str().rsplit('.').next().unwrap_or("") {
+            "Int8" => (8, true),
+            "Int16" => (16, true),
+            "Int32" => (32, true),
+            "Word8" => (8, false),
+            "Word16" => (16, false),
+            "Word32" => (32, false),
+            _ => return Ok(v),
+        };
+        if !v.is_int_value() || v.into_int_value().get_type().get_bit_width() != 64 {
+            return Ok(v);
+        }
+        let ctx = self.llvm_context();
+        let narrow_ty = ctx.custom_width_int_type(bits);
+        let i64_ty = ctx.i64_type();
+        let b = self.builder();
+        let t = b
+            .build_int_truncate(v.into_int_value(), narrow_ty, "narrow")
+            .map_err(|e| CodegenError::Internal(format!("narrow: {:?}", e)))?;
+        let w = if signed {
+            b.build_int_s_extend(t, i64_ty, "narrow_sext")
+        } else {
+            b.build_int_z_extend(t, i64_ty, "narrow_zext")
+        }
+        .map_err(|e| CodegenError::Internal(format!("narrow: {:?}", e)))?;
+        Ok(w.into())
+    }
+
     /// Lower a function application.
     ///
     /// Handles four cases:
@@ -65204,6 +65305,181 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// 3. Constructor application (e.g., `Just 42`) - allocate ADT value
     /// 4. Function call - generate call instruction
     fn lower_application(
+        &mut self,
+        func: &Expr,
+        arg: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let v = self.lower_application_unnarrowed(func, arg)?;
+        // A call returning a sized integer (`addP 7 (250 :: Word8)`, a
+        // polymorphic function compiled once at 64 bits) is brought back
+        // into the type's range; `+`, `-`, `*` commute with that reduction.
+        let Some(v) = v else {
+            return Ok(None);
+        };
+        if !(v.is_int_value() || (v.is_pointer_value() && !bhc_types::boxed_values())) {
+            return Ok(Some(v));
+        }
+        let Some(result_ty) = Self::sized_application_result(func, arg) else {
+            return Ok(Some(v));
+        };
+        if v.is_int_value() {
+            return Ok(Some(self.narrow_sized_int(&result_ty, v)?));
+        }
+        let scalar = self.ptr_to_int(v.into_pointer_value())?;
+        let narrowed = self.narrow_sized_int(&result_ty, scalar.into())?;
+        Ok(Some(self.int_to_ptr(narrowed.into_int_value())?.into()))
+    }
+
+    /// The type of an application `f a1 … an` with the callee's type
+    /// variables solved by matching its parameters against the arguments'
+    /// types (`zip ([()] :: [()]) [1 ..]` is `[((), b)]`). `None` when the
+    /// head is not a variable or the matching solves nothing.
+    fn resolved_application_ty(expr: &Expr) -> Option<Ty> {
+        let mut args = Vec::new();
+        let mut head = expr;
+        loop {
+            match head {
+                Expr::App(f, a, _) => {
+                    args.push(a.as_ref());
+                    head = f.as_ref();
+                }
+                Expr::TyApp(f, _, _) => head = f.as_ref(),
+                _ => break,
+            }
+        }
+        args.reverse();
+        let Expr::Var(var, _) = head else {
+            return None;
+        };
+        for candidate in [&var.checked_ty, &var.ty] {
+            let mut t = candidate;
+            while let Ty::Forall(_, body) = t {
+                t = body;
+            }
+            let mut subst = bhc_types::Subst::new();
+            let mut matched = false;
+            for a in &args {
+                let Ty::Fun(param, rest) = t else {
+                    return None;
+                };
+                let arg_ty = a.ty();
+                if !matches!(arg_ty, Ty::Error) {
+                    let mut trial = subst.clone();
+                    if bhc_types::types_match_with_subst(param, &arg_ty, &mut trial) {
+                        subst = trial;
+                        matched = true;
+                    }
+                }
+                t = rest;
+            }
+            if matched {
+                return Some(subst.apply(t));
+            }
+        }
+        None
+    }
+
+    /// The sized integer type (`Int8` … `Word32`) the application
+    /// `func arg` returns, if it returns one.
+    ///
+    /// Core occurrence types often keep the callee's variables (`addP ::
+    /// t -> t -> t`), so the head's checked type is tried as well, and as
+    /// a last resort its parameters are matched against the arguments'
+    /// types (`addP 7 (250 :: Word8)` returns `Word8`).
+    fn sized_application_result(func: &Expr, arg: &Expr) -> Option<Ty> {
+        let is_sized = |t: &Ty| {
+            matches!(t, Ty::Con(c) if matches!(
+                c.name.as_str().rsplit('.').next().unwrap_or(""),
+                "Int8" | "Int16" | "Int32" | "Word8" | "Word16" | "Word32"
+            ))
+        };
+        if let Ty::Fun(_, r) = func.ty() {
+            if is_sized(&r) {
+                return Some(*r);
+            }
+        }
+        let mut args = vec![arg];
+        let mut head = func;
+        loop {
+            match head {
+                Expr::App(f, a, _) => {
+                    args.push(a.as_ref());
+                    head = f.as_ref();
+                }
+                Expr::TyApp(f, _, _) => head = f.as_ref(),
+                _ => break,
+            }
+        }
+        args.reverse();
+        let Expr::Var(var, _) = head else {
+            return None;
+        };
+        // An operator whose result has its first argument's type: when the
+        // occurrence's own type is unusable (in the eager IO model `^` can
+        // carry the whole expression's type, `Word8`), that argument decides.
+        let same_as_first = matches!(
+            var.name.as_str().rsplit('.').next().unwrap_or(""),
+            "^" | "+"
+                | "-"
+                | "*"
+                | "negate"
+                | "abs"
+                | "signum"
+                | "div"
+                | "mod"
+                | "quot"
+                | "rem"
+                | "gcd"
+                | "lcm"
+                | "subtract"
+                | "min"
+                | "max"
+        );
+        if same_as_first && !matches!(var.ty, Ty::Fun(..) | Ty::Forall(..)) {
+            if let Some(first) = args.first() {
+                let t = first.ty();
+                if is_sized(&t) {
+                    return Some(t);
+                }
+            }
+        }
+        for candidate in [&var.checked_ty, &var.ty] {
+            let r = Self::result_after_args(candidate, args.len());
+            if is_sized(&r) {
+                return Some(r);
+            }
+            if r.free_vars().is_empty() {
+                continue;
+            }
+            let mut t = candidate;
+            while let Ty::Forall(_, body) = t {
+                t = body;
+            }
+            let mut subst = bhc_types::Subst::new();
+            for a in &args {
+                let Ty::Fun(param, rest) = t else {
+                    break;
+                };
+                let arg_ty = a.ty();
+                if arg_ty.free_vars().is_empty() && !matches!(arg_ty, Ty::Error) {
+                    // A failed match leaves the other parameters to decide.
+                    let mut trial = subst.clone();
+                    if bhc_types::types_match_with_subst(param, &arg_ty, &mut trial) {
+                        subst = trial;
+                    }
+                }
+                t = rest;
+            }
+            let r = subst.apply(&r);
+            if is_sized(&r) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    /// [`Self::lower_application`] before the sized-integer narrowing.
+    fn lower_application_unnarrowed(
         &mut self,
         func: &Expr,
         arg: &Expr,
@@ -65236,15 +65512,23 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let arg_tys = builtin_args.iter().map(|a| a.ty()).collect();
             let saved_arg_tys = std::mem::replace(&mut self.current_builtin_arg_tys, arg_tys);
             let result = self.lower_builtin(name, &builtin_args);
+            let result_ty = Self::result_after_args(&self.current_builtin_ty, builtin_args.len());
             self.current_builtin_ty = saved;
             self.current_builtin_checked_ty = saved_checked;
             self.current_builtin_arg_tys = saved_arg_tys;
-            return result;
+            return match result? {
+                Some(v) => Ok(Some(self.narrow_sized_int(&result_ty, v)?)),
+                None => Ok(None),
+            };
         }
 
         // Check if this is a saturated primitive operation
         if let Some((op, prim_args, op_ty)) = self.is_saturated_primop(&full_app) {
-            return self.lower_primop(op, &prim_args, &op_ty);
+            let result_ty = Self::result_after_args(&op_ty, prim_args.len());
+            return match self.lower_primop(op, &prim_args, &op_ty)? {
+                Some(v) => Ok(Some(self.narrow_sized_int(&result_ty, v)?)),
+                None => Ok(None),
+            };
         }
 
         // Check if this is a saturated constructor application
@@ -70462,6 +70746,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$show_field" => Some(2),
         "$show_infix_operand" => Some(3),
         "$show_arg" => Some(2),
+        "$show_prec_text" => Some(4),
         "$show_field_prec" => Some(3),
         "$eq_field" | "$compare_field" => Some(3),
         "$type_desc" => Some(1),

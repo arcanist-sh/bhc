@@ -6578,12 +6578,27 @@ pub extern "C" fn bhc_integer_from_str(s: *const c_char) -> *mut u8 {
     new_integer(big)
 }
 
-/// Convert a BigInt to i64 (truncating if necessary).
+/// Convert a BigInt to i64, keeping its low 64 bits two's-complement as
+/// `fromInteger :: Integer -> Int` does (`2^64 + 5` gives 5).
 #[no_mangle]
 pub extern "C" fn bhc_integer_to_i64(ptr: *const u8) -> i64 {
     let big = unsafe { integer(ptr) };
     use num_traits::ToPrimitive;
-    big.to_i64().unwrap_or(0)
+    if let Some(v) = big.to_i64() {
+        return v;
+    }
+    use num_integer::Integer;
+    let low = big.mod_floor(&(BigInt::from(1u8) << 64usize));
+    low.to_u64().unwrap_or(0) as i64
+}
+
+/// Convert a BigInt to the nearest f64 (`fromInteger :: Integer -> Double`).
+/// Beyond the f64 range the result is an infinity, as in GHC.
+#[no_mangle]
+pub extern "C" fn bhc_integer_to_f64(ptr: *const u8) -> f64 {
+    let big = unsafe { integer(ptr) };
+    use num_traits::ToPrimitive;
+    big.to_f64().unwrap_or(f64::NAN)
 }
 
 /// Add two BigInts.

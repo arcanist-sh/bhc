@@ -4925,6 +4925,9 @@ impl<'a> WasmLowering<'a> {
                 self.lower_expr(args[2], instrs, locals, local_count, false)?;
             }
             // A derived show's field: the text heuristic it carries.
+            Some("$show_prec_text") if args.len() == 4 => {
+                self.lower_expr(args[0], instrs, locals, local_count, false)?;
+            }
             Some("$show_arg") if args.len() == 2 => {
                 self.lower_expr(args[0], instrs, locals, local_count, false)?;
             }

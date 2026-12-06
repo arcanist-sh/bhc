@@ -461,6 +461,13 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
                     }
                 }
             }
+            // An integer literal annotated at a sized type (`250 :: Word8`)
+            // keeps the type: arithmetic on it wraps at that width, and a
+            // polymorphic callee's result type is read off it.
+            let expanded = ctx.expand_type_aliases(ty);
+            if is_sized_int_ty(&expanded) {
+                return Ok(stamp_int_literal(lowered, &expanded));
+            }
             Ok(lowered)
         }
 
@@ -8878,10 +8885,27 @@ fn try_lower_shows_prec(
     let wrapped = app2(
         b(":"),
         chr('('),
-        app2(b("++"), var(&sv), app2(b(":"), chr(')'), var(&rest))),
+        app2(b("++"), var(&sv), app2(b(":"), chr(')'), b("[]"))),
     );
-    let plain = app2(b("++"), var(&sv), var(&rest));
-    let body = make_if_expr(app2(b("||"), negative, compound), wrapped, plain, span);
+    let heuristic = make_if_expr(app2(b("||"), negative, compound), wrapped, var(&sv), span);
+    // Native code parenthesizes as base does (`bhc_show_infix_operand`): by
+    // the text's top-level spaces and operators and the module's fixities,
+    // so `showsPrec 11 ((-1) :+: Z)` is bracketed though its text starts
+    // with a bracket, and `showsPrec 6` of an `infixr 5` constructor is too.
+    // The heuristic is the WASM backend's.
+    let fixities = core::Expr::Lit(
+        Literal::String(Symbol::intern(&ctx.fixity_table)),
+        Ty::Error,
+        span,
+    );
+    let text = app(
+        app(
+            app(app(b("$show_prec_text"), heuristic), var(&dv)),
+            fixities,
+        ),
+        var(&sv),
+    );
+    let body = app2(b("++"), text, var(&rest));
     let show_x = app(b("show"), var(&xv));
     Ok(Some(core::Expr::Let(
         Box::new(Bind::NonRec(xv, Box::new(x_core))),
@@ -14177,6 +14201,28 @@ fn lower_tuple(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> Lower
     Ok(result)
 }
 
+/// Whether `ty` is a sized integer type (`Int8` … `Word32`), whose
+/// values the backend keeps in range by the type.
+fn is_sized_int_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(
+        c.name.as_str().rsplit('.').next().unwrap_or(""),
+        "Int8" | "Int16" | "Int32" | "Word8" | "Word16" | "Word32"
+    ))
+}
+
+/// Give an untyped integer literal, or one under `negate`, the type `ty`.
+fn stamp_int_literal(expr: core::Expr, ty: &Ty) -> core::Expr {
+    match expr {
+        core::Expr::Lit(lit @ Literal::Int(_), Ty::Error, span) => {
+            core::Expr::Lit(lit, ty.clone(), span)
+        }
+        core::Expr::App(f, arg, span) if matches!(f.as_ref(), core::Expr::Var(v, _) if v.name.as_str() == "negate") => {
+            core::Expr::App(f, Box::new(stamp_int_literal(*arg, ty)), span)
+        }
+        other => other,
+    }
+}
+
 /// Lower a list expression to Core.
 /// Type the `(:)`/`[]` spine of a lowered list literal at `[elem]`, leaving
 /// any other expression as it is.
@@ -14228,8 +14274,17 @@ fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerR
     };
 
     let mut result = core::Expr::Var(nil_var, span);
+    // An element annotated at a ground type (`[7, 250, 12 :: Word8]`,
+    // `[Nothing :: Maybe Int]`) types the whole list.
+    let mut annotated: Option<Ty> = None;
 
     for elem in elems.iter().rev() {
+        if let Expr::Ann(_, ty, _) = elem {
+            let expanded = ctx.expand_type_aliases(ty);
+            if annotated.is_none() && expanded.free_vars().is_empty() {
+                annotated = Some(expanded);
+            }
+        }
         let elem_core = lower_expr(ctx, elem)?;
         // Apply (:) to elem and result
         let cons_app = core::Expr::App(
@@ -14240,7 +14295,10 @@ fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerR
         result = core::Expr::App(Box::new(cons_app), Box::new(result), span);
     }
 
-    Ok(result)
+    Ok(match annotated {
+        Some(elem_ty) => stamp_list_spine(result, &elem_ty),
+        None => result,
+    })
 }
 
 /// Lower a record construction to Core.

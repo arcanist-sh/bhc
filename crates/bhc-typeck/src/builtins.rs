@@ -6131,7 +6131,10 @@ impl Builtins {
                 Scheme::poly(
                     vec![t, a.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
                         Ty::fun(t_a, Ty::Var(a.clone())),
                     ),
                 )
@@ -6146,7 +6149,10 @@ impl Builtins {
                 Scheme::poly(
                     vec![t, a.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
                         Ty::fun(t_a, Ty::Var(a.clone())),
                     ),
                 )
@@ -6161,7 +6167,10 @@ impl Builtins {
                 Scheme::poly(
                     vec![t, a.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone())),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone()),
+                        ),
                         Ty::fun(t_a, Ty::Var(a.clone())),
                     ),
                 )
@@ -6176,7 +6185,10 @@ impl Builtins {
                 Scheme::poly(
                     vec![t, a.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone())),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone()),
+                        ),
                         Ty::fun(t_a, Ty::Var(a.clone())),
                     ),
                 )

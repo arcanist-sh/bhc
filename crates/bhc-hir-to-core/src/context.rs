@@ -80,6 +80,11 @@ pub struct LowerContext {
     /// Counter for generating fresh variable names.
     fresh_counter: u32,
 
+    /// The module's operator fixities (`infixr 5 :+:`), as the text table
+    /// `bhc_show_infix_operand` reads (`op prec` per line): `showsPrec d`
+    /// parenthesizes an infix constructor's text by them.
+    pub(crate) fixity_table: String,
+
     /// The data types and newtypes of this module that derive `Read`, by
     /// name: what `read` at one of them is described from
     /// ([`crate::read_desc`]).
@@ -340,6 +345,7 @@ impl LowerContext {
     #[must_use]
     pub fn new() -> Self {
         let mut ctx = Self {
+            fixity_table: String::new(),
             // Fresh VarIds share one namespace with DefId-derived VarIds
             // (`VarId::new(def_id.index())`), the deriving context (50000+),
             // and RTS builtins (1_000_000+). Starting at 100 collided with
@@ -6601,17 +6607,20 @@ impl LowerContext {
         // Second pass: lower all items
         let mut bindings = Vec::new();
         let mut deriv_ctx = DerivingContext::new();
-        deriv_ctx.set_fixities(
-            module
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Fixity(f) => Some(f),
-                    _ => None,
-                })
-                .flat_map(|f| f.ops.iter().map(move |op| (*op, f.precedence)))
-                .collect(),
-        );
+        let fixities: FxHashMap<Symbol, u8> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fixity(f) => Some(f),
+                _ => None,
+            })
+            .flat_map(|f| f.ops.iter().map(move |op| (*op, f.precedence)))
+            .collect();
+        self.fixity_table = fixities
+            .iter()
+            .map(|(op, prec)| format!("{} {}\n", op.as_str(), prec))
+            .collect();
+        deriv_ctx.set_fixities(fixities);
 
         // Pre-scan which data types derive Eq/Ord (stock-style) so a derived
         // comparison can recurse into a field of a sibling user ADT via that

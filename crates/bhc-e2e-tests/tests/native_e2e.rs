@@ -4422,6 +4422,20 @@ fn test_tier2_maximum_by_imported_native() {
     run_native_test("tier2_functions/maximum_by_imported", Profile::Default);
 }
 
+/// Sized integers wrap at their width; a bignum `Integer` converts to
+/// `Double` whole; one annotated list element types the list.
+#[test]
+fn test_tier2_sized_int_wrap_native() {
+    run_native_test("tier2_functions/sized_int_wrap", Profile::Default);
+}
+
+/// `showsPrec` of a derived infix constructor by fixity; `Set` and `()`
+/// Map keys through `fromList` and `fromListWith`.
+#[test]
+fn test_tier2_shows_prec_set_keys_native() {
+    run_native_test("tier2_functions/shows_prec_set_keys", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

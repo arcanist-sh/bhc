@@ -2876,7 +2876,22 @@ impl LowerContext {
                         | "lazy"
                         | "inline"
                 );
-            if info.kind.is_stub() && !implemented {
+            // The `Data.List` functions hir-to-core writes over the list
+            // builtins (`bhc_hir_to_core::list_library`).
+            let list_library = info.kind == DefKind::StubValue
+                && matches!(
+                    name.strip_prefix("Data.List.").unwrap_or(name),
+                    "insertBy"
+                        | "deleteFirstsBy"
+                        | "dropWhileEnd"
+                        | "findIndices"
+                        | "elemIndices"
+                        | "isSubsequenceOf"
+                        | "uncons"
+                        | "subsequences"
+                        | "zip4"
+                );
+            if info.kind.is_stub() && !implemented && !list_library {
                 let kind = match info.kind {
                     DefKind::StubValue => "function",
                     DefKind::StubType => "type",

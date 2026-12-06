@@ -1574,6 +1574,9 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(bound) = builtin_bound_literal(ctx, def_ref) {
         return Ok(bound);
     }
+    if let Some(library_fn) = crate::list_library::lower_list_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
     // A variable bound from a higher-rank constrained argument takes the
     // constraints' dictionaries where it is used (`crate::rank_n`).
     if let Some(rc) = ctx.rank_n_binder(def_ref.def_id) {

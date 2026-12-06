@@ -4449,6 +4449,14 @@ fn test_tier2_foldable_maybe_either_native() {
     run_native_test("tier2_functions/foldable_maybe_either", Profile::Default);
 }
 
+/// `Data.List` functions written over the list builtins: `insertBy`,
+/// `deleteFirstsBy`, `dropWhileEnd`, `findIndices`, `elemIndices`,
+/// `isSubsequenceOf`, `uncons`, `subsequences`, `zip4`.
+#[test]
+fn test_tier2_list_library_functions_native() {
+    run_native_test("tier2_functions/list_library_functions", Profile::Default);
+}
+
 /// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
 #[test]
 fn test_tier3_data_data_proxy_native() {

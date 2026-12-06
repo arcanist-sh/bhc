@@ -7511,6 +7511,95 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // The `Data.List` functions hir-to-core defines over the list
+                // builtins (`list_library.rs`); their results must be typed
+                // for `show` and the list builtins.
+                "insertBy" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let ordering_ty = Ty::Con(self.builtins.ordering_con.clone());
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), ordering_ty)),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a.clone(), list_a)),
+                        ),
+                    )
+                }
+                "deleteFirstsBy" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let eq_closure = Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                    );
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(eq_closure, Ty::fun(list_a.clone(), Ty::fun(list_a.clone(), list_a))),
+                    )
+                }
+                "dropWhileEnd" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                            Ty::fun(list_a.clone(), list_a),
+                        ),
+                    )
+                }
+                "findIndices" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let ints = Ty::List(Box::new(self.builtins.int_ty.clone()));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                            Ty::fun(list_a, ints),
+                        ),
+                    )
+                }
+                "elemIndices" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let ints = Ty::List(Box::new(self.builtins.int_ty.clone()));
+                    Scheme::poly(vec![a.clone()], Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a, ints)))
+                }
+                "isSubsequenceOf" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(list_a.clone(), Ty::fun(list_a, self.builtins.bool_ty.clone())),
+                    )
+                }
+                "uncons" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    let pair = Ty::Tuple(vec![Ty::Var(a.clone()), list_a.clone()]);
+                    let maybe_pair = Ty::App(
+                        Box::new(Ty::Con(self.builtins.maybe_con.clone())),
+                        Box::new(pair),
+                    );
+                    Scheme::poly(vec![a.clone()], Ty::fun(list_a, maybe_pair))
+                }
+                "subsequences" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(vec![a.clone()], Ty::fun(list_a.clone(), Ty::List(Box::new(list_a))))
+                }
+                "zip4" => {
+                    let c = TyVar::new_star(0xFFFF_0003);
+                    let d = TyVar::new_star(0xFFFF_0004);
+                    let list = |v: &TyVar| Ty::List(Box::new(Ty::Var(v.clone())));
+                    let quad = Ty::Tuple(vec![
+                        Ty::Var(a.clone()),
+                        Ty::Var(b.clone()),
+                        Ty::Var(c.clone()),
+                        Ty::Var(d.clone()),
+                    ]);
+                    Scheme::poly(
+                        vec![a.clone(), b.clone(), c.clone(), d.clone()],
+                        Ty::fun(
+                            list(&a),
+                            Ty::fun(list(&b), Ty::fun(list(&c), Ty::fun(list(&d), Ty::List(Box::new(quad))))),
+                        ),
+                    )
+                }
                 "nubBy" | "groupBy" | "deleteBy" | "unionBy" | "intersectBy" => {
                     // These all take (a -> a -> Bool) as first arg
                     // Individual return types differ but the polymorphic scheme a -> a works

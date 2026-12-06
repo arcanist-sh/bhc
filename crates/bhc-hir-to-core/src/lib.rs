@@ -19,6 +19,7 @@ mod context;
 pub mod deriving;
 pub mod dictionary;
 mod expr;
+mod list_library;
 mod pattern;
 mod rank_n;
 mod read_desc;

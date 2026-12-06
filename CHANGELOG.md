@@ -316,6 +316,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `insertBy`, `deleteFirstsBy`, `dropWhileEnd`, `findIndices`,
+  `elemIndices`, `isSubsequenceOf`, `uncons`, `subsequences` and `zip4`
+  from `Data.List` were stubs, so a program using one did not compile; they
+  are now implemented, and partial applications such as
+  `foldr (insertBy cmp) []` work.
+- A `case` on a string literal with constructor alternatives
+  (`case "abc" of (c:_) -> …; _ -> …`) took the default alternative.
 - `foldr`, `minimum`, `maximum`, `length`, `maximumBy`, `minimumBy` and the
   other `Foldable` functions over `Maybe` and `Either` crashed (the
   container was walked as a list); they now fold its zero or one element.

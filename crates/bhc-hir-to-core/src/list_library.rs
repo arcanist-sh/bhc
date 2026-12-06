@@ -1,0 +1,389 @@
+//! `Data.List` functions the backends have no implementation of, written
+//! as Core over the list builtins they do have.
+//!
+//! Each is lowered where the library variable occurs (not only at saturated
+//! calls), so partial applications such as `foldr (insertBy cmp) []` work,
+//! and the simplifier beta-reduces the saturated ones. A program's own
+//! definition of the same name is left alone.
+//!
+//! The parameters are typed from the occurrence's type, and a list result is
+//! let-bound at its type: codegen's `show` and list builtins read element
+//! types from Core (an untyped `[Char]` prints as numbers).
+
+use bhc_core::{self as core, Alt, AltCon, Bind, DataCon, Literal, Var, VarId};
+use bhc_hir::DefRef;
+use bhc_index::Idx;
+use bhc_intern::Symbol;
+use bhc_span::Span;
+use bhc_types::{Kind, Ty, TyCon};
+
+use crate::context::LowerContext;
+
+/// Small constructors for the Core of one definition.
+struct Build {
+    span: Span,
+}
+
+impl Build {
+    /// A global (builtin) variable by name, typed by the backend.
+    fn named(&self, name: &str) -> core::Expr {
+        self.typed_named(name, Ty::Error)
+    }
+
+    fn typed_named(&self, name: &str, ty: Ty) -> core::Expr {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            self.span,
+        )
+    }
+
+    fn var(&self, v: &Var) -> core::Expr {
+        core::Expr::Var(v.clone(), self.span)
+    }
+
+    fn app(&self, f: core::Expr, args: impl IntoIterator<Item = core::Expr>) -> core::Expr {
+        args.into_iter().fold(f, |acc, a| {
+            core::Expr::App(Box::new(acc), Box::new(a), self.span)
+        })
+    }
+
+    fn call(&self, name: &str, args: impl IntoIterator<Item = core::Expr>) -> core::Expr {
+        self.app(self.named(name), args)
+    }
+
+    fn lam(&self, params: Vec<Var>, body: core::Expr) -> core::Expr {
+        params.into_iter().rev().fold(body, |inner, p| {
+            core::Expr::Lam(p, Box::new(inner), self.span)
+        })
+    }
+
+    fn case(&self, scrutinee: core::Expr, alts: Vec<Alt>) -> core::Expr {
+        core::Expr::Case(Box::new(scrutinee), alts, Ty::Error, self.span)
+    }
+
+    fn alt(type_name: &str, con: &str, tag: u32, binders: Vec<Var>, rhs: core::Expr) -> Alt {
+        Alt {
+            con: AltCon::DataCon(DataCon {
+                name: Symbol::intern(con),
+                ty_con: TyCon::new(Symbol::intern(type_name), Kind::Star),
+                tag,
+                arity: binders.len() as u32,
+            }),
+            binders,
+            rhs,
+        }
+    }
+
+    fn default(rhs: core::Expr) -> Alt {
+        Alt {
+            con: AltCon::Default,
+            binders: vec![],
+            rhs,
+        }
+    }
+
+    /// `case cond of True -> yes; False -> no`.
+    fn if_(&self, cond: core::Expr, yes: core::Expr, no: core::Expr) -> core::Expr {
+        self.case(
+            cond,
+            vec![
+                Self::alt("Bool", "True", 1, vec![], yes),
+                Self::alt("Bool", "False", 0, vec![], no),
+            ],
+        )
+    }
+
+    fn cons(&self, head: core::Expr, tail: core::Expr) -> core::Expr {
+        self.call(":", [head, tail])
+    }
+
+    /// `[]` typed `[elem]`.
+    fn nil(&self, elem: &Ty) -> core::Expr {
+        let list = Ty::List(Box::new(elem.clone()));
+        self.typed_named("[]", crate::context::canonical_list_spelling(&list))
+    }
+
+    fn tuple(&self, elems: Vec<core::Expr>) -> core::Expr {
+        let name = format!("({})", ",".repeat(elems.len() - 1));
+        self.call(&name, elems)
+    }
+
+    /// `==` at the element type.
+    fn eq_at(&self, elem: &Ty) -> core::Expr {
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+        self.typed_named("==", Ty::fun(elem.clone(), Ty::fun(elem.clone(), bool_ty)))
+    }
+
+    fn int(&self, n: i64) -> core::Expr {
+        core::Expr::Lit(
+            Literal::Int(n),
+            Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+            self.span,
+        )
+    }
+}
+
+/// The parameter types and result of `ty` taken `arity` arrows deep, with
+/// `Ty::Error` for what the type does not say.
+fn split_fun(ty: Option<Ty>, arity: usize) -> (Vec<Ty>, Ty) {
+    let mut params = Vec::with_capacity(arity);
+    let mut t = ty.unwrap_or(Ty::Error);
+    while let Ty::Forall(_, body) = t {
+        t = *body;
+    }
+    for _ in 0..arity {
+        match t {
+            Ty::Fun(p, r) => {
+                params.push(*p);
+                t = *r;
+            }
+            _ => {
+                params.push(Ty::Error);
+                t = Ty::Error;
+            }
+        }
+    }
+    (params, t)
+}
+
+/// The element type of a list type, or `Ty::Error`.
+fn elem_of(ty: &Ty) -> Ty {
+    match ty {
+        Ty::List(e) => e.as_ref().clone(),
+        Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List")) => {
+            e.as_ref().clone()
+        }
+        _ => Ty::Error,
+    }
+}
+
+/// Whether `ty` is a list type (`String` included).
+fn is_list_ty(ty: &Ty) -> bool {
+    !matches!(elem_of(ty), Ty::Error) || matches!(ty, Ty::Con(c) if c.name.as_str() == "String")
+}
+
+/// The library definition of the variable at `def_ref`, when it is one of
+/// the `Data.List` functions defined here.
+pub(crate) fn lower_list_library_fn(
+    ctx: &mut LowerContext,
+    def_ref: &DefRef,
+) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let base = name
+        .as_str()
+        .strip_prefix("Data.List.")
+        .unwrap_or(name.as_str());
+    let arity = match base {
+        "zip4" => 4,
+        "insertBy" | "deleteFirstsBy" => 3,
+        "dropWhileEnd" | "findIndices" | "elemIndices" | "isSubsequenceOf" => 2,
+        "uncons" | "subsequences" => 1,
+        _ => return None,
+    };
+    let span = def_ref.span;
+    let b = Build { span };
+    let (params, result) = split_fun(ctx.resolved_expr_ty_opt(span), arity);
+    // Another library's function of the same name (`Data.ByteString.Short`'s
+    // `uncons`, say) is typed at its own container; only a use whose last
+    // argument is a list is the `Data.List` one.
+    if !is_list_ty(&params[arity - 1]) {
+        return None;
+    }
+    let vars: Vec<Var> = params
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ctx.fresh_var(&format!("${base}_{i}"), t.clone(), span))
+        .collect();
+    let p = |i: usize| b.var(&vars[i]);
+    let body = match base {
+        // insertBy cmp x ys = takeWhile gt ys ++ (x : dropWhile gt ys)
+        //   where gt y = cmp x y == GT
+        "insertBy" => {
+            let elem = params[1].clone();
+            let y = ctx.fresh_var("$insertBy_y", elem, span);
+            let greater = b.case(
+                b.app(p(0), [p(1), b.var(&y)]),
+                vec![
+                    Build::alt("Ordering", "GT", 2, vec![], b.named("True")),
+                    Build::default(b.named("False")),
+                ],
+            );
+            let gt = b.lam(vec![y], greater);
+            b.call(
+                "++",
+                [
+                    b.call("takeWhile", [gt.clone(), p(2)]),
+                    b.cons(p(1), b.call("dropWhile", [gt, p(2)])),
+                ],
+            )
+        }
+        // deleteFirstsBy eq xs ys = foldl (\acc y -> deleteBy eq y acc) xs ys
+        "deleteFirstsBy" => {
+            let elem = elem_of(&params[1]);
+            let acc = ctx.fresh_var("$dfb_acc", params[1].clone(), span);
+            let y = ctx.fresh_var("$dfb_y", elem, span);
+            let step = b.lam(
+                vec![acc.clone(), y.clone()],
+                b.call("deleteBy", [p(0), b.var(&y), b.var(&acc)]),
+            );
+            b.call("foldl", [step, p(1), p(2)])
+        }
+        // dropWhileEnd p = foldr (\x r -> if p x && null r then [] else x : r) []
+        "dropWhileEnd" => {
+            let elem = elem_of(&params[1]);
+            let x = ctx.fresh_var("$dwe_x", elem.clone(), span);
+            let r = ctx.fresh_var("$dwe_r", params[1].clone(), span);
+            let kept = b.cons(b.var(&x), b.var(&r));
+            let step_body = b.if_(
+                b.app(p(0), [b.var(&x)]),
+                b.if_(b.call("null", [b.var(&r)]), b.nil(&elem), kept.clone()),
+                kept,
+            );
+            let step = b.lam(vec![x, r], step_body);
+            b.call("foldr", [step, b.nil(&elem), p(1)])
+        }
+        // findIndices p xs = map fst (filter (p . snd) (zip [0 .. length xs] xs))
+        // elemIndices x = findIndices (x ==)
+        "findIndices" | "elemIndices" => {
+            let elem = elem_of(&params[1]);
+            let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+            let pair_ty = Ty::Tuple(vec![int_ty, elem.clone()]);
+            let pr = ctx.fresh_var("$fi_pair", pair_ty, span);
+            let item = b.call("snd", [b.var(&pr)]);
+            let test = if base == "findIndices" {
+                b.app(p(0), [item])
+            } else {
+                b.app(b.eq_at(&elem), [p(0), item])
+            };
+            let keep = b.lam(vec![pr], test);
+            let indices = b.call("enumFromTo", [b.int(0), b.call("length", [p(1)])]);
+            b.call(
+                "map",
+                [
+                    b.named("fst"),
+                    b.call("filter", [keep, b.call("zip", [indices, p(1)])]),
+                ],
+            )
+        }
+        // isSubsequenceOf xs ys = null (foldl step xs ys)
+        //   where step (a:as) y | a == y = as
+        //         step as     _          = as
+        "isSubsequenceOf" => {
+            let elem = elem_of(&params[0]);
+            let rest = ctx.fresh_var("$iso_rest", params[0].clone(), span);
+            let y = ctx.fresh_var("$iso_y", elem.clone(), span);
+            let a = ctx.fresh_var("$iso_a", elem.clone(), span);
+            let tail = ctx.fresh_var("$iso_tail", params[0].clone(), span);
+            let step_body = b.case(
+                b.var(&rest),
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![a.clone(), tail.clone()],
+                        b.if_(
+                            b.app(b.eq_at(&elem), [b.var(&a), b.var(&y)]),
+                            b.var(&tail),
+                            b.var(&rest),
+                        ),
+                    ),
+                    Build::default(b.var(&rest)),
+                ],
+            );
+            let step = b.lam(vec![rest, y], step_body);
+            b.call("null", [b.call("foldl", [step, p(0), p(1)])])
+        }
+        // uncons [] = Nothing; uncons (y:ys) = Just (y, ys)
+        "uncons" => {
+            let elem = elem_of(&params[0]);
+            let y = ctx.fresh_var("$uncons_y", elem, span);
+            let ys = ctx.fresh_var("$uncons_ys", params[0].clone(), span);
+            b.case(
+                p(0),
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![y.clone(), ys.clone()],
+                        b.call("Just", [b.tuple(vec![b.var(&y), b.var(&ys)])]),
+                    ),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        }
+        // subsequences xs = [] : nonEmpty xs, where
+        //   nonEmpty = foldr (\x r -> [x] : foldr (\s acc -> s : (x : s) : acc) [] r) []
+        // which gives GHC's order ([[],[1],[2],[1,2],[3],…]).
+        "subsequences" => {
+            let elem = elem_of(&params[0]);
+            let x = ctx.fresh_var("$subs_x", elem.clone(), span);
+            let r = ctx.fresh_var("$subs_r", result.clone(), span);
+            let s = ctx.fresh_var("$subs_s", params[0].clone(), span);
+            let acc = ctx.fresh_var("$subs_acc", result.clone(), span);
+            let nil_lists =
+                || b.typed_named("[]", crate::context::canonical_list_spelling(&result));
+            let inner_step = b.lam(
+                vec![s.clone(), acc.clone()],
+                b.cons(b.var(&s), b.cons(b.cons(b.var(&x), b.var(&s)), b.var(&acc))),
+            );
+            let outer_body = b.cons(
+                b.cons(b.var(&x), b.nil(&elem)),
+                b.call("foldr", [inner_step, nil_lists(), b.var(&r)]),
+            );
+            let outer = b.lam(vec![x, r], outer_body);
+            b.cons(b.nil(&elem), b.call("foldr", [outer, nil_lists(), p(0)]))
+        }
+        // zip4 as bs cs ds = zipWith3 (\a b (c, d) -> (a, b, c, d)) as bs (zip cs ds)
+        "zip4" => {
+            let elems: Vec<Ty> = params.iter().map(elem_of).collect();
+            let a = ctx.fresh_var("$zip4_a", elems[0].clone(), span);
+            let bb = ctx.fresh_var("$zip4_b", elems[1].clone(), span);
+            let cd = ctx.fresh_var(
+                "$zip4_cd",
+                Ty::Tuple(vec![elems[2].clone(), elems[3].clone()]),
+                span,
+            );
+            let c = ctx.fresh_var("$zip4_c", elems[2].clone(), span);
+            let d = ctx.fresh_var("$zip4_d", elems[3].clone(), span);
+            let quad = b.case(
+                b.var(&cd),
+                vec![Build::alt(
+                    "(,)",
+                    "(,)",
+                    0,
+                    vec![c.clone(), d.clone()],
+                    b.tuple(vec![b.var(&a), b.var(&bb), b.var(&c), b.var(&d)]),
+                )],
+            );
+            let f = b.lam(vec![a, bb, cd], quad);
+            b.call("zipWith3", [f, p(0), p(1), b.call("zip", [p(2), p(3)])])
+        }
+        _ => return None,
+    };
+    // A list result let-bound at its (ground) type.
+    let body = if !matches!(elem_of(&result), Ty::Error) && result.free_vars().is_empty() {
+        let r = ctx.fresh_var(
+            &format!("${base}_result"),
+            crate::context::canonical_list_spelling(&result),
+            span,
+        );
+        core::Expr::Let(
+            Box::new(Bind::NonRec(r.clone(), Box::new(body))),
+            Box::new(b.var(&r)),
+            span,
+        )
+    } else {
+        body
+    };
+    Some(b.lam(vars, body))
+}

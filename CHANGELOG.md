@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `sortBy (comparing (Down . snd))` sorted ascending: with a key that is not
+  a bare constructor, `comparing` compared the keys as machine integers
+  instead of through the key type's `Ord` (`Down`'s, or a user type's).
+- `print (showParen True (shows 4) "")` printed an address, and
+  `print (showString "x" (shows 4 ""))` a list of numbers: `showParen`,
+  `showString` and `showChar` had no type, so the result was not known to
+  be a `String`.
 - A `Num` or `Fractional` instance on a data type was not used: `V 1 2 +
   V 3 4` ran the builtin `+` on the two constructors and crashed (a newtype
   only worked because it is erased). Its methods are now called, literals at

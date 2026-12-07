@@ -4516,6 +4516,22 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// `comparing` with a composed or lambda key returning `Down`. Closure IO
+/// model only: `Down` is a companion module, which eager mode does not load.
+#[test]
+fn test_tier2_comparing_down_key_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/comparing_down_key", Profile::Default);
+}
+
+/// `showParen`/`showString`/`showChar` results typed `String` when printed.
+#[test]
+fn test_tier2_shows_combinators_typed_native() {
+    run_native_test("tier2_functions/shows_combinators_typed", Profile::Default);
+}
+
 /// A self-referential list bound by `let`/`where` (`fibs`).
 #[test]
 fn test_tier2_local_cyclic_list_native() {

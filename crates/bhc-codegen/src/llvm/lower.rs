@@ -30994,8 +30994,29 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             return self.allocate_ordering_adt(tag, "targs_compare");
         }
         // Check if comparing user ADTs with derived Ord
+        // Neither operand a constructor application (`compare (k a) (k b)`,
+        // `comparing (Down . snd)`'s keys): the type `compare` is used at.
         let adt_type = Self::is_user_adt_expr(a_expr, &self.constructor_metadata)
-            .or_else(|| Self::is_user_adt_expr(b_expr, &self.constructor_metadata));
+            .or_else(|| Self::is_user_adt_expr(b_expr, &self.constructor_metadata))
+            .or_else(|| {
+                [&self.current_builtin_ty, &self.current_builtin_checked_ty]
+                    .into_iter()
+                    .find_map(|t| {
+                        let Ty::Fun(arg, _) = t else { return None };
+                        let mut head = arg.as_ref();
+                        while let Ty::App(f, _) = head {
+                            head = f;
+                        }
+                        match head {
+                            Ty::Con(c)
+                                if self.derived_compare_fns.contains_key(c.name.as_str()) =>
+                            {
+                                Some(c.name.as_str().to_string())
+                            }
+                            _ => None,
+                        }
+                    })
+            });
         if let Some(type_name) = adt_type {
             if let Some(cmp_var_id) = self.derived_compare_fns.get(&type_name).copied() {
                 if let Some(cmp_fn) = self.functions.get(&cmp_var_id).copied() {

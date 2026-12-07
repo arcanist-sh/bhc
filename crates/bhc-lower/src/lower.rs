@@ -9757,6 +9757,15 @@ fn desugar_base_helper(
     }
     let ident = |s: &str| bhc_intern::Ident::new(Symbol::intern(s));
     let var = |s: &str| ast::Expr::Var(ident(s), span);
+    // A class method the helper calls gets its own zero-width span inside the
+    // occurrence: every other node shares the occurrence's span, and the
+    // method's type, looked up by span, was then another node's. `comparing
+    // (Down . snd)`'s `compare` went untyped and compared the keys as
+    // machine ints, not through `Down`'s `Ord`.
+    let method = |s: &str, k: u32| {
+        let at = span.lo + k.min(span.hi.0.saturating_sub(span.lo.0));
+        ast::Expr::Var(ident(s), Span::new(at, at))
+    };
     let app = |f: ast::Expr, a: ast::Expr| ast::Expr::App(Box::new(f), Box::new(a), span);
     let lam = |param: &str, body: ast::Expr| {
         ast::Expr::Lam(
@@ -9765,9 +9774,9 @@ fn desugar_base_helper(
             span,
         )
     };
-    let shown = |param: &str| app(var("builtin$show"), var(param));
+    let shown = |param: &str| app(method("builtin$show", 0), var(param));
     let trace = |msg: ast::Expr, value: ast::Expr| app(app(var("builtin$trace"), msg), value);
-    let unit_action = || app(var("builtin$pure"), ast::Expr::Con(ident("()"), span));
+    let unit_action = || app(method("builtin$pure", 1), ast::Expr::Con(ident("()"), span));
     let desugared = match helper {
         "traceShow" => lam(
             "trace$shown",
@@ -9808,8 +9817,11 @@ fn desugar_base_helper(
                     "liftA2$b",
                     app(
                         app(
-                            var("builtin$<*>"),
-                            app(app(var("builtin$fmap"), var("liftA2$f")), var("liftA2$a")),
+                            method("builtin$<*>", 0),
+                            app(
+                                app(method("builtin$fmap", 1), var("liftA2$f")),
+                                var("liftA2$a"),
+                            ),
                         ),
                         var("liftA2$b"),
                     ),
@@ -9824,7 +9836,7 @@ fn desugar_base_helper(
                     "comparing$b",
                     app(
                         app(
-                            var("builtin$compare"),
+                            method("builtin$compare", 0),
                             app(var("comparing$key"), var("comparing$a")),
                         ),
                         app(var("comparing$key"), var("comparing$b")),

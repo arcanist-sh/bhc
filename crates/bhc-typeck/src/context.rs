@@ -9793,6 +9793,11 @@ impl TyCtxt {
                         | "lcm"
                         | "quotRem"
                         | "divMod"
+                        // Typed fresh, `print (showParen True (shows 4) "")`
+                        // and `print (showString "x" (shows 4 ""))` printed
+                        // an address and a list of numbers: the result was
+                        // never a `String`.
+                        | "showParen"
                 )
             {
                 continue;
@@ -9800,6 +9805,25 @@ impl TyCtxt {
             if let Some(scheme) = self.env.lookup_local(def_info.name).cloned() {
                 self.env.insert_global(def_info.id, scheme);
             }
+        }
+        // `showString :: String -> ShowS` and `showChar :: Char -> ShowS`
+        // directly: their names also carry the one-argument `show`
+        // specialisations (`showChar :: Char -> String`).
+        for def_info in defs.values() {
+            if !matches!(def_info.kind, DefKind::Value)
+                || def_info.type_scheme.is_some()
+                || local_value_ids.contains(&def_info.id)
+            {
+                continue;
+            }
+            let string = self.builtins.string_ty.clone();
+            let shows = Ty::fun(string.clone(), string.clone());
+            let scheme = match def_info.name.as_str() {
+                "showString" => Scheme::mono(Ty::fun(string, shows)),
+                "showChar" => Scheme::mono(Ty::fun(self.builtins.char_ty.clone(), shows)),
+                _ => continue,
+            };
+            self.env.insert_global(def_info.id, scheme);
         }
 
         // Second pass: register any remaining definitions (imported items not in builtins)

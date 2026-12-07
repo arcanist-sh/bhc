@@ -5800,6 +5800,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000912), rat_from_int);
+        // bhc_rational_from_double(f64) -> ptr
+        let rat_from_double = self.module.llvm_module().add_function(
+            "bhc_rational_from_double",
+            ptr_type.fn_type(&[f64_type.into()], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000921), rat_from_double);
         // bhc_rational_to_double(ptr) -> f64
         let rat_to_dbl = self.module.llvm_module().add_function(
             "bhc_rational_to_double",
@@ -30388,6 +30395,50 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let val = self
             .lower_expr(expr)?
             .ok_or_else(|| CodegenError::Internal("toRational: no value".to_string()))?;
+        // An `Integer` is a bignum pointer: its value (within the 64 bits a
+        // bhc `Rational` holds), not its address.
+        if self.builtin_at_integer(expr) {
+            let ptr = self.value_to_ptr(val)?;
+            let to_i64 = *self.functions.get(&VarId::new(1000602)).ok_or_else(|| {
+                CodegenError::Internal("bhc_integer_to_i64 not declared".to_string())
+            })?;
+            let n = self
+                .builder()
+                .build_call(to_i64, &[ptr.into()], "to_rational_integer")
+                .map_err(|e| CodegenError::Internal(format!("toRational call: {:?}", e)))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| {
+                    CodegenError::Internal("toRational: no Integer value".to_string())
+                })?;
+            let from_int = *self.functions.get(&VarId::new(1000912)).ok_or_else(|| {
+                CodegenError::Internal("bhc_rational_from_int not declared".to_string())
+            })?;
+            let result = self
+                .builder()
+                .build_call(from_int, &[n.into()], "to_rational")
+                .map_err(|e| CodegenError::Internal(format!("toRational call: {:?}", e)))?;
+            return Ok(result.try_as_basic_value().basic());
+        }
+        // A `Double`/`Float` is the fraction it denotes exactly; through the
+        // `Int` path below, `toRational 0.75` was its bits read as an integer.
+        let floating = self.is_float_type(&expr.ty())
+            || matches!(
+                Self::result_after_args(&self.current_builtin_ty, 0),
+                Ty::Fun(ref a, _) if self.is_float_type(a)
+            )
+            || matches!(val, BasicValueEnum::FloatValue(_));
+        if floating {
+            let x = self.coerce_to_f64(val)?;
+            let rts_fn = *self.functions.get(&VarId::new(1000921)).ok_or_else(|| {
+                CodegenError::Internal("bhc_rational_from_double not declared".to_string())
+            })?;
+            let result = self
+                .builder()
+                .build_call(rts_fn, &[x.into()], "to_rational_double")
+                .map_err(|e| CodegenError::Internal(format!("toRational call: {:?}", e)))?;
+            return Ok(result.try_as_basic_value().basic());
+        }
         let int_val = self.coerce_to_int(val)?;
         let rts_fn = *self.functions.get(&VarId::new(1000912)).ok_or_else(|| {
             CodegenError::Internal("bhc_rational_from_int not declared".to_string())
@@ -30408,7 +30459,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let val = self
             .lower_expr(expr)?
             .ok_or_else(|| CodegenError::Internal("fromRational: no value".to_string()))?;
-        // Default: identity (Rational -> Rational)
+        // At `Double`/`Float`: the quotient. It was the identity whatever the
+        // target, so `fromRational r :: Double` read the pair's pointer.
+        // The occurrence's own type may leave the result a variable that the
+        // checked type has resolved.
+        let at_floating = [&self.current_builtin_ty, &self.current_builtin_checked_ty]
+            .iter()
+            .any(|t| self.is_float_type(&Self::result_after_args(t, 1)));
+        if at_floating {
+            let rts_fn = *self.functions.get(&VarId::new(1000913)).ok_or_else(|| {
+                CodegenError::Internal("bhc_rational_to_double not declared".to_string())
+            })?;
+            let ptr = self.value_to_ptr(val)?;
+            let result = self
+                .builder()
+                .build_call(rts_fn, &[ptr.into()], "from_rational_double")
+                .map_err(|e| CodegenError::Internal(format!("fromRational call: {:?}", e)))?;
+            return Ok(result.try_as_basic_value().basic());
+        }
+        // Rational -> Rational: the identity.
         Ok(Some(val))
     }
 
@@ -30557,9 +30626,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// A double travels as its bits in a word, so integer arithmetic on it
     /// gives another double's bits (`negate 1.5` was `-3.0`).
     fn builtin_at_floating(&self, first_arg: &Expr) -> bool {
+        // The argument's own type too: inside `instance Num V`, the builtin's
+        // occurrence type is not recorded, and `negate` of a `Double` field
+        // negated its bits as an integer (`negate 1.0` was `-4.0`).
         matches!(&self.current_builtin_ty, Ty::Fun(a, _)
             if self.is_double_type(a) || self.is_float_type(a))
             || self.expr_returns_double(first_arg)
+            || matches!(first_arg, Expr::Var(v, _)
+                if self.is_double_type(&v.ty) || self.is_float_type(&v.ty))
     }
 
     /// Whether the argument of `recip` is a `Double` or `Float`, not a
@@ -55143,8 +55217,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 match f.as_ref() {
                     Expr::Var(var, _) => {
                         let name = var.name.as_str();
-                        // % always returns Rational
-                        if name == "%" {
+                        // % and toRational always return a Rational
+                        if matches!(name, "%" | "toRational") {
                             return true;
                         }
                         // fromInteger on Rational returns Rational
@@ -66927,19 +67001,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     if let Some((tag, arity, args)) = self.saturated_con_app(rhs.as_ref()) {
                         let cell = self.alloc_adt(tag, arity)?;
                         self.env.insert(var.id, cell.into());
-                        for (i, arg) in args.iter().enumerate() {
-                            let value = if !Self::is_trivial_expr(arg)
-                                && (self.free_vars(arg).contains(&var.id)
-                                    || self.arg_should_thunk(arg))
-                            {
-                                self.lower_lazy(arg)?
-                            } else {
-                                self.lower_expr(arg)?
-                            };
-                            if let Some(value) = value {
-                                self.store_adt_field(cell, arity, i as u32, value)?;
-                            }
-                        }
+                        self.fill_cyclic_fields(var, cell, arity, &args)?;
                         let result = self.lower_expr(body)?;
                         self.env.remove(&var.id);
                         return Ok(result);
@@ -67050,6 +67112,39 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 Ok(result)
             }
         }
+    }
+
+    /// The fields of the cell `cell` of a self-referential value `var = C …`.
+    /// A field naming `var` is a thunk, except a nested saturated
+    /// constructor, which is allocated and filled the same way: in
+    /// `fibs = 0 : 1 : zipWith (+) fibs (tail fibs)` the inner `1 : …` as one
+    /// thunk was what `tail fibs` asked for while it was being evaluated
+    /// (`<<loop>>`); as a cell, only `zipWith …` waits, as in GHC.
+    fn fill_cyclic_fields(
+        &mut self,
+        var: &Var,
+        cell: PointerValue<'ctx>,
+        arity: u32,
+        args: &[&Expr],
+    ) -> CodegenResult<()> {
+        for (i, arg) in args.iter().enumerate() {
+            let refers = !Self::is_trivial_expr(arg) && self.free_vars(arg).contains(&var.id);
+            let value = match self.saturated_con_app(arg).filter(|_| refers) {
+                Some((tag, inner_arity, inner_args)) => {
+                    let inner = self.alloc_adt(tag, inner_arity)?;
+                    self.fill_cyclic_fields(var, inner, inner_arity, &inner_args)?;
+                    Some(inner.into())
+                }
+                None if refers || (!Self::is_trivial_expr(arg) && self.arg_should_thunk(arg)) => {
+                    self.lower_lazy(arg)?
+                }
+                None => self.lower_expr(arg)?,
+            };
+            if let Some(value) = value {
+                self.store_adt_field(cell, arity, i as u32, value)?;
+            }
+        }
+        Ok(())
     }
 
     /// `C a1 … an` with `C` a constructor of arity exactly `n`: its tag,

@@ -528,6 +528,46 @@ fn rational_literal(n: i128, span: Span) -> core::Expr {
 
 fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = lower_lit(lit, span)?;
+    // A fractional literal at a type the program gives its own `Fractional`
+    // instance: `fromRational (toRational d)` through that instance (`V 1 1 *
+    // 0.5` multiplied by a machine double's bits).
+    if let Lit::Float(f) = lit {
+        let resolved = ctx
+            .resolved_expr_ty_opt(span)
+            .map(|t| ctx.expand_type_aliases(&t))
+            .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t));
+        if let Some(from_rational) = resolved
+            .as_ref()
+            .and_then(|t| {
+                ctx.class_registry()
+                    .resolve_instance(Symbol::intern("Fractional"), t)
+                    .filter(|(inst, _)| inst.instance_constraints.is_empty())
+                    .and_then(|(inst, _)| {
+                        inst.methods.get(&Symbol::intern("fromRational")).copied()
+                    })
+            })
+            .and_then(|id| ctx.lookup_var(id).cloned())
+        {
+            let double = Ty::Con(TyCon::new(Symbol::intern("Double"), Kind::Star));
+            let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+            let to_rational = Var {
+                name: Symbol::intern("toRational"),
+                id: VarId::new(0),
+                ty: Ty::fun(double.clone(), rational),
+                checked_ty: Ty::Error,
+            };
+            let exact = core::Expr::App(
+                Box::new(core::Expr::Var(to_rational, span)),
+                Box::new(core::Expr::Lit(Literal::Double(*f), double, span)),
+                span,
+            );
+            return Ok(core::Expr::App(
+                Box::new(core::Expr::Var(from_rational, span)),
+                Box::new(exact),
+                span,
+            ));
+        }
+    }
     if let Lit::Int(n) = lit {
         // An integer literal typeck resolved at `Integer` is a bignum: as a
         // machine int it reached an `Integer` constructor field or argument
@@ -540,6 +580,26 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             Ty::Con(c) => Some(c.name.as_str().to_string()),
             _ => None,
         };
+        // At a type the program gives its own `Num` instance: that instance's
+        // `fromInteger` (`V 1 2 * 2` multiplied by a machine `2`).
+        if let Some(from_integer) = resolved
+            .as_ref()
+            .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t))
+            .and_then(|t| {
+                ctx.class_registry()
+                    .resolve_instance(Symbol::intern("Num"), t)
+                    .filter(|(inst, _)| inst.instance_constraints.is_empty())
+                    .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+            })
+            .and_then(|id| ctx.lookup_var(id).cloned())
+        {
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            return Ok(core::Expr::App(
+                Box::new(core::Expr::Var(from_integer, span)),
+                Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
+                span,
+            ));
+        }
         match resolved.as_ref().and_then(con_name).as_deref() {
             Some("Integer") => {
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
@@ -1582,6 +1642,261 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
     Some(core::Expr::Lit(lit, ty, def_ref.span))
 }
 
+/// Whether `ty` is one of the numeric types code generation implements
+/// itself (the class registry lists their instances too, but their arithmetic
+/// is the builtins'), so a literal or `+` there is left to the backend.
+fn is_builtin_numeric_type(ty: &Ty) -> bool {
+    let head = match ty {
+        Ty::App(f, _) => f.as_ref(),
+        other => other,
+    };
+    match head {
+        Ty::Prim(_) => true,
+        Ty::Con(c) => matches!(
+            c.name.as_str(),
+            "Int"
+                | "Integer"
+                | "Double"
+                | "Float"
+                | "Word"
+                | "Word8"
+                | "Word16"
+                | "Word32"
+                | "Word64"
+                | "Int8"
+                | "Int16"
+                | "Int32"
+                | "Int64"
+                | "Natural"
+                | "Rational"
+                | "Ratio"
+                | "CInt"
+                | "CDouble"
+                | "CSize"
+                | "CChar"
+                | "CLong"
+                | "CUInt"
+                | "CFloat"
+        ),
+        _ => false,
+    }
+}
+
+/// A `Num`/`Fractional` method used at a type the program gives its own
+/// instance: that instance's method. Those classes are not dictionary-passed,
+/// so `V 1 2 + V 3 4` (`data V = V Int Int; instance Num V`) reached the
+/// builtin `+`, which added the two constructors' pointers and crashed. A
+/// newtype only worked because it is erased to its field.
+///
+/// `x - y` with no `-` in the instance is `x + negate y`, and `negate x` with
+/// no `negate` is `fromInteger 0 - x`, the class defaults.
+fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let bare = name
+        .as_str()
+        .strip_prefix("Prelude.")
+        .unwrap_or(name.as_str());
+    let class = match bare {
+        "+" | "-" | "*" | "negate" | "abs" | "signum" | "fromInteger" | "sum" | "product" => "Num",
+        "/" | "recip" | "fromRational" => "Fractional",
+        _ => return None,
+    };
+    let span = def_ref.span;
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    // The class's type: the parameter's, or for the conversions and the
+    // list folds the result's. An operator's occurrence may carry the whole
+    // application's span, and so its result's type: the class's type too.
+    let (param, class_ty) = match &occurrence {
+        Ty::Fun(param, result) => {
+            let class_ty = if bare.starts_with("from") || matches!(bare, "sum" | "product") {
+                result.as_ref().clone()
+            } else {
+                param.as_ref().clone()
+            };
+            (param.as_ref().clone(), class_ty)
+        }
+        result if !matches!(bare, "sum" | "product" | "fromInteger" | "fromRational") => {
+            (result.clone(), result.clone())
+        }
+        _ => return None,
+    };
+    let class_ty = ctx.expand_type_aliases(&class_ty);
+    if !has_concrete_head(&class_ty) || is_builtin_numeric_type(&class_ty) {
+        return None;
+    }
+    let methods = {
+        let (inst, _) = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern(class), &class_ty)?;
+        // A constrained instance (`Num a => Num (Sum a)`) needs the context's
+        // dictionaries, which a direct call does not pass: its own path.
+        if !inst.instance_constraints.is_empty() {
+            return None;
+        }
+        inst.methods.clone()
+    };
+    let method = |ctx: &LowerContext, m: &str| {
+        methods
+            .get(&Symbol::intern(m))
+            .and_then(|id| ctx.lookup_var(*id).cloned())
+    };
+    if matches!(bare, "sum" | "product") {
+        // Only over a list: `sum` of another `Foldable` keeps its own path.
+        if !matches!(&param, Ty::List(_))
+            && !matches!(&param, Ty::App(f, _)
+                if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List")))
+        {
+            return None;
+        }
+        let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
+        let (op, from_integer) = (method(ctx, op)?, method(ctx, "fromInteger")?);
+        let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+        let start = core::Expr::App(
+            Box::new(core::Expr::Var(from_integer, span)),
+            Box::new(core::Expr::Lit(core::Literal::Integer(unit), integer, span)),
+            span,
+        );
+        let foldl = core::Expr::Var(
+            Var {
+                name: Symbol::intern("foldl"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        return Some(app(app(foldl, core::Expr::Var(op, span)), start));
+    }
+    if let Some(v) = method(ctx, bare) {
+        return Some(core::Expr::Var(v, span));
+    }
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    match bare {
+        "-" => {
+            let (plus, negate) = (method(ctx, "+")?, method(ctx, "negate")?);
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let y = ctx.fresh_var("$num_y", class_ty.clone(), span);
+            let body = app(
+                app(
+                    core::Expr::Var(plus, span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                app(
+                    core::Expr::Var(negate, span),
+                    core::Expr::Var(y.clone(), span),
+                ),
+            );
+            Some(core::Expr::Lam(
+                x,
+                Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                span,
+            ))
+        }
+        // recip x = fromInteger 1 / x, with `Num`'s `fromInteger`.
+        "recip" => {
+            let divide = method(ctx, "/")?;
+            let from_integer = ctx
+                .class_registry()
+                .resolve_instance(Symbol::intern("Num"), &class_ty)
+                .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+                .and_then(|id| ctx.lookup_var(id).cloned())?;
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let one = app(
+                core::Expr::Var(from_integer, span),
+                core::Expr::Lit(core::Literal::Integer(1), integer, span),
+            );
+            let body = app(
+                app(core::Expr::Var(divide, span), one),
+                core::Expr::Var(x.clone(), span),
+            );
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        "negate" => {
+            let (minus, from_integer) = (method(ctx, "-")?, method(ctx, "fromInteger")?);
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let zero = app(
+                core::Expr::Var(from_integer, span),
+                core::Expr::Lit(core::Literal::Integer(0), integer, span),
+            );
+            let body = app(
+                app(core::Expr::Var(minus, span), zero),
+                core::Expr::Var(x.clone(), span),
+            );
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        _ => None,
+    }
+}
+
+/// `>>`/`*>` at the list monad, as `\m k -> m >>= \_ -> k` with `>>=` typed
+/// at lists. The builtin `>>` took any `[a] >> [b]` for an IO sequence: a
+/// `guard` statement in a list `do` block crashed under the closure IO model
+/// ("not a closure") and was ignored under the eager one.
+fn lower_list_then(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let bare = name
+        .as_str()
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(_, b)| b);
+    if !matches!(bare, ">>" | "*>") {
+        return None;
+    }
+    let span = def_ref.span;
+    let list_elem = |ty: &Ty| match ty {
+        Ty::List(e) => Some(e.as_ref().clone()),
+        Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List")) => {
+            Some(e.as_ref().clone())
+        }
+        _ => None,
+    };
+    // A `do` statement's `>>` carries the span of `>> e`, so the type
+    // recorded there is that section's, `[b] -> [b]`; an operator's carries
+    // the whole application's, so it is the result, `[b]`. The first
+    // operand's element type is then not known (nor needed).
+    let (a, b) = match refined_occurrence_ty(ctx, span)? {
+        Ty::Fun(first, rest) => match rest.as_ref() {
+            Ty::Fun(second, _) => (list_elem(&first)?, list_elem(second)?),
+            result => {
+                let b = list_elem(&first)?;
+                list_elem(result)?;
+                (Ty::Error, b)
+            }
+        },
+        result => (Ty::Error, list_elem(&result)?),
+    };
+    let list = |t: &Ty| Ty::List(Box::new(t.clone()));
+    let m = ctx.fresh_var("$then_m", list(&a), span);
+    let k = ctx.fresh_var("$then_k", list(&b), span);
+    let ignored = ctx.fresh_var("$then_ignored", a.clone(), span);
+    let bind_ty = Ty::fun(list(&a), Ty::fun(Ty::fun(a, list(&b)), list(&b)));
+    let bind = core::Expr::Var(
+        Var {
+            name: Symbol::intern(">>="),
+            id: VarId::new(0),
+            ty: bind_ty,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let cont = core::Expr::Lam(ignored, Box::new(core::Expr::Var(k.clone(), span)), span);
+    let body = app(app(bind, core::Expr::Var(m.clone(), span)), cont);
+    Some(core::Expr::Lam(
+        m,
+        Box::new(core::Expr::Lam(k, Box::new(body), span)),
+        span,
+    ))
+}
+
 fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr> {
     if let Some(bound) = builtin_bound_literal(ctx, def_ref) {
         return Ok(bound);
@@ -1591,6 +1906,12 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     }
     if let Some(library_fn) = crate::list_library::lower_map_library_fn(ctx, def_ref) {
         return Ok(library_fn);
+    }
+    if let Some(method) = lower_user_numeric_method(ctx, def_ref) {
+        return Ok(method);
+    }
+    if let Some(then) = lower_list_then(ctx, def_ref) {
+        return Ok(then);
     }
     // A variable bound from a higher-rank constrained argument takes the
     // constraints' dictionaries where it is used (`crate::rank_n`).

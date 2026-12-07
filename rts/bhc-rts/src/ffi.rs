@@ -1875,6 +1875,51 @@ pub extern "C" fn bhc_rational_from_int(n: i64) -> *mut u8 {
     rational_make_normalized(n, 1)
 }
 
+/// Convert a Double to the Rational it denotes exactly (`toRational`):
+/// `0.75` is `3 % 4`, `0.1` is `3602879701896397 % 36028797018963968`.
+/// A value whose exact fraction needs a numerator or denominator beyond
+/// 64 bits (bhc's Rational is a pair of machine words) is rounded to the
+/// nearest such fraction; NaN and the infinities give `0 % 1`.
+#[no_mangle]
+pub extern "C" fn bhc_rational_from_double(x: f64) -> *mut u8 {
+    if !x.is_finite() || x == 0.0 {
+        return rational_make_normalized(0, 1);
+    }
+    let bits = x.to_bits();
+    let negative = bits >> 63 == 1;
+    let exponent = ((bits >> 52) & 0x7ff) as i64;
+    let fraction = bits & ((1u64 << 52) - 1);
+    // x = mantissa * 2^power, mantissa < 2^53.
+    let (mut mantissa, mut power) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent - 1075)
+    };
+    while mantissa % 2 == 0 && power < 0 {
+        mantissa /= 2;
+        power += 1;
+    }
+    let (num, den) = if power >= 0 {
+        // An integer: exact while it fits.
+        if power + 64 - i64::from(mantissa.leading_zeros()) > 63 {
+            (i64::MAX, 1)
+        } else {
+            ((mantissa << power) as i64, 1)
+        }
+    } else if -power <= 62 {
+        (mantissa as i64, 1i64 << -power)
+    } else {
+        // Too fine for a 64-bit denominator: drop low mantissa bits.
+        let shift = -power - 62;
+        if shift >= 64 {
+            (0, 1)
+        } else {
+            ((mantissa >> shift) as i64, 1i64 << 62)
+        }
+    };
+    rational_make_normalized(if negative { -num } else { num }, den)
+}
+
 /// Convert Rational to Double: num / denom as f64
 #[no_mangle]
 pub extern "C" fn bhc_rational_to_double(r: *mut u8) -> f64 {

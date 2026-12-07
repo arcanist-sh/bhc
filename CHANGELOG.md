@@ -321,6 +321,22 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A `Num` or `Fractional` instance on a data type was not used: `V 1 2 +
+  V 3 4` ran the builtin `+` on the two constructors and crashed (a newtype
+  only worked because it is erased). Its methods are now called, literals at
+  the type go through its `fromInteger`/`fromRational`, `-` and `recip`
+  default as in the class, and `sum`/`product` fold with it. The instance's
+  own bodies are now type-checked, so `negate`/`fromInteger` on a `Double`
+  field there no longer work on the number's bits.
+- `>>` and `*>` at the list monad: a `guard` (or any unbound statement) in a
+  list `do` block crashed under the closure IO model and was ignored under
+  the eager one.
+- A self-referential list bound by `let`/`where`, `fibs = 0 : 1 : zipWith
+  (+) fibs (tail fibs)`, failed with `<<loop>>` (a top-level one worked).
+- `toRational` printed an address, read a `Double`'s bits as an integer and
+  an `Integer`'s pointer as its value; `fromRational` to `Double` was the
+  identity. A `Double` now converts to its exact fraction (as far as bhc's
+  64-bit `Rational` holds it).
 - `Foldable` functions over a `Data.Map`, `Data.IntMap` or `Data.Set`
   (`sum`, `length`, `maximum`, `elem`, `mapM_`, `forM_`, `foldr`, `toList`,
   …) and `fmap` over a `Map` walked the tree as a list: they crashed, or

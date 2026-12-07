@@ -10404,6 +10404,27 @@ impl TyCtxt {
                 ) {
                     self.diag.emit(d);
                 }
+            } else if let Some(shape) =
+                numeric_method_shape(instance, method.name).map(|shape| own.apply(&shape))
+            {
+                // A hand-written `Num`/`Fractional` instance (those classes are
+                // builtin): checked so the operations inside have types.
+                // Unchecked, `negate a` of a `Double` field negated its bits
+                // as an integer and `fromInteger n` built a machine int. As for
+                // `Show`, only the recorded types are wanted: these bodies
+                // were never checked, so their errors are dropped.
+                let mut typed = method.clone();
+                typed.sig = Some(Scheme::mono(shape));
+                let earlier = self.diag.take_diagnostics();
+                self.check_value_def(&typed);
+                let body_diags = self.diag.take_diagnostics();
+                for d in earlier.into_iter().chain(
+                    body_diags
+                        .into_iter()
+                        .filter(|d| !matches!(d.severity, bhc_diagnostics::Severity::Error)),
+                ) {
+                    self.diag.emit(d);
+                }
             } else if let Some(shape) = builtin_value_method_shape(instance, method.name)
                 .or_else(|| self.monad_family_method_shape(instance, method.name))
                 .map(|shape| own.apply(&shape))
@@ -12185,6 +12206,24 @@ fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
 
 /// The declared type of a builtin `Semigroup`/`Monoid` method at a
 /// single-parameter instance's type, or `None` for any other method or class.
+/// The type of a `Num` or `Fractional` method in a hand-written instance at
+/// a single type `t`: every one is fixed by `t`.
+fn numeric_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
+    if instance.types.len() != 1 {
+        return None;
+    }
+    let t = instance.types[0].clone();
+    let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
+    let con = |name: &str| Ty::Con(TyCon::new(Symbol::intern(name), Kind::Star));
+    match (instance.class.as_str(), method.as_str()) {
+        ("Num", "+" | "-" | "*") | ("Fractional", "/") => Some(fun(t.clone(), fun(t.clone(), t))),
+        ("Num", "negate" | "abs" | "signum") | ("Fractional", "recip") => Some(fun(t.clone(), t)),
+        ("Num", "fromInteger") => Some(fun(con("Integer"), t)),
+        ("Fractional", "fromRational") => Some(fun(con("Rational"), t)),
+        _ => None,
+    }
+}
+
 fn builtin_value_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
     if instance.types.len() != 1 {
         return None;

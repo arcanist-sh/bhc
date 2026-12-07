@@ -4503,6 +4503,31 @@ fn test_tier2_data_map_extras_native() {
     run_native_test("tier2_functions/data_map_extras", Profile::Default);
 }
 
+/// `Num`/`Fractional` instances on a data type are used: methods, literals
+/// at the type, the `-`/`recip` defaults, `sum`/`product`.
+#[test]
+fn test_tier2_user_num_data_instance_native() {
+    run_native_test("tier2_functions/user_num_data_instance", Profile::Default);
+}
+
+/// `>>`/`*>` and `guard` statements at the list monad.
+#[test]
+fn test_tier2_list_monad_then_native() {
+    run_native_test("tier2_functions/list_monad_then", Profile::Default);
+}
+
+/// A self-referential list bound by `let`/`where` (`fibs`).
+#[test]
+fn test_tier2_local_cyclic_list_native() {
+    run_native_test("tier2_functions/local_cyclic_list", Profile::Default);
+}
+
+/// `toRational` of `Int`/`Integer`/`Double`, `fromRational` to `Double`.
+#[test]
+fn test_tier2_rational_conversions_native() {
+    run_native_test("tier2_functions/rational_conversions", Profile::Default);
+}
+
 /// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,
 /// containers, sections and a polymorphic `Integral` function.
 #[test]

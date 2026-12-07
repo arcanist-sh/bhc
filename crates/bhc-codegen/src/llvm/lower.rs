@@ -10161,10 +10161,29 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "Data.Map.unions" => self.lower_builtin_map_unions(args[0]),
             "Data.Map.keys" => self.lower_builtin_map_keys(args[0]),
             "Data.Map.elems" => self.lower_builtin_map_elems(args[0]),
-            "Data.Map.assocs"
-            | "Data.Map.toList"
-            | "Data.Map.toAscList"
-            | "Data.Map.toDescList" => self.lower_builtin_map_to_list(args[0]),
+            "Data.Map.assocs" | "Data.Map.toList" | "Data.Map.toAscList" => {
+                self.lower_builtin_map_to_list(args[0])
+            }
+            // `reverse (toAscList c)`: both were the ascending list.
+            "Data.Map.toDescList" | "Data.Set.toDescList" => {
+                let ascending = if name == "Data.Map.toDescList" {
+                    "Data.Map.toAscList"
+                } else {
+                    "Data.Set.toAscList"
+                };
+                let span = args[0].span();
+                let head = Expr::Var(
+                    Var {
+                        name: Symbol::intern(ascending),
+                        id: VarId::new(0),
+                        ty: Ty::Error,
+                        checked_ty: Ty::Error,
+                    },
+                    span,
+                );
+                let list = Expr::App(Box::new(head), Box::new(args[0].clone()), span);
+                self.lower_builtin_reverse(&list)
+            }
             "Data.Map.keysSet" => self.lower_builtin_map_keys_set(args[0]),
             "Data.Map.fromList" => self.lower_builtin_map_from_list(args[0]),
 
@@ -10220,7 +10239,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "Data.Set.foldl" => self.lower_builtin_set_foldl(args[0], args[1], args[2]),
             "Data.Set.unions" => self.lower_builtin_set_unions(args[0]),
             "Data.Set.partition" => self.lower_builtin_set_partition(args[0], args[1]),
-            "Data.Set.toList" | "Data.Set.toAscList" | "Data.Set.toDescList" | "Data.Set.elems" => {
+            "Data.Set.toList" | "Data.Set.toAscList" | "Data.Set.elems" => {
                 self.lower_builtin_set_to_list(args[0])
             }
             "Data.Set.fromList" => self.lower_builtin_set_from_list(args[0]),

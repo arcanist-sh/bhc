@@ -4489,6 +4489,20 @@ fn test_tier2_to_enum_result_type_native() {
     run_native_test("tier2_functions/to_enum_result_type", Profile::Default);
 }
 
+/// `Foldable` consumers and `fmap` over a `Data.Map`/`Data.Set` fold over
+/// their values (they walked the tree as a list and crashed).
+#[test]
+fn test_tier2_foldable_map_set_native() {
+    run_native_test("tier2_functions/foldable_map_set", Profile::Default);
+}
+
+/// `Data.Map`'s min/max, views, `partition`, `elemAt`, `restrictKeys`,
+/// `withoutKeys`, `unionsWith`, `lookupLT`/…, and `toDescList` descending.
+#[test]
+fn test_tier2_data_map_extras_native() {
+    run_native_test("tier2_functions/data_map_extras", Profile::Default);
+}
+
 /// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,
 /// containers, sections and a polymorphic `Integral` function.
 #[test]

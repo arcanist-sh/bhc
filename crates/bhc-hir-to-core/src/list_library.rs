@@ -636,3 +636,307 @@ pub(crate) fn lower_bytestring_uncons(
     let body = b.if_(null, b.named("Nothing"), just);
     b.lam(vec![bytes], body)
 }
+
+/// The `Data.Map` functions the backends have no implementation of, written
+/// as Core over the map builtins they do have (`toAscList`, `toDescList`,
+/// `fromList`, `filter`, `filterWithKey`, `unionWith`, …). As for the list
+/// functions, the parameters are typed from the occurrence's type and the
+/// result is let-bound at it when it is ground.
+///
+/// ```text
+/// lookupMin m       = case toAscList m of (p:_) -> Just p; _ -> Nothing
+/// findMin m         = head (toAscList m)
+/// deleteMin m       = fromList (drop 1 (toAscList m))
+/// minViewWithKey m  = case toAscList m of (p:r) -> Just (p, fromList r); _ -> Nothing
+/// minView m         = case toAscList m of ((_, v):r) -> Just (v, fromList r); _ -> Nothing
+/// partition f m     = (filter f m, filter (not . f) m)
+/// elemAt i m        = toAscList m !! i
+/// restrictKeys m s  = filterWithKey (\k _ -> member k s) m
+/// unionsWith f ms   = foldl (unionWith f) empty ms
+/// lookupLT k m      = case filter ((< k) . fst) (toDescList m) of (p:_) -> Just p; _ -> Nothing
+/// ```
+///
+/// (`…Max`/`maxView…` and `lookupGT`/`lookupGE` walk `toDescList`/`toAscList`
+/// the other way round; `foldr'` is `foldr`.)
+pub(crate) fn lower_map_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let base = name.as_str().strip_prefix("Data.Map.")?;
+    let arity = match base {
+        "foldr'" => 3,
+        "partition" | "elemAt" | "restrictKeys" | "withoutKeys" | "unionsWith" | "lookupLT"
+        | "lookupGT" | "lookupLE" | "lookupGE" => 2,
+        "lookupMin" | "lookupMax" | "findMin" | "findMax" | "deleteMin" | "deleteMax"
+        | "minView" | "maxView" | "minViewWithKey" | "maxViewWithKey" => 1,
+        _ => return None,
+    };
+    let span = def_ref.span;
+    let b = Build { span };
+    let occurrence = ctx.resolved_expr_ty_opt(span);
+    if base == "foldr'" {
+        return Some(b.typed_named("Data.Map.foldr", occurrence.unwrap_or(Ty::Error)));
+    }
+    let (params, result) = split_fun(occurrence, arity);
+    // The map is the last parameter, except for `restrictKeys`/`withoutKeys`
+    // (first) and `unionsWith` (a list of maps).
+    let map_ty = match base {
+        "restrictKeys" | "withoutKeys" => params[0].clone(),
+        "unionsWith" => elem_of(&params[1]),
+        _ => params[arity - 1].clone(),
+    };
+    let (key, val) = match &map_ty {
+        Ty::App(f, v) => match f.as_ref() {
+            Ty::App(c, k)
+                if matches!(c.as_ref(), Ty::Con(con)
+                    if runtime_map_name(con.name.as_str())) =>
+            {
+                (k.as_ref().clone(), v.as_ref().clone())
+            }
+            _ => (Ty::Error, Ty::Error),
+        },
+        _ => (Ty::Error, Ty::Error),
+    };
+    let pair_ty = Ty::Tuple(vec![key.clone(), val.clone()]);
+    let pairs_ty = Ty::List(Box::new(pair_ty.clone()));
+    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let vars: Vec<Var> = params
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ctx.fresh_var(&format!("$map_{base}_{i}"), t.clone(), span))
+        .collect();
+    let p = |i: usize| b.var(&vars[i]);
+    let listing = |b: &Build, descending: bool, m: core::Expr| {
+        let f = if descending {
+            "Data.Map.toDescList"
+        } else {
+            "Data.Map.toAscList"
+        };
+        b.app(
+            b.typed_named(f, Ty::fun(map_ty.clone(), pairs_ty.clone())),
+            [m],
+        )
+    };
+    let from_list = |b: &Build, list: core::Expr| {
+        b.app(
+            b.typed_named(
+                "Data.Map.fromList",
+                Ty::fun(pairs_ty.clone(), map_ty.clone()),
+            ),
+            [list],
+        )
+    };
+    let descending = base.contains("Max") || base.contains("max");
+    let body = match base {
+        "lookupMin" | "lookupMax" => {
+            let first = ctx.fresh_var("$map_first", pair_ty.clone(), span);
+            let rest = ctx.fresh_var("$map_rest", pairs_ty.clone(), span);
+            b.case(
+                listing(&b, descending, p(0)),
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![first.clone(), rest],
+                        b.call("Just", [b.var(&first)]),
+                    ),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        }
+        "findMin" | "findMax" => b.app(
+            b.typed_named("head", Ty::fun(pairs_ty.clone(), pair_ty.clone())),
+            [listing(&b, descending, p(0))],
+        ),
+        "deleteMin" | "deleteMax" => {
+            let rest = b.app(
+                b.typed_named(
+                    "drop",
+                    Ty::fun(
+                        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                        Ty::fun(pairs_ty.clone(), pairs_ty.clone()),
+                    ),
+                ),
+                [b.int(1), listing(&b, descending, p(0))],
+            );
+            from_list(&b, rest)
+        }
+        "minViewWithKey" | "maxViewWithKey" | "minView" | "maxView" => {
+            let first = ctx.fresh_var("$map_first", pair_ty.clone(), span);
+            let rest = ctx.fresh_var("$map_rest", pairs_ty.clone(), span);
+            let remaining = from_list(&b, b.var(&rest));
+            let found = if base.ends_with("WithKey") {
+                b.call("Just", [b.tuple(vec![b.var(&first), remaining])])
+            } else {
+                let k = ctx.fresh_var("$map_k", key.clone(), span);
+                let v = ctx.fresh_var("$map_v", val.clone(), span);
+                b.case(
+                    b.var(&first),
+                    vec![Build::alt(
+                        "(,)",
+                        "(,)",
+                        0,
+                        vec![k, v.clone()],
+                        b.call("Just", [b.tuple(vec![b.var(&v), remaining])]),
+                    )],
+                )
+            };
+            b.case(
+                listing(&b, descending, p(0)),
+                vec![
+                    Build::alt("List", ":", 1, vec![first, rest], found),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        }
+        "partition" => {
+            let filter = || {
+                b.typed_named(
+                    "Data.Map.filter",
+                    Ty::fun(
+                        Ty::fun(val.clone(), bool_ty.clone()),
+                        Ty::fun(map_ty.clone(), map_ty.clone()),
+                    ),
+                )
+            };
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let rejected = b.lam(
+                vec![v.clone()],
+                b.if_(b.app(p(0), [b.var(&v)]), b.named("False"), b.named("True")),
+            );
+            b.tuple(vec![
+                b.app(filter(), [p(0), p(1)]),
+                b.app(filter(), [rejected, p(1)]),
+            ])
+        }
+        "elemAt" => b.app(
+            b.typed_named(
+                "!!",
+                Ty::fun(
+                    pairs_ty.clone(),
+                    Ty::fun(params[0].clone(), pair_ty.clone()),
+                ),
+            ),
+            [listing(&b, false, p(1)), p(0)],
+        ),
+        "restrictKeys" | "withoutKeys" => {
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let member = b.app(
+                b.typed_named(
+                    "Data.Set.member",
+                    Ty::fun(key.clone(), Ty::fun(params[1].clone(), bool_ty.clone())),
+                ),
+                [b.var(&k), p(1)],
+            );
+            let keep = if base == "restrictKeys" {
+                member
+            } else {
+                b.if_(member, b.named("False"), b.named("True"))
+            };
+            b.app(
+                b.typed_named(
+                    "Data.Map.filterWithKey",
+                    Ty::fun(
+                        Ty::fun(key.clone(), Ty::fun(val.clone(), bool_ty.clone())),
+                        Ty::fun(map_ty.clone(), map_ty.clone()),
+                    ),
+                ),
+                [b.lam(vec![k, v], keep), p(0)],
+            )
+        }
+        "unionsWith" => {
+            let acc = ctx.fresh_var("$map_acc", map_ty.clone(), span);
+            let next = ctx.fresh_var("$map_next", map_ty.clone(), span);
+            let union_with = b.typed_named(
+                "Data.Map.unionWith",
+                Ty::fun(
+                    params[0].clone(),
+                    Ty::fun(map_ty.clone(), Ty::fun(map_ty.clone(), map_ty.clone())),
+                ),
+            );
+            let step = b.lam(
+                vec![acc.clone(), next.clone()],
+                b.app(union_with, [p(0), b.var(&acc), b.var(&next)]),
+            );
+            b.call(
+                "foldl",
+                [step, b.typed_named("Data.Map.empty", map_ty.clone()), p(1)],
+            )
+        }
+        "lookupLT" | "lookupGT" | "lookupLE" | "lookupGE" => {
+            let (op, descending) = match base {
+                "lookupLT" => ("<", true),
+                "lookupLE" => ("<=", true),
+                "lookupGT" => (">", false),
+                _ => (">=", false),
+            };
+            let entry = ctx.fresh_var("$map_entry", pair_ty.clone(), span);
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let compare = b.app(
+                b.typed_named(
+                    op,
+                    Ty::fun(key.clone(), Ty::fun(key.clone(), bool_ty.clone())),
+                ),
+                [b.var(&k), p(0)],
+            );
+            let test = b.lam(
+                vec![entry.clone()],
+                b.case(
+                    b.var(&entry),
+                    vec![Build::alt("(,)", "(,)", 0, vec![k, v], compare)],
+                ),
+            );
+            let candidates = b.app(
+                b.typed_named(
+                    "filter",
+                    Ty::fun(
+                        Ty::fun(pair_ty.clone(), bool_ty.clone()),
+                        Ty::fun(pairs_ty.clone(), pairs_ty.clone()),
+                    ),
+                ),
+                [test, listing(&b, descending, p(1))],
+            );
+            let first = ctx.fresh_var("$map_first", pair_ty.clone(), span);
+            let rest = ctx.fresh_var("$map_rest", pairs_ty.clone(), span);
+            b.case(
+                candidates,
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![first.clone(), rest],
+                        b.call("Just", [b.var(&first)]),
+                    ),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        }
+        _ => return None,
+    };
+    // The result let-bound at its type when it is ground: `show` reads the
+    // pair's and the `Maybe`'s element types from it.
+    let body = if result.free_vars().is_empty() && !matches!(result, Ty::Error) {
+        let r = ctx.fresh_var(&format!("$map_{base}_result"), result.clone(), span);
+        core::Expr::Let(
+            Box::new(Bind::NonRec(r.clone(), Box::new(body))),
+            Box::new(b.var(&r)),
+            span,
+        )
+    } else {
+        body
+    };
+    Some(b.lam(vars, body))
+}
+
+/// Whether a type constructor name is `Data.Map`'s `Map`.
+fn runtime_map_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Map" | "Data.Map.Map" | "Data.Map.Internal.Map" | "Data.Map.Strict.Map"
+    )
+}

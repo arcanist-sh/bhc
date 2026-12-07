@@ -6309,7 +6309,7 @@ impl TyCtxt {
                         Ty::fun(merge_fn, Ty::fun(Ty::List(Box::new(pair)), map_kv)),
                     )
                 }
-                "Data.Map.foldr" => {
+                "Data.Map.foldr" | "Data.Map.foldr'" => {
                     // foldr :: (v -> b -> b) -> b -> Map k v -> b
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -6337,7 +6337,7 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Map.foldl" | "Data.Map.foldl'" | "Data.Map.foldr'" => {
+                "Data.Map.foldl" | "Data.Map.foldl'" => {
                     // foldl :: (b -> v -> b) -> b -> Map k v -> b
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -6364,6 +6364,90 @@ impl TyCtxt {
                             Ty::fun(Ty::Var(b.clone()), Ty::fun(map_kv, Ty::Var(b.clone()))),
                         ),
                     )
+                }
+                // The `Data.Map` functions hir-to-core writes over the
+                // map builtins (`list_library::lower_map_library_fn`); `a` is the
+                // key, `b` the value.
+                "Data.Map.lookupMin"
+                | "Data.Map.lookupMax"
+                | "Data.Map.findMin"
+                | "Data.Map.findMax"
+                | "Data.Map.deleteMin"
+                | "Data.Map.deleteMax"
+                | "Data.Map.minViewWithKey"
+                | "Data.Map.maxViewWithKey"
+                | "Data.Map.minView"
+                | "Data.Map.maxView"
+                | "Data.Map.partition"
+                | "Data.Map.elemAt"
+                | "Data.Map.restrictKeys"
+                | "Data.Map.withoutKeys"
+                | "Data.Map.unionsWith"
+                | "Data.Map.lookupLT"
+                | "Data.Map.lookupGT"
+                | "Data.Map.lookupLE"
+                | "Data.Map.lookupGE" => {
+                    let star_to = |n: usize| {
+                        (0..n).fold(Kind::Star, |k, _| {
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(k))
+                        })
+                    };
+                    let map_kv = Ty::App(
+                        Box::new(Ty::App(
+                            Box::new(Ty::Con(TyCon::new(Symbol::intern("Map"), star_to(2)))),
+                            Box::new(Ty::Var(a.clone())),
+                        )),
+                        Box::new(Ty::Var(b.clone())),
+                    );
+                    let key = Ty::Var(a.clone());
+                    let val = Ty::Var(b.clone());
+                    let pair = Ty::Tuple(vec![key.clone(), val.clone()]);
+                    let bool_ty = self.builtins.bool_ty.clone();
+                    let base = name.strip_prefix("Data.Map.").unwrap_or(name);
+                    let ty = match base {
+                        "lookupMin" | "lookupMax" => {
+                            Ty::fun(map_kv.clone(), self.builtins.maybe_of(pair))
+                        }
+                        "findMin" | "findMax" => Ty::fun(map_kv.clone(), pair),
+                        "deleteMin" | "deleteMax" => Ty::fun(map_kv.clone(), map_kv.clone()),
+                        "minViewWithKey" | "maxViewWithKey" => Ty::fun(
+                            map_kv.clone(),
+                            self.builtins
+                                .maybe_of(Ty::Tuple(vec![pair, map_kv.clone()])),
+                        ),
+                        "minView" | "maxView" => Ty::fun(
+                            map_kv.clone(),
+                            self.builtins
+                                .maybe_of(Ty::Tuple(vec![val.clone(), map_kv.clone()])),
+                        ),
+                        "partition" => Ty::fun(
+                            Ty::fun(val.clone(), bool_ty),
+                            Ty::fun(
+                                map_kv.clone(),
+                                Ty::Tuple(vec![map_kv.clone(), map_kv.clone()]),
+                            ),
+                        ),
+                        "elemAt" => {
+                            Ty::fun(self.builtins.int_ty.clone(), Ty::fun(map_kv.clone(), pair))
+                        }
+                        "restrictKeys" | "withoutKeys" => {
+                            let set_k = Ty::App(
+                                Box::new(Ty::Con(TyCon::new(Symbol::intern("Set"), star_to(1)))),
+                                Box::new(key.clone()),
+                            );
+                            Ty::fun(map_kv.clone(), Ty::fun(set_k, map_kv.clone()))
+                        }
+                        "unionsWith" => Ty::fun(
+                            Ty::fun(val.clone(), Ty::fun(val.clone(), val.clone())),
+                            Ty::fun(Ty::List(Box::new(map_kv.clone())), map_kv.clone()),
+                        ),
+                        // lookupLT and friends :: k -> Map k v -> Maybe (k, v)
+                        _ => Ty::fun(
+                            key.clone(),
+                            Ty::fun(map_kv.clone(), self.builtins.maybe_of(pair)),
+                        ),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone()], ty)
                 }
                 "Data.Map.alter" => {
                     // alter :: Ord k => (Maybe v -> Maybe v) -> k -> Map k v -> Map k v

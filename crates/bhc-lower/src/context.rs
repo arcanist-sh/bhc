@@ -2900,7 +2900,35 @@ impl LowerContext {
                         | "unsnoc"
                         | "iterate'"
                 );
-            if info.kind.is_stub() && !implemented && !list_library {
+            // Likewise the `Data.Map` functions it writes over the map
+            // builtins (`list_library::lower_map_library_fn`). A qualified
+            // import names the definition bare; a same-named stub of another
+            // container module still fails in code generation, by name.
+            let map_library = info.kind == DefKind::StubValue
+                && matches!(
+                    def_name.strip_prefix("Data.Map.").unwrap_or(def_name),
+                    "lookupMin"
+                        | "lookupMax"
+                        | "findMin"
+                        | "findMax"
+                        | "deleteMin"
+                        | "deleteMax"
+                        | "minView"
+                        | "maxView"
+                        | "minViewWithKey"
+                        | "maxViewWithKey"
+                        | "partition"
+                        | "foldr'"
+                        | "elemAt"
+                        | "restrictKeys"
+                        | "withoutKeys"
+                        | "unionsWith"
+                        | "lookupLT"
+                        | "lookupGT"
+                        | "lookupLE"
+                        | "lookupGE"
+                );
+            if info.kind.is_stub() && !implemented && !list_library && !map_library {
                 let kind = match info.kind {
                     DefKind::StubValue => "function",
                     DefKind::StubType => "type",

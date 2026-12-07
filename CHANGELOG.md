@@ -8,6 +8,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Added
 
+- `Data.Map`'s `lookupMin`, `lookupMax`, `findMin`, `findMax`,
+  `deleteMin`, `deleteMax`, `minView`, `maxView`, `minViewWithKey`,
+  `maxViewWithKey`, `partition`, `foldr'`, `elemAt`, `restrictKeys`,
+  `withoutKeys`, `unionsWith` and `lookupLT`/`lookupGT`/`lookupLE`/`lookupGE`
+  (out of scope, or stubs that failed to compile).
 - `import M qualified as X` (ImportQualifiedPost), an `SCC` pragma before an
   expression, a `(.., P)` export or import subspecification, and a
   parenthesised infix definition with further arguments, ``(x `op` y) z =``.
@@ -316,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Foldable` functions over a `Data.Map`, `Data.IntMap` or `Data.Set`
+  (`sum`, `length`, `maximum`, `elem`, `mapM_`, `forM_`, `foldr`, `toList`,
+  …) and `fmap` over a `Map` walked the tree as a list: they crashed, or
+  `length` counted the tree's words.
+- `Data.Map.toDescList` and `Data.Set.toDescList` were ascending.
 - `toEnum` ignored the type it was used at: in a module deriving `Enum` for
   one type, `toEnum 66 :: Char` and `map toEnum codes :: String` called that
   type's `toEnum` and failed with "bad argument".

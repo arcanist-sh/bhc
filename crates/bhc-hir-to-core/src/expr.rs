@@ -1589,6 +1589,9 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(library_fn) = crate::list_library::lower_list_library_fn(ctx, def_ref) {
         return Ok(library_fn);
     }
+    if let Some(library_fn) = crate::list_library::lower_map_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
     // A variable bound from a higher-rank constrained argument takes the
     // constraints' dictionaries where it is used (`crate::rank_n`).
     if let Some(rc) = ctx.rank_n_binder(def_ref.def_id) {
@@ -8995,6 +8998,22 @@ fn fold_map_list(
     ))
 }
 
+/// The builtin listing a runtime container's values in key order, for a
+/// `Map`, `IntMap` or `Set` type constructor name: what their `Foldable`
+/// instances fold over.
+fn runtime_container_elems(type_name: &str) -> Option<&'static str> {
+    match type_name {
+        "Map" | "Data.Map.Map" | "Data.Map.Internal.Map" | "Data.Map.Strict.Map" => {
+            Some("Data.Map.elems")
+        }
+        "IntMap" | "Data.IntMap.IntMap" | "Data.IntMap.Internal.IntMap" => {
+            Some("Data.IntMap.elems")
+        }
+        "Set" | "Data.Set.Set" | "Data.Set.Internal.Set" => Some("Data.Set.toList"),
+        _ => None,
+    }
+}
+
 fn foldable_list(
     ctx: &mut LowerContext,
     container_ty: &Ty,
@@ -9023,6 +9042,13 @@ fn foldable_list(
         return None;
     }
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    // The runtime containers fold over their values in key order: their own
+    // `elems`/`toList`. Through the list builtins a `Map` was walked as a
+    // cons cell (`sum m` crashed, `length m` counted tree words).
+    if let Some(elems) = head.as_deref().and_then(runtime_container_elems) {
+        let list = app(nullary_var(elems, span), container);
+        return Some(typed_list(ctx, elem_ty, list, span));
+    }
     let container = match fold_map_list(ctx, foldable_ty, container, span) {
         Ok(list) => return Some(typed_list(ctx, elem_ty, list, span)),
         Err(container) => *container,
@@ -9189,6 +9215,28 @@ fn lower_foldable_consumer(
     if let ("foldr", 3) = (bare, args.len()) {
         return lower_user_foldr(ctx, head_ref, args, span);
     }
+    // `fmap f m` over a `Map`/`IntMap` maps its values: the generic `fmap`
+    // walked the tree as a list and segfaulted.
+    if let ("fmap" | "<$>", 2) = (bare, args.len()) {
+        let map_fn = match call_arg_ty(ctx, head_ref, args, 1) {
+            Some(Ty::App(f, _)) => match applied_head_name(&f).map(|n| n.as_str()) {
+                Some(n) => match runtime_container_elems(n) {
+                    Some("Data.Map.elems") => Some("Data.Map.map"),
+                    Some("Data.IntMap.elems") => Some("Data.IntMap.map"),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(map_fn) = map_fn {
+            let f = lower_expr(ctx, args[0])?;
+            let m = lower_expr(ctx, args[1])?;
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            return Ok(Some(app(app(nullary_var(map_fn, span), f), m)));
+        }
+    }
     let container_pos = match (bare, args.len()) {
         ("sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList", 1) => 0,
         ("elem" | "notElem" | "any" | "all" | "mapM_" | "traverse_", 2) => 1,
@@ -9266,8 +9314,10 @@ fn lower_user_foldr(
         return Ok(None);
     }
     // `Maybe`/`Either e`: the list's `foldr` over their one-or-none element
-    // list. The builtin walked `Just 'a'` as a cons cell and crashed.
-    if matches!(con.as_str(), "Maybe" | "Either") {
+    // list. The builtin walked `Just 'a'` as a cons cell and crashed; a
+    // `Map`/`Set` likewise folds over its values.
+    if matches!(con.as_str(), "Maybe" | "Either") || runtime_container_elems(con.as_str()).is_some()
+    {
         let Some(container_ty) = call_arg_ty(ctx, head_ref, args, 2) else {
             return Ok(None);
         };

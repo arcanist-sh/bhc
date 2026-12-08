@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `state` from `Control.Monad.State` did nothing: `runState (state f) 5`
+  printed nothing and `mapM (\x -> state …)` crashed. An imported class
+  method under its module-qualified name was not recognised as a method, so
+  the class's default was called instead of the instance's own `state`.
+
 - `filterM`, `foldM`, `zipWithM`, `zipWithM_` and `replicateM_` outside IO:
   `filterM (const [True, False]) xs` (the powerset) and `filterM` in `Maybe`
   or `Either` segfaulted, `foldM` in the list monad printed an address,

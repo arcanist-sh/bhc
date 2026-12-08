@@ -4516,6 +4516,17 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// `Control.Monad.State`'s `state`, imported under a module-qualified name.
+/// Closure IO model only: eager mode keeps its builtin transformers, which
+/// have no `state`.
+#[test]
+fn test_tier2_monad_state_state_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/monad_state_state", Profile::Default);
+}
+
 /// `filterM`/`foldM`/`zipWithM`/`replicateM_` in Maybe, Either and lists.
 #[test]
 fn test_tier2_monadic_helpers_any_monad_native() {

@@ -11749,7 +11749,28 @@ fn lower_app(
     // Check if f is a Var referencing a class method or constrained function
     if let Expr::Var(def_ref) = f {
         if let Some(var) = ctx.lookup_var(def_ref.def_id).cloned() {
-            let method_name = canonical_functor_method(var.name);
+            let mut method_name = canonical_functor_method(var.name);
+            // An imported method under its module-qualified Core name
+            // (`Control.Monad.State.Class.state`) is the class's method when
+            // its own scheme carries that class's constraint. Unrecognised,
+            // the name was applied to the dictionary as a plain function —
+            // the class DEFAULT, so an instance's own `state` was bypassed
+            // and `runState (state f) 5` printed nothing.
+            if ctx
+                .class_method_of_def(def_ref.def_id, method_name)
+                .is_none()
+            {
+                if let Some((_, bare)) = method_name.as_str().rsplit_once('.') {
+                    let bare = Symbol::intern(bare);
+                    let constrained_by_class = ctx.is_class_method(bare).is_some_and(|class| {
+                        ctx.lookup_scheme(def_ref.def_id)
+                            .is_some_and(|s| s.constraints.iter().any(|c| c.class == class))
+                    });
+                    if constrained_by_class {
+                        method_name = bare;
+                    }
+                }
+            }
 
             // Case 1: Class method resolution
             if let Some(class_name) = ctx.class_method_of_def(def_ref.def_id, method_name) {
@@ -11890,6 +11911,26 @@ fn lower_app(
                                     span,
                                 ));
                             }
+                        }
+                        // The argument does not pin the instance (`state f`
+                        // of `MonadState s m | m -> s`: `f`'s type names only
+                        // `s`): the occurrence's monad does, through the
+                        // dependency. Left to Case 3, the method's name was
+                        // applied to the dictionary — the class DEFAULT, whose
+                        // `return` had no monad: `runState (state f) 5`
+                        // printed nothing.
+                        if let Some(method_expr) = ctx.select_method_by_result_type(
+                            class_name,
+                            method_name,
+                            def_ref.def_id,
+                            def_ref.span,
+                        ) {
+                            let x_core = lower_expr(ctx, x)?;
+                            return Ok(core::Expr::App(
+                                Box::new(method_expr),
+                                Box::new(x_core),
+                                span,
+                            ));
                         }
                         // Fall through to Case 3 if we couldn't resolve
                     } else {

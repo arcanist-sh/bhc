@@ -9636,6 +9636,11 @@ impl TyCtxt {
                         // was unknown and `print (foldM f z xs)` at `Maybe`
                         // printed an address.
                         | "foldM"
+                        // `import Control.Monad`'s re-exports, any monad:
+                        // typed fresh, `print (replicateM_ 2 [1, 2])` ran as
+                        // IO and printed nothing.
+                        | "replicateM_"
+                        | "zipWithM_"
                         // `compare :: a -> a -> Ordering` is exact. Typed
                         // fresh, its two arguments did not have to agree:
                         // `compare (3 :: Int) "x"` compiled, and under

@@ -7263,24 +7263,39 @@ fn lower_monadic_fold_family(
     let Some(monad_ty) = traversal_monad_ty(ctx, span, head_span, args.len()) else {
         return Ok(None);
     };
-    if monad_runs_eagerly(&monad_ty) || applied_head_name(&monad_ty).is_none() {
-        return Ok(None);
-    }
-    let (Some(bind_e), Some(pure_e)) = (
-        ctx.resolve_method_at_concrete_type(
-            Symbol::intern(">>="),
-            Symbol::intern("Monad"),
-            &monad_ty,
-            span,
-        ),
-        ctx.resolve_method_at_concrete_type(
-            Symbol::intern("pure"),
-            Symbol::intern("Applicative"),
-            &monad_ty,
-            span,
-        ),
-    ) else {
-        return Ok(None);
+    // `Maybe`, `Either e` and lists through the traversals' `>>=`/`pure`:
+    // codegen's loops never stopped at a `Nothing` or branched over a list's
+    // choices (`filterM (const [True, False])`, the powerset, segfaulted).
+    let builtin_monad = matches!(
+        applied_head_name(&monad_ty).as_ref().map(|n| n.as_str()),
+        Some("Maybe" | "Either" | "[]" | "List")
+    );
+    let (bind_e, pure_e) = if builtin_monad {
+        let Some(ops) = traversal_ops(ctx, &monad_ty, span) else {
+            return Ok(None);
+        };
+        ops
+    } else {
+        if monad_runs_eagerly(&monad_ty) || applied_head_name(&monad_ty).is_none() {
+            return Ok(None);
+        }
+        let (Some(bind_e), Some(pure_e)) = (
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern(">>="),
+                Symbol::intern("Monad"),
+                &monad_ty,
+                span,
+            ),
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern("pure"),
+                Symbol::intern("Applicative"),
+                &monad_ty,
+                span,
+            ),
+        ) else {
+            return Ok(None);
+        };
+        (bind_e, pure_e)
     };
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
     let var = |v: &Var| core::Expr::Var(v.clone(), span);
@@ -9951,6 +9966,16 @@ fn lower_monadic_traversal_spine_inner(
         return Ok(Some(e));
     }
     let mut short_circuit = short_circuit_monad_ops(ctx, &monad_ty, span);
+    // The list monad, through `concatMap`: `zipWithM` at a list found no
+    // `>>=` instance and crashed in codegen's IO loop.
+    if short_circuit.is_none()
+        && matches!(
+            applied_head_name(&monad_ty).as_ref().map(|n| n.as_str()),
+            Some("[]" | "List")
+        )
+    {
+        short_circuit = traversal_ops(ctx, &monad_ty, span);
+    }
     // A monad that is still a variable (`traverse g mx` under `Monad m =>`)
     // takes `>>=` and `pure` from the in-scope dictionary; codegen's builtin
     // traversal cannot run actions of an unknown monad and segfaulted (#63).

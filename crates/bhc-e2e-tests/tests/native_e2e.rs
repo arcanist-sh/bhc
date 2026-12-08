@@ -4516,6 +4516,15 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// `filterM`/`foldM`/`zipWithM`/`replicateM_` in Maybe, Either and lists.
+#[test]
+fn test_tier2_monadic_helpers_any_monad_native() {
+    run_native_test(
+        "tier2_functions/monadic_helpers_any_monad",
+        Profile::Default,
+    );
+}
+
 /// `comparing` with a composed or lambda key returning `Down`. Closure IO
 /// model only: `Down` is a companion module, which eager mode does not load.
 #[test]

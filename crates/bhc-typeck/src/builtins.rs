@@ -1177,51 +1177,55 @@ impl Builtins {
                 )
             }),
             ("replicateM_", {
-                // replicateM_ :: Int -> IO a -> IO ()
-                let io_a = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
+                // replicateM_ :: Monad m => Int -> m a -> m ()
+                // In any monad, as `replicateM`: at a list it was typed IO.
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(io_a, io_unit)),
+                    vec![m, a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a, m_unit)),
                 )
             }),
             ("zipWithM", {
-                // zipWithM :: (a -> b -> IO c) -> [a] -> [b] -> IO [c]
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let io_c = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(c.clone())),
+                // zipWithM :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m [c]
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
+                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+                let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
                 let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                let io_list_c = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(list_c));
+                let m_list_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(list_c));
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a, Ty::fun(list_b, io_list_c)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a, Ty::fun(list_b, m_list_c)),
                     ),
                 )
             }),
             ("zipWithM_", {
-                // zipWithM_ :: (a -> b -> IO c) -> [a] -> [b] -> IO ()
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let io_c = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(c.clone())),
+                // zipWithM_ :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m ()
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
+                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+                let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a, Ty::fun(list_b, io_unit)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a, Ty::fun(list_b, m_unit)),
                     ),
                 )
             }),
@@ -7279,11 +7283,7 @@ impl Builtins {
                 ),
             );
 
-            // replicateM :: Int -> IO a -> IO [a]
-            let io_a = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(a.clone())),
-            );
+            // replicateM :: Monad m => Int -> m a -> m [a]
             let io_list_a2 = Ty::App(
                 Box::new(Ty::Con(self.io_con.clone())),
                 Box::new(list_a.clone()),
@@ -7299,53 +7299,48 @@ impl Builtins {
                 DefId::new(11003),
                 Symbol::intern("replicateM"),
                 Scheme::poly(
-                    vec![m, a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a, m_list_a)),
+                    vec![m.clone(), a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a.clone(), m_list_a)),
                 ),
             );
 
-            // replicateM_ :: Int -> IO a -> IO ()
+            // replicateM_ :: Monad m => Int -> m a -> m () (any monad).
+            let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
             env.register_value(
                 DefId::new(11004),
                 Symbol::intern("replicateM_"),
                 Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(io_a, io_unit.clone())),
+                    vec![m.clone(), a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a.clone(), m_unit.clone())),
                 ),
             );
 
-            // zipWithM :: (a -> b -> IO c) -> [a] -> [b] -> IO [c]
-            let io_c = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(c.clone())),
-            );
+            // zipWithM :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m [c]
+            let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
             let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
             let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-            let io_list_c = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(list_c));
+            let m_list_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(list_c));
             env.register_value(
                 DefId::new(11005),
                 Symbol::intern("zipWithM"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m.clone(), a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(
-                            Ty::Var(a.clone()),
-                            Ty::fun(Ty::Var(b.clone()), io_c.clone()),
-                        ),
-                        Ty::fun(list_a, Ty::fun(list_b.clone(), io_list_c)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c.clone())),
+                        Ty::fun(list_a, Ty::fun(list_b.clone(), m_list_c)),
                     ),
                 ),
             );
 
-            // zipWithM_ :: (a -> b -> IO c) -> [a] -> [b] -> IO ()
+            // zipWithM_ :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m ()
             env.register_value(
                 DefId::new(11006),
                 Symbol::intern("zipWithM_"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a2, Ty::fun(list_b, io_unit)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a2, Ty::fun(list_b, m_unit)),
                     ),
                 ),
             );

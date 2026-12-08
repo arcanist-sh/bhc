@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `filterM`, `foldM`, `zipWithM`, `zipWithM_` and `replicateM_` outside IO:
+  `filterM (const [True, False]) xs` (the powerset) and `filterM` in `Maybe`
+  or `Either` segfaulted, `foldM` in the list monad printed an address,
+  `zipWithM` there crashed, and after `import Control.Monad`
+  `replicateM_ 2 [1, 2]` ran as IO and printed nothing. They now run through
+  the monad's own `>>=`, and their types name any monad.
+
 - `sortBy (comparing (Down . snd))` sorted ascending: with a key that is not
   a bare constructor, `comparing` compared the keys as machine integers
   instead of through the key type's `Ord` (`Down`'s, or a user type's).

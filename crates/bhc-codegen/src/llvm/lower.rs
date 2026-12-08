@@ -8655,6 +8655,32 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // anything else falls through to the stub rather than quietly
             // sequencing wrongly.
             "<*" => {
+                // `Maybe`/`Either`: `a <* b` is `a >> (b >> a)` — the first
+                // failure, else `a` (a value, so naming it twice is free).
+                // Taken for IO, `Just 5 <* Just 2` ran `Just 5` as an action.
+                if matches!(
+                    self.current_value_monad(args[0]),
+                    Some(ValueMonad::Maybe | ValueMonad::Either)
+                ) {
+                    let span = args[0].span();
+                    let then = Var {
+                        name: Symbol::intern(">>"),
+                        id: VarId::new(SYNTHETIC_BUILTIN_BASE + self.builtin_arg_counter),
+                        ty: Ty::Error,
+                        checked_ty: Ty::Error,
+                    };
+                    self.builtin_arg_counter += 1;
+                    let second_then_first = Expr::App(
+                        Box::new(Expr::App(
+                            Box::new(Expr::Var(then, span)),
+                            Box::new(args[1].clone()),
+                            span,
+                        )),
+                        Box::new(args[0].clone()),
+                        span,
+                    );
+                    return self.lower_value_monad_bind(args[0], &second_then_first, false);
+                }
                 // Closure IO model (run mode): run both, keep the first result.
                 if crate::io_closure_mode()
                     && matches!(self.current_transformer_layer(), TransformerLayer::IO)

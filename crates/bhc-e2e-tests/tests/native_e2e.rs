@@ -4516,6 +4516,18 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// Backtick operators take base's and the module's fixities.
+#[test]
+fn test_tier2_backtick_fixity_native() {
+    run_native_test("tier2_functions/backtick_fixity", Profile::Default);
+}
+
+/// `<*` in Maybe and Either.
+#[test]
+fn test_tier2_applicative_left_maybe_native() {
+    run_native_test("tier2_functions/applicative_left_maybe", Profile::Default);
+}
+
 /// `Control.Monad.State`'s `state`, imported under a module-qualified name.
 /// Closure IO model only: eager mode keeps its builtin transformers, which
 /// have no `state`.

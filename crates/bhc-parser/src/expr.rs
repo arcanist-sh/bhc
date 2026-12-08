@@ -73,10 +73,13 @@ impl<'src> Parser<'src> {
                 }
                 TokenKind::Backtick => {
                     // Infix function application: `x `mod` y` or `x `E.catch` y`.
-                    // Backtick-quoted identifiers have default precedence 9, left-assoc.
-                    // Bail BEFORE consuming any tokens if the precedence is too low —
-                    // otherwise we would strand the operator and its trailing operand.
-                    if 9 < min_prec {
+                    // The function's fixity: the module's declaration, else
+                    // base's (`div`/`mod` are `infixl 7`), else `infixl 9`.
+                    // Always 9, `10 ^ 20 `mod` 7` parsed as `10 ^ (20 `mod`
+                    // 7)`. Decided BEFORE consuming any tokens, so a too-low
+                    // precedence does not strand the operator and its operand.
+                    let (bt_prec, bt_assoc) = self.backtick_operator_info();
+                    if bt_prec < min_prec {
                         break;
                     }
                     self.advance(); // `
@@ -104,7 +107,7 @@ impl<'src> Parser<'src> {
                     self.advance();
                     self.expect(&TokenKind::Backtick)?;
                     op_consumed = true; // Already consumed the entire `func` operator
-                    (func, 9, Assoc::Left) // Default infix precedence
+                    (func, bt_prec, bt_assoc)
                 }
                 // Handle . (Dot token for function composition)
                 TokenKind::Dot => {
@@ -583,6 +586,20 @@ impl<'src> Parser<'src> {
             })
     }
 
+    /// The fixity of the backtick operator starting at the current token
+    /// (a `` ` ``): by the function's bare name (`E.div` is `div`).
+    fn backtick_operator_info(&self) -> (u8, Assoc) {
+        let name = match self.tokens.get(self.pos + 1).map(|t| &t.node.kind) {
+            Some(TokenKind::Ident(sym) | TokenKind::ConId(sym)) => sym.as_str().to_string(),
+            Some(TokenKind::QualIdent(_, name)) => name.as_str().to_string(),
+            _ => return (9, Assoc::Left),
+        };
+        if let Some(&(prec, assoc)) = self.declared_fixities.get(&name) {
+            return (prec, assoc);
+        }
+        self.get_operator_info(&format!("`{name}`"))
+    }
+
     /// Get operator precedence and associativity.
     fn get_operator_info(&self, op: &str) -> (u8, Assoc) {
         // Module-declared fixities win over the default table.
@@ -593,7 +610,15 @@ impl<'src> Parser<'src> {
         match op {
             "." => (9, Assoc::Right),
             "^" | "^^" | "**" => (8, Assoc::Right),
-            "*" | "/" | "`div`" | "`mod`" => (7, Assoc::Left),
+            "*" | "/" | "`div`" | "`mod`" | "`quot`" | "`rem`" => (7, Assoc::Left),
+            // Data.Bits: `infixl 8 shift, rotate, shiftL, shiftR, rotateL,
+            // rotateR`, `infixl 6 xor`.
+            "`shift`" | "`rotate`" | "`shiftL`" | "`shiftR`" | "`rotateL`" | "`rotateR`"
+            | "`unsafeShiftL`" | "`unsafeShiftR`" => (8, Assoc::Left),
+            "`xor`" => (6, Assoc::Left),
+            // `infixr 0 seq`, `infixl 0 on` (Data.Function).
+            "`seq`" | "`deepseq`" => (0, Assoc::Right),
+            "`on`" => (0, Assoc::Left),
             "+" | "-" => (6, Assoc::Left),
             "<>" => (6, Assoc::Right),
             // `:|` is `Data.List.NonEmpty`'s cons — `infixr 5`, like `:`. Without

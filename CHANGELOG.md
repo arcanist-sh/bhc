@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A backtick operator always parsed at `infixl 9`: `10 ^ 20 \`mod\` 7` was
+  `10 ^ (20 \`mod\` 7)` and `(==) \`on\` map toLower` applied `on` to `map`.
+  Backtick operators now take base's fixities (`div`, `mod`, `quot`, `rem`
+  `infixl 7`; the shifts `infixl 8`; `xor` `infixl 6`; `seq` `infixr 0`; `on`
+  `infixl 0`) and the module's own `infixl`/`infixr` declarations.
+- `Just 5 <* Just 2` (and `<*` in `Either`) crashed, run as an IO action.
+
 - A class default method that returns through the class's `Monad`
   superclass (`stx f = getx >>= \s -> … putx s' >> return a` in `class
   Monad m => MS s m`, and so mtl's `state` in a `do` block) compiled

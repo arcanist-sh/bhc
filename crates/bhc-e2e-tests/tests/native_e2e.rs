@@ -4516,6 +4516,12 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// `||`/`&&` short-circuit; `and`/`or` over comparison results.
+#[test]
+fn test_tier2_short_circuit_bool_native() {
+    run_native_test("tier2_functions/short_circuit_bool", Profile::Default);
+}
+
 /// Backtick operators take base's and the module's fixities.
 #[test]
 fn test_tier2_backtick_fixity_native() {

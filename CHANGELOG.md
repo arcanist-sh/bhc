@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `||` and `&&` evaluated their right operand even when the left one
+  decided: `True || undefined` failed and `f n = n == 0 || f (n - 1)` never
+  stopped. They now short-circuit.
+- `and`/`or` over comparison results (`and [1 == 1]`, `or (map even xs)`)
+  printed nothing: the elements were read as `Bool` constructors.
+- `printf` accepts `%o` and `%X`.
+
 - A backtick operator always parsed at `infixl 9`: `10 ^ 20 \`mod\` 7` was
   `10 ^ (20 \`mod\` 7)` and `(==) \`on\` map toLower` applied `on` to `map`.
   Backtick operators now take base's fixities (`div`, `mod`, `quot`, `rem`

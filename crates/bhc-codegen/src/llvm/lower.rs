@@ -40244,8 +40244,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_body);
         let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
         let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
-        // head is a Bool ADT - extract its tag (0=False, 1=True)
-        let head_tag = self.extract_adt_tag(head)?;
+        // A Bool constructor, or a comparison's raw 0/1: `and [1 == 1]`
+        // read the tag at address 1 and printed nothing.
+        let head_tag = self.extract_bool_value(head.into())?;
+        let body_end = self
+            .builder()
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::Internal("no insert block".to_string()))?;
         let is_false = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, head_tag, i64_zero, "is_false")
@@ -40254,7 +40259,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_conditional_branch(is_false, return_false, loop_header)
             .map_err(|e| CodegenError::Internal(format!("and: branch: {:?}", e)))?;
 
-        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail, loop_body)]);
+        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail, body_end)]);
 
         let true_tag = i64_type.const_int(1, false);
         let false_tag = i64_type.const_zero();
@@ -40347,8 +40352,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_body);
         let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
         let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
-        // head is a Bool ADT - extract its tag (0=False, 1=True)
-        let head_tag = self.extract_adt_tag(head)?;
+        // A Bool constructor, or a comparison's raw 0/1: `and [1 == 1]`
+        // read the tag at address 1 and printed nothing.
+        let head_tag = self.extract_bool_value(head.into())?;
+        let body_end = self
+            .builder()
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::Internal("no insert block".to_string()))?;
         let is_true = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::NE, head_tag, i64_zero, "is_true")
@@ -40357,7 +40367,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_conditional_branch(is_true, return_true, loop_header)
             .map_err(|e| CodegenError::Internal(format!("or: branch: {:?}", e)))?;
 
-        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail, loop_body)]);
+        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail, body_end)]);
 
         let true_tag = i64_type.const_int(1, false);
         let false_tag = i64_type.const_zero();
@@ -64440,15 +64450,67 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.lower_comparison(op, lhs, rhs)
             }
 
-            // Binary boolean operations
+            // Binary boolean operations, short-circuiting: the right operand
+            // is evaluated only when the left does not decide (`n == 0 ||
+            // f (n - 1)` recursed forever, `True || undefined` failed).
             PrimOp::And | PrimOp::Or => {
                 let lhs = self
                     .lower_expr(args[0])?
                     .ok_or_else(|| CodegenError::Internal("primop arg has no value".to_string()))?;
+                let l = self.extract_bool_value(lhs)?;
+                let i64_type = self.type_mapper().i64_type();
+                let l_true = self
+                    .builder()
+                    .build_int_compare(inkwell::IntPredicate::NE, l, i64_type.const_zero(), "sc_l")
+                    .map_err(|e| CodegenError::Internal(format!("short-circuit test: {:?}", e)))?;
+                let lhs_end = self
+                    .builder()
+                    .get_insert_block()
+                    .ok_or_else(|| CodegenError::Internal("no insert block".to_string()))?;
+                let current_fn = lhs_end
+                    .get_parent()
+                    .ok_or_else(|| CodegenError::Internal("no parent function".to_string()))?;
+                let rhs_block = self.llvm_ctx.append_basic_block(current_fn, "sc_rhs");
+                let merge_block = self.llvm_ctx.append_basic_block(current_fn, "sc_merge");
+                // `||` decides on True, `&&` on False.
+                let (decided, undecided) = match op {
+                    PrimOp::Or => (merge_block, rhs_block),
+                    _ => (rhs_block, merge_block),
+                };
+                self.builder()
+                    .build_conditional_branch(l_true, decided, undecided)
+                    .map_err(|e| {
+                        CodegenError::Internal(format!("short-circuit branch: {:?}", e))
+                    })?;
+                self.builder().position_at_end(rhs_block);
                 let rhs = self
                     .lower_expr(args[1])?
                     .ok_or_else(|| CodegenError::Internal("primop arg has no value".to_string()))?;
-                self.lower_binary_bool(op, lhs, rhs)
+                let r = self.extract_bool_value(rhs)?;
+                let r = self
+                    .builder()
+                    .build_int_z_extend_or_bit_cast(r, i64_type, "sc_r")
+                    .map_err(|e| CodegenError::Internal(format!("short-circuit rhs: {:?}", e)))?;
+                let rhs_end = self
+                    .builder()
+                    .get_insert_block()
+                    .ok_or_else(|| CodegenError::Internal("no insert block".to_string()))?;
+                self.builder()
+                    .build_unconditional_branch(merge_block)
+                    .map_err(|e| CodegenError::Internal(format!("short-circuit join: {:?}", e)))?;
+                self.builder().position_at_end(merge_block);
+                let l64 = {
+                    // `l` was computed in `lhs_end`; widen there if needed.
+                    l
+                };
+                let phi = self
+                    .builder()
+                    .build_phi(i64_type, "sc_tag")
+                    .map_err(|e| CodegenError::Internal(format!("short-circuit phi: {:?}", e)))?;
+                phi.add_incoming(&[(&l64, lhs_end), (&r, rhs_end)]);
+                let tag: BasicValueEnum<'ctx> = phi.as_basic_value();
+                // `x && x` is `x`: the shared path builds the Bool value.
+                self.lower_binary_bool(PrimOp::And, tag, tag)
             }
 
             // Binary bitwise operations

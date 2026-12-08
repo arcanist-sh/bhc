@@ -10610,7 +10610,7 @@ fn parse_printf_format(fmt: &str) -> Option<Vec<PrintfPiece>> {
             precision = Some(p.parse().unwrap_or(0));
         }
         let conv = chars.next()?;
-        if !matches!(conv, 'd' | 'i' | 's' | 'c' | 'f' | 'x' | 'v') {
+        if !matches!(conv, 'd' | 'i' | 's' | 'c' | 'f' | 'x' | 'X' | 'o' | 'v') {
             return None;
         }
         if !text.is_empty() {
@@ -10743,6 +10743,11 @@ fn try_lower_printf(
                         lowered,
                     ),
                     'x' => app(app(nullary_var("showHex", span), lowered), lit_str("")),
+                    'X' => app(
+                        app(nullary_var("map", span), nullary_var("toUpper", span)),
+                        app(app(nullary_var("showHex", span), lowered), lit_str("")),
+                    ),
+                    'o' => app(app(nullary_var("showOct", span), lowered), lit_str("")),
                     _ => {
                         let Some(ty) = value_ty.filter(|t| !has_type_variables(t)) else {
                             return Ok(None);

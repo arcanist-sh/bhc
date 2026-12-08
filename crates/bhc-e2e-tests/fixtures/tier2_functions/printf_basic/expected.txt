@@ -5,3 +5,5 @@ n=7
 no args
 a       1.2
 bb     10.0
+ff 10 FF
+  100|a   |00AB

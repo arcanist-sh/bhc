@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A class default method that returns through the class's `Monad`
+  superclass (`stx f = getx >>= \s -> … putx s' >> return a` in `class
+  Monad m => MS s m`, and so mtl's `state` in a `do` block) compiled
+  `return` with no monad and crashed.
+
 - `state` from `Control.Monad.State` did nothing: `runState (state f) 5`
   printed nothing and `mapM (\x -> state …)` crashed. An imported class
   method under its module-qualified name was not recognised as a method, so

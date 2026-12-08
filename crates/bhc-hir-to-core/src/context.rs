@@ -229,6 +229,10 @@ pub struct LowerContext {
     /// The class of the instance whose method bodies are being lowered
     /// (paired with `current_instance_type`).
     current_instance_class: Option<Symbol>,
+    /// The class whose default method body is being lowered: its own
+    /// dictionary's superclasses are the body's monad (`return` in a
+    /// `class Monad m => MonadState s m` default).
+    current_default_class: Option<Symbol>,
     /// The context constraints of the instance whose method is being lowered.
     /// Their dictionaries are registered untyped (see
     /// `lower_instance_method_with_constraints`); this keeps what each is for,
@@ -397,6 +401,7 @@ impl LowerContext {
             type_aliases: FxHashMap::default(),
             declared_aliases: FxHashMap::default(),
             current_instance_class: None,
+            current_default_class: None,
             current_instance_context: Vec::new(),
             instance_alias_span: None,
             superclass_bind_depth: 0,
@@ -2655,6 +2660,18 @@ impl LowerContext {
         let Some(info) = self.class_registry.lookup_class(holder) else {
             return false;
         };
+        // In the class's own default method, its dictionary IS the body's
+        // monad: `state f = get >>= … >> return a` of `class Monad m =>
+        // MonadState s m`. There is no signature to decide from, and the
+        // `return` stayed a bare builtin that returned its argument raw.
+        if self.current_default_class == Some(holder)
+            && info
+                .superclasses
+                .iter()
+                .any(|s| *s == needed || self.superclass_field_path(*s, needed, 0).is_some())
+        {
+            return true;
+        }
         // `needed` may be reached TRANSITIVELY — `return` is Applicative's
         // `pure`, two hops from a `Stream` dictionary — so find the DIRECT
         // superclass that leads to it and use that one's parameter.
@@ -8187,7 +8204,10 @@ impl LowerContext {
         }
 
         // Compile the default method body (now with class dictionary in scope)
-        let mut body = self.compile_equations(default_def)?;
+        let prev_default_class = self.current_default_class.replace(class_def.name);
+        let body = self.compile_equations(default_def);
+        self.current_default_class = prev_default_class;
+        let mut body = body?;
 
         // Pop the dictionary scope
         self.pop_dict_scope();

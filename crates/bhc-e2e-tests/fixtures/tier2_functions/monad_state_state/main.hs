@@ -19,3 +19,5 @@ main = do
   print (runState counter 0)
   r <- runStateT (state (\s -> (s * 3, s + 1))) (4 :: Int)
   print r
+  print (evalState (do { a <- state (\s -> (s, s + 1)); b <- state (\s -> (s, s + 1)); return (a, b) }) (0 :: Int))
+  print (runState (modify (+ 1) >> state (\s -> (s * 2, s))) (5 :: Int))

@@ -4527,6 +4527,16 @@ fn test_tier2_monad_state_state_native() {
     run_native_test("tier2_functions/monad_state_state", Profile::Default);
 }
 
+/// A multi-parameter class's default method returning through its `Monad`
+/// superclass. Closure IO model only: it uses the library `StateT`.
+#[test]
+fn test_tier2_class_default_return_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/class_default_return", Profile::Default);
+}
+
 /// `filterM`/`foldM`/`zipWithM`/`replicateM_` in Maybe, Either and lists.
 #[test]
 fn test_tier2_monadic_helpers_any_monad_native() {

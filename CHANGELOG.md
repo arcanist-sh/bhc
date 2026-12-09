@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A local recursive group of one value and functions that refer back to it
+  (`where a = map f xs; f _ = … a …`) handed out a producer of the value
+  instead of the value: `consts 2` printed an address.
+
 - A hand-written `showsPrec` never received the precedence it was called at:
   `showsPrec 7 (A (N 1) (N 2)) ""` and `print (M (A …) …)` printed `1 + 2 *
   3` without the parentheses `showParen (p > 6)` asks for. The instance's own

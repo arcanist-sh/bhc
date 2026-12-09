@@ -67123,6 +67123,39 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     let (var, rhs) = &bindings[0];
                     return self.lower_rec_value_binding(var, rhs.as_ref(), body);
                 }
+                // One VALUE among functions that refer back to it (`where a =
+                // listArray b [f i | i <- …]; f i = a ! (i - 1) + …`, a memo
+                // table): the value is a self-referential knot whose right-hand
+                // side holds the functions, `letrec a = (letrec fs in rhs) in
+                // letrec fs in body`. Lifted with them, the value was a
+                // zero-argument producer handed out as the value itself.
+                let values: Vec<usize> = bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, e))| self.count_lambda_params(e.as_ref()) == 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                if bindings.len() > 1
+                    && values.len() == 1
+                    && !self.rec_rhs_builds_data(bindings[values[0]].1.as_ref())
+                    && self
+                        .saturated_con_app(bindings[values[0]].1.as_ref())
+                        .is_none()
+                {
+                    let (var, rhs) = &bindings[values[0]];
+                    let span = rhs.span();
+                    let functions: Vec<(Var, Box<Expr>)> = bindings
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != values[0])
+                        .map(|(_, (v, e))| (v.clone(), e.clone()))
+                        .collect();
+                    let knot_rhs =
+                        Expr::Let(Box::new(Bind::Rec(functions.clone())), rhs.clone(), span);
+                    let rest =
+                        Expr::Let(Box::new(Bind::Rec(functions)), Box::new(body.clone()), span);
+                    return self.lower_rec_value_binding(var, &knot_rhs, &rest);
+                }
 
                 // For recursive let bindings, we lift them to top-level functions.
                 // Free variables from the enclosing scope are captured via the

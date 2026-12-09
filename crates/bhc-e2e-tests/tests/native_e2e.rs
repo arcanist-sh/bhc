@@ -4516,6 +4516,12 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// A local recursive group of one value and functions referring to it.
+#[test]
+fn test_tier2_local_rec_value_group_native() {
+    run_native_test("tier2_functions/local_rec_value_group", Profile::Default);
+}
+
 /// A hand-written `showsPrec` receives the precedence (`showParen`).
 #[test]
 fn test_tier2_shows_prec_hand_written_native() {

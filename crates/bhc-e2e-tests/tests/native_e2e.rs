@@ -4552,6 +4552,12 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// `<>`/`mconcat`/`mempty` at `Maybe t` use the element's `<>`.
+#[test]
+fn test_tier2_maybe_semigroup_native() {
+    run_native_test("tier2_functions/maybe_semigroup", Profile::Default);
+}
+
 /// A hand-written `showsPrec` receives the precedence (`showParen`).
 #[test]
 fn test_tier2_shows_prec_hand_written_native() {

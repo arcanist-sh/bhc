@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `<>`, `mappend`, `mconcat` and `mempty` at `Maybe t` (`Just [1] <> Just
+  [2]`, `Just (Sum 1) <> Just (Sum 2)`, `mconcat [Just "a", Nothing]`) combine
+  two `Just`s with the element's own `<>`; the program aborted with
+  "Semigroup (Maybe a): <> of two Justs needs the element's instance", and
+  `mconcat` and `mempty` did not compile.
 - A point-free `traverse f`, `mapM f` or `sequenceA` at a hand-written
   `Traversable` (`number = traverse f`) calls the instance's `traverse`; it
   walked the tree as a list and crashed.

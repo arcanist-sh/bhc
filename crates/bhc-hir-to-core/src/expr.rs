@@ -2418,6 +2418,27 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         }
     }
 
+    // `<>` at `Maybe t`, before class-method dispatch picks the builtin
+    // instance, which has no element instance to call.
+    if matches!(var_name.map(|n| n.as_str()), Some("<>" | "mappend")) {
+        if let Some(e) = lower_maybe_semigroup(ctx, def_ref.span) {
+            return Ok(e);
+        }
+    }
+    // `mempty` at `Maybe t` is `Nothing`.
+    if var_name.is_some_and(|n| n.as_str().rsplit('.').next() == Some("mempty")) {
+        if let Some(Ty::App(head, _)) = ctx.resolved_expr_ty_opt(def_ref.span) {
+            if matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe") {
+                return Ok(nullary_var("Nothing", def_ref.span));
+            }
+        }
+    }
+    if var_name.is_some_and(|n| n.as_str().rsplit('.').next() == Some("mconcat")) {
+        if let Some(e) = lower_maybe_mconcat(ctx, def_ref.span) {
+            return Ok(e);
+        }
+    }
+
     if let Some(e) = try_lower_bare_sequence(ctx, def_ref)? {
         return Ok(e);
     }
@@ -11877,6 +11898,9 @@ fn lower_app(
     // `Data.Text.concatMap f t` = `Data.Text.concat (map f (Data.Text.unpack
     // t))`; bhc has no builtin for it, and pandoc's XML escaping calls it
     // (point-free, `T.concatMap escape`, as well as saturated).
+    if let Some(result) = try_lower_maybe_semigroup_app(ctx, f, x, span)? {
+        return Ok(result);
+    }
     if let Some(result) = try_lower_structural_elem(ctx, f, x, span)? {
         return Ok(result);
     }
@@ -15807,6 +15831,142 @@ fn lower_eq_ord_at_type_var(
     ))
 }
 
+/// The type `t` a `<>`/`mappend` occurrence combines: from the operator's
+/// own `t -> t -> t` type, or, under the eager IO model (where an infix
+/// operator shares its application's span), the application's result.
+fn semigroup_occurrence_elem_ty(ctx: &LowerContext, span: Span) -> Option<Ty> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    match &occ {
+        Ty::Fun(a, r) => match r.as_ref() {
+            Ty::Fun(b, res) if a.as_ref() == b.as_ref() && b.as_ref() == res.as_ref() => {
+                Some(a.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+    .or_else(|| (!io_closure_mode()).then(|| occ.clone()))
+}
+
+/// `<>`/`mappend` at `Maybe t`: base's instance, `Nothing <> b = b`,
+/// `a <> Nothing = a`, `Just x <> Just y = Just (x <> y)` with `t`'s own
+/// `<>` (`++` at a list). Codegen's builtin had no element instance to call
+/// and aborted on two `Just`s.
+fn lower_maybe_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let elem = semigroup_occurrence_elem_ty(ctx, span)?;
+    maybe_semigroup_at(ctx, elem, span)
+}
+
+/// `mconcat` at `[Maybe t]`: `foldr (<>) Nothing` with
+/// [`lower_maybe_semigroup`]'s `<>`. The type is the occurrence's
+/// `[Maybe t] -> Maybe t`, or under the eager IO model (where the head shares
+/// its application's span) the application's `Maybe t`.
+fn lower_maybe_mconcat(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let elem = match &occ {
+        Ty::Fun(a, r) => match a.as_ref() {
+            Ty::List(e) if e.as_ref() == r.as_ref() => r.as_ref().clone(),
+            _ => return None,
+        },
+        _ if !io_closure_mode() => occ.clone(),
+        _ => return None,
+    };
+    let op = maybe_semigroup_at(ctx, elem.clone(), span)?;
+    let xs = ctx.fresh_var("$maybe_mconcat_xs", Ty::List(Box::new(elem)), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = app(
+        app(
+            app(nullary_var("foldr", span), op),
+            nullary_var("Nothing", span),
+        ),
+        core::Expr::Var(xs.clone(), span),
+    );
+    Some(core::Expr::Lam(xs, Box::new(body), span))
+}
+
+/// The `<>` of [`lower_maybe_semigroup`] at the given `Maybe t`.
+fn maybe_semigroup_at(ctx: &mut LowerContext, elem: Ty, span: Span) -> Option<core::Expr> {
+    let Ty::App(head, inner) = &elem else {
+        return None;
+    };
+    if !matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe") {
+        return None;
+    }
+    let inner = inner.as_ref().clone();
+    let is_list = match &inner {
+        Ty::List(_) => true,
+        Ty::Con(c) => c.name.as_str() == "String",
+        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
+        _ => false,
+    };
+    let op = if is_list {
+        nullary_var("++", span)
+    } else {
+        semigroup_op(ctx, &inner, span)?
+    };
+    let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::star_to_star());
+    let nothing = DataCon {
+        name: Symbol::intern("Nothing"),
+        ty_con: maybe.clone(),
+        tag: 0,
+        arity: 0,
+    };
+    let just = DataCon {
+        name: Symbol::intern("Just"),
+        ty_con: maybe,
+        tag: 1,
+        arity: 1,
+    };
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let a = ctx.fresh_var("$maybe_sg_a", elem.clone(), span);
+    let b = ctx.fresh_var("$maybe_sg_b", elem.clone(), span);
+    let x = ctx.fresh_var("$maybe_sg_x", inner.clone(), span);
+    let y = ctx.fresh_var("$maybe_sg_y", inner, span);
+    let both = app(
+        nullary_var("Just", span),
+        app(
+            app(op, core::Expr::Var(x.clone(), span)),
+            core::Expr::Var(y.clone(), span),
+        ),
+    );
+    let on_b = core::Expr::Case(
+        Box::new(core::Expr::Var(b.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(nothing.clone()),
+                binders: vec![],
+                rhs: core::Expr::Var(a.clone(), span),
+            },
+            Alt {
+                con: AltCon::DataCon(just.clone()),
+                binders: vec![y],
+                rhs: both,
+            },
+        ],
+        elem.clone(),
+        span,
+    );
+    let body = core::Expr::Case(
+        Box::new(core::Expr::Var(a.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(nothing),
+                binders: vec![],
+                rhs: core::Expr::Var(b.clone(), span),
+            },
+            Alt {
+                con: AltCon::DataCon(just),
+                binders: vec![x],
+                rhs: on_b,
+            },
+        ],
+        elem,
+        span,
+    );
+    let inner_lam = core::Expr::Lam(b, Box::new(body), span);
+    Some(core::Expr::Lam(a, Box::new(inner_lam), span))
+}
+
 /// `<>`/`mappend` at `Ordering` or at a function returning `Ordering`.
 ///
 /// No `Semigroup Ordering` instance is registered anywhere (parsec's
@@ -15823,17 +15983,7 @@ fn lower_eq_ord_at_type_var(
 /// itself.
 fn lower_ordering_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
     let is_ordering = |t: &Ty| matches!(t, Ty::Con(tc) if tc.name.as_str() == "Ordering");
-    let occ = ctx.resolved_expr_ty_opt(span)?;
-    let elem = match &occ {
-        Ty::Fun(a, r) => match r.as_ref() {
-            Ty::Fun(b, res) if a.as_ref() == b.as_ref() && b.as_ref() == res.as_ref() => {
-                Some(a.as_ref().clone())
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-    .or_else(|| (!io_closure_mode()).then(|| occ.clone()))?;
+    let elem = semigroup_occurrence_elem_ty(ctx, span)?;
     let mut arity = 0usize;
     let mut cur: &Ty = &elem;
     while let Ty::Fun(_, r) = cur {
@@ -15899,4 +16049,46 @@ fn lower_ordering_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::
     }
     lam = core::Expr::Lam(g, Box::new(lam), span);
     Some(core::Expr::Lam(f, Box::new(lam), span))
+}
+
+/// `a <> b` (or `mappend a b`, a section of either, or `mconcat xs`) at
+/// `Maybe t`: the
+/// applied operator never reaches `lower_var`, because class-method dispatch
+/// picks the builtin instance first. See [`lower_maybe_semigroup`].
+fn try_lower_maybe_semigroup_app(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    x: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let mut args = vec![x];
+    let mut head = f;
+    while let Expr::App(g, a, _) = head {
+        args.push(a.as_ref());
+        head = g.as_ref();
+    }
+    let Expr::Var(dr) = head else {
+        return Ok(None);
+    };
+    if args.len() > 2 {
+        return Ok(None);
+    }
+    let name = ctx.lookup_var(dr.def_id).map(|v| v.name);
+    let bare = name
+        .as_ref()
+        .map(|n| n.as_str().rsplit('.').next().unwrap_or(""));
+    let op = match bare {
+        Some("<>" | "mappend") => lower_maybe_semigroup(ctx, dr.span),
+        Some("mconcat") if args.len() == 1 => lower_maybe_mconcat(ctx, dr.span),
+        _ => return Ok(None),
+    };
+    let Some(op) = op else {
+        return Ok(None);
+    };
+    let mut e = op;
+    for a in args.into_iter().rev() {
+        let a = lower_expr(ctx, a)?;
+        e = core::Expr::App(Box::new(e), Box::new(a), span);
+    }
+    Ok(Some(e))
 }

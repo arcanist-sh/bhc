@@ -1169,7 +1169,20 @@ pub fn apply_import_spec(exports: &ModuleExports, spec: &Option<ast::ImportSpec>
                             }
                             // `hiding (T(..))` (the parser's empty list): every
                             // constructor of `T`.
+                            // `hiding (T(..))` hides `T`'s field selectors
+                            // too: `import Data.Monoid hiding (First(..))`
+                            // next to `Data.Semigroup` left Monoid's
+                            // `getFirst` in scope.
                             Some(constructors) if constructors.is_empty() => {
+                                let fields: Vec<Symbol> = filtered
+                                    .constructors
+                                    .values()
+                                    .filter(|info| info.type_con_name == ident.name)
+                                    .flat_map(|info| info.field_names.iter().flatten().copied())
+                                    .collect();
+                                for field in fields {
+                                    filtered.values.remove(&field);
+                                }
                                 filtered
                                     .constructors
                                     .retain(|_, info| info.type_con_name != ident.name);
@@ -1177,6 +1190,8 @@ pub fn apply_import_spec(exports: &ModuleExports, spec: &Option<ast::ImportSpec>
                             Some(constructors) => {
                                 for con in constructors {
                                     filtered.constructors.remove(&con.name);
+                                    // A listed member may be a field.
+                                    filtered.values.remove(&con.name);
                                 }
                             }
                         }

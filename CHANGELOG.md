@@ -321,6 +321,25 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A `Semigroup s =>` or `Monoid m =>` function used at `Maybe t` combines
+  two `Just`s with the element's `<>`; it aborted, or crashed reading a
+  `Monoid (Maybe a)` dictionary that did not exist.
+- `import M hiding (T(..))` hides `T`'s field selectors as well:
+  `import Data.Monoid hiding (First(..))` next to `Data.Semigroup` left
+  `Data.Monoid`'s `getFirst` in scope and the program did not type-check.
+- `Data.Text`'s `justifyLeft`, `justifyRight`, `center`, `transpose`,
+  `foldl`, `foldr`, `scanl`, `mapAccumL`, `unfoldr`, `splitAt`, `breakOn`,
+  `breakOnEnd`, `breakOnAll`, `inits`, `tails`, `chunksOf`,
+  `commonPrefixes`, `elem`, `find`, `findIndex`, `partition`, `index`,
+  `maximum`, `minimum`, `zip` and `zipWith` compile and run; they were
+  unimplemented or not in scope.
+- `traverse_`/`for_` tie the container's elements to the function:
+  `traverse_ print "ab"` printed the characters as numbers. Over a list they
+  run as `mapM_`, which also stops `for_ (zip [1 ..] xs) f` dropping elements
+  under the eager IO model.
+- `foldr f z` with its container still to come (`toList' = foldr (:) []`) at
+  a user `Foldable` folds through the instance; it walked the container as a
+  list and crashed.
 - `<>`, `mappend`, `mconcat` and `mempty` at `Maybe t` (`Just [1] <> Just
   [2]`, `Just (Sum 1) <> Just (Sum 2)`, `mconcat [Just "a", Nothing]`) combine
   two `Just`s with the element's own `<>`; the program aborted with

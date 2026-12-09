@@ -36704,6 +36704,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         func_expr: &Expr,
         container_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        // Over a list it is `mapM_`: building `mapM`'s result list to discard
+        // it dropped elements of a lazily produced list (`for_ (zip [1 ..]
+        // "ab") print` printed one line under the eager IO model).
+        let derived = self
+            .infer_adt_type_from_expr(container_expr)
+            .is_some_and(|t| self.derived_traversable_fns.contains_key(&t));
+        if !derived {
+            return self.lower_builtin_mapm_(func_expr, container_expr);
+        }
         let _ = self.lower_builtin_traverse(func_expr, container_expr)?;
         Ok(Some(self.type_mapper().ptr_type().const_null().into()))
     }

@@ -1907,6 +1907,9 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(library_fn) = crate::list_library::lower_map_library_fn(ctx, def_ref) {
         return Ok(library_fn);
     }
+    if let Some(library_fn) = crate::text_library::lower_text_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
     if let Some(method) = lower_user_numeric_method(ctx, def_ref) {
         return Ok(method);
     }
@@ -9654,6 +9657,42 @@ fn lower_foldable_consumer(
     if let ("foldr", 3) = (bare, args.len()) {
         return lower_user_foldr(ctx, head_ref, args, span);
     }
+    // `foldr f z` with the container to come (`toList = foldr (:) []` at a
+    // `Tree`): `\c -> foldr f z (list of c)`. The builtin walked the tree
+    // as a list and crashed.
+    if let ("foldr", 2) = (bare, args.len()) {
+        let Some(occ) = ctx.resolved_expr_ty_opt(head_ref.span) else {
+            return Ok(None);
+        };
+        let third = match &occ {
+            Ty::Fun(_, r) => match r.as_ref() {
+                Ty::Fun(_, r) => match r.as_ref() {
+                    Ty::Fun(c, _) => Some(c.as_ref().clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        // Under the eager IO model the head shares its application's span,
+        // whose type is the `t a -> b` still to be applied.
+        let container_ty = third.or_else(|| match &occ {
+            Ty::Fun(c, _) if !io_closure_mode() => Some(c.as_ref().clone()),
+            _ => None,
+        });
+        let Some(cty) = container_ty.filter(is_foldable_non_list) else {
+            return Ok(None);
+        };
+        let c = ctx.fresh_var("$foldr_c", cty.clone(), span);
+        let Some(list) = foldable_list(ctx, &cty, core::Expr::Var(c.clone(), span), span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        let body = app(app(app(nullary_var("foldr", span), f), z), list);
+        return Ok(Some(core::Expr::Lam(c, Box::new(body), span)));
+    }
     // `fmap f m` over a `Map`/`IntMap` maps its values: the generic `fmap`
     // walked the tree as a list and segfaulted.
     if let ("fmap" | "<$>", 2) = (bare, args.len()) {
@@ -10403,7 +10442,28 @@ fn lower_monadic_traversal_spine_inner(
         )
     };
 
-    let elem = ctx.fresh_var("$trav_x", Ty::Error, span);
+    // The element typed when its type is known (from `f`'s argument, else
+    // the traversed list's element): `traverse_ print "ab"` showed the
+    // characters as numbers through the untyped binder.
+    let elem_ty = fn_expr
+        .and_then(|e| ctx.resolved_expr_ty_opt(e.span()))
+        .and_then(|t| match t {
+            Ty::Fun(a, _) => Some(*a),
+            _ => None,
+        })
+        .or_else(|| {
+            list_expr
+                .filter(|_| foldable_cty.is_none())
+                .and_then(|e| ctx.resolved_expr_ty_opt(e.span()))
+                .and_then(|t| match crate::dictionary::string_as_char_list(&t) {
+                    Ty::List(e) => Some(*e),
+                    _ => None,
+                })
+        })
+        .map(|t| crate::dictionary::string_as_char_list(&t))
+        .filter(|t| t.free_vars().is_empty())
+        .unwrap_or(Ty::Error);
+    let elem = ctx.fresh_var("$trav_x", elem_ty, span);
     let rest = ctx.fresh_var("$trav_k", Ty::Error, span);
     // `f x`, or the element itself when it already is the action.
     let action = match fn_core {

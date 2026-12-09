@@ -23,6 +23,7 @@ mod list_library;
 mod pattern;
 mod rank_n;
 mod read_desc;
+mod text_library;
 
 use bhc_core::CoreModule;
 use bhc_hir::{DefId, Module as HirModule};

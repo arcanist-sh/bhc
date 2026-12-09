@@ -1010,6 +1010,18 @@ impl<'a> DictContext<'a> {
             );
         }
 
+        if let Some(dict_expr) = self.maybe_monoid_dict(constraint, span) {
+            let dict_var = self.fresh_var(
+                &format!("$dict{}_Maybe", constraint.class.as_str()),
+                Ty::Error,
+                span,
+            );
+            self.dict_bindings
+                .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+            self.dict_cache.insert(cache_key, dict_var.clone());
+            return Some(core::Expr::Var(dict_var, span));
+        }
+
         // Try to resolve the instance using all type arguments
         // This returns both the instance and a substitution mapping type variables
         // to concrete types (e.g., {a -> Int} when matching Eq [a] against Eq [Int])
@@ -1054,6 +1066,111 @@ impl<'a> DictContext<'a> {
 
         self.dict_cache.insert(cache_key, dict_var.clone());
         Some(core::Expr::Var(dict_var, span))
+    }
+
+    /// `Semigroup (Maybe t)` / `Monoid (Maybe t)` at a concrete `t`, written
+    /// out in Core from `t`'s own `Semigroup` dictionary: base's instance,
+    /// `Nothing <> b = b`, `a <> Nothing = a`, `Just x <> Just y = Just (x <>
+    /// y)`, and `mempty = Nothing`. The registered builtin `Semigroup (Maybe
+    /// a)` has no element dictionary (two `Just`s aborted), and there was no
+    /// `Monoid (Maybe a)` at all, so a `Monoid m =>` function at `Maybe`
+    /// read its methods off a null dictionary.
+    fn maybe_monoid_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        let class = constraint.class.as_str();
+        if !matches!(class, "Semigroup" | "Monoid") || constraint.args.len() != 1 {
+            return None;
+        }
+        let maybe_ty = &constraint.args[0];
+        let Ty::App(head, inner) = maybe_ty else {
+            return None;
+        };
+        if !matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe")
+            || !inner.free_vars().is_empty()
+        {
+            return None;
+        }
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        if class == "Monoid" {
+            let sg = self.get_dictionary(
+                &Constraint::new(Symbol::intern("Semigroup"), maybe_ty.clone(), span),
+                span,
+            )?;
+            let append = app(named("$sel_0"), sg.clone());
+            let xs = self.fresh_var("$maybe_mconcat_xs", Ty::Error, span);
+            let mconcat = core::Expr::Lam(
+                xs.clone(),
+                Box::new(app(
+                    app(app(named("foldr"), append.clone()), named("Nothing")),
+                    core::Expr::Var(xs, span),
+                )),
+                span,
+            );
+            return Some(make_dict(vec![sg, named("Nothing"), append, mconcat], span));
+        }
+        let elem = self.get_dictionary(
+            &Constraint::new(Symbol::intern("Semigroup"), inner.as_ref().clone(), span),
+            span,
+        )?;
+        let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::star_to_star());
+        let nothing = core::DataCon {
+            name: Symbol::intern("Nothing"),
+            ty_con: maybe.clone(),
+            tag: 0,
+            arity: 0,
+        };
+        let just = core::DataCon {
+            name: Symbol::intern("Just"),
+            ty_con: maybe,
+            tag: 1,
+            arity: 1,
+        };
+        let a = self.fresh_var("$maybe_sg_a", Ty::Error, span);
+        let b = self.fresh_var("$maybe_sg_b", Ty::Error, span);
+        let x = self.fresh_var("$maybe_sg_x", Ty::Error, span);
+        let y = self.fresh_var("$maybe_sg_y", Ty::Error, span);
+        let both = app(
+            named("Just"),
+            app(
+                app(app(named("$sel_0"), elem), core::Expr::Var(x.clone(), span)),
+                core::Expr::Var(y.clone(), span),
+            ),
+        );
+        let alt = |con: core::DataCon, binders: Vec<Var>, rhs: core::Expr| core::Alt {
+            con: core::AltCon::DataCon(con),
+            binders,
+            rhs,
+        };
+        let on_b = core::Expr::Case(
+            Box::new(core::Expr::Var(b.clone(), span)),
+            vec![
+                alt(nothing.clone(), vec![], core::Expr::Var(a.clone(), span)),
+                alt(just.clone(), vec![y], both),
+            ],
+            maybe_ty.clone(),
+            span,
+        );
+        let body = core::Expr::Case(
+            Box::new(core::Expr::Var(a.clone(), span)),
+            vec![
+                alt(nothing, vec![], core::Expr::Var(b.clone(), span)),
+                alt(just, vec![x], on_b),
+            ],
+            maybe_ty.clone(),
+            span,
+        );
+        let append = core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(body), span)), span);
+        Some(make_dict(vec![append], span))
     }
 
     /// `ty`, written in the class's parameter variables, at `instance`'s

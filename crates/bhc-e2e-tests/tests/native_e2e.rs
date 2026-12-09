@@ -4552,6 +4552,36 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// `Semigroup`/`Monoid (Maybe t)` dictionaries for `Monoid m =>` functions.
+#[test]
+fn test_tier2_maybe_monoid_dict_native() {
+    run_native_test("tier2_functions/maybe_monoid_dict", Profile::Default);
+}
+
+/// `import M hiding (T(..))` hides `T`'s field selectors too.
+#[test]
+fn test_tier2_import_hiding_fields_native() {
+    run_native_test("tier2_functions/import_hiding_fields", Profile::Default);
+}
+
+/// `Data.Text` functions written as Core (`chunksOf`, `breakOn`, `zip`, …).
+#[test]
+fn test_tier2_text_library_native() {
+    run_native_test("tier2_functions/text_library", Profile::Default);
+}
+
+/// `traverse_`/`for_` keep the element type and every element.
+#[test]
+fn test_tier2_traverse_elements_native() {
+    run_native_test("tier2_functions/traverse_elements", Profile::Default);
+}
+
+/// `foldr f z` without its container at a user `Foldable`.
+#[test]
+fn test_tier2_foldr_partial_foldable_native() {
+    run_native_test("tier2_functions/foldr_partial_foldable", Profile::Default);
+}
+
 /// `<>`/`mconcat`/`mempty` at `Maybe t` use the element's `<>`.
 #[test]
 fn test_tier2_maybe_semigroup_native() {

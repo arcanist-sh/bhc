@@ -8134,18 +8134,22 @@ impl Builtins {
                     ),
                 ),
             );
-            // traverse_ :: (a -> IO b) -> c -> IO ()
+            // traverse_ :: (Foldable t, Applicative f) => (a -> f b) -> t a -> f ()
+            // The container's element is the function's argument: with an
+            // unrelated `c`, `traverse_ print "ab"` printed numbers (the
+            // element had no type to show at).
             env.register_value(
                 DefId::new(12001),
                 Symbol::intern("traverse_"),
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone(), c.clone()],
+                    vec![f.clone(), t.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(Ty::Var(a.clone()), io_b.clone()),
-                        Ty::fun(Ty::Var(c.clone()), io_unit.clone()),
+                        Ty::fun(t_a.clone(), io_unit.clone()),
                     ),
                 ),
             );
+            let for_t_a = t_a.clone();
             // for :: Applicative f => t a -> (a -> f b) -> f (t b)
             env.register_value(
                 DefId::new(12002),
@@ -8158,14 +8162,14 @@ impl Builtins {
                     ),
                 ),
             );
-            // for_ :: c -> (a -> IO b) -> IO ()
+            // for_ :: (Foldable t, Applicative f) => t a -> (a -> f b) -> f ()
             env.register_value(
                 DefId::new(12003),
                 Symbol::intern("for_"),
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone(), c.clone()],
+                    vec![f.clone(), t.clone(), a.clone(), b.clone()],
                     Ty::fun(
-                        Ty::Var(c.clone()),
+                        for_t_a,
                         Ty::fun(Ty::fun(Ty::Var(a.clone()), io_b), io_unit.clone()),
                     ),
                 ),

@@ -5178,6 +5178,118 @@ impl TyCtxt {
                         ),
                     ),
                 ),
+                // Data.Text: Int -> Char -> Text -> Text — justify*, center
+                "Data.Text.center" => Scheme::mono(Ty::fun(
+                    self.builtins.int_ty.clone(),
+                    Ty::fun(
+                        self.builtins.char_ty.clone(),
+                        Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
+                    ),
+                )),
+                // Data.Text: Int -> Text -> [Text] — chunksOf
+                "Data.Text.chunksOf" => Scheme::mono(Ty::fun(
+                    self.builtins.int_ty.clone(),
+                    Ty::fun(
+                        self.builtins.text_ty.clone(),
+                        Ty::List(Box::new(self.builtins.text_ty.clone())),
+                    ),
+                )),
+                // Data.Text: Text -> [Text] — inits, tails
+                "Data.Text.inits" | "Data.Text.tails" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    Ty::List(Box::new(self.builtins.text_ty.clone())),
+                )),
+                // Data.Text: [Text] -> [Text] — transpose
+                "Data.Text.transpose" => Scheme::mono(Ty::fun(
+                    Ty::List(Box::new(self.builtins.text_ty.clone())),
+                    Ty::List(Box::new(self.builtins.text_ty.clone())),
+                )),
+                // Data.Text: Text -> Text -> [(Char, Char)] — zip
+                "Data.Text.zip" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    Ty::fun(
+                        self.builtins.text_ty.clone(),
+                        Ty::List(Box::new(Ty::Tuple(vec![
+                            self.builtins.char_ty.clone(),
+                            self.builtins.char_ty.clone(),
+                        ]))),
+                    ),
+                )),
+                // Data.Text: (Char -> Char -> Char) -> Text -> Text -> Text — zipWith
+                "Data.Text.zipWith" => Scheme::mono(Ty::fun(
+                    Ty::fun(
+                        self.builtins.char_ty.clone(),
+                        Ty::fun(self.builtins.char_ty.clone(), self.builtins.char_ty.clone()),
+                    ),
+                    Ty::fun(
+                        self.builtins.text_ty.clone(),
+                        Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
+                    ),
+                )),
+                // Data.Text: (Char -> Char -> Char) -> Char -> Text -> Text — scanl
+                "Data.Text.scanl" => Scheme::mono(Ty::fun(
+                    Ty::fun(
+                        self.builtins.char_ty.clone(),
+                        Ty::fun(self.builtins.char_ty.clone(), self.builtins.char_ty.clone()),
+                    ),
+                    Ty::fun(
+                        self.builtins.char_ty.clone(),
+                        Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
+                    ),
+                )),
+                // Data.Text: Text -> Char — maximum, minimum
+                "Data.Text.maximum" | "Data.Text.minimum" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    self.builtins.char_ty.clone(),
+                )),
+                // Data.Text: Char -> Text -> Bool — elem
+                "Data.Text.elem" => Scheme::mono(Ty::fun(
+                    self.builtins.char_ty.clone(),
+                    Ty::fun(self.builtins.text_ty.clone(), self.builtins.bool_ty.clone()),
+                )),
+                // Data.Text: (Char -> Bool) -> Text -> (Text, Text) — partition
+                "Data.Text.partition" => Scheme::mono(Ty::fun(
+                    Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
+                    Ty::fun(
+                        self.builtins.text_ty.clone(),
+                        Ty::Tuple(vec![
+                            self.builtins.text_ty.clone(),
+                            self.builtins.text_ty.clone(),
+                        ]),
+                    ),
+                )),
+                // Data.Text: Text -> Text -> Maybe (Text, Text, Text) — commonPrefixes
+                "Data.Text.commonPrefixes" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    Ty::fun(
+                        self.builtins.text_ty.clone(),
+                        self.builtins.maybe_of(Ty::Tuple(vec![
+                            self.builtins.text_ty.clone(),
+                            self.builtins.text_ty.clone(),
+                            self.builtins.text_ty.clone(),
+                        ])),
+                    ),
+                )),
+                // Data.Text: (a -> Char -> (a, Char)) -> a -> Text -> (a, Text) — mapAccumL
+                "Data.Text.mapAccumL" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(
+                                self.builtins.char_ty.clone(),
+                                Ty::Tuple(vec![Ty::Var(a.clone()), self.builtins.char_ty.clone()]),
+                            ),
+                        ),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(
+                                self.builtins.text_ty.clone(),
+                                Ty::Tuple(vec![Ty::Var(a.clone()), self.builtins.text_ty.clone()]),
+                            ),
+                        ),
+                    ),
+                ),
                 // Data.Text: Text -> Int -> Char — index
                 "Data.Text.index" => Scheme::mono(Ty::fun(
                     self.builtins.text_ty.clone(),

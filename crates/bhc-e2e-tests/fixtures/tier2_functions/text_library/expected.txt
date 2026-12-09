@@ -1,0 +1,26 @@
+("he","llo")
+[("b","anana"),("ban","ana"),("banan","a")]
+("hell","o")
+"***ab**"
+["ab","cd","e"]
+Just ("foo","bar","quux")
+True
+Just '3'
+Just 2
+"cba"
+"abc"
+'b'
+["","a","ab","abc"]
+"ab..."
+"...ab"
+(3,"bcd")
+'o'
+'e'
+("12","ab")
+"accc"
+("he","llo")
+["abc","bc","c",""]
+["ad","be","c"]
+"abcd"
+[('a','x'),('b','y')]
+"bbc"

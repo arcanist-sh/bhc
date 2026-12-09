@@ -4516,6 +4516,12 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// Local bindings named like builtins are the local definitions.
+#[test]
+fn test_tier2_local_shadows_builtin_native() {
+    run_native_test("tier2_functions/local_shadows_builtin", Profile::Default);
+}
+
 /// `||`/`&&` short-circuit; `and`/`or` over comparison results.
 #[test]
 fn test_tier2_short_circuit_bool_native() {

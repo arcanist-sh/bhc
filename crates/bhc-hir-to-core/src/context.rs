@@ -6513,6 +6513,12 @@ impl LowerContext {
     }
 
     /// Whether `def_id` is a top-level value the module being lowered defines.
+    /// Whether `def_id` is a variable bound inside an expression (a `let`/
+    /// `where` binding, a lambda or `case` binder): the checker gives every
+    /// such binder a type in `binder_types`, and no builtin one.
+    pub(crate) fn is_local_binder(&self, def_id: DefId) -> bool {
+        self.binder_types.contains_key(&def_id)
+    }
     pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
         self.local_value_defs.contains(&def_id)
     }

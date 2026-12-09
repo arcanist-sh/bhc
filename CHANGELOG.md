@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A local binding named like a builtin was compiled as the builtin:
+  `caesar n = map shift where shift c = …` used `Data.Bits.shift` and
+  printed an empty string; `where rotate x = …` used `rotate`.
+
 - `||` and `&&` evaluated their right operand even when the left one
   decided: `True || undefined` failed and `f n = n == 0 || f (n - 1)` never
   stopped. They now short-circuit.

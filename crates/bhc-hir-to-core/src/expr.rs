@@ -2456,7 +2456,10 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         if let Some(e) = lower_monad_plus_builtin(ctx, name, def_ref.span) {
             return Ok(e);
         }
-        if !ctx.is_local_value_def(def_ref.def_id) {
+        // A builtin only: neither a top-level definition of this module nor a
+        // local binder (`where shift c = …` in a Caesar cipher was lowered
+        // as Data.Bits' `shift`).
+        if !ctx.is_local_value_def(def_ref.def_id) && !ctx.is_local_binder(def_ref.def_id) {
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
                 return Ok(e);
             }

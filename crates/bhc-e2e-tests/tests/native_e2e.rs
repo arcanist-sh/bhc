@@ -4522,6 +4522,36 @@ fn test_tier2_local_rec_value_group_native() {
     run_native_test("tier2_functions/local_rec_value_group", Profile::Default);
 }
 
+/// `comparing f <> comparing g`: `Semigroup` at functions returning
+/// `Ordering`, and at `Ordering` itself, in both IO models.
+#[test]
+fn test_tier2_comparing_semigroup_native() {
+    run_native_test("tier2_functions/comparing_semigroup", Profile::Default);
+}
+
+/// `Foldable` consumers as values at user containers (`fmap toList m`,
+/// `map sum trees`, `map (any even) trees`) and a `foldMap`-only instance
+/// whose `foldMap` calls `foldMap (foldMap f)`. Closure IO model only: the
+/// instance's `<>` at a polymorphic monoid is not lowered under eager IO.
+#[test]
+fn test_tier2_foldable_consumer_values_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/foldable_consumer_values", Profile::Default);
+}
+
+/// Point-free traversals at a hand-written `Traversable` (`number = traverse
+/// f`, `seqT = sequenceA`) in a user monad and in `Maybe`. Closure IO model
+/// only, where user traversals are dictionary-passed.
+#[test]
+fn test_tier2_traversable_point_free_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/traversable_point_free", Profile::Default);
+}
+
 /// A hand-written `showsPrec` receives the precedence (`showParen`).
 #[test]
 fn test_tier2_shows_prec_hand_written_native() {

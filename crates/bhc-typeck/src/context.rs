@@ -6990,6 +6990,18 @@ impl TyCtxt {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(vec![a.clone()], Ty::fun(list_a.clone(), list_a))
                 }
+                // Data.Foldable.toList :: Foldable t => t a -> [a]. With no
+                // scheme the occurrence took a fresh type, so the elements of
+                // `map toList xss` had no type and `print` showed addresses.
+                "Data.Foldable.toList" => {
+                    let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                    let t = TyVar::new(crate::builtins::BUILTIN_TYVAR_TRAV, star_to_star);
+                    let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(
+                        vec![t, a.clone()],
+                        Ty::fun(t_a, Ty::List(Box::new(Ty::Var(a.clone())))),
+                    )
+                }
                 // toList :: c -> [a] (generic: works for Many, HashMap, Map, Set, etc.)
                 // Using a -> [b] to allow HashMap k v -> [(k, v)] as well as [a] -> [a]
                 "toList" => {

@@ -321,6 +321,16 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A point-free `traverse f`, `mapM f` or `sequenceA` at a hand-written
+  `Traversable` (`number = traverse f`) calls the instance's `traverse`; it
+  walked the tree as a list and crashed.
+- `Foldable` functions used as values at a user container (`fmap toList m`,
+  `map sum trees`, `map (any even) trees`) fold the container; they printed
+  addresses or crashed. `map toList xss` keeps its element type, and a
+  `foldMap` written as `f a <> foldMap (foldMap f) rs` folds every subtree.
+- `<>` combines functions that return `Ordering`, so
+  `sortBy (comparing age <> comparing name)` sorts by age, then name. Under the
+  eager IO model, `<>` at `Ordering` no longer stops compilation.
 - A local recursive group of one value and functions that refer back to it
   (`where a = map f xs; f _ = … a …`) handed out a producer of the value
   instead of the value: `consts 2` printed an address.

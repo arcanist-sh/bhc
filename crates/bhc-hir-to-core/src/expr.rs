@@ -2653,46 +2653,13 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 }
             }
         }
-        // `mappend`/`<>` at Ordering (parsec's `compareErrorPos x y =
-        // Mon.mappend (compare …) (compare …)`): Ordering has no Semigroup
-        // instance registered anywhere, so the occurrence stubbed at runtime.
-        // Synthesize the Ordering semigroup: `\x y -> case x of EQ -> y;
-        // _ -> x`.
+        if let Some(e) = lower_foldable_consumer_value(ctx, name, def_ref)? {
+            return Ok(e);
+        }
+        // `<>` at `Ordering` or at a function into it.
         if matches!(name.as_str(), "mappend" | "<>") {
-            let is_ordering = |t: &Ty| matches!(t, Ty::Con(tc) if tc.name.as_str() == "Ordering");
-            if let Some(Ty::Fun(a, r)) = ctx.resolved_expr_ty_opt(def_ref.span) {
-                if let Ty::Fun(b, res) = r.as_ref() {
-                    if is_ordering(&a) && is_ordering(b) && is_ordering(res) {
-                        let span = def_ref.span;
-                        let x = ctx.fresh_var("$ord_x", Ty::Error, span);
-                        let y = ctx.fresh_var("$ord_y", Ty::Error, span);
-                        let eq_con = DataCon {
-                            name: Symbol::intern("EQ"),
-                            ty_con: TyCon::new(Symbol::intern("Ordering"), Kind::Star),
-                            tag: 1,
-                            arity: 0,
-                        };
-                        let case = core::Expr::Case(
-                            Box::new(core::Expr::Var(x.clone(), span)),
-                            vec![
-                                Alt {
-                                    con: AltCon::DataCon(eq_con),
-                                    binders: vec![],
-                                    rhs: core::Expr::Var(y.clone(), span),
-                                },
-                                Alt {
-                                    con: AltCon::Default,
-                                    binders: vec![],
-                                    rhs: core::Expr::Var(x.clone(), span),
-                                },
-                            ],
-                            Ty::Error,
-                            span,
-                        );
-                        let inner = core::Expr::Lam(y, Box::new(case), span);
-                        return Ok(core::Expr::Lam(x, Box::new(inner), span));
-                    }
-                }
+            if let Some(e) = lower_ordering_semigroup(ctx, def_ref.span) {
+                return Ok(e);
             }
         }
         // A QUALIFIED reference to a monad-family operator inside an instance
@@ -6353,12 +6320,16 @@ fn lower_user_traversal(
     if !io_closure_mode() {
         return Ok(None);
     }
+    // A point-free `label = traverse f` arrives without its container (it
+    // is eta-expanded only after lowering); the container becomes a lambda
+    // parameter. Left to the builtin, the `Tree` was walked as a list.
     let (fn_pos, cont_pos) = match (name.as_str(), args.len()) {
-        ("traverse" | "mapM", 2) => (Some(0), 1),
+        ("traverse" | "mapM", 1 | 2) => (Some(0), 1),
         ("for" | "forM", 2) => (Some(1), 0),
-        ("sequenceA" | "sequence", 1) => (None, 0),
+        ("sequenceA" | "sequence", 0 | 1) => (None, 0),
         _ => return Ok(None),
     };
+    let missing_container = args.len() == cont_pos;
     let container_ty = call_arg_ty(ctx, head_ref, args, cont_pos);
     let Some(Ty::App(con_ty, _)) = container_ty else {
         return Ok(None);
@@ -6410,8 +6381,16 @@ fn lower_user_traversal(
             core::Expr::Lam(v.clone(), Box::new(core::Expr::Var(v, span)), span)
         }
     };
-    let cont = lower_expr(ctx, args[cont_pos])?;
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    if missing_container {
+        let c = ctx.fresh_var("$trav_c", Ty::App(con_ty, Box::new(Ty::Error)), span);
+        let call = app(
+            app(app(core::Expr::Var(method, span), dict), func),
+            core::Expr::Var(c.clone(), span),
+        );
+        return Ok(Some(core::Expr::Lam(c, Box::new(call), span)));
+    }
+    let cont = lower_expr(ctx, args[cont_pos])?;
     Ok(Some(app(
         app(app(core::Expr::Var(method, span), dict), func),
         cont,
@@ -6446,6 +6425,96 @@ fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
         ),
         nullary_var("concat", span),
     ))
+}
+
+/// The `foldMap` of the `Foldable` instance at `con_ty`, if it has one.
+fn user_fold_map_method(ctx: &LowerContext, con_ty: &Ty) -> Option<core::Var> {
+    let fold_map = Symbol::intern("foldMap");
+    ctx.class_registry()
+        .resolve_instance(Symbol::intern("Foldable"), con_ty)
+        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
+        .and_then(|id| ctx.lookup_var(id).cloned())
+}
+
+/// The `Monoid` dictionary a user `foldMap` is called with, at `monoid_ty`.
+fn fold_map_monoid_dict(
+    ctx: &mut LowerContext,
+    monoid_ty: &Ty,
+    head_span: Span,
+    span: Span,
+) -> Option<core::Expr> {
+    let monoid = Symbol::intern("Monoid");
+    let dict = match monoid_ty {
+        Ty::Var(_) => ctx
+            .dict_known_for_var(monoid, monoid_ty, head_span)
+            .or_else(|| ctx.dict_in_scope_or_via_superclass(monoid, head_span)),
+        _ => ctx.resolve_dictionary(
+            &bhc_types::Constraint::new(monoid, monoid_ty.clone(), span),
+            span,
+        ),
+    };
+    dict.or_else(|| list_monoid_dict(monoid_ty, span))
+}
+
+/// `foldMap g` without its container, at a type whose hand-written instance
+/// defines `foldMap`: `\c -> foldMap@T dict g c`. Rose trees write
+/// `foldMap f (Rose a rs) = f a <> foldMap (foldMap f) rs`; the inner
+/// `foldMap f` went to the list builtin, which walked each `Rose` as a cons
+/// cell and kept only the root.
+fn try_lower_user_fold_map_partial(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    g: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    if !io_closure_mode() {
+        return Ok(None);
+    }
+    let Expr::Var(head_ref) = f else {
+        return Ok(None);
+    };
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
+    let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    if !matches!(
+        name.as_str(),
+        "foldMap" | "Data.Foldable.foldMap" | "Prelude.foldMap"
+    ) {
+        return Ok(None);
+    }
+    let Some(Ty::Fun(container_ty, monoid_ty)) = ctx.resolved_expr_ty_opt(span) else {
+        return Ok(None);
+    };
+    let con_ty = match container_ty.as_ref() {
+        Ty::App(con_ty, _) if applied_head_name(con_ty).is_some() => con_ty.as_ref().clone(),
+        _ => return Ok(None),
+    };
+    if matches!(
+        applied_head_name(&con_ty)
+            .map(|n| n.as_str().to_string())
+            .as_deref(),
+        Some("[]" | "List" | "Maybe")
+    ) || !defines_fold_map(ctx, &con_ty)
+    {
+        return Ok(None);
+    }
+    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
+        return Ok(None);
+    };
+    let Some(dict) = fold_map_monoid_dict(ctx, &monoid_ty, head_ref.span, span) else {
+        return Ok(None);
+    };
+    let g = lower_expr(ctx, g)?;
+    let c = ctx.fresh_var("$fold_map_c", container_ty.as_ref().clone(), span);
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let call = app(
+        app(app(core::Expr::Var(method, span), dict), g),
+        core::Expr::Var(c.clone(), span),
+    );
+    Ok(Some(core::Expr::Lam(c, Box::new(call), span)))
 }
 
 /// `foldMap g c` where `c`'s type has a hand-written `Foldable` instance
@@ -6490,13 +6559,7 @@ fn try_lower_user_fold_map(
     ) {
         return Ok(None);
     }
-    let fold_map = Symbol::intern("foldMap");
-    let Some(method) = ctx
-        .class_registry()
-        .resolve_instance(Symbol::intern("Foldable"), &con_ty)
-        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned())
-    else {
+    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
         return Ok(None);
     };
     // The monoid: the call's result type, else `g`'s result type.
@@ -6512,17 +6575,7 @@ fn try_lower_user_fold_map(
     let Some(monoid_ty) = result_ty else {
         return Ok(None);
     };
-    let monoid = Symbol::intern("Monoid");
-    let dict = match &monoid_ty {
-        Ty::Var(_) => ctx
-            .dict_known_for_var(monoid, &monoid_ty, head_ref.span)
-            .or_else(|| ctx.dict_in_scope_or_via_superclass(monoid, head_ref.span)),
-        _ => ctx.resolve_dictionary(
-            &bhc_types::Constraint::new(monoid, monoid_ty.clone(), span),
-            span,
-        ),
-    };
-    let Some(dict) = dict.or_else(|| list_monoid_dict(&monoid_ty, span)) else {
+    let Some(dict) = fold_map_monoid_dict(ctx, &monoid_ty, head_ref.span, span) else {
         return Ok(None);
     };
     let g = lower_expr(ctx, g)?;
@@ -9632,7 +9685,7 @@ fn lower_foldable_consumer(
         // A newtype keeps the builtin, but `toList`'s list still needs its
         // element type (`toList (Bag "xy")` printed `[120,121]`).
         if let ("toList", Ty::App(_, elem_ty)) = (bare, &container_ty) {
-            let call = lower_expr(ctx, &hir::Expr::Var(*head_ref))?;
+            let call = lower_consumer_head(ctx, head_ref)?;
             let arg = lower_expr(ctx, args[0])?;
             let list = core::Expr::App(Box::new(call), Box::new(arg), span);
             return Ok(Some(typed_list(ctx, elem_ty, list, span)));
@@ -9644,7 +9697,7 @@ fn lower_foldable_consumer(
     if bare == "toList" {
         return Ok(Some(list));
     }
-    let mut result = lower_expr(ctx, &hir::Expr::Var(*head_ref))?;
+    let mut result = lower_consumer_head(ctx, head_ref)?;
     let mut list = Some(list);
     for (i, arg) in args.iter().enumerate() {
         let arg_core = match list.take_if(|_| i == container_pos) {
@@ -9654,6 +9707,96 @@ fn lower_foldable_consumer(
         result = core::Expr::App(Box::new(result), Box::new(arg_core), span);
     }
     Ok(Some(result))
+}
+
+thread_local! {
+    /// Set while [`lower_foldable_consumer_value`] lowers the head it wraps,
+    /// so that occurrence takes the ordinary path.
+    static FOLDABLE_VALUE_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The builtin head of a `Foldable` consumer whose container argument is
+/// already its list, lowered without [`lower_foldable_consumer_value`]'s
+/// eta-expansion (which would fold the list a second time as the container).
+fn lower_consumer_head(ctx: &mut LowerContext, head_ref: &DefRef) -> LowerResult<core::Expr> {
+    let prev = FOLDABLE_VALUE_GUARD.with(|g| g.replace(true));
+    let head = lower_expr(ctx, &hir::Expr::Var(*head_ref));
+    FOLDABLE_VALUE_GUARD.with(|g| g.set(prev));
+    head
+}
+
+/// A `Foldable` consumer used as a value (`fmap toList m`, `map sum trees`,
+/// `any even` passed on) at a non-list container: `\a1..an -> head a1 ..
+/// (list an) ..`, the container replaced by its list as
+/// [`lower_foldable_consumer`] does for a saturated call. As a bare value the
+/// builtin walked a `Tree` as a cons cell: `fmap toList (Just t)` printed an
+/// address and `fmap sum (Just t)` crashed.
+fn lower_foldable_consumer_value(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    def_ref: &DefRef,
+) -> LowerResult<Option<core::Expr>> {
+    if FOLDABLE_VALUE_GUARD.with(std::cell::Cell::get) || ctx.is_local_value_def(def_ref.def_id) {
+        return Ok(None);
+    }
+    let bare = match name.as_str().rsplit_once('.') {
+        None => name.as_str(),
+        Some(("Prelude" | "Data.Foldable" | "Data.List" | "Data.OldList" | "GHC.List", op)) => op,
+        Some(_) => return Ok(None),
+    };
+    let (arity, container_pos) = match bare {
+        "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" => (1, 0),
+        "elem" | "notElem" | "any" | "all" | "concatMap" | "find" => (2, 1),
+        "maximumBy" | "minimumBy" | "foldr1" | "foldl1" => (2, 1),
+        "foldl" | "foldl'" => (3, 2),
+        _ => return Ok(None),
+    };
+    let span = def_ref.span;
+    let Some(mut occ) = ctx.resolved_expr_ty_opt(span) else {
+        return Ok(None);
+    };
+    let mut param_tys = Vec::with_capacity(arity);
+    for _ in 0..arity {
+        let Ty::Fun(p, r) = occ else {
+            return Ok(None);
+        };
+        param_tys.push(*p);
+        occ = *r;
+    }
+    let container_ty = param_tys[container_pos].clone();
+    if !is_foldable_non_list(&container_ty) {
+        return Ok(None);
+    }
+    let params: Vec<_> = param_tys
+        .into_iter()
+        .map(|t| ctx.fresh_var("$fold_arg", t, span))
+        .collect();
+    let container = core::Expr::Var(params[container_pos].clone(), span);
+    let Some(list) = foldable_list(ctx, &container_ty, container, span) else {
+        return Ok(None);
+    };
+    let body = if bare == "toList" {
+        match &container_ty {
+            Ty::App(_, elem_ty) => typed_list(ctx, &elem_ty.clone(), list, span),
+            _ => list,
+        }
+    } else {
+        let mut call = lower_consumer_head(ctx, def_ref)?;
+        let mut list = Some(list);
+        for (i, p) in params.iter().enumerate() {
+            let a = match list.take_if(|_| i == container_pos) {
+                Some(l) => l,
+                None => core::Expr::Var(p.clone(), span),
+            };
+            call = core::Expr::App(Box::new(call), Box::new(a), span);
+        }
+        call
+    };
+    let lam = params
+        .into_iter()
+        .rev()
+        .fold(body, |acc, p| core::Expr::Lam(p, Box::new(acc), span));
+    Ok(Some(lam))
 }
 
 /// `foldr f z c` over a type with a hand-written `Foldable` instance: that
@@ -11760,6 +11903,9 @@ fn lower_app(
     }
 
     if let Some(result) = try_lower_user_fold_map(ctx, f, x, span)? {
+        return Ok(result);
+    }
+    if let Some(result) = try_lower_user_fold_map_partial(ctx, f, x, span)? {
         return Ok(result);
     }
     if let Some(result) = try_lower_shows_prec(ctx, f, x, span)? {
@@ -15659,4 +15805,98 @@ fn lower_eq_ord_at_type_var(
         Box::new(selected),
         span,
     ))
+}
+
+/// `<>`/`mappend` at `Ordering` or at a function returning `Ordering`.
+///
+/// No `Semigroup Ordering` instance is registered anywhere (parsec's
+/// `compareErrorPos x y = mappend (compare …) (compare …)` stubbed), and
+/// neither is `Semigroup b => Semigroup (a -> b)`, the instance behind
+/// `sortBy (comparing age <> comparing name)`. Synthesizes
+/// `\x y -> case x of EQ -> y; _ -> x` at `Ordering`, and
+/// `\f g x1..xn -> let o = f x1..xn in case o of EQ -> g x1..xn; _ -> o` at
+/// an n-ary function into `Ordering`.
+///
+/// The element type comes from the operator's own `t -> t -> t` type. Under
+/// the eager IO model an infix operator shares its application's span, so
+/// the recorded type is the application's result, which for `<>` is `t`
+/// itself.
+fn lower_ordering_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let is_ordering = |t: &Ty| matches!(t, Ty::Con(tc) if tc.name.as_str() == "Ordering");
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let elem = match &occ {
+        Ty::Fun(a, r) => match r.as_ref() {
+            Ty::Fun(b, res) if a.as_ref() == b.as_ref() && b.as_ref() == res.as_ref() => {
+                Some(a.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+    .or_else(|| (!io_closure_mode()).then(|| occ.clone()))?;
+    let mut arity = 0usize;
+    let mut cur: &Ty = &elem;
+    while let Ty::Fun(_, r) = cur {
+        arity += 1;
+        cur = r.as_ref();
+    }
+    if !is_ordering(cur) {
+        return None;
+    }
+    let eq_con = DataCon {
+        name: Symbol::intern("EQ"),
+        ty_con: TyCon::new(Symbol::intern("Ordering"), Kind::Star),
+        tag: 1,
+        arity: 0,
+    };
+    let pick = |scrut: core::Var, on_eq: core::Expr| {
+        core::Expr::Case(
+            Box::new(core::Expr::Var(scrut.clone(), span)),
+            vec![
+                Alt {
+                    con: AltCon::DataCon(eq_con.clone()),
+                    binders: vec![],
+                    rhs: on_eq,
+                },
+                Alt {
+                    con: AltCon::Default,
+                    binders: vec![],
+                    rhs: core::Expr::Var(scrut, span),
+                },
+            ],
+            Ty::Error,
+            span,
+        )
+    };
+    let f = ctx.fresh_var("$ord_x", Ty::Error, span);
+    let g = ctx.fresh_var("$ord_y", Ty::Error, span);
+    if arity == 0 {
+        let case = pick(f.clone(), core::Expr::Var(g.clone(), span));
+        let inner = core::Expr::Lam(g, Box::new(case), span);
+        return Some(core::Expr::Lam(f, Box::new(inner), span));
+    }
+    let xs: Vec<_> = (0..arity)
+        .map(|_| ctx.fresh_var("$ordf_x", Ty::Error, span))
+        .collect();
+    let apply = |h: &core::Var| {
+        xs.iter().fold(core::Expr::Var(h.clone(), span), |acc, x| {
+            core::Expr::App(
+                Box::new(acc),
+                Box::new(core::Expr::Var(x.clone(), span)),
+                span,
+            )
+        })
+    };
+    let o = ctx.fresh_var("$ordf_o", Ty::Error, span);
+    let case = pick(o.clone(), apply(&g));
+    let mut lam = core::Expr::Let(
+        Box::new(Bind::NonRec(o, Box::new(apply(&f)))),
+        Box::new(case),
+        span,
+    );
+    for x in xs.iter().rev() {
+        lam = core::Expr::Lam(x.clone(), Box::new(lam), span);
+    }
+    lam = core::Expr::Lam(g, Box::new(lam), span);
+    Some(core::Expr::Lam(f, Box::new(lam), span))
 }

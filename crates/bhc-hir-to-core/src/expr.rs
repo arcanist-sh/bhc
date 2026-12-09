@@ -9203,7 +9203,33 @@ fn try_lower_shows_prec(
             .class_registry()
             .resolve_instance(show_class, &x_ty)
             .is_some_and(|(inst, _)| inst.methods.contains_key(&shows_prec));
-    let user_method = if has_user_method {
+    // An unconstrained instance's own `showsPrec`, called directly: the
+    // dictionary `resolve_method_at_concrete_type` builds for `Show` at a
+    // concrete type is the descriptor one, whose `showsPrec` dropped the
+    // precedence (`showParen (p > 6)` never parenthesised).
+    let direct_method = if has_user_method {
+        let registry = ctx.class_registry();
+        registry
+            .resolve_instance(show_class, &x_ty)
+            // No context dictionary to pass: an unconstrained instance, or a
+            // context the instance's methods take no parameter for (`Show a
+            // =>` of `instance Show (T a)` — its recursive `showsPrec 6 b` at
+            // `T a` otherwise had no `Show a` dictionary in scope and fell to
+            // the unknown type's descriptor).
+            .filter(|(inst, _)| {
+                inst.instance_constraints
+                    .iter()
+                    .all(|c| !registry.instance_context_needs_dict_param(show_class, c.class))
+            })
+            .and_then(|(inst, _)| inst.methods.get(&shows_prec).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())
+            .map(|v| core::Expr::Var(v, span))
+    } else {
+        None
+    };
+    let user_method = if direct_method.is_some() {
+        direct_method
+    } else if has_user_method {
         ctx.resolve_method_at_concrete_type(shows_prec, show_class, &x_ty, span)
     } else {
         None

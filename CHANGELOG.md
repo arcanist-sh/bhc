@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A hand-written `showsPrec` never received the precedence it was called at:
+  `showsPrec 7 (A (N 1) (N 2)) ""` and `print (M (A …) …)` printed `1 + 2 *
+  3` without the parentheses `showParen (p > 6)` asks for. The instance's own
+  method is now called.
+
 - A local binding named like a builtin was compiled as the builtin:
   `caesar n = map shift where shift c = …` used `Data.Bits.shift` and
   printed an empty string; `where rotate x = …` used `rotate`.

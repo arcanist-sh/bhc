@@ -4516,6 +4516,12 @@ fn test_tier2_list_monad_then_native() {
     run_native_test("tier2_functions/list_monad_then", Profile::Default);
 }
 
+/// A hand-written `showsPrec` receives the precedence (`showParen`).
+#[test]
+fn test_tier2_shows_prec_hand_written_native() {
+    run_native_test("tier2_functions/shows_prec_hand_written", Profile::Default);
+}
+
 /// Local bindings named like builtins are the local definitions.
 #[test]
 fn test_tier2_local_shadows_builtin_native() {

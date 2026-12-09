@@ -1959,6 +1959,27 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
                 v.name = Symbol::intern(&format!("Data.ByteString.{op}"));
             }
         }
+        // The `IntMap` functions that are their `Data.Map` namesakes at `Int`
+        // keys (one runtime representation; typeck's `INTMAP_VIA_MAP`).
+        if let Some(op) = v.name.as_str().strip_prefix("Data.IntMap.") {
+            if matches!(
+                op,
+                "fromListWith"
+                    | "alter"
+                    | "foldrWithKey"
+                    | "unions"
+                    | "notMember"
+                    | "filterWithKey"
+                    | "mapMaybe"
+                    | "mapMaybeWithKey"
+                    | "toDescList"
+                    | "intersectionWith"
+                    | "unionWithKey"
+                    | "differenceWith"
+            ) {
+                v.name = Symbol::intern(&format!("Data.Map.{op}"));
+            }
+        }
         if v.name.as_str() == "Data.ByteString.map" {
             return Ok(bytestring_map(ctx, def_ref.span));
         }

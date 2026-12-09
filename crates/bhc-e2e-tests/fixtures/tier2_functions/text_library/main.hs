@@ -30,3 +30,4 @@ main = do
   print (T.unfoldr (\n -> if n > 3 then Nothing else Just (toEnum (n+97), n+1)) (0::Int))
   print (T.zip "ab" "xyz")
   print (T.zipWith max "abc" "bba")
+  print (T.compareLength "abcd" 2, T.compareLength "ab" 2, T.compareLength "" 1)

@@ -321,6 +321,21 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.Map`'s `split`, `splitLookup`, `insertWithKey`, `insertLookupWithKey`,
+  `adjustWithKey`, `updateLookupWithKey`, `mapKeysWith`, `mapAccum`,
+  `mapAccumWithKey`, `lookupIndex`, `findIndex`, `take`, `drop`, `splitAt`,
+  `deleteAt`, `fromSet`, `fromListWithKey`, `partitionWithKey`, `mapEither`,
+  `spanAntitone`, `takeWhileAntitone` and `dropWhileAntitone` compile and
+  run; `differenceWith`, `keysSet` and `mapMaybeWithKey` print their results
+  (they printed addresses).
+- `Data.IntMap`'s `fromListWith`, `alter`, `foldrWithKey`, `unions`,
+  `notMember`, `findMin`/`findMax`, `deleteMin`/`deleteMax`, `partition`,
+  `insertWithKey`, `lookupMin`/`lookupMax`, `lookupLT` and the other
+  neighbour lookups, `splitLookup`, `minViewWithKey` and the rest of the
+  `Data.Map` API above work at `IntMap`; they were not in scope or did not
+  compile.
+- `Data.Text.compareLength` is `Text -> Int -> Ordering`; it was typed as
+  `length`, so no use of it type-checked.
 - A `Semigroup s =>` or `Monoid m =>` function used at `Maybe t` combines
   two `Just`s with the element's `<>`; it aborted, or crashed reading a
   `Monoid (Maybe a)` dictionary that did not exist.

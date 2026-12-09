@@ -3190,6 +3190,20 @@ impl TyCtxt {
             } else {
                 raw_name
             };
+            // An `IntMap` function the IntMap schemes below do not list takes
+            // `Data.Map`'s scheme at `Int` keys: hir-to-core lowers it as the
+            // `Map` one (the two share a runtime representation).
+            let via_map = raw_name
+                .strip_prefix("Data.IntMap.")
+                .filter(|op| INTMAP_VIA_MAP.contains(op));
+            let map_name;
+            let name = match via_map {
+                Some(op) => {
+                    map_name = format!("Data.Map.{op}");
+                    map_name.as_str()
+                }
+                None => name,
+            };
             // `Set e`, as `Data.Set.fromList` and the other Set schemes
             // below spell it.
             let set_of = |elem: Ty| {
@@ -4962,9 +4976,15 @@ impl TyCtxt {
                     self.builtins.bool_ty.clone(),
                 )),
                 // Data.Text: Text -> Int
-                "Data.Text.length" | "Data.Text.compareLength" => Scheme::mono(Ty::fun(
+                "Data.Text.length" => Scheme::mono(Ty::fun(
                     self.builtins.text_ty.clone(),
                     self.builtins.int_ty.clone(),
+                )),
+                // Data.Text: Text -> Int -> Ordering — compareLength (it was
+                // typed as `length`, so every use was a type error)
+                "Data.Text.compareLength" => Scheme::mono(Ty::fun(
+                    self.builtins.text_ty.clone(),
+                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.ordering_ty.clone()),
                 )),
                 // Data.Text: Text -> Char
                 "Data.Text.head" | "Data.Text.last" => Scheme::mono(Ty::fun(
@@ -6561,6 +6581,150 @@ impl TyCtxt {
                     };
                     Scheme::poly(vec![a.clone(), b.clone()], ty)
                 }
+                // The rest of the `Data.Map` API hir-to-core writes over the
+                // entry list (`list_library::more_map_fns`), and three the
+                // backend has whose scheme was a permissive `a -> b` (their
+                // results printed as addresses). `a` is the key, `b` the value.
+                "Data.Map.split"
+                | "Data.Map.splitLookup"
+                | "Data.Map.insertWithKey"
+                | "Data.Map.insertLookupWithKey"
+                | "Data.Map.adjustWithKey"
+                | "Data.Map.updateLookupWithKey"
+                | "Data.Map.mapKeysWith"
+                | "Data.Map.mapAccum"
+                | "Data.Map.mapAccumWithKey"
+                | "Data.Map.lookupIndex"
+                | "Data.Map.findIndex"
+                | "Data.Map.take"
+                | "Data.Map.drop"
+                | "Data.Map.splitAt"
+                | "Data.Map.deleteAt"
+                | "Data.Map.fromSet"
+                | "Data.Map.fromListWithKey"
+                | "Data.Map.partitionWithKey"
+                | "Data.Map.mapEither"
+                | "Data.Map.spanAntitone"
+                | "Data.Map.takeWhileAntitone"
+                | "Data.Map.dropWhileAntitone"
+                | "Data.Map.differenceWith"
+                | "Data.Map.keysSet"
+                | "Data.Map.mapMaybeWithKey" => {
+                    let star2 = Kind::Arrow(
+                        Box::new(Kind::Star),
+                        Box::new(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                    );
+                    let map_of = |k: Ty, v: Ty| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con(TyCon::new(Symbol::intern("Map"), star2.clone()))),
+                                Box::new(k),
+                            )),
+                            Box::new(v),
+                        )
+                    };
+                    let c = TyVar::new_star(0xFFFF_0A01);
+                    let d = TyVar::new_star(0xFFFF_0A02);
+                    let (k, v, w, x) = (
+                        Ty::Var(a.clone()),
+                        Ty::Var(b.clone()),
+                        Ty::Var(c.clone()),
+                        Ty::Var(d.clone()),
+                    );
+                    let m = map_of(k.clone(), v.clone());
+                    let int = self.builtins.int_ty.clone();
+                    let bool_ty = self.builtins.bool_ty.clone();
+                    let maybe = |t: Ty| self.builtins.maybe_of(t);
+                    let pair = |l: Ty, r: Ty| Ty::Tuple(vec![l, r]);
+                    let f = Ty::fun;
+                    let set_k = Ty::App(
+                        Box::new(Ty::Con(TyCon::new(
+                            Symbol::intern("Set"),
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ))),
+                        Box::new(k.clone()),
+                    );
+                    let either = |l: Ty, r: Ty| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con(TyCon::new(Symbol::intern("Either"), star2.clone()))),
+                                Box::new(l),
+                            )),
+                            Box::new(r),
+                        )
+                    };
+                    let combine = f(k.clone(), f(v.clone(), f(v.clone(), v.clone())));
+                    let ty = match &name["Data.Map.".len()..] {
+                        "split" => f(k.clone(), f(m.clone(), pair(m.clone(), m.clone()))),
+                        "splitLookup" => f(
+                            k.clone(),
+                            f(m.clone(), Ty::Tuple(vec![m.clone(), maybe(v.clone()), m.clone()])),
+                        ),
+                        "insertWithKey" => f(combine, f(k.clone(), f(v.clone(), f(m.clone(), m.clone())))),
+                        "insertLookupWithKey" => f(
+                            combine,
+                            f(k.clone(), f(v.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone())))),
+                        ),
+                        "adjustWithKey" => f(
+                            f(k.clone(), f(v.clone(), v.clone())),
+                            f(k.clone(), f(m.clone(), m.clone())),
+                        ),
+                        "updateLookupWithKey" => f(
+                            f(k.clone(), f(v.clone(), maybe(v.clone()))),
+                            f(k.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone()))),
+                        ),
+                        "mapKeysWith" => f(
+                            f(v.clone(), f(v.clone(), v.clone())),
+                            f(f(k.clone(), w.clone()), f(m.clone(), map_of(w.clone(), v.clone()))),
+                        ),
+                        "mapAccum" => f(
+                            f(w.clone(), f(v.clone(), pair(w.clone(), x.clone()))),
+                            f(w.clone(), f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone())))),
+                        ),
+                        "mapAccumWithKey" => f(
+                            f(w.clone(), f(k.clone(), f(v.clone(), pair(w.clone(), x.clone())))),
+                            f(w.clone(), f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone())))),
+                        ),
+                        "lookupIndex" => f(k.clone(), f(m.clone(), maybe(int.clone()))),
+                        "findIndex" => f(k.clone(), f(m.clone(), int.clone())),
+                        "take" | "drop" | "deleteAt" => f(int.clone(), f(m.clone(), m.clone())),
+                        "splitAt" => f(int.clone(), f(m.clone(), pair(m.clone(), m.clone()))),
+                        "fromSet" => f(f(k.clone(), v.clone()), f(set_k.clone(), m.clone())),
+                        "fromListWithKey" => f(
+                            combine,
+                            f(Ty::List(Box::new(pair(k.clone(), v.clone()))), m.clone()),
+                        ),
+                        "partitionWithKey" => f(
+                            f(k.clone(), f(v.clone(), bool_ty.clone())),
+                            f(m.clone(), pair(m.clone(), m.clone())),
+                        ),
+                        "mapEither" => f(
+                            f(v.clone(), either(w.clone(), x.clone())),
+                            f(
+                                m.clone(),
+                                pair(map_of(k.clone(), w.clone()), map_of(k.clone(), x.clone())),
+                            ),
+                        ),
+                        "spanAntitone" => f(
+                            f(k.clone(), bool_ty.clone()),
+                            f(m.clone(), pair(m.clone(), m.clone())),
+                        ),
+                        "takeWhileAntitone" | "dropWhileAntitone" => {
+                            f(f(k.clone(), bool_ty.clone()), f(m.clone(), m.clone()))
+                        }
+                        "differenceWith" => f(
+                            f(v.clone(), f(w.clone(), maybe(v.clone()))),
+                            f(m.clone(), f(map_of(k.clone(), w.clone()), m.clone())),
+                        ),
+                        "keysSet" => f(m.clone(), set_k),
+                        // mapMaybeWithKey
+                        _ => f(
+                            f(k.clone(), f(v.clone(), maybe(w.clone()))),
+                            f(m.clone(), map_of(k.clone(), w.clone())),
+                        ),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone(), c, d], ty)
+                }
                 "Data.Map.alter" => {
                     // alter :: Ord k => (Maybe v -> Maybe v) -> k -> Map k v -> Map k v
                     let map_con = TyCon::new(
@@ -6721,11 +6885,7 @@ impl TyCtxt {
                     };
                     Scheme::poly(vec![v, r, k], body)
                 }
-                "Data.Map.differenceWith"
-                | "Data.Map.unionWithKey"
-                | "Data.Map.mapKeys"
-                | "Data.Map.keysSet"
-                | "Data.Map.mapMaybeWithKey" => {
+                "Data.Map.unionWithKey" | "Data.Map.mapKeys" => {
                     // Permissive fallback: a -> b
                     Scheme::poly(
                         vec![a.clone(), b.clone()],
@@ -9648,6 +9808,15 @@ impl TyCtxt {
             // strict, `LC.unpack` of an `L.ByteString` could not check. The
             // lazy Text encodings likewise (pandoc's App decodes a PDF
             // program's lazy output with `TE.decodeUtf8With`).
+            let scheme = if via_map.is_some() {
+                Scheme {
+                    vars: scheme.vars.clone(),
+                    constraints: scheme.constraints.clone(),
+                    ty: intmap_of_map(&scheme.ty),
+                }
+            } else {
+                scheme
+            };
             let scheme = if raw_name.starts_with("Data.ByteString.Lazy.Char8.")
                 || raw_name.starts_with("Data.Text.Lazy.Encoding.")
             {
@@ -12618,4 +12787,110 @@ fn replace_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
         Ty::Forall(vs, b) => Ty::Forall(vs.clone(), Box::new(replace_ty(b, from, to))),
         other => other.clone(),
     }
+}
+
+/// The `Data.IntMap` functions typed (and lowered) as their `Data.Map`
+/// namesakes at `Int` keys.
+pub(crate) const INTMAP_VIA_MAP: &[&str] = &[
+    "fromListWith",
+    "alter",
+    "foldrWithKey",
+    "unions",
+    "notMember",
+    "filterWithKey",
+    "mapMaybe",
+    "mapMaybeWithKey",
+    "toDescList",
+    "intersectionWith",
+    "unionWithKey",
+    "differenceWith",
+    "insertWithKey",
+    "insertLookupWithKey",
+    "adjustWithKey",
+    "updateLookupWithKey",
+    "lookupMin",
+    "lookupMax",
+    "findMin",
+    "findMax",
+    "deleteMin",
+    "deleteMax",
+    "minView",
+    "maxView",
+    "minViewWithKey",
+    "maxViewWithKey",
+    "partition",
+    "lookupLT",
+    "lookupGT",
+    "lookupLE",
+    "lookupGE",
+    "split",
+    "splitLookup",
+    "partitionWithKey",
+    "mapEither",
+    "mapAccum",
+    "mapAccumWithKey",
+    "fromListWithKey",
+    "unionsWith",
+];
+
+/// `ty` with every `Map k v` an `IntMap v` and the keys `Int`.
+fn intmap_of_map(ty: &Ty) -> Ty {
+    fn keys(ty: &Ty, out: &mut Vec<Ty>) {
+        match ty {
+            Ty::App(f, v) => {
+                if let Ty::App(c, k) = f.as_ref() {
+                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
+                        out.push(k.as_ref().clone());
+                    }
+                }
+                keys(f, out);
+                keys(v, out);
+            }
+            Ty::Fun(a, b) => {
+                keys(a, out);
+                keys(b, out);
+            }
+            Ty::List(e) => keys(e, out),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| keys(t, out)),
+            _ => {}
+        }
+    }
+    fn rewrite(ty: &Ty, key_vars: &[TyVar]) -> Ty {
+        match ty {
+            Ty::Var(v) if key_vars.contains(v) => {
+                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))
+            }
+            Ty::App(f, v) => {
+                if let Ty::App(c, _) = f.as_ref() {
+                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
+                        return Ty::App(
+                            Box::new(Ty::Con(TyCon::new(
+                                Symbol::intern("IntMap"),
+                                Kind::star_to_star(),
+                            ))),
+                            Box::new(rewrite(v, key_vars)),
+                        );
+                    }
+                }
+                Ty::App(
+                    Box::new(rewrite(f, key_vars)),
+                    Box::new(rewrite(v, key_vars)),
+                )
+            }
+            Ty::Fun(a, b) => Ty::fun(rewrite(a, key_vars), rewrite(b, key_vars)),
+            Ty::List(e) => Ty::List(Box::new(rewrite(e, key_vars))),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| rewrite(t, key_vars)).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut found = Vec::new();
+    keys(ty, &mut found);
+    let key_vars: Vec<TyVar> = found
+        .into_iter()
+        .filter_map(|k| match k {
+            Ty::Var(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    rewrite(ty, &key_vars)
 }

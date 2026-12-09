@@ -663,13 +663,25 @@ pub(crate) fn lower_map_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> 
         return None;
     }
     let name = ctx.lookup_var(def_ref.def_id)?.name;
-    let base = name.as_str().strip_prefix("Data.Map.")?;
+    let base = name
+        .as_str()
+        .strip_prefix("Data.Map.")
+        .or_else(|| name.as_str().strip_prefix("Data.IntMap."))?;
     let arity = match base {
         "foldr'" => 3,
         "partition" | "elemAt" | "restrictKeys" | "withoutKeys" | "unionsWith" | "lookupLT"
         | "lookupGT" | "lookupLE" | "lookupGE" => 2,
         "lookupMin" | "lookupMax" | "findMin" | "findMax" | "deleteMin" | "deleteMax"
         | "minView" | "maxView" | "minViewWithKey" | "maxViewWithKey" => 1,
+        "insertWithKey" | "insertLookupWithKey" => 4,
+        "adjustWithKey"
+        | "mapKeysWith"
+        | "mapAccum"
+        | "mapAccumWithKey"
+        | "updateLookupWithKey" => 3,
+        "split" | "splitLookup" | "lookupIndex" | "findIndex" | "take" | "drop" | "splitAt"
+        | "fromSet" | "partitionWithKey" | "mapEither" | "spanAntitone" | "takeWhileAntitone"
+        | "dropWhileAntitone" | "deleteAt" | "fromListWithKey" => 2,
         _ => return None,
     };
     let span = def_ref.span;
@@ -684,9 +696,15 @@ pub(crate) fn lower_map_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> 
     let map_ty = match base {
         "restrictKeys" | "withoutKeys" => params[0].clone(),
         "unionsWith" => elem_of(&params[1]),
+        "fromSet" | "fromListWithKey" => result.clone(),
         _ => params[arity - 1].clone(),
     };
     let (key, val) = match &map_ty {
+        // `IntMap v`: the keys are `Int`.
+        Ty::App(f, v) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "IntMap") => (
+            Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+            v.as_ref().clone(),
+        ),
         Ty::App(f, v) => match f.as_ref() {
             Ty::App(c, k)
                 if matches!(c.as_ref(), Ty::Con(con)
@@ -916,21 +934,493 @@ pub(crate) fn lower_map_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> 
                 ],
             )
         }
-        _ => return None,
+        _ => {
+            return more_map_fns(
+                ctx,
+                &b,
+                base,
+                &vars,
+                &params,
+                &result,
+                MapTys {
+                    map: map_ty.clone(),
+                    key: key.clone(),
+                    val: val.clone(),
+                },
+            )
+            .map(|body| {
+                let body = typed_result(ctx, &b, base, &result, body);
+                b.lam(vars.clone(), body)
+            });
+        }
     };
     // The result let-bound at its type when it is ground: `show` reads the
     // pair's and the `Maybe`'s element types from it.
-    let body = if result.free_vars().is_empty() && !matches!(result, Ty::Error) {
-        let r = ctx.fresh_var(&format!("$map_{base}_result"), result.clone(), span);
+    let body = typed_result(ctx, &b, base, &result, body);
+    Some(b.lam(vars, body))
+}
+
+/// `body` let-bound at `result` when that is ground.
+fn typed_result(
+    ctx: &mut LowerContext,
+    b: &Build,
+    base: &str,
+    result: &Ty,
+    body: core::Expr,
+) -> core::Expr {
+    if result.free_vars().is_empty() && !matches!(result, Ty::Error) {
+        let r = ctx.fresh_var(&format!("$map_{base}_result"), result.clone(), b.span);
         core::Expr::Let(
             Box::new(Bind::NonRec(r.clone(), Box::new(body))),
             Box::new(b.var(&r)),
-            span,
+            b.span,
         )
     } else {
         body
+    }
+}
+
+/// The map, key and value types of a [`more_map_fns`] occurrence.
+struct MapTys {
+    map: Ty,
+    key: Ty,
+    val: Ty,
+}
+
+/// The rest of `Data.Map`'s API, over the ascending entry list:
+///
+/// ```text
+/// split k m             = (fromList [e | e <- l, fst e < k], fromList [e | e <- l, fst e > k])
+/// splitLookup k m       = (.., lookup k m, ..)
+/// insertWithKey f k v m = insertWith (f k) k v m
+/// adjustWithKey f k m   = adjust (f k) k m
+/// mapKeysWith c f m     = fromListWith c [(f k, v) | (k, v) <- l]
+/// take/drop/splitAt n   = over l
+/// ...
+/// ```
+#[allow(clippy::too_many_arguments)]
+fn more_map_fns(
+    ctx: &mut LowerContext,
+    b: &Build,
+    base: &str,
+    vars: &[Var],
+    params: &[Ty],
+    result: &Ty,
+    tys: MapTys,
+) -> Option<core::Expr> {
+    let span = b.span;
+    let MapTys {
+        map: map_ty,
+        key,
+        val,
+    } = tys;
+    let p = |i: usize| b.var(&vars[i]);
+    let pair_ty = Ty::Tuple(vec![key.clone(), val.clone()]);
+    let pairs_ty = Ty::List(Box::new(pair_ty.clone()));
+    let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    // The ascending entries of a map expression.
+    let listing = |m: core::Expr| {
+        b.app(
+            b.typed_named(
+                "Data.Map.toAscList",
+                Ty::fun(map_ty.clone(), pairs_ty.clone()),
+            ),
+            [m],
+        )
     };
-    Some(b.lam(vars, body))
+    // A map of type `at` from its entry list.
+    let from_list_at = |at: &Ty, list: core::Expr| {
+        let entries = match at {
+            Ty::App(f, v) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "IntMap") => {
+                Ty::List(Box::new(Ty::Tuple(vec![
+                    Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                    v.as_ref().clone(),
+                ])))
+            }
+            Ty::App(f, v) => match f.as_ref() {
+                Ty::App(_, k) => Ty::List(Box::new(Ty::Tuple(vec![
+                    k.as_ref().clone(),
+                    v.as_ref().clone(),
+                ]))),
+                _ => Ty::Error,
+            },
+            _ => Ty::Error,
+        };
+        b.app(
+            b.typed_named("Data.Map.fromList", Ty::fun(entries, at.clone())),
+            [list],
+        )
+    };
+    let from_list = |list: core::Expr| from_list_at(&map_ty, list);
+    // `\(k, v) -> body k v` over an entry.
+    let on_entry =
+        |ctx: &mut LowerContext, body: &dyn Fn(&Build, core::Expr, core::Expr) -> core::Expr| {
+            let e = ctx.fresh_var("$map_e", pair_ty.clone(), span);
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let rhs = body(b, b.var(&k), b.var(&v));
+            b.lam(
+                vec![e.clone()],
+                b.case(
+                    b.var(&e),
+                    vec![Build::alt("(,)", "(,)", 0, vec![k, v], rhs)],
+                ),
+            )
+        };
+    let typed_list_fn = |name: &str, pred_ty: Ty| {
+        b.typed_named(
+            name,
+            Ty::fun(pred_ty, Ty::fun(pairs_ty.clone(), pairs_ty.clone())),
+        )
+    };
+    let entry_pred = Ty::fun(pair_ty.clone(), bool_ty.clone());
+    let key_cmp = |op: &str, k: core::Expr, against: core::Expr| {
+        b.app(
+            b.typed_named(
+                op,
+                Ty::fun(key.clone(), Ty::fun(key.clone(), bool_ty.clone())),
+            ),
+            [k, against],
+        )
+    };
+    let tuple_part = |i: usize| match result {
+        Ty::Tuple(ts) => ts.get(i).cloned().unwrap_or(Ty::Error),
+        _ => Ty::Error,
+    };
+    Some(match base {
+        "split" | "splitLookup" => {
+            let k0 = vars[0].clone();
+            let below = on_entry(ctx, &|_, k, _| {
+                key_cmp("<", k, core::Expr::Var(k0.clone(), span))
+            });
+            let above = on_entry(ctx, &|_, k, _| {
+                key_cmp(">", k, core::Expr::Var(k0.clone(), span))
+            });
+            let lo = from_list(b.app(
+                typed_list_fn("filter", entry_pred.clone()),
+                [below, listing(p(1))],
+            ));
+            let hi = from_list(b.app(
+                typed_list_fn("filter", entry_pred.clone()),
+                [above, listing(p(1))],
+            ));
+            if base == "split" {
+                b.tuple(vec![lo, hi])
+            } else {
+                let found = b.app(
+                    b.typed_named(
+                        "Data.Map.lookup",
+                        Ty::fun(key.clone(), Ty::fun(map_ty.clone(), tuple_part(1))),
+                    ),
+                    [p(0), p(1)],
+                );
+                b.tuple(vec![lo, found, hi])
+            }
+        }
+        "insertWithKey" => b.call(
+            "Data.Map.insertWith",
+            [b.app(p(0), [p(1)]), p(1), p(2), p(3)],
+        ),
+        "insertLookupWithKey" => b.tuple(vec![
+            b.app(
+                b.typed_named(
+                    "Data.Map.lookup",
+                    Ty::fun(key.clone(), Ty::fun(map_ty.clone(), tuple_part(0))),
+                ),
+                [p(1), p(3)],
+            ),
+            b.call(
+                "Data.Map.insertWith",
+                [b.app(p(0), [p(1)]), p(1), p(2), p(3)],
+            ),
+        ]),
+        "adjustWithKey" => b.call("Data.Map.adjust", [b.app(p(0), [p(1)]), p(1), p(2)]),
+        "updateLookupWithKey" => {
+            let old = ctx.fresh_var("$map_old", val.clone(), span);
+            let new = ctx.fresh_var("$map_new", val.clone(), span);
+            let looked = b.app(
+                b.typed_named(
+                    "Data.Map.lookup",
+                    Ty::fun(key.clone(), Ty::fun(map_ty.clone(), tuple_part(0))),
+                ),
+                [p(1), p(2)],
+            );
+            let updated = b.case(
+                b.app(p(0), [p(1), b.var(&old)]),
+                vec![
+                    Build::alt(
+                        "Maybe",
+                        "Nothing",
+                        0,
+                        vec![],
+                        b.tuple(vec![
+                            b.call("Just", [b.var(&old)]),
+                            b.call("Data.Map.delete", [p(1), p(2)]),
+                        ]),
+                    ),
+                    Build::alt(
+                        "Maybe",
+                        "Just",
+                        1,
+                        vec![new.clone()],
+                        b.tuple(vec![
+                            b.call("Just", [b.var(&new)]),
+                            b.call("Data.Map.insert", [p(1), b.var(&new), p(2)]),
+                        ]),
+                    ),
+                ],
+            );
+            b.case(
+                looked,
+                vec![
+                    Build::alt(
+                        "Maybe",
+                        "Nothing",
+                        0,
+                        vec![],
+                        b.tuple(vec![b.named("Nothing"), p(2)]),
+                    ),
+                    Build::alt("Maybe", "Just", 1, vec![old], updated),
+                ],
+            )
+        }
+        "mapKeysWith" => {
+            let f = vars[1].clone();
+            let rekey = on_entry(ctx, &|b, k, v| {
+                b.tuple(vec![b.app(core::Expr::Var(f.clone(), span), [k]), v])
+            });
+            let entries = match result {
+                Ty::App(f, v) => match f.as_ref() {
+                    Ty::App(_, k) => Ty::List(Box::new(Ty::Tuple(vec![
+                        k.as_ref().clone(),
+                        v.as_ref().clone(),
+                    ]))),
+                    _ => Ty::Error,
+                },
+                _ => Ty::Error,
+            };
+            b.app(
+                b.typed_named(
+                    "Data.Map.fromListWith",
+                    Ty::fun(params[0].clone(), Ty::fun(entries, result.clone())),
+                ),
+                [p(0), b.call("map", [rekey, listing(p(2))])],
+            )
+        }
+        "mapAccum" | "mapAccumWithKey" => {
+            let acc = ctx.fresh_var("$map_acc", params[1].clone(), span);
+            let e = ctx.fresh_var("$map_e", pair_ty.clone(), span);
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let acc2 = ctx.fresh_var("$map_acc2", params[1].clone(), span);
+            let v2 = ctx.fresh_var("$map_v2", Ty::Error, span);
+            let call = if base == "mapAccum" {
+                b.app(p(0), [b.var(&acc), b.var(&v)])
+            } else {
+                b.app(p(0), [b.var(&acc), b.var(&k), b.var(&v)])
+            };
+            let step_body = b.case(
+                call,
+                vec![Build::alt(
+                    "(,)",
+                    "(,)",
+                    0,
+                    vec![acc2.clone(), v2.clone()],
+                    b.tuple(vec![b.var(&acc2), b.tuple(vec![b.var(&k), b.var(&v2)])]),
+                )],
+            );
+            let step = b.lam(
+                vec![acc, e.clone()],
+                b.case(
+                    b.var(&e),
+                    vec![Build::alt("(,)", "(,)", 0, vec![k.clone(), v], step_body)],
+                ),
+            );
+            let out_acc = ctx.fresh_var("$map_out_acc", params[1].clone(), span);
+            let out = ctx.fresh_var("$map_out", Ty::Error, span);
+            b.case(
+                b.call("mapAccumL", [step, p(1), listing(p(2))]),
+                vec![Build::alt(
+                    "(,)",
+                    "(,)",
+                    0,
+                    vec![out_acc.clone(), out.clone()],
+                    b.tuple(vec![
+                        b.var(&out_acc),
+                        from_list_at(&tuple_part(1), b.var(&out)),
+                    ]),
+                )],
+            )
+        }
+        "lookupIndex" | "findIndex" => {
+            let k0 = vars[0].clone();
+            let is_key = on_entry(ctx, &|_, k, _| {
+                key_cmp("==", k, core::Expr::Var(k0.clone(), span))
+            });
+            let found = b.app(
+                b.typed_named(
+                    "findIndex",
+                    Ty::fun(
+                        entry_pred.clone(),
+                        Ty::fun(
+                            pairs_ty.clone(),
+                            Ty::App(
+                                Box::new(Ty::Con(TyCon::new(
+                                    Symbol::intern("Maybe"),
+                                    Kind::star_to_star(),
+                                ))),
+                                Box::new(int_ty.clone()),
+                            ),
+                        ),
+                    ),
+                ),
+                [is_key, listing(p(1))],
+            );
+            if base == "lookupIndex" {
+                found
+            } else {
+                let i = ctx.fresh_var("$map_i", int_ty.clone(), span);
+                b.case(
+                    found,
+                    vec![
+                        Build::alt("Maybe", "Just", 1, vec![i.clone()], b.var(&i)),
+                        Build::default(b.call(
+                            "error",
+                            [core::Expr::Lit(
+                                Literal::String(Symbol::intern(
+                                    "Map.findIndex: element is not in the map",
+                                )),
+                                Ty::Error,
+                                span,
+                            )],
+                        )),
+                    ],
+                )
+            }
+        }
+        "take" | "drop" => from_list(b.app(
+            b.typed_named(
+                base,
+                Ty::fun(int_ty.clone(), Ty::fun(pairs_ty.clone(), pairs_ty.clone())),
+            ),
+            [p(0), listing(p(1))],
+        )),
+        "splitAt" => b.tuple(vec![
+            from_list(b.call("take", [p(0), listing(p(1))])),
+            from_list(b.call("drop", [p(0), listing(p(1))])),
+        ]),
+        "deleteAt" => from_list(b.call(
+            "++",
+            [
+                b.call("take", [p(0), listing(p(1))]),
+                b.call("drop", [b.call("+", [p(0), b.int(1)]), listing(p(1))]),
+            ],
+        )),
+        "fromSet" => {
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let entry = b.lam(
+                vec![k.clone()],
+                b.tuple(vec![b.var(&k), b.app(p(0), [b.var(&k)])]),
+            );
+            from_list(b.call("map", [entry, b.call("Data.Set.toList", [p(1)])]))
+        }
+        "fromListWithKey" => {
+            let acc = ctx.fresh_var("$map_acc", map_ty.clone(), span);
+            let e = ctx.fresh_var("$map_e", pair_ty.clone(), span);
+            let k = ctx.fresh_var("$map_k", key.clone(), span);
+            let v = ctx.fresh_var("$map_v", val.clone(), span);
+            let insert = b.call(
+                "Data.Map.insertWith",
+                [b.app(p(0), [b.var(&k)]), b.var(&k), b.var(&v), b.var(&acc)],
+            );
+            let step = b.lam(
+                vec![acc, e.clone()],
+                b.case(
+                    b.var(&e),
+                    vec![Build::alt("(,)", "(,)", 0, vec![k, v], insert)],
+                ),
+            );
+            b.call(
+                "foldl",
+                [step, b.typed_named("Data.Map.empty", map_ty.clone()), p(1)],
+            )
+        }
+        "partitionWithKey" => {
+            let f = vars[0].clone();
+            let keep = on_entry(ctx, &|b, k, v| {
+                b.app(core::Expr::Var(f.clone(), span), [k, v])
+            });
+            let drop = on_entry(ctx, &|b, k, v| {
+                let kept = b.app(core::Expr::Var(f.clone(), span), [k, v]);
+                b.if_(kept, b.named("False"), b.named("True"))
+            });
+            b.tuple(vec![
+                from_list(b.app(
+                    typed_list_fn("filter", entry_pred.clone()),
+                    [keep, listing(p(1))],
+                )),
+                from_list(b.app(
+                    typed_list_fn("filter", entry_pred.clone()),
+                    [drop, listing(p(1))],
+                )),
+            ])
+        }
+        "spanAntitone" | "takeWhileAntitone" | "dropWhileAntitone" => {
+            let f = vars[0].clone();
+            let test = on_entry(ctx, &|b, k, _| b.app(core::Expr::Var(f.clone(), span), [k]));
+            let taken = from_list(b.app(
+                typed_list_fn("takeWhile", entry_pred.clone()),
+                [test.clone(), listing(p(1))],
+            ));
+            let dropped = from_list(b.app(
+                typed_list_fn("dropWhile", entry_pred.clone()),
+                [test, listing(p(1))],
+            ));
+            match base {
+                "spanAntitone" => b.tuple(vec![taken, dropped]),
+                "takeWhileAntitone" => taken,
+                _ => dropped,
+            }
+        }
+        "mapEither" => {
+            let f = vars[0].clone();
+            let side = |ctx: &mut LowerContext, left: bool| {
+                let e = ctx.fresh_var("$map_e", pair_ty.clone(), span);
+                let k = ctx.fresh_var("$map_k", key.clone(), span);
+                let v = ctx.fresh_var("$map_v", val.clone(), span);
+                let x = ctx.fresh_var("$map_x", Ty::Error, span);
+                let (hit, tag) = if left { ("Left", 0) } else { ("Right", 1) };
+                let picked = b.case(
+                    b.app(core::Expr::Var(f.clone(), span), [b.var(&v)]),
+                    vec![
+                        Build::alt(
+                            "Either",
+                            hit,
+                            tag,
+                            vec![x.clone()],
+                            b.call(":", [b.tuple(vec![b.var(&k), b.var(&x)]), b.named("[]")]),
+                        ),
+                        Build::default(b.named("[]")),
+                    ],
+                );
+                b.lam(
+                    vec![e.clone()],
+                    b.case(
+                        b.var(&e),
+                        vec![Build::alt("(,)", "(,)", 0, vec![k, v], picked)],
+                    ),
+                )
+            };
+            let lefts = side(ctx, true);
+            let rights = side(ctx, false);
+            b.tuple(vec![
+                from_list_at(&tuple_part(0), b.call("concatMap", [lefts, listing(p(1))])),
+                from_list_at(&tuple_part(1), b.call("concatMap", [rights, listing(p(1))])),
+            ])
+        }
+        _ => return None,
+    })
 }
 
 /// Whether a type constructor name is `Data.Map`'s `Map`.

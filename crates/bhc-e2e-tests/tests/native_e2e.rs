@@ -4552,6 +4552,18 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// The rest of `Data.Map`'s API (`split`, `insertWithKey`, `mapAccum`, …).
+#[test]
+fn test_tier2_map_library_native() {
+    run_native_test("tier2_functions/map_library", Profile::Default);
+}
+
+/// `Data.IntMap` functions as their `Data.Map` namesakes at `Int` keys.
+#[test]
+fn test_tier2_intmap_library_native() {
+    run_native_test("tier2_functions/intmap_library", Profile::Default);
+}
+
 /// `Semigroup`/`Monoid (Maybe t)` dictionaries for `Monoid m =>` functions.
 #[test]
 fn test_tier2_maybe_monoid_dict_native() {

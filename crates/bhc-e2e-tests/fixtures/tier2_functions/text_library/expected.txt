@@ -24,3 +24,4 @@ Just 2
 "abcd"
 [('a','x'),('b','y')]
 "bbc"
+(GT,EQ,LT)

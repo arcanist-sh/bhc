@@ -173,6 +173,7 @@ fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "findIndex" => (vec![pred(), t()], maybe(int())),
         "partition" => (vec![pred(), t()], Ty::Tuple(vec![t(), t()])),
         "index" => (vec![t(), int()], c()),
+        "compareLength" => (vec![t(), int()], con("Ordering")),
         "zip" => (vec![t(), t()], list(Ty::Tuple(vec![c(), c()]))),
         "zipWith" => (vec![Ty::fun(c(), Ty::fun(c(), c())), t(), t()], t()),
         "scanl" => (vec![Ty::fun(c(), Ty::fun(c(), c())), c(), t()], t()),
@@ -301,6 +302,8 @@ pub(crate) fn lower_text_library_fn(
         "elem" => b.call("elem", [p(0), s(1)]),
         "find" | "findIndex" => b.call(base, [p(0), s(1)]),
         "index" => b.call("!!", [s(0), p(1)]),
+        // compareLength t n = compare (length s) n
+        "compareLength" => b.call("compare", [b.call("length", [s(0)]), p(1)]),
         "zip" => b.call("zip", [s(0), s(1)]),
         "zipWith" => b.pack(b.call("zipWith", [p(0), s(1), s(2)])),
         "scanl" => b.pack(b.call("scanl", [p(0), p(1), s(2)])),

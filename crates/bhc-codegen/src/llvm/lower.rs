@@ -10225,8 +10225,23 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "Data.Set.singleton" => self.lower_builtin_set_singleton(args[0]),
             "Data.Set.null" => self.lower_builtin_set_null(args[0]),
             "Data.Set.size" => self.lower_builtin_set_size(args[0]),
-            "Data.Set.member" | "Data.Set.notMember" => {
-                self.lower_builtin_set_member(args[0], args[1])
+            "Data.Set.member" => self.lower_builtin_set_member(args[0], args[1]),
+            // `member`, inverted: `notMember` answered as `member` did, so
+            // `S.notMember 3 (S.fromList [3])` was True.
+            "Data.Set.notMember" => {
+                let member_ptr = self
+                    .lower_builtin_set_member(args[0], args[1])?
+                    .ok_or_else(|| {
+                        CodegenError::Internal("notMember: member returned None".to_string())
+                    })?
+                    .into_pointer_value();
+                let member_tag = self.extract_adt_tag(member_ptr)?;
+                let one = self.type_mapper().i64_type().const_int(1, false);
+                let inverted_tag = self
+                    .builder()
+                    .build_xor(member_tag, one, "set_not_member_tag")
+                    .map_err(|e| CodegenError::Internal(format!("notMember: xor: {e:?}")))?;
+                self.allocate_bool_adt(inverted_tag, "set_not_member")
             }
             "Data.Set.insert" => self.lower_builtin_set_insert(args[0], args[1]),
             "Data.Set.delete" => self.lower_builtin_set_delete(args[0], args[1]),

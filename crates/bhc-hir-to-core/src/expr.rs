@@ -1910,6 +1910,9 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(library_fn) = crate::text_library::lower_text_library_fn(ctx, def_ref) {
         return Ok(library_fn);
     }
+    if let Some(library_fn) = crate::list_library::lower_set_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
     if let Some(method) = lower_user_numeric_method(ctx, def_ref) {
         return Ok(method);
     }

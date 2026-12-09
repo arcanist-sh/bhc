@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.Set.notMember` answers the negation of `member`; it answered as
+  `member` did (`S.notMember 3 (S.fromList [3])` was `True`).
+- `Data.Set`'s `split`, `splitMember`, `minView`, `maxView`, `elemAt`,
+  `findIndex`, `lookupIndex`, `take`, `drop`, `splitAt`, `deleteAt`,
+  `lookupLT`/`lookupGT`/`lookupLE`/`lookupGE`, `disjoint`,
+  `cartesianProduct`, `mapMonotonic` and the `*Antitone` functions compile
+  and run; they were not in scope.
 - `Data.Map`'s `split`, `splitLookup`, `insertWithKey`, `insertLookupWithKey`,
   `adjustWithKey`, `updateLookupWithKey`, `mapKeysWith`, `mapAccum`,
   `mapAccumWithKey`, `lookupIndex`, `findIndex`, `take`, `drop`, `splitAt`,

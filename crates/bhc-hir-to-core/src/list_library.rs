@@ -1430,3 +1430,209 @@ fn runtime_map_name(name: &str) -> bool {
         "Map" | "Data.Map.Map" | "Data.Map.Internal.Map" | "Data.Map.Strict.Map"
     )
 }
+
+/// `Data.Set` functions the backends have no implementation of, written as
+/// Core over the set's ascending element list (`toAscList`/`fromList`):
+///
+/// ```text
+/// split x s       = (fromList (filter (< x) l), fromList (filter (> x) l))
+/// splitMember x s = (.., member x s, ..)
+/// minView s       = case l of y : ys -> Just (y, fromList ys); [] -> Nothing
+/// lookupLT x s    = the first of filter (< x) (toDescList s)
+/// disjoint a b    = null (intersection a b)
+/// ```
+pub(crate) fn lower_set_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let base = name.as_str().strip_prefix("Data.Set.")?;
+    let arity = match base {
+        "minView" | "maxView" => 1,
+        "split" | "splitMember" | "elemAt" | "findIndex" | "lookupIndex" | "take" | "drop"
+        | "splitAt" | "deleteAt" | "lookupLT" | "lookupGT" | "lookupLE" | "lookupGE"
+        | "disjoint" | "cartesianProduct" | "mapMonotonic" | "takeWhileAntitone"
+        | "dropWhileAntitone" | "spanAntitone" => 2,
+        _ => return None,
+    };
+    let span = def_ref.span;
+    let b = Build { span };
+    let occurrence = ctx.resolved_expr_ty_opt(span);
+    let (params, result) = split_fun(occurrence, arity);
+    if base == "mapMonotonic" {
+        let ty = Ty::fun(params[0].clone(), Ty::fun(params[1].clone(), result));
+        return Some(b.typed_named("Data.Set.map", ty));
+    }
+    let set_ty = params[arity - 1].clone();
+    let elem = match &set_ty {
+        Ty::App(_, e) => e.as_ref().clone(),
+        _ => Ty::Error,
+    };
+    let list_ty = Ty::List(Box::new(elem.clone()));
+    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let vars: Vec<Var> = params
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ctx.fresh_var(&format!("$set_{base}_{i}"), t.clone(), span))
+        .collect();
+    let p = |i: usize| b.var(&vars[i]);
+    let listing = |descending: bool, s: core::Expr| {
+        let f = if descending {
+            "Data.Set.toDescList"
+        } else {
+            "Data.Set.toAscList"
+        };
+        b.app(
+            b.typed_named(f, Ty::fun(set_ty.clone(), list_ty.clone())),
+            [s],
+        )
+    };
+    let from_list = |l: core::Expr| {
+        b.app(
+            b.typed_named(
+                "Data.Set.fromList",
+                Ty::fun(list_ty.clone(), set_ty.clone()),
+            ),
+            [l],
+        )
+    };
+    // `filter (`op` x) l`, the elements compared against the first argument.
+    let compared = |ctx: &mut LowerContext, op: &str, descending: bool| {
+        let y = ctx.fresh_var("$set_y", elem.clone(), span);
+        let test = b.lam(
+            vec![y.clone()],
+            b.app(
+                b.typed_named(
+                    op,
+                    Ty::fun(elem.clone(), Ty::fun(elem.clone(), bool_ty.clone())),
+                ),
+                [b.var(&y), p(0)],
+            ),
+        );
+        b.app(
+            b.typed_named(
+                "filter",
+                Ty::fun(
+                    Ty::fun(elem.clone(), bool_ty.clone()),
+                    Ty::fun(list_ty.clone(), list_ty.clone()),
+                ),
+            ),
+            [test, listing(descending, p(1))],
+        )
+    };
+    let first =
+        |ctx: &mut LowerContext, l: core::Expr, found: &dyn Fn(&Build, Var, Var) -> core::Expr| {
+            let y = ctx.fresh_var("$set_first", elem.clone(), span);
+            let ys = ctx.fresh_var("$set_rest", list_ty.clone(), span);
+            b.case(
+                l,
+                vec![
+                    Build::alt(
+                        "List",
+                        ":",
+                        1,
+                        vec![y.clone(), ys.clone()],
+                        found(&b, y, ys),
+                    ),
+                    Build::default(b.named("Nothing")),
+                ],
+            )
+        };
+    let below = |ctx: &mut LowerContext| from_list(compared(ctx, "<", false));
+    let above = |ctx: &mut LowerContext| from_list(compared(ctx, ">", false));
+    let body = match base {
+        "split" => {
+            let lo = below(ctx);
+            let hi = above(ctx);
+            b.tuple(vec![lo, hi])
+        }
+        "splitMember" => {
+            let lo = below(ctx);
+            let hi = above(ctx);
+            b.tuple(vec![lo, b.call("Data.Set.member", [p(0), p(1)]), hi])
+        }
+        "minView" | "maxView" => {
+            let l = listing(base == "maxView", p(0));
+            first(ctx, l, &|b, y, ys| {
+                b.call("Just", [b.tuple(vec![b.var(&y), from_list(b.var(&ys))])])
+            })
+        }
+        "lookupLT" | "lookupLE" | "lookupGT" | "lookupGE" => {
+            let (op, descending) = match base {
+                "lookupLT" => ("<", true),
+                "lookupLE" => ("<=", true),
+                "lookupGT" => (">", false),
+                _ => (">=", false),
+            };
+            let l = compared(ctx, op, descending);
+            first(ctx, l, &|b, y, _| b.call("Just", [b.var(&y)]))
+        }
+        "elemAt" => b.call("!!", [listing(false, p(1)), p(0)]),
+        // The index of an element is how many smaller elements there are.
+        "findIndex" | "lookupIndex" => {
+            let index = b.call("length", [compared(ctx, "<", false)]);
+            if base == "findIndex" {
+                index
+            } else {
+                b.if_(
+                    b.call("Data.Set.member", [p(0), p(1)]),
+                    b.call("Just", [index]),
+                    b.named("Nothing"),
+                )
+            }
+        }
+        "take" | "drop" => from_list(b.call(base, [p(0), listing(false, p(1))])),
+        "splitAt" => b.tuple(vec![
+            from_list(b.call("take", [p(0), listing(false, p(1))])),
+            from_list(b.call("drop", [p(0), listing(false, p(1))])),
+        ]),
+        "deleteAt" => from_list(b.call(
+            "++",
+            [
+                b.call("take", [p(0), listing(false, p(1))]),
+                b.call(
+                    "drop",
+                    [b.call("+", [p(0), b.int(1)]), listing(false, p(1))],
+                ),
+            ],
+        )),
+        "disjoint" => b.call(
+            "Data.Set.null",
+            [b.call("Data.Set.intersection", [p(0), p(1)])],
+        ),
+        // fromList [(x, y) | x <- toAscList a, y <- toAscList b]
+        "cartesianProduct" => {
+            let x = ctx.fresh_var("$set_x", Ty::Error, span);
+            let y = ctx.fresh_var("$set_y", Ty::Error, span);
+            let pairs = b.call(
+                "concatMap",
+                [
+                    b.lam(
+                        vec![x.clone()],
+                        b.call(
+                            "map",
+                            [
+                                b.lam(vec![y.clone()], b.tuple(vec![b.var(&x), b.var(&y)])),
+                                b.call("Data.Set.toAscList", [p(1)]),
+                            ],
+                        ),
+                    ),
+                    b.call("Data.Set.toAscList", [p(0)]),
+                ],
+            );
+            b.call("Data.Set.fromList", [pairs])
+        }
+        "takeWhileAntitone" | "dropWhileAntitone" | "spanAntitone" => {
+            let taken = from_list(b.call("takeWhile", [p(0), listing(false, p(1))]));
+            let dropped = from_list(b.call("dropWhile", [p(0), listing(false, p(1))]));
+            match base {
+                "takeWhileAntitone" => taken,
+                "dropWhileAntitone" => dropped,
+                _ => b.tuple(vec![taken, dropped]),
+            }
+        }
+        _ => return None,
+    };
+    let body = typed_result(ctx, &b, base, &result, body);
+    Some(b.lam(vars, body))
+}

@@ -4552,6 +4552,12 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// `Data.Set`'s API (`split`, `lookupLT`, `elemAt`, …); `notMember` negates.
+#[test]
+fn test_tier2_set_library_native() {
+    run_native_test("tier2_functions/set_library", Profile::Default);
+}
+
 /// The rest of `Data.Map`'s API (`split`, `insertWithKey`, `mapAccum`, …).
 #[test]
 fn test_tier2_map_library_native() {

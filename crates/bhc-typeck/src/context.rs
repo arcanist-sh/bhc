@@ -6892,6 +6892,65 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
                     )
                 }
+                // The `Data.Set` functions hir-to-core writes over the element
+                // list (`list_library::lower_set_library_fn`).
+                "Data.Set.split"
+                | "Data.Set.splitMember"
+                | "Data.Set.minView"
+                | "Data.Set.maxView"
+                | "Data.Set.elemAt"
+                | "Data.Set.findIndex"
+                | "Data.Set.lookupIndex"
+                | "Data.Set.take"
+                | "Data.Set.drop"
+                | "Data.Set.splitAt"
+                | "Data.Set.deleteAt"
+                | "Data.Set.lookupLT"
+                | "Data.Set.lookupGT"
+                | "Data.Set.lookupLE"
+                | "Data.Set.lookupGE"
+                | "Data.Set.disjoint"
+                | "Data.Set.cartesianProduct"
+                | "Data.Set.mapMonotonic"
+                | "Data.Set.takeWhileAntitone"
+                | "Data.Set.dropWhileAntitone"
+                | "Data.Set.spanAntitone" => {
+                    let e = Ty::Var(a.clone());
+                    let e2 = Ty::Var(b.clone());
+                    let st = set_of(e.clone());
+                    let int = self.builtins.int_ty.clone();
+                    let bool_ty = self.builtins.bool_ty.clone();
+                    let f = Ty::fun;
+                    let pair = |l: Ty, r: Ty| Ty::Tuple(vec![l, r]);
+                    let ty = match &name["Data.Set.".len()..] {
+                        "split" => f(e.clone(), f(st.clone(), pair(st.clone(), st.clone()))),
+                        "splitMember" => f(
+                            e.clone(),
+                            f(st.clone(), Ty::Tuple(vec![st.clone(), bool_ty.clone(), st.clone()])),
+                        ),
+                        "minView" | "maxView" => {
+                            f(st.clone(), self.builtins.maybe_of(pair(e.clone(), st.clone())))
+                        }
+                        "elemAt" => f(int.clone(), f(st.clone(), e.clone())),
+                        "findIndex" => f(e.clone(), f(st.clone(), int.clone())),
+                        "lookupIndex" => f(e.clone(), f(st.clone(), self.builtins.maybe_of(int.clone()))),
+                        "take" | "drop" | "deleteAt" => f(int.clone(), f(st.clone(), st.clone())),
+                        "splitAt" => f(int.clone(), f(st.clone(), pair(st.clone(), st.clone()))),
+                        "lookupLT" | "lookupGT" | "lookupLE" | "lookupGE" => {
+                            f(e.clone(), f(st.clone(), self.builtins.maybe_of(e.clone())))
+                        }
+                        "disjoint" => f(st.clone(), f(st.clone(), bool_ty.clone())),
+                        "cartesianProduct" => f(
+                            st.clone(),
+                            f(set_of(e2.clone()), set_of(pair(e.clone(), e2.clone()))),
+                        ),
+                        "mapMonotonic" => f(f(e.clone(), e2.clone()), f(st.clone(), set_of(e2.clone()))),
+                        "spanAntitone" => f(f(e.clone(), bool_ty.clone()), f(st.clone(), pair(st.clone(), st.clone()))),
+                        // takeWhileAntitone, dropWhileAntitone
+                        _ => f(f(e.clone(), bool_ty.clone()), f(st.clone(), st.clone())),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone()], ty)
+                }
                 // Data.Set operations
                 "Data.Set.empty" => Scheme::poly(vec![a.clone()], set_of(Ty::Var(a.clone()))),
                 "Data.Set.fromList" => {

@@ -155,7 +155,7 @@ fn test_rejected_method_without_instance() {
 fn test_rejected_unimplemented_function() {
     expect_build_rejected(
         "unimplemented_function.hs",
-        "`Data.Text.chunksOf` is not implemented by bhc; the program cannot be compiled",
+        "`Data.Text.scanr` is not implemented by bhc; the program cannot be compiled",
     );
 }
 

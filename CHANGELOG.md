@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `printf "%s"` of an argument typed `String` (`("ok" :: String)` under
+  `OverloadedStrings`) prints the characters, not `"ok"` with quotes; a
+  `Text` argument formats as its characters.
+- `readHex`/`readOct`/`readDec` at `Integer` (bignums included); at `Int`
+  they no longer warn that a stub is used.
+- `import System.IO` under the closure IO model no longer prints hundreds of
+  "stub function used" warnings from bhc's own bundled library modules.
 - `nub`, `group`, `delete`, `union`, `intersect`, `elem`, `notElem` and
   `elemIndex` at an `Eq a =>` element compare through the `Eq` dictionary (or
   one reaching it, such as `Ord a =>`); `elemIndex` at a derived-`Eq` type

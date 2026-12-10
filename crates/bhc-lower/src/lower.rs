@@ -675,7 +675,8 @@ fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
     (module_name == "Numeric"
         && matches!(
             export,
-            "showFFloat" | "showEFloat" | "showGFloat" | "showHex" | "showOct"
+            "showFFloat" | "showEFloat" | "showGFloat" | "showHex" | "showOct" | "readHex"
+                | "readOct" | "readDec"
         ))
         || (module_name == "Data.Time.Clock.POSIX" && export == "getPOSIXTime")
         || (module_name == "System.CPUTime" && matches!(export, "getCPUTime" | "cpuTimePrecision"))

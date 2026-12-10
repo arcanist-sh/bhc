@@ -1885,9 +1885,14 @@ impl Compiler {
                 .unwrap_or_default()
         });
         let policy = WarningPolicy::from_flags(&self.session.options.warning_flags, &module_flags);
+        // A stub used inside bhc's own bundled library is bhc's business,
+        // not the program's: `import System.IO` under the closure IO model
+        // compiles its bundled sources, and printed 350 stub warnings from
+        // `GHC.PrimState` and `Foreign.*` for a program using none of them.
+        let bundled = is_bundled_library_module(module);
         let shown: Vec<(&'static str, bhc_diagnostics::Diagnostic)> = warnings
             .into_iter()
-            .filter(|(flag, _)| policy.shows(flag))
+            .filter(|(flag, _)| policy.shows(flag) && !(bundled && *flag == "bhc-stubs"))
             .collect();
         if shown.is_empty() {
             return Ok(());
@@ -9096,6 +9101,14 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
 /// the stm package's API (`stdlib/bhc-concurrent/hs`) and the `ST` monad
 /// (`stdlib/bhc-base/hs`). Under the closure IO model they are compiled like
 /// a user library instead of being treated as builtins.
+/// Whether `module` is one of the library modules bhc bundles as source
+/// (the source library, the transformers library, the bundled library).
+fn is_bundled_library_module(module: &str) -> bool {
+    SOURCE_LIBRARY_MODULES.contains(&module)
+        || TRANSFORMER_LIBRARY_MODULES.contains(&module)
+        || BUNDLED_LIBRARY.iter().any(|(name, _, _)| *name == module)
+}
+
 const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.STM.Internal",
     "Control.Monad.STM",

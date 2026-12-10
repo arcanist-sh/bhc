@@ -4590,6 +4590,13 @@ fn test_tier2_eq_dict_list_functions_native() {
     run_native_test("tier2_functions/eq_dict_list_functions", Profile::Default);
 }
 
+/// `printf "%s"` of a `String`-typed or `Text` argument; `readHex`/`readOct`/
+/// `readDec` at `Int` and `Integer`.
+#[test]
+fn test_tier2_printf_strings_numeric_reads_native() {
+    run_native_test("tier2_functions/printf_strings_numeric_reads", Profile::Default);
+}
+
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
 #[test]
 fn test_tier2_float_formats_native() {

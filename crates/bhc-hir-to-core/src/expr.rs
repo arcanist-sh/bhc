@@ -8216,6 +8216,66 @@ fn lower_bits_user_instance(
 ///   runtime (`bhc_read_radix`).
 /// - `shift` by the sign of its count, and `rotate`/`rotateL`/`rotateR` over
 ///   the width; `isSigned` and `bitSizeMaybe` by the type.
+/// `readHex`/`readOct`/`readDec` at `Integer`, through the generic reader
+/// (which reads bignums and GHC's `0x`/`0o` literals):
+///
+/// ```text
+/// \s -> case span isHexDigit s of
+///          (ds, rest) -> if null ds then [] else [(read ("0x" ++ ds), rest)]
+/// ```
+fn read_radix_integer(
+    ctx: &mut LowerContext,
+    radix: i64,
+    integer: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let read = generic_read_at(ctx, "read", integer, span, true)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let (is_digit, prefix) = match radix {
+        16 => ("isHexDigit", "0x"),
+        8 => ("isOctDigit", "0o"),
+        _ => ("isDigit", ""),
+    };
+    let string_ty = Ty::List(Box::new(Ty::Con(TyCon::new(
+        Symbol::intern("Char"),
+        Kind::Star,
+    ))));
+    let s = ctx.fresh_var("$read_radix_s", Ty::Error, span);
+    let ds = ctx.fresh_var("$read_radix_ds", Ty::Error, span);
+    let rest = ctx.fresh_var("$read_radix_rest", Ty::Error, span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let text = app(
+        app(
+            b("++"),
+            core::Expr::Lit(Literal::String(Symbol::intern(prefix)), string_ty, span),
+        ),
+        var(&ds),
+    );
+    let pair = app(app(b("(,)"), app(read, text)), var(&rest));
+    let singleton = app(app(b(":"), pair), b("[]"));
+    // No digits: no reading, and `read` (which fails on "0x") not reached.
+    let body = make_if_expr(app(b("null"), var(&ds)), b("[]"), singleton, span);
+    let split = app(app(b("span"), b(is_digit)), var(&s));
+    let tuple = core::DataCon {
+        name: Symbol::intern("(,)"),
+        ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let case = core::Expr::Case(
+        Box::new(split),
+        vec![core::Alt {
+            con: core::AltCon::DataCon(tuple),
+            binders: vec![ds, rest],
+            rhs: body,
+        }],
+        Ty::Error,
+        span,
+    );
+    Some(core::Expr::Lam(s, Box::new(case), span))
+}
+
 fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
     let bare = name.as_str().rsplit('.').next().unwrap_or("");
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
@@ -8227,8 +8287,6 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
         "readDec" => Some(10),
         _ => None,
     } {
-        // At a machine-word result type only: an `Integer` reading is left
-        // to the stub (it would need a bignum).
         let occ = ctx.resolved_expr_ty_opt(span);
         let target = occ.as_ref().and_then(fun_result).and_then(|t| match t {
             Ty::List(pair) => match *pair {
@@ -8237,8 +8295,10 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
             },
             _ => None,
         });
-        if matches!(&target, Some(Ty::Con(c)) if c.name.as_str() == "Integer") {
-            return None;
+        if let Some(integer @ Ty::Con(c)) = &target {
+            if c.name.as_str() == "Integer" {
+                return read_radix_integer(ctx, radix, integer, span);
+            }
         }
         let s = ctx.fresh_var("$read_radix_s", Ty::Error, span);
         let call = app(
@@ -11273,11 +11333,24 @@ fn try_lower_printf(
                 let value_ty = ctx
                     .resolved_expr_ty_opt(value.span())
                     .map(|t| crate::context::canonical_list_spelling(&t));
-                let is_string = matches!(&value_ty, Some(Ty::List(e))
-                    if matches!(e.as_ref(), Ty::Con(c) if c.name.as_str() == "Char"));
+                // `[Char]`, or spelled `String` (`("ok" :: String)` under
+                // OverloadedStrings), which was shown with its quotes.
+                let is_string = match &value_ty {
+                    Some(Ty::List(e)) => {
+                        matches!(e.as_ref(), Ty::Con(c) if c.name.as_str() == "Char")
+                    }
+                    Some(Ty::Con(c)) => c.name.as_str() == "String",
+                    _ => false,
+                };
+                let is_text = matches!(&value_ty, Some(Ty::Con(c))
+                    if matches!(c.name.as_str(), "Text" | "Data.Text.Text"));
                 let lowered = lower_expr(ctx, value)?;
                 let formatted = match conv {
                     's' | 'v' if is_string => lowered,
+                    // text's `PrintfArg Text` formats the characters.
+                    's' | 'v' if is_text => {
+                        app(nullary_var("Data.Text.unpack", span), lowered)
+                    }
                     'c' => app(app(nullary_var("replicate", span), lit_int(1)), lowered),
                     'f' => app(
                         app(

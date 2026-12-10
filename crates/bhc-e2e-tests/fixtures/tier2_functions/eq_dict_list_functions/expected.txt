@@ -1,0 +1,9 @@
+[R,G,B]
+(False,True)
+(True,False)
+(Just 2,Nothing)
+Just 2
+[2,1,1]
+([R,G,B],[G],[R])
+("misp",True)
+(Just 2.5,Nothing)

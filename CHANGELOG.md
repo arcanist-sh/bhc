@@ -321,6 +321,12 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `nub`, `group`, `delete`, `union`, `intersect`, `elem`, `notElem` and
+  `elemIndex` at an `Eq a =>` element compare through the `Eq` dictionary (or
+  one reaching it, such as `Ord a =>`); `elemIndex` at a derived-`Eq` type
+  too. They compared addresses: `nub` kept duplicate constructors and `elem`
+  was `False`. Closure IO model only.
+- `readMaybe`/`reads` at `Float`.
 - `maximum`, `minimum` and `sort` at an `Ord a =>` element type (and in a
   class default under an `Ord` superclass) compare through the `Ord`
   dictionary; they compared raw words, so `big = maximum` over a derived-`Ord`

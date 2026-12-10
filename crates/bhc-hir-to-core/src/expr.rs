@@ -1223,13 +1223,7 @@ fn lower_ord_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Op
         "minimum" => "min",
         _ => "compare",
     };
-    let method_expr = if let Some(dict) = ctx.lookup_dict(ord).cloned() {
-        ctx.select_method_from_dict(&dict, ord, Symbol::intern(method), span)?
-    } else if ctx.current_default_class().is_some() {
-        ctx.select_method_via_superclass(ord, Symbol::intern(method), span)?
-    } else {
-        return None;
-    };
+    let method_expr = class_method_in_scope(ctx, ord, method, span)?;
     let builtin = if name == "sort" { "sortBy" } else { "foldl1" };
     let f = Var {
         name: Symbol::intern(builtin),
@@ -1240,6 +1234,93 @@ fn lower_ord_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Op
     Some(core::Expr::App(
         Box::new(core::Expr::Var(f, span)),
         Box::new(method_expr),
+        span,
+    ))
+}
+
+/// `class.method` from the dictionary in scope: the class's own, or one
+/// whose class reaches it through superclasses (`Ord a =>` gives `Eq`'s
+/// `==`; a class default gets its class's superclasses).
+fn class_method_in_scope(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    if let Some(dict) = ctx.lookup_dict(class).cloned() {
+        return ctx.select_method_from_dict(&dict, class, Symbol::intern(method), span);
+    }
+    ctx.select_method_via_superclass(class, Symbol::intern(method), span)
+}
+
+/// The list functions that compare elements for equality, at a type-variable
+/// element, through the `Eq` dictionary in scope: `nub` is `nubBy (==)`,
+/// `elem x` is `any (x ==)`, `elemIndex x` is `findIndex (x ==)`, ...;
+/// `elemIndex` also at a concrete element (its builtin compared words).
+///
+/// The builtins compared raw words, i.e. addresses at a boxed element:
+/// `uniq :: Eq a => [a] -> [a]; uniq = nub` kept every duplicate, and
+/// `elem` under `Eq a =>` was always `False` for a constructor.
+fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let occ = crate::context::canonical_list_spelling(&occ);
+    let Ty::Fun(arg, _) = &occ else {
+        return None;
+    };
+    let elem_ty = match arg.as_ref() {
+        Ty::List(e) => e.as_ref().clone(),
+        t => t.clone(),
+    };
+    let eq = Symbol::intern("Eq");
+    let eq_expr = match &elem_ty {
+        Ty::Var(_) => class_method_in_scope(ctx, eq, "==", span)?,
+        t if name == "elemIndex" && has_concrete_head(t) && !has_type_variables(t) => {
+            let dict = ctx.resolve_dictionary(&Constraint::new(eq, t.clone(), span), span)?;
+            let dict_var = ctx.fresh_var("$dEqIdx", Ty::Error, span);
+            let sel = ctx.select_method_from_dict(&dict_var, eq, Symbol::intern("=="), span)?;
+            core::Expr::Let(Box::new(Bind::NonRec(dict_var, Box::new(dict))), Box::new(sel), span)
+        }
+        _ => return None,
+    };
+    let builtin = |n: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let by = match name {
+        "nub" => Some("nubBy"),
+        "group" => Some("groupBy"),
+        "delete" => Some("deleteBy"),
+        "union" => Some("unionBy"),
+        "intersect" => Some("intersectBy"),
+        _ => None,
+    };
+    if let Some(by) = by {
+        return Some(app(builtin(by), eq_expr));
+    }
+    // \x -> any (eq x)   /   \x xs -> not (any (eq x) xs)   /   findIndex
+    let x = ctx.fresh_var("$el_x", Ty::Error, span);
+    let xs = ctx.fresh_var("$el_xs", Ty::Error, span);
+    let test = app(eq_expr, core::Expr::Var(x.clone(), span));
+    let body = match name {
+        "elem" => app(app(builtin("any"), test), core::Expr::Var(xs.clone(), span)),
+        "notElem" => app(
+            builtin("not"),
+            app(app(builtin("any"), test), core::Expr::Var(xs.clone(), span)),
+        ),
+        "elemIndex" => app(app(builtin("findIndex"), test), core::Expr::Var(xs.clone(), span)),
+        _ => return None,
+    };
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
         span,
     ))
 }
@@ -2706,6 +2787,15 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             let bare = name.as_str().rsplit('.').next().unwrap_or("");
             if matches!(bare, "maximum" | "minimum" | "sort") {
                 if let Some(e) = lower_ord_list_via_dict(ctx, bare, def_ref.span) {
+                    return Ok(e);
+                }
+            }
+            if matches!(
+                bare,
+                "nub" | "group" | "delete" | "union" | "intersect" | "elem" | "notElem"
+                    | "elemIndex"
+            ) {
+                if let Some(e) = lower_eq_list_via_dict(ctx, bare, def_ref.span) {
                     return Ok(e);
                 }
             }

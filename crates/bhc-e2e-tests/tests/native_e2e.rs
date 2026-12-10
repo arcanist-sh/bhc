@@ -4580,6 +4580,16 @@ fn test_tier2_ord_dict_list_folds_native() {
     run_native_test("tier2_functions/ord_dict_list_folds", Profile::Default);
 }
 
+/// `nub`/`elem`/`elemIndex`/`group`/set operations at an `Eq a =>` element,
+/// and `readMaybe` at `Float`. Eager mode keeps the word-comparing builtins.
+#[test]
+fn test_tier2_eq_dict_list_functions_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/eq_dict_list_functions", Profile::Default);
+}
+
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
 #[test]
 fn test_tier2_float_formats_native() {

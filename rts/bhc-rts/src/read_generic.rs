@@ -17,7 +17,7 @@
 //! types it refers to, numbered from 0 in order.
 //!
 //! ```text
-//! type ::= i | n | d | c | s | b | o | u        Int Integer Double Char String Bool Ordering ()
+//! type ::= i | n | d | f | c | s | b | o | u    Int Integer Double Float Char String Bool Ordering ()
 //!        | (l type) | (t type type …)           list, tuple
 //!        | (m type) | (e type type)             Maybe, Either
 //!        | @k                                   data type number k
@@ -43,6 +43,9 @@ enum Shape {
     Int,
     Integer,
     Double,
+    /// A `Float`: read as a `Double`, rounded to single precision (a boxed
+    /// `Float` is the `f64` bits of its `f32` value).
+    Float,
     Char,
     Str,
     Bool,
@@ -128,6 +131,7 @@ fn shape_of(sexp: &Sexp) -> Option<Shape> {
             "i" => Shape::Int,
             "n" => Shape::Integer,
             "d" => Shape::Double,
+            "f" => Shape::Float,
             "c" => Shape::Char,
             "s" => Shape::Str,
             "b" => Shape::Bool,
@@ -639,6 +643,10 @@ impl Reader<'_> {
             Shape::Int => self.int(prec),
             Shape::Integer => self.integer(prec),
             Shape::Double => self.double(prec),
+            Shape::Float => match self.double(prec)? {
+                Value::Double(d) => Some(Value::Double(f64::from(d as f32))),
+                other => Some(other),
+            },
             Shape::Char => self.character(),
             Shape::Str => self.string(),
             Shape::Bool => self.enumeration(&["False", "True"]),
@@ -1053,6 +1061,7 @@ mod tests {
         assert_eq!(read("d", "-2.5e-3"), Some(Value::Double(-2.5e-3)));
         assert_eq!(read("d", "Infinity"), Some(Value::Double(f64::INFINITY)));
         assert_eq!(read("d", "."), None);
+        assert_eq!(read("f", "0.1"), Some(Value::Double(f64::from(0.1f32))));
     }
 
     #[test]

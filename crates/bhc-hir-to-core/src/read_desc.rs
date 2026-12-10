@@ -215,6 +215,7 @@ impl Describer<'_> {
                     ) => Some("i".to_string()),
                     ("Integer", []) => Some("n".to_string()),
                     ("Double", []) => Some("d".to_string()),
+                    ("Float", []) => Some("f".to_string()),
                     ("Char", []) => Some("c".to_string()),
                     ("String", []) => Some("s".to_string()),
                     ("Bool", []) => Some("b".to_string()),
@@ -353,7 +354,7 @@ mod tests {
     #[test]
     fn unsupported_parts_give_no_description() {
         assert_eq!(describe(&con("Text")), None);
-        assert_eq!(describe(&con("Float")), None);
+        assert_eq!(describe(&con("Float")).as_deref(), Some("f"));
         assert_eq!(describe(&con("Op")), None);
         assert_eq!(describe(&Ty::Var(TyVar::new(1, Kind::Star))), None);
         let list_of_unknown = Ty::List(Box::new(con("Unknown")));

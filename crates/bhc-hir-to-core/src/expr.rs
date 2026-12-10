@@ -2941,7 +2941,22 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             // Monoid (Future s a)`: the alias is `<>` at `Future s a`. The
             // in-scope `Semigroup` dictionary is the ELEMENT's, and taking it
             // ran Inlines' `<>` on two Futures.
-            if ctx.is_instance_alias(def_ref.span) {
+            // Not when the aliased method is at the instance CONTEXT's type
+            // variable: `pretty = prettyList` in `instance Pretty a => Pretty
+            // [a]` is the element's `prettyList` (from the `Pretty a`
+            // dictionary), at `a`, not at `[a]`; taken at the instance it
+            // called itself on the wrong type.
+            let at_context_var = ctx
+                .current_instance_type()
+                .is_some_and(|inst| has_concrete_head(inst))
+                && ctx
+                    .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
+                    .is_some_and(|params| {
+                        params.first().is_some_and(|p| {
+                            matches!(ctx.to_signature_vars_pub(p), Ty::Var(_))
+                        })
+                    });
+            if ctx.is_instance_alias(def_ref.span) && !at_context_var {
                 // Only through an instance the program declares: `sh = show`
                 // in `instance Sh Bool` has no `Show Bool` instance to
                 // resolve, and constructing one built a bogus dictionary

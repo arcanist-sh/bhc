@@ -4597,6 +4597,13 @@ fn test_tier2_printf_strings_numeric_reads_native() {
     run_native_test("tier2_functions/printf_strings_numeric_reads", Profile::Default);
 }
 
+/// `instance Pretty a => Pretty [a] where pretty = prettyList`: the alias is
+/// the element's `prettyList`, from the context's dictionary.
+#[test]
+fn test_tier2_instance_alias_context_method_native() {
+    run_native_test("tier2_functions/instance_alias_context_method", Profile::Default);
+}
+
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
 #[test]
 fn test_tier2_float_formats_native() {

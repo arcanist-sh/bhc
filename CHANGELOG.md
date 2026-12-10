@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- An instance method defined as another method of its class at the
+  instance context's type (`instance Pretty a => Pretty [a] where pretty =
+  prettyList`, the `showList` pattern) takes that method from the context's
+  dictionary; it was taken at the instance itself and crashed.
 - `printf "%s"` of an argument typed `String` (`("ok" :: String)` under
   `OverloadedStrings`) prints the characters, not `"ok"` with quotes; a
   `Text` argument formats as its characters.

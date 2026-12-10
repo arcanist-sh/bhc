@@ -1197,6 +1197,53 @@ fn lower_fold_map_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core:
     ))
 }
 
+/// `maximum`/`minimum`/`sort` over a list whose element type is a type
+/// variable, through the `Ord` dictionary in scope (the binding's own
+/// `Ord a =>`, or a class's `Ord` superclass in its default method):
+/// `foldl1 max`, `foldl1 min`, `sortBy compare`.
+///
+/// The builtins compare raw words, so at a boxed element they compared
+/// addresses (`big :: Ord a => [a] -> a; big = maximum` returned the first
+/// constructor of a derived-`Ord` enumeration, not the largest).
+fn lower_ord_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let occ = crate::context::canonical_list_spelling(&occ);
+    let Ty::Fun(arg, _) = &occ else {
+        return None;
+    };
+    let Ty::List(elem) = arg.as_ref() else {
+        return None;
+    };
+    if !matches!(elem.as_ref(), Ty::Var(_)) {
+        return None;
+    }
+    let ord = Symbol::intern("Ord");
+    let method = match name {
+        "maximum" => "max",
+        "minimum" => "min",
+        _ => "compare",
+    };
+    let method_expr = if let Some(dict) = ctx.lookup_dict(ord).cloned() {
+        ctx.select_method_from_dict(&dict, ord, Symbol::intern(method), span)?
+    } else if ctx.current_default_class().is_some() {
+        ctx.select_method_via_superclass(ord, Symbol::intern(method), span)?
+    } else {
+        return None;
+    };
+    let builtin = if name == "sort" { "sortBy" } else { "foldl1" };
+    let f = Var {
+        name: Symbol::intern(builtin),
+        id: VarId::new(0),
+        ty: Ty::Error,
+        checked_ty: Ty::Error,
+    };
+    Some(core::Expr::App(
+        Box::new(core::Expr::Var(f, span)),
+        Box::new(method_expr),
+        span,
+    ))
+}
+
 /// `Data.Foldable.fold xs`, which has a type but no builtin implementation:
 /// `foldr mappend mempty xs` over the Monoid of the occurrence type `t m ->
 /// m` (`concat` at a list Monoid). async's `replicateConcurrently_` folds a
@@ -2646,6 +2693,20 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 }
                 if let Some(lam) = lower_lift_a2_lambda(ctx, &m_ty, def_ref.span) {
                     return Ok(lam);
+                }
+            }
+        }
+        // The builtin (no scheme of its own), not a program's `maximum`.
+        // Eager mode's derived `Ord` dictionaries have no `max`/`min` slot.
+        if io_closure_mode()
+            && !ctx.is_local_value_def(def_ref.def_id)
+            && !ctx.is_local_binder(def_ref.def_id)
+            && ctx.lookup_scheme(def_ref.def_id).is_none()
+        {
+            let bare = name.as_str().rsplit('.').next().unwrap_or("");
+            if matches!(bare, "maximum" | "minimum" | "sort") {
+                if let Some(e) = lower_ord_list_via_dict(ctx, bare, def_ref.span) {
+                    return Ok(e);
                 }
             }
         }

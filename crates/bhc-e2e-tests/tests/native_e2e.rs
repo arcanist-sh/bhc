@@ -4569,6 +4569,17 @@ fn test_tier2_superclass_defaults_native() {
     run_native_test("tier2_functions/superclass_defaults", Profile::Default);
 }
 
+/// `maximum`/`minimum`/`sort` at an `Ord a =>` element, and in a class
+/// default under an `Ord` superclass. Eager mode's derived `Ord` dictionaries
+/// have no `max`/`min`.
+#[test]
+fn test_tier2_ord_dict_list_folds_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/ord_dict_list_folds", Profile::Default);
+}
+
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
 #[test]
 fn test_tier2_float_formats_native() {

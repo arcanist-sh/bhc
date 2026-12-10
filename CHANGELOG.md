@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `maximum`, `minimum` and `sort` at an `Ord a =>` element type (and in a
+  class default under an `Ord` superclass) compare through the `Ord`
+  dictionary; they compared raw words, so `big = maximum` over a derived-`Ord`
+  enumeration returned its first constructor. Closure IO model only.
 - A class's default method that uses a builtin superclass at the class's
   type (`class Show a => C a where render = show`, `same x y = x == y` under
   `Eq a`) takes the method from the instance's superclass dictionary; it

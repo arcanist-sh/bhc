@@ -321,6 +321,26 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- Local values that refer to each other (`where xs = 1 : ys; ys = 2 : xs`,
+  or two parsers joined by `<|>`) build their knot; each was lifted as a
+  producer calling the other's, and the program overflowed its stack or
+  crashed.
+- An `Alternative` instance that defines only `empty` and `<|>` gets base's
+  `many`, `some` and `optional`; they did not compile. `<|>`, `many` and
+  `some` imported from `Control.Applicative` keep their types, so a
+  hand-written parser's results print as values instead of numbers.
+- `Numeric.showEFloat` and `showGFloat`, and `printf`'s `%e` and `%g`, format
+  as GHC does (`1.2345e3`, `1.0e-4`); they did not compile.
+- `readMaybe` and `reads` at `Double` parse a `Double`; they parsed an `Int`
+  (`readMaybe "3.5" :: Maybe Double` was `Nothing`, `"3"` gave `1.5e-323`).
+- `realToFrac` of a `Rational` is its quotient (it read the pair's pointer as
+  a `Double`), and `toRational`'s result is a `Rational`, so a tuple holding
+  one shows its other components correctly.
+- `fromLeft`/`fromRight` imported from `Data.Either` keep their types:
+  `fromRight 'z' e` printed `122`.
+- `max`, `min`, `compare`, `maximum` and `minimum` over comparison results
+  (`max (x == y) False`, `maximum [a < b, c]`) order them as `Bool`s; they
+  dereferenced the raw result and crashed.
 - `Data.Set.notMember` answers the negation of `member`; it answered as
   `member` did (`S.notMember 3 (S.fromList [3])` was `True`).
 - `Data.Set`'s `split`, `splitMember`, `minView`, `maxView`, `elemAt`,

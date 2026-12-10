@@ -6757,7 +6757,45 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.lower_list_ordering(l, r, elem)
             }
             t if self.is_unit_type(t) => Ok(i64_ty.const_int(1, false)),
-            t if self.is_bool_type(t) || Self::is_ordering_type(t) => {
+            // A `Bool` may be a comparison's raw 0/1 rather than a
+            // constructor (`max (x == y) False`, `maximum [x == y, b]`):
+            // reading a tag through it dereferenced address 0x1.
+            t if self.is_bool_type(t) => {
+                let l = self.extract_bool_value(lhs)?;
+                let r = self.extract_bool_value(rhs)?;
+                let l = self
+                    .builder()
+                    .build_int_z_extend_or_bit_cast(l, i64_ty, "ord_bool_l")
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?;
+                let r = self
+                    .builder()
+                    .build_int_z_extend_or_bit_cast(r, i64_ty, "ord_bool_r")
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?;
+                let lt = self
+                    .builder()
+                    .build_int_compare(inkwell::IntPredicate::ULT, l, r, "ord_bool_lt")
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?;
+                let eq = self
+                    .builder()
+                    .build_int_compare(inkwell::IntPredicate::EQ, l, r, "ord_bool_eq")
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?;
+                let eq_or_gt = self
+                    .builder()
+                    .build_select(
+                        eq,
+                        i64_ty.const_int(1, false),
+                        i64_ty.const_int(2, false),
+                        "ord_bool_eq_gt",
+                    )
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?
+                    .into_int_value();
+                Ok(self
+                    .builder()
+                    .build_select(lt, i64_ty.const_int(0, false), eq_or_gt, "ord_bool")
+                    .map_err(|e| CodegenError::Internal(format!("ord Bool: {e:?}")))?
+                    .into_int_value())
+            }
+            t if Self::is_ordering_type(t) => {
                 // Constructors in declaration order: the tags order them.
                 let l = as_ptr(self, lhs)?;
                 let r = as_ptr(self, rhs)?;
@@ -9136,6 +9174,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     ),
                     _ => (false, false),
                 };
+                // From a `Rational`: its quotient. The pair's pointer was read
+                // as a double (`realToFrac (3 / 4 :: Rational) :: Double`
+                // printed 2.1e-314).
+                let from_rational = self.is_rational_expr(args[0])
+                    || matches!(&self.current_builtin_ty,
+                        Ty::Fun(a, _) if self.is_rational_type(a));
                 let v = self
                     .lower_expr(args[0])?
                     .ok_or_else(|| CodegenError::Internal("realToFrac: no value".to_string()))?;
@@ -9143,7 +9187,22 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let err = |e: inkwell::builder::BuilderError| {
                     CodegenError::Internal(format!("realToFrac: {e:?}"))
                 };
-                let mut d = if from_integral {
+                let mut d = if from_rational {
+                    let rts_fn = *self.functions.get(&VarId::new(1000913)).ok_or_else(|| {
+                        CodegenError::Internal("bhc_rational_to_double not declared".to_string())
+                    })?;
+                    let ptr = self.value_to_ptr(v)?;
+                    let q = self
+                        .builder()
+                        .build_call(rts_fn, &[ptr.into()], "real_to_frac_rational")
+                        .map_err(err)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| {
+                            CodegenError::Internal("realToFrac: no quotient".to_string())
+                        })?;
+                    self.coerce_to_f64(q)?
+                } else if from_integral {
                     let i = self.coerce_to_int(v)?;
                     self.builder()
                         .build_signed_int_to_float(i, f64_ty, "real_to_frac")
@@ -9663,6 +9722,80 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .builder()
                     .build_call(f, &[digits.into(), x.into(), suffix.into()], "show_ffloat")
                     .map_err(|e| CodegenError::Internal(format!("showFFloat: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
+            "showEFloat" | "Numeric.showEFloat" | "showGFloat" | "Numeric.showGFloat" => {
+                let rts_name = if name.ends_with("showGFloat") {
+                    "bhc_show_gfloat"
+                } else {
+                    "bhc_show_efloat"
+                };
+                let digits = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("showEFloat: no digits".to_string()))?;
+                let digits = self.value_to_ptr(digits)?;
+                let x = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("showEFloat: no value".to_string()))?;
+                let x = self.coerce_float_operand(args[1], x)?;
+                let x = self.coerce_to_f64(x.into())?;
+                let suffix = self
+                    .lower_expr(args[2])?
+                    .ok_or_else(|| CodegenError::Internal("showEFloat: no suffix".to_string()))?;
+                let suffix = self.value_to_ptr(suffix)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let f64_type = self.type_mapper().f64_type();
+                let f = match self.module.get_function(rts_name) {
+                    Some(f) => f,
+                    None => self.module.add_function(
+                        rts_name,
+                        ptr_type
+                            .fn_type(&[ptr_type.into(), f64_type.into(), ptr_type.into()], false),
+                    ),
+                };
+                Ok(self
+                    .builder()
+                    .build_call(f, &[digits.into(), x.into(), suffix.into()], "show_efloat")
+                    .map_err(|e| CodegenError::Internal(format!("showEFloat: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
+            // printf's `%e`/`%g` (hir-to-core): precision, value, and 1 for `%g`.
+            "$printf_exp" => {
+                let digits = self
+                    .lower_expr(args[0])?
+                    .ok_or_else(|| CodegenError::Internal("printf: no precision".to_string()))?;
+                let digits = self.coerce_to_int(digits)?;
+                let x = self
+                    .lower_expr(args[1])?
+                    .ok_or_else(|| CodegenError::Internal("printf: no value".to_string()))?;
+                let x = self.coerce_float_operand(args[1], x)?;
+                let x = self.coerce_to_f64(x.into())?;
+                let generic = self
+                    .lower_expr(args[2])?
+                    .ok_or_else(|| CodegenError::Internal("printf: no form".to_string()))?;
+                let generic = self.coerce_to_int(generic)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let i64_type = self.type_mapper().i64_type();
+                let f = match self.module.get_function("bhc_printf_exp") {
+                    Some(f) => f,
+                    None => self.module.add_function(
+                        "bhc_printf_exp",
+                        ptr_type.fn_type(
+                            &[
+                                i64_type.into(),
+                                self.type_mapper().f64_type().into(),
+                                i64_type.into(),
+                            ],
+                            false,
+                        ),
+                    ),
+                };
+                Ok(self
+                    .builder()
+                    .build_call(f, &[digits.into(), x.into(), generic.into()], "printf_exp")
+                    .map_err(|e| CodegenError::Internal(format!("printf exp: {e:?}")))?
                     .try_as_basic_value()
                     .basic())
             }
@@ -67147,6 +67280,44 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     let (var, rhs) = &bindings[0];
                     return self.lower_rec_value_binding(var, rhs.as_ref(), body);
                 }
+                // A group of VALUES only, referring to each other (`xs = 1 :
+                // ys; ys = 2 : xs`, or two parsers joined by `<|>` in a
+                // `where`). Lifted as functions, each became a zero-argument
+                // producer that called the other's: the program never left the
+                // first one (a stack overflow, or a crash).
+                if bindings.len() > 1
+                    && bindings
+                        .iter()
+                        .all(|(_, e)| self.count_lambda_params(e.as_ref()) == 0)
+                {
+                    let cons: Vec<_> = bindings
+                        .iter()
+                        .map(|(_, e)| self.saturated_con_app(e.as_ref()))
+                        .collect();
+                    // All constructors: allocate every cell, bind the names to
+                    // them, then fill the fields — cyclic data, as GHC builds.
+                    if cons.iter().all(Option::is_some) {
+                        let mut cells = Vec::new();
+                        for ((var, _), con) in bindings.iter().zip(&cons) {
+                            let Some((tag, arity, _)) = con else { continue };
+                            let cell = self.alloc_adt(*tag, *arity)?;
+                            self.env.insert(var.id, cell.into());
+                            cells.push(cell);
+                        }
+                        for (((var, _), con), cell) in bindings.iter().zip(&cons).zip(&cells) {
+                            let Some((_, arity, args)) = con else {
+                                continue;
+                            };
+                            self.fill_cyclic_fields(var, *cell, *arity, args)?;
+                        }
+                        let result = self.lower_expr(body)?;
+                        for (var, _) in bindings {
+                            self.env.remove(&var.id);
+                        }
+                        return Ok(result);
+                    }
+                    return self.lower_rec_value_group(bindings, body);
+                }
                 // One VALUE among functions that refer back to it (`where a =
                 // listArray b [f i | i <- …]; f i = a ! (i - 1) + …`, a memo
                 // table): the value is a self-referential knot whose right-hand
@@ -67494,6 +67665,135 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let result = self.lower_expr(body)?;
         self.env.remove(&var.id);
         self.thunked_vars.remove(&var.id);
+        Ok(result)
+    }
+
+    /// [`Self::lower_rec_value_binding`] for a group of values that refer to
+    /// each other: one thunk per value, each holding its captured variables
+    /// and a slot for every value of the group, filled once all are
+    /// allocated. Forcing one evaluates its right-hand side with the others
+    /// still thunks.
+    fn lower_rec_value_group(
+        &mut self,
+        bindings: &[(Var, Box<Expr>)],
+        body: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let ptr_type = self.type_mapper().ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let group: Vec<VarId> = bindings.iter().map(|(v, _)| v.id).collect();
+
+        // Allocate every thunk, its group slots null for now.
+        let mut thunks = Vec::new();
+        for (_, rhs) in bindings {
+            let captured: Vec<(VarId, BasicValueEnum<'ctx>)> = self
+                .free_vars(rhs.as_ref())
+                .iter()
+                .filter(|id| !group.contains(id))
+                .filter_map(|id| self.env.get(id).map(|v| (*id, *v)))
+                .collect();
+            let env_size = (captured.len() + group.len()) as u32;
+            let fn_name = self.next_thunk_name();
+            let fn_type = ptr_type.fn_type(&[ptr_type.into()], false);
+            let eval_fn = self.module.add_internal_function(&fn_name, fn_type);
+            let mut env_init = captured.clone();
+            for id in &group {
+                env_init.push((*id, ptr_type.const_null().into()));
+            }
+            let thunk_ptr =
+                self.alloc_thunk(eval_fn.as_global_value().as_pointer_value(), &env_init)?;
+            thunks.push((thunk_ptr, eval_fn, captured, env_size));
+        }
+
+        // Fill each thunk's group slots with the group's thunks.
+        for (thunk_ptr, _, captured, env_size) in &thunks {
+            let thunk_ty = self.thunk_type(*env_size);
+            let env_slot = self
+                .builder()
+                .build_struct_gep(thunk_ty, *thunk_ptr, 3, "rec_group_env")
+                .map_err(|e| CodegenError::Internal(format!("rec group env: {e:?}")))?;
+            for (j, (other, _, _, _)) in thunks.iter().enumerate() {
+                let slot = unsafe {
+                    self.builder()
+                        .build_in_bounds_gep(
+                            ptr_type.array_type(*env_size),
+                            env_slot,
+                            &[
+                                i64_type.const_zero(),
+                                i64_type.const_int((captured.len() + j) as u64, false),
+                            ],
+                            "rec_group_slot",
+                        )
+                        .map_err(|e| CodegenError::Internal(format!("rec group slot: {e:?}")))?
+                };
+                self.builder()
+                    .build_store(slot, *other)
+                    .map_err(|e| CodegenError::Internal(format!("rec group store: {e:?}")))?;
+            }
+        }
+
+        // Each thunk's body, reading its environment out of the parameter.
+        let current_block = self.builder().get_insert_block();
+        for ((_, rhs), (_, eval_fn, captured, env_size)) in bindings.iter().zip(&thunks) {
+            let entry = self.llvm_context().append_basic_block(*eval_fn, "entry");
+            self.builder().position_at_end(entry);
+            let old_env = std::mem::take(&mut self.env);
+            let env_ptr = eval_fn
+                .get_first_param()
+                .ok_or_else(|| CodegenError::Internal("missing env param".to_string()))?
+                .into_pointer_value();
+            let env_array_type = ptr_type.array_type(*env_size);
+            let env_ids: Vec<VarId> = captured
+                .iter()
+                .map(|(v, _)| *v)
+                .chain(group.iter().copied())
+                .collect();
+            for (i, var_id) in env_ids.iter().enumerate() {
+                let elem_ptr = unsafe {
+                    self.builder()
+                        .build_in_bounds_gep(
+                            env_array_type,
+                            env_ptr,
+                            &[i64_type.const_zero(), i64_type.const_int(i as u64, false)],
+                            &format!("rec_group_load_{i}"),
+                        )
+                        .map_err(|e| CodegenError::Internal(format!("rec group load: {e:?}")))?
+                };
+                let elem_val = self
+                    .builder()
+                    .build_load(ptr_type, elem_ptr, &format!("rec_group_val_{i}"))
+                    .map_err(|e| CodegenError::Internal(format!("rec group load: {e:?}")))?;
+                self.env.insert(*var_id, elem_val);
+            }
+            let result = self.lower_expr(rhs.as_ref())?;
+            let has_terminator = self
+                .builder()
+                .get_insert_block()
+                .map(|bb| bb.get_terminator().is_some())
+                .unwrap_or(false);
+            if !has_terminator {
+                let ret: BasicValueEnum<'ctx> = match result {
+                    Some(val) => self.value_to_ptr(val)?.into(),
+                    None => ptr_type.const_null().into(),
+                };
+                self.builder()
+                    .build_return(Some(&ret))
+                    .map_err(|e| CodegenError::Internal(format!("rec group return: {e:?}")))?;
+            }
+            self.env = old_env;
+        }
+        if let Some(block) = current_block {
+            self.builder().position_at_end(block);
+        }
+
+        for ((var, _), (thunk_ptr, _, _, _)) in bindings.iter().zip(&thunks) {
+            self.env.insert(var.id, (*thunk_ptr).into());
+            self.thunked_vars.insert(var.id);
+        }
+        let result = self.lower_expr(body)?;
+        for (var, _) in bindings {
+            self.env.remove(&var.id);
+            self.thunked_vars.remove(&var.id);
+        }
         Ok(result)
     }
 
@@ -71529,6 +71829,8 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "delete" => Some(2),
         "union" => Some(2),
         "showFFloat" | "Numeric.showFFloat" => Some(3),
+        "showEFloat" | "Numeric.showEFloat" | "showGFloat" | "Numeric.showGFloat" => Some(3),
+        "$printf_exp" => Some(3),
         "$printf_fixed" => Some(2),
         "$read_generic" | "$readMaybe_generic" | "$reads_generic" => Some(2),
         "$lex" => Some(1),

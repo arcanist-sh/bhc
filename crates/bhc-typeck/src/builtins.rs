@@ -3307,27 +3307,50 @@ impl Builtins {
             }),
             // Control.Applicative (list-specialized)
             ("optional", {
-                // optional :: [a] -> [Maybe a] (list-specialized)
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
+                // optional :: Alternative f => f a -> f (Maybe a). It was
+                // list-specialised, so `optional p` at a parser did not check.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
-                let list_maybe = Ty::List(Box::new(maybe_a));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_a, list_maybe))
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
+                // `f b`, not `f (Maybe a)`: Text.Parsec's `optional` (`f ()`)
+                // shares the name.
+                Scheme::poly(
+                    vec![f.clone(), a.clone(), b.clone()],
+                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                )
             }),
             ("some", {
-                // some :: Alternative f => f a -> f [a] (polymorphic: a -> b)
+                // some :: Alternative f => f a -> f [a]. With `a -> b` the
+                // result's element type was unknown and printed as numbers.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(
+                        f_of(Ty::Var(a.clone())),
+                        f_of(Ty::List(Box::new(Ty::Var(a.clone())))),
+                    ),
                 )
             }),
             ("many", {
-                // many :: Alternative f => f a -> f [a] (polymorphic: a -> b)
+                // many :: Alternative f => f a -> f [a]. With `a -> b` the
+                // result's element type was unknown and printed as numbers.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(
+                        f_of(Ty::Var(a.clone())),
+                        f_of(Ty::List(Box::new(Ty::Var(a.clone())))),
+                    ),
                 )
             }),
             // Data.Foldable (list-specialized versions)

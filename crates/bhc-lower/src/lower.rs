@@ -672,7 +672,11 @@ pub(crate) fn is_prelude_export(name: &str) -> bool {
 /// (`Numeric.showFFloat`, …): they are values, not stubs, so using one
 /// neither warns nor aborts.
 fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
-    (module_name == "Numeric" && matches!(export, "showFFloat" | "showHex" | "showOct"))
+    (module_name == "Numeric"
+        && matches!(
+            export,
+            "showFFloat" | "showEFloat" | "showGFloat" | "showHex" | "showOct"
+        ))
         || (module_name == "Data.Time.Clock.POSIX" && export == "getPOSIXTime")
         || (module_name == "System.CPUTime" && matches!(export, "getCPUTime" | "cpuTimePrecision"))
         || (module_name == "GHC.Float"

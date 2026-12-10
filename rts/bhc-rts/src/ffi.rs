@@ -512,6 +512,70 @@ fn format_ffloat(x: f64, decimals: Option<usize>) -> String {
     }
 }
 
+/// `Numeric.showEFloat`: one digit before the point and `decimals` after
+/// it (all of the shortest representation when `None`), then `e` and the
+/// exponent — GHC's `formatRealFloat FFExponent`, with its rounding.
+fn format_efloat(x: f64, decimals: Option<usize>) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if x < 0.0 || (x == 0.0 && x.is_sign_negative()) {
+        return format!("-{}", format_efloat(-x, decimals));
+    }
+    let digit = |d: &u8| char::from(b'0' + d);
+    let (is, e) = float_to_digits(x);
+    let zero = is == [0];
+    match decimals {
+        None => {
+            if zero {
+                return "0.0e0".to_string();
+            }
+            let rest: String = is.iter().skip(1).map(digit).collect();
+            let rest = if rest.is_empty() {
+                "0".to_string()
+            } else {
+                rest
+            };
+            format!("{}.{rest}e{}", digit(&is[0]), e - 1)
+        }
+        Some(0) => {
+            if zero {
+                return "0e0".to_string();
+            }
+            let (ei, rounded) = round_to(1, &is);
+            format!("{}e{}", digit(&rounded[0]), e - 1 + i32::from(ei))
+        }
+        Some(dec) => {
+            if zero {
+                return format!("0.{}e0", "0".repeat(dec));
+            }
+            let (ei, mut rounded) = round_to(dec + 1, &is);
+            if ei > 0 {
+                rounded.pop();
+            }
+            let rest: String = rounded.iter().skip(1).map(digit).collect();
+            format!("{}.{rest}e{}", digit(&rounded[0]), e - 1 + i32::from(ei))
+        }
+    }
+}
+
+/// GHC's `FFGeneric`: the exponent form outside `0.1 <= x < 10^7`, else
+/// the fixed one (`printf`'s `%g`, `showGFloat`).
+fn format_gfloat(x: f64, decimals: Option<usize>) -> String {
+    if !x.is_finite() || x == 0.0 {
+        return format_ffloat(x, decimals);
+    }
+    let (_, e) = float_to_digits(x.abs());
+    if !(0..=7).contains(&e) {
+        format_efloat(x, decimals)
+    } else {
+        format_ffloat(x, decimals)
+    }
+}
+
 /// Prepend `s`'s characters to the BHC list `tail`.
 ///
 /// # Safety
@@ -543,6 +607,64 @@ pub unsafe extern "C" fn bhc_show_ffloat(digits: *mut u8, x: f64, suffix: *mut u
         };
         chars_onto(&format_ffloat(x, decimals), suffix)
     }
+}
+
+/// `Numeric.showEFloat digits x suffix`: `digits` is a `Maybe Int`.
+///
+/// # Safety
+///
+/// `digits` must be a BHC `Maybe Int` (or a thunk evaluating to one) and
+/// `suffix` a BHC character list.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_efloat(digits: *mut u8, x: f64, suffix: *mut u8) -> *mut u8 {
+    unsafe {
+        let m = bhc_force(digits);
+        let decimals = if m.is_null() || object::tag(m) == 0 {
+            None
+        } else {
+            let field = object::int_of(object::field(m, 0));
+            Some(field.max(0) as usize)
+        };
+        chars_onto(&format_efloat(x, decimals), suffix)
+    }
+}
+
+/// `Numeric.showGFloat digits x suffix`: `digits` is a `Maybe Int`.
+///
+/// # Safety
+///
+/// `digits` must be a BHC `Maybe Int` (or a thunk evaluating to one) and
+/// `suffix` a BHC character list.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_gfloat(digits: *mut u8, x: f64, suffix: *mut u8) -> *mut u8 {
+    unsafe {
+        let m = bhc_force(digits);
+        let decimals = if m.is_null() || object::tag(m) == 0 {
+            None
+        } else {
+            let field = object::int_of(object::field(m, 0));
+            Some(field.max(0) as usize)
+        };
+        chars_onto(&format_gfloat(x, decimals), suffix)
+    }
+}
+
+/// `printf`'s `%e` (`generic` 0) and `%g` (`generic` 1), with `digits`
+/// decimals, or the shortest digits when negative (GHC's `printf` formats
+/// through `showEFloat`/`formatRealFloat`, not C's `printf`).
+///
+/// # Safety
+///
+/// Always safe; `unsafe` only for the list allocation.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_printf_exp(digits: i64, x: f64, generic: i64) -> *mut u8 {
+    let decimals = usize::try_from(digits).ok();
+    let text = if generic != 0 {
+        format_gfloat(x, decimals)
+    } else {
+        format_efloat(x, decimals)
+    };
+    unsafe { chars_onto(&text, alloc_nil()) }
 }
 
 /// `printf`'s `%.Nf`: `x` fixed-point with `digits` decimals (GHC's
@@ -7941,5 +8063,28 @@ mod decode_float_tests {
         assert_eq!(bhc_scale_float(3, 1.5, 0), 12.0);
         assert_eq!(bhc_scale_float(i64::MAX, 1.0, 0), f64::INFINITY);
         assert_eq!(bhc_scale_float(-5, 0.0, 0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod efloat_tests {
+    use super::{format_efloat, format_gfloat};
+
+    #[test]
+    fn efloat_matches_ghc() {
+        assert_eq!(format_efloat(1234.5, None), "1.2345e3");
+        assert_eq!(format_efloat(1234.5, Some(2)), "1.23e3");
+        assert_eq!(format_efloat(0.0001, None), "1.0e-4");
+        assert_eq!(format_efloat(9.99, Some(1)), "1.0e1");
+        assert_eq!(format_efloat(0.0, None), "0.0e0");
+        assert_eq!(format_efloat(-2.5, Some(0)), "-2e0");
+        assert_eq!(format_efloat(5.0, None), "5.0e0");
+    }
+
+    #[test]
+    fn gfloat_switches_at_ghcs_bounds() {
+        assert_eq!(format_gfloat(0.0001, None), "1.0e-4");
+        assert_eq!(format_gfloat(123.5, None), "123.5");
+        assert_eq!(format_gfloat(1.0e8, None), "1.0e8");
     }
 }

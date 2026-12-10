@@ -4552,6 +4552,36 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
+#[test]
+fn test_tier2_float_formats_native() {
+    run_native_test("tier2_functions/float_formats", Profile::Default);
+}
+
+/// `readMaybe`/`reads` at `Double`, `fromRight`, `realToFrac` of a `Rational`.
+#[test]
+fn test_tier2_read_conversions_native() {
+    run_native_test("tier2_functions/read_conversions", Profile::Default);
+}
+
+/// `max`/`min`/`compare`/`maximum` over comparison results (`Bool`).
+#[test]
+fn test_tier2_bool_ordering_native() {
+    run_native_test("tier2_functions/bool_ordering", Profile::Default);
+}
+
+/// A hand-written parser's `many`/`some`/`optional` (base's defaults).
+#[test]
+fn test_tier2_alternative_defaults_native() {
+    run_native_test("tier2_functions/alternative_defaults", Profile::Default);
+}
+
+/// Local values that refer to each other (`xs = 1 : ys; ys = 2 : xs`).
+#[test]
+fn test_tier2_local_rec_value_groups_native() {
+    run_native_test("tier2_functions/local_rec_value_groups", Profile::Default);
+}
+
 /// `Data.Set`'s API (`split`, `lookupLT`, `elemAt`, …); `notMember` negates.
 #[test]
 fn test_tier2_set_library_native() {

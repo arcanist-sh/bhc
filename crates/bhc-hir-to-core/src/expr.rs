@@ -2396,9 +2396,14 @@ fn generic_read_at(
     }
     let scalar =
         |t: &Ty| matches!(t, Ty::Con(c) if matches!(c.name.as_str(), "Int" | "Double" | "Float"));
-    if !scalars
-        && (scalar(&target) || (bare == "read" && matches!(&target, Ty::List(e) if scalar(e))))
-    {
+    // What codegen's builtins read themselves: `read` at the scalars and
+    // lists of them, `readMaybe`/`reads` only at `Int` (they parsed every
+    // target as an `Int`: `readMaybe "3.5" :: Maybe Double` was `Nothing`).
+    let builtin_reads = match bare {
+        "read" => scalar(&target) || matches!(&target, Ty::List(e) if scalar(e)),
+        _ => matches!(&target, Ty::Con(c) if c.name.as_str() == "Int"),
+    };
+    if !scalars && builtin_reads {
         return None;
     }
     let description = crate::read_desc::read_description(&ctx.read_shapes, &target)?;
@@ -8347,7 +8352,7 @@ fn lower_instance_some_many(
     span: Span,
 ) -> Option<core::Expr> {
     let bare = name.as_str().rsplit('.').next()?;
-    if !matches!(bare, "some" | "many") {
+    if !matches!(bare, "some" | "many" | "optional") {
         return None;
     }
     // The type it is used at; inside the instance's own methods (which the
@@ -8379,9 +8384,96 @@ fn lower_instance_some_many(
     if !inst.instance_constraints.is_empty() {
         return None;
     }
-    let id = *inst.methods.get(&Symbol::intern(bare))?;
-    let method = ctx.lookup_var(id)?.clone();
-    Some(core::Expr::Var(method, span))
+    if bare == "optional" {
+        return default_optional(ctx, &ty, &head, span);
+    }
+    match inst.methods.get(&Symbol::intern(bare)) {
+        Some(&id) => {
+            let method = ctx.lookup_var(id)?.clone();
+            Some(core::Expr::Var(method, span))
+        }
+        None => default_some_many(ctx, bare == "some", &ty, &head, span),
+    }
+}
+
+/// base's `optional v = Just <$> v <|> pure Nothing`, with the instance's
+/// methods (it is not a class method, so no instance defines it).
+fn default_optional(ctx: &mut LowerContext, ty: &Ty, head: &Ty, span: Span) -> Option<core::Expr> {
+    let method = |ctx: &mut LowerContext, name: &str, class: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(name), Symbol::intern(class), head, span)
+    };
+    let alt = method(ctx, "<|>", "Alternative")?;
+    let pure_e = method(ctx, "pure", "Applicative")?;
+    let fmap_e = method(ctx, "fmap", "Functor")?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = ctx.fresh_var("$alt_v", ty.clone(), span);
+    let body = app(
+        app(
+            alt,
+            app(
+                app(fmap_e, nullary_var("Just", span)),
+                core::Expr::Var(v.clone(), span),
+            ),
+        ),
+        app(pure_e, nullary_var("Nothing", span)),
+    );
+    Some(core::Expr::Lam(v, Box::new(body), span))
+}
+
+/// base's defaults for an `Alternative` instance that defines neither:
+///
+/// ```text
+/// \v -> let many_v = some_v <|> pure []
+///           some_v = (:) <$> v <*> many_v
+///       in many_v            -- or some_v
+/// ```
+///
+/// with the instance's `<|>` and its `Applicative`/`Functor` methods. A
+/// hand-written parser (`instance Alternative Parser` with `empty` and `<|>`
+/// only) reached the unimplemented builtin.
+fn default_some_many(
+    ctx: &mut LowerContext,
+    some: bool,
+    ty: &Ty,
+    head: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    // The constructor classes' instances are keyed at the head (`Parser`).
+    let method = |ctx: &mut LowerContext, name: &str, class: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(name), Symbol::intern(class), head, span)
+    };
+    let alt = method(ctx, "<|>", "Alternative")?;
+    let pure_e = method(ctx, "pure", "Applicative")?;
+    let ap = method(ctx, "<*>", "Applicative")?;
+    let fmap_e = method(ctx, "fmap", "Functor")?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = ctx.fresh_var("$alt_v", ty.clone(), span);
+    let many_v = ctx.fresh_var("$alt_many", Ty::Error, span);
+    let some_v = ctx.fresh_var("$alt_some", Ty::Error, span);
+    let many_rhs = app(
+        app(alt, core::Expr::Var(some_v.clone(), span)),
+        app(pure_e, nullary_var("[]", span)),
+    );
+    let some_rhs = app(
+        app(
+            ap,
+            app(
+                app(fmap_e, nullary_var(":", span)),
+                core::Expr::Var(v.clone(), span),
+            ),
+        ),
+        core::Expr::Var(many_v.clone(), span),
+    );
+    let result = if some { some_v.clone() } else { many_v.clone() };
+    let body = core::Expr::Let(
+        Box::new(core::Bind::Rec(vec![
+            (many_v, Box::new(many_rhs)),
+            (some_v, Box::new(some_rhs)),
+        ])),
+        Box::new(core::Expr::Var(result, span)),
+        span,
+    );
+    Some(core::Expr::Lam(v, Box::new(body), span))
 }
 
 /// `<>` at `ty`: its instance's, or at a type variable the `Semigroup`
@@ -10887,7 +10979,10 @@ fn parse_printf_format(fmt: &str) -> Option<Vec<PrintfPiece>> {
             precision = Some(p.parse().unwrap_or(0));
         }
         let conv = chars.next()?;
-        if !matches!(conv, 'd' | 'i' | 's' | 'c' | 'f' | 'x' | 'X' | 'o' | 'v') {
+        if !matches!(
+            conv,
+            'd' | 'i' | 's' | 'c' | 'f' | 'e' | 'g' | 'x' | 'X' | 'o' | 'v'
+        ) {
             return None;
         }
         if !text.is_empty() {
@@ -11018,6 +11113,18 @@ fn try_lower_printf(
                             lit_int(precision.map_or(-1, |p| p as i64)),
                         ),
                         lowered,
+                    ),
+                    // GHC's `printf` formats `%e`/`%g` as `showEFloat` and
+                    // `formatRealFloat FFGeneric` do (`1.2345e3`, not C's).
+                    'e' | 'g' => app(
+                        app(
+                            app(
+                                nullary_var("$printf_exp", span),
+                                lit_int(precision.map_or(-1, |p| p as i64)),
+                            ),
+                            lowered,
+                        ),
+                        lit_int(i64::from(*conv == 'g')),
                     ),
                     'x' => app(app(nullary_var("showHex", span), lowered), lit_str("")),
                     'X' => app(

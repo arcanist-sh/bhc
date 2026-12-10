@@ -3398,13 +3398,19 @@ impl TyCtxt {
                 "length" => {
                     let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
                     let ta = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
-                    Scheme::poly(vec![a.clone(), t], Ty::fun(ta, self.builtins.int_ty.clone()))
+                    Scheme::poly(
+                        vec![a.clone(), t],
+                        Ty::fun(ta, self.builtins.int_ty.clone()),
+                    )
                 }
                 // null :: Foldable t => t a -> Bool
                 "null" => {
                     let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
                     let ta = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
-                    Scheme::poly(vec![a.clone(), t], Ty::fun(ta, self.builtins.bool_ty.clone()))
+                    Scheme::poly(
+                        vec![a.clone(), t],
+                        Ty::fun(ta, self.builtins.bool_ty.clone()),
+                    )
                 }
                 // take, drop :: Int -> [a] -> [a]
                 "take" | "drop" => {
@@ -3502,13 +3508,22 @@ impl TyCtxt {
                     ]);
                     let lists = |r: Ty| Ty::fun(list(&a), Ty::fun(list(&b), Ty::fun(list(&c), r)));
                     let (vars, ty) = match name {
-                        "zip3" => (vec![a.clone(), b.clone(), c.clone()], lists(Ty::List(Box::new(triple)))),
+                        "zip3" => (
+                            vec![a.clone(), b.clone(), c.clone()],
+                            lists(Ty::List(Box::new(triple))),
+                        ),
                         "zipWith3" => {
                             let f = Ty::fun(
                                 Ty::Var(a.clone()),
-                                Ty::fun(Ty::Var(b.clone()), Ty::fun(Ty::Var(c.clone()), Ty::Var(d.clone()))),
+                                Ty::fun(
+                                    Ty::Var(b.clone()),
+                                    Ty::fun(Ty::Var(c.clone()), Ty::Var(d.clone())),
+                                ),
                             );
-                            (vec![a.clone(), b.clone(), c.clone(), d.clone()], Ty::fun(f, lists(list(&d))))
+                            (
+                                vec![a.clone(), b.clone(), c.clone(), d.clone()],
+                                Ty::fun(f, lists(list(&d))),
+                            )
                         }
                         _ => (
                             vec![a.clone(), b.clone(), c.clone()],
@@ -3610,10 +3625,12 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                     ),
                 ),
-                "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" => Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
-                ),
+                "isNaN" | "isInfinite" | "isIEEE" | "isDenormalized" | "isNegativeZero" => {
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(Ty::Var(a.clone()), self.builtins.bool_ty.clone()),
+                    )
+                }
                 // The rest of `RealFloat`: `floatRadix :: a -> Integer`,
                 // `floatDigits`/`exponent :: a -> Int`, `floatRange :: a ->
                 // (Int, Int)`, `significand :: a -> a`, `scaleFloat :: Int ->
@@ -3699,7 +3716,10 @@ impl TyCtxt {
                         Ty::App(Box::new(Ty::Var(c.clone())), Box::new(t))
                     };
                     let maybe = |t: Ty| {
-                        Ty::App(Box::new(Ty::Con(self.builtins.maybe_con.clone())), Box::new(t))
+                        Ty::App(
+                            Box::new(Ty::Con(self.builtins.maybe_con.clone())),
+                            Box::new(t),
+                        )
                     };
                     Scheme::poly(
                         vec![c.clone(), t1.clone(), t2.clone(), x.clone(), y.clone()],
@@ -3922,8 +3942,7 @@ impl TyCtxt {
                         0xFFFD_0001,
                         Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                     );
-                    let fa =
-                        Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
+                    let fa = Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
                     Scheme::poly(
                         vec![f, a.clone()],
                         Ty::fun(
@@ -4115,7 +4134,8 @@ impl TyCtxt {
                 }
                 // Numeric.showFFloat :: RealFloat a => Maybe Int -> a -> ShowS
                 // (the class is not tracked here, so it is left off).
-                "showFFloat" | "Numeric.showFFloat" => {
+                "showFFloat" | "Numeric.showFFloat" | "showEFloat" | "Numeric.showEFloat"
+                | "showGFloat" | "Numeric.showGFloat" => {
                     let string = self.builtins.string_ty.clone();
                     Scheme::poly(
                         vec![a.clone()],
@@ -4600,16 +4620,11 @@ impl TyCtxt {
                     let thread = Ty::Con(TyCon::new(Symbol::intern("ThreadId"), Kind::Star));
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(
-                            thread,
-                            Ty::fun(Ty::Var(a.clone()), io_of(self, Ty::unit())),
-                        ),
+                        Ty::fun(thread, Ty::fun(Ty::Var(a.clone()), io_of(self, Ty::unit()))),
                     )
                 }
                 // newEmptyMVar :: IO (MVar a)
-                "newEmptyMVar" => {
-                    Scheme::poly(vec![a.clone()], io_of(self, unary_con("MVar", &a)))
-                }
+                "newEmptyMVar" => Scheme::poly(vec![a.clone()], io_of(self, unary_con("MVar", &a))),
                 // newMVar :: a -> IO (MVar a)
                 "newMVar" => Scheme::poly(
                     vec![a.clone()],
@@ -4984,7 +4999,10 @@ impl TyCtxt {
                 // typed as `length`, so every use was a type error)
                 "Data.Text.compareLength" => Scheme::mono(Ty::fun(
                     self.builtins.text_ty.clone(),
-                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.ordering_ty.clone()),
+                    Ty::fun(
+                        self.builtins.int_ty.clone(),
+                        self.builtins.ordering_ty.clone(),
+                    ),
                 )),
                 // Data.Text: Text -> Char
                 "Data.Text.head" | "Data.Text.last" => Scheme::mono(Ty::fun(
@@ -5452,15 +5470,20 @@ impl TyCtxt {
                 // `Either UnicodeException Text` rather than throwing. bhc does
                 // not model `UnicodeException`, so the error side is left
                 // polymorphic (a wildcard `Left _` binds it to anything).
-                "Data.Text.Encoding.decodeUtf8'"
-                | "Data.Text.Lazy.Encoding.decodeUtf8'" => {
+                "Data.Text.Encoding.decodeUtf8'" | "Data.Text.Lazy.Encoding.decodeUtf8'" => {
                     // ByteString -> Either e Text, or the lazy types for the
                     // lazy module (pandoc's `utf8ToText` decodes a lazy one)
                     let lazy = raw_name.starts_with("Data.Text.Lazy.");
                     let (bytes, text) = if lazy {
-                        (self.builtins.lazy_bs_ty.clone(), self.builtins.lazy_text_ty.clone())
+                        (
+                            self.builtins.lazy_bs_ty.clone(),
+                            self.builtins.lazy_text_ty.clone(),
+                        )
                     } else {
-                        (self.builtins.bytestring_ty.clone(), self.builtins.text_ty.clone())
+                        (
+                            self.builtins.bytestring_ty.clone(),
+                            self.builtins.text_ty.clone(),
+                        )
                     };
                     let either_ty = Ty::App(
                         Box::new(Ty::App(
@@ -5507,10 +5530,7 @@ impl TyCtxt {
                     // index :: ByteString -> Int -> Char
                     Scheme::mono(Ty::fun(
                         self.builtins.bytestring_ty.clone(),
-                        Ty::fun(
-                            self.builtins.int_ty.clone(),
-                            self.builtins.char_ty.clone(),
-                        ),
+                        Ty::fun(self.builtins.int_ty.clone(), self.builtins.char_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.singleton" | "Data.ByteString.Lazy.Char8.singleton" => {
@@ -5825,7 +5845,10 @@ impl TyCtxt {
                     );
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(self.builtins.int_ty.clone(), io_bs)),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(self.builtins.int_ty.clone(), io_bs),
+                        ),
                     )
                 }
                 // Data.ByteString: (a -> b -> a) -> a -> ByteString -> a (b polymorphic for Char8)
@@ -6647,7 +6670,10 @@ impl TyCtxt {
                     let either = |l: Ty, r: Ty| {
                         Ty::App(
                             Box::new(Ty::App(
-                                Box::new(Ty::Con(TyCon::new(Symbol::intern("Either"), star2.clone()))),
+                                Box::new(Ty::Con(TyCon::new(
+                                    Symbol::intern("Either"),
+                                    star2.clone(),
+                                ))),
                                 Box::new(l),
                             )),
                             Box::new(r),
@@ -6658,12 +6684,20 @@ impl TyCtxt {
                         "split" => f(k.clone(), f(m.clone(), pair(m.clone(), m.clone()))),
                         "splitLookup" => f(
                             k.clone(),
-                            f(m.clone(), Ty::Tuple(vec![m.clone(), maybe(v.clone()), m.clone()])),
+                            f(
+                                m.clone(),
+                                Ty::Tuple(vec![m.clone(), maybe(v.clone()), m.clone()]),
+                            ),
                         ),
-                        "insertWithKey" => f(combine, f(k.clone(), f(v.clone(), f(m.clone(), m.clone())))),
+                        "insertWithKey" => {
+                            f(combine, f(k.clone(), f(v.clone(), f(m.clone(), m.clone()))))
+                        }
                         "insertLookupWithKey" => f(
                             combine,
-                            f(k.clone(), f(v.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone())))),
+                            f(
+                                k.clone(),
+                                f(v.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone()))),
+                            ),
                         ),
                         "adjustWithKey" => f(
                             f(k.clone(), f(v.clone(), v.clone())),
@@ -6675,15 +6709,27 @@ impl TyCtxt {
                         ),
                         "mapKeysWith" => f(
                             f(v.clone(), f(v.clone(), v.clone())),
-                            f(f(k.clone(), w.clone()), f(m.clone(), map_of(w.clone(), v.clone()))),
+                            f(
+                                f(k.clone(), w.clone()),
+                                f(m.clone(), map_of(w.clone(), v.clone())),
+                            ),
                         ),
                         "mapAccum" => f(
                             f(w.clone(), f(v.clone(), pair(w.clone(), x.clone()))),
-                            f(w.clone(), f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone())))),
+                            f(
+                                w.clone(),
+                                f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone()))),
+                            ),
                         ),
                         "mapAccumWithKey" => f(
-                            f(w.clone(), f(k.clone(), f(v.clone(), pair(w.clone(), x.clone())))),
-                            f(w.clone(), f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone())))),
+                            f(
+                                w.clone(),
+                                f(k.clone(), f(v.clone(), pair(w.clone(), x.clone()))),
+                            ),
+                            f(
+                                w.clone(),
+                                f(m.clone(), pair(w.clone(), map_of(k.clone(), x.clone()))),
+                            ),
                         ),
                         "lookupIndex" => f(k.clone(), f(m.clone(), maybe(int.clone()))),
                         "findIndex" => f(k.clone(), f(m.clone(), int.clone())),
@@ -6864,12 +6910,18 @@ impl TyCtxt {
                     let body = match name {
                         // (k -> v -> b -> b) -> b -> Map k v -> b
                         "Data.Map.foldrWithKey" => Ty::fun(
-                            Ty::fun(kt.clone(), Ty::fun(vt.clone(), Ty::fun(rt.clone(), rt.clone()))),
+                            Ty::fun(
+                                kt.clone(),
+                                Ty::fun(vt.clone(), Ty::fun(rt.clone(), rt.clone())),
+                            ),
                             Ty::fun(rt.clone(), Ty::fun(map_of(&k, vt), rt)),
                         ),
                         // (b -> k -> v -> b) -> b -> Map k v -> b
                         "Data.Map.foldlWithKey" => Ty::fun(
-                            Ty::fun(rt.clone(), Ty::fun(kt.clone(), Ty::fun(vt.clone(), rt.clone()))),
+                            Ty::fun(
+                                rt.clone(),
+                                Ty::fun(kt.clone(), Ty::fun(vt.clone(), rt.clone())),
+                            ),
                             Ty::fun(rt.clone(), Ty::fun(map_of(&k, vt), rt)),
                         ),
                         // (k -> v -> w) -> Map k v -> Map k w
@@ -6926,14 +6978,21 @@ impl TyCtxt {
                         "split" => f(e.clone(), f(st.clone(), pair(st.clone(), st.clone()))),
                         "splitMember" => f(
                             e.clone(),
-                            f(st.clone(), Ty::Tuple(vec![st.clone(), bool_ty.clone(), st.clone()])),
+                            f(
+                                st.clone(),
+                                Ty::Tuple(vec![st.clone(), bool_ty.clone(), st.clone()]),
+                            ),
                         ),
-                        "minView" | "maxView" => {
-                            f(st.clone(), self.builtins.maybe_of(pair(e.clone(), st.clone())))
-                        }
+                        "minView" | "maxView" => f(
+                            st.clone(),
+                            self.builtins.maybe_of(pair(e.clone(), st.clone())),
+                        ),
                         "elemAt" => f(int.clone(), f(st.clone(), e.clone())),
                         "findIndex" => f(e.clone(), f(st.clone(), int.clone())),
-                        "lookupIndex" => f(e.clone(), f(st.clone(), self.builtins.maybe_of(int.clone()))),
+                        "lookupIndex" => f(
+                            e.clone(),
+                            f(st.clone(), self.builtins.maybe_of(int.clone())),
+                        ),
                         "take" | "drop" | "deleteAt" => f(int.clone(), f(st.clone(), st.clone())),
                         "splitAt" => f(int.clone(), f(st.clone(), pair(st.clone(), st.clone()))),
                         "lookupLT" | "lookupGT" | "lookupLE" | "lookupGE" => {
@@ -6944,8 +7003,13 @@ impl TyCtxt {
                             st.clone(),
                             f(set_of(e2.clone()), set_of(pair(e.clone(), e2.clone()))),
                         ),
-                        "mapMonotonic" => f(f(e.clone(), e2.clone()), f(st.clone(), set_of(e2.clone()))),
-                        "spanAntitone" => f(f(e.clone(), bool_ty.clone()), f(st.clone(), pair(st.clone(), st.clone()))),
+                        "mapMonotonic" => {
+                            f(f(e.clone(), e2.clone()), f(st.clone(), set_of(e2.clone())))
+                        }
+                        "spanAntitone" => f(
+                            f(e.clone(), bool_ty.clone()),
+                            f(st.clone(), pair(st.clone(), st.clone())),
+                        ),
                         // takeWhileAntitone, dropWhileAntitone
                         _ => f(f(e.clone(), bool_ty.clone()), f(st.clone(), st.clone())),
                     };
@@ -7085,10 +7149,7 @@ impl TyCtxt {
                     let set_a = set_of(Ty::Var(a.clone()));
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(
-                            set_a.clone(),
-                            Ty::fun(set_a, self.builtins.bool_ty.clone()),
-                        ),
+                        Ty::fun(set_a.clone(), Ty::fun(set_a, self.builtins.bool_ty.clone())),
                     )
                 }
                 "Data.Set.deleteMin" | "Data.Set.deleteMax" => {
@@ -7192,8 +7253,12 @@ impl TyCtxt {
                     let only_a = vec![a.clone()];
                     match &name["Data.IntMap.".len()..] {
                         "empty" => Scheme::poly(only_a, im(va())),
-                        "singleton" => Scheme::poly(only_a, Ty::fun(int(), Ty::fun(va(), im(va())))),
-                        "null" => Scheme::poly(only_a, Ty::fun(im(va()), self.builtins.bool_ty.clone())),
+                        "singleton" => {
+                            Scheme::poly(only_a, Ty::fun(int(), Ty::fun(va(), im(va()))))
+                        }
+                        "null" => {
+                            Scheme::poly(only_a, Ty::fun(im(va()), self.builtins.bool_ty.clone()))
+                        }
                         "size" => Scheme::poly(only_a, Ty::fun(im(va()), int())),
                         "member" => Scheme::poly(
                             only_a,
@@ -7218,7 +7283,9 @@ impl TyCtxt {
                                 Ty::fun(int(), Ty::fun(va(), Ty::fun(im(va()), im(va())))),
                             ),
                         ),
-                        "delete" => Scheme::poly(only_a, Ty::fun(int(), Ty::fun(im(va()), im(va())))),
+                        "delete" => {
+                            Scheme::poly(only_a, Ty::fun(int(), Ty::fun(im(va()), im(va()))))
+                        }
                         "adjust" => Scheme::poly(
                             only_a,
                             Ty::fun(
@@ -7226,7 +7293,9 @@ impl TyCtxt {
                                 Ty::fun(int(), Ty::fun(im(va()), im(va()))),
                             ),
                         ),
-                        "union" => Scheme::poly(only_a, Ty::fun(im(va()), Ty::fun(im(va()), im(va())))),
+                        "union" => {
+                            Scheme::poly(only_a, Ty::fun(im(va()), Ty::fun(im(va()), im(va()))))
+                        }
                         "intersection" | "difference" => {
                             Scheme::poly(ab, Ty::fun(im(va()), Ty::fun(im(vb()), im(va()))))
                         }
@@ -7237,10 +7306,16 @@ impl TyCtxt {
                                 Ty::fun(im(va()), Ty::fun(im(va()), im(va()))),
                             ),
                         ),
-                        "map" => Scheme::poly(ab, Ty::fun(Ty::fun(va(), vb()), Ty::fun(im(va()), im(vb())))),
+                        "map" => Scheme::poly(
+                            ab,
+                            Ty::fun(Ty::fun(va(), vb()), Ty::fun(im(va()), im(vb()))),
+                        ),
                         "mapWithKey" => Scheme::poly(
                             ab,
-                            Ty::fun(Ty::fun(int(), Ty::fun(va(), vb())), Ty::fun(im(va()), im(vb()))),
+                            Ty::fun(
+                                Ty::fun(int(), Ty::fun(va(), vb())),
+                                Ty::fun(im(va()), im(vb())),
+                            ),
                         ),
                         "filter" => Scheme::poly(
                             only_a,
@@ -7251,7 +7326,10 @@ impl TyCtxt {
                         ),
                         "foldr" => Scheme::poly(
                             ab,
-                            Ty::fun(Ty::fun(va(), Ty::fun(vb(), vb())), Ty::fun(vb(), Ty::fun(im(va()), vb()))),
+                            Ty::fun(
+                                Ty::fun(va(), Ty::fun(vb(), vb())),
+                                Ty::fun(vb(), Ty::fun(im(va()), vb())),
+                            ),
                         ),
                         "foldlWithKey" => Scheme::poly(
                             ab,
@@ -7260,8 +7338,12 @@ impl TyCtxt {
                                 Ty::fun(va(), Ty::fun(im(vb()), va())),
                             ),
                         ),
-                        "keys" => Scheme::poly(only_a, Ty::fun(im(va()), Ty::List(Box::new(int())))),
-                        "elems" => Scheme::poly(only_a, Ty::fun(im(va()), Ty::List(Box::new(va())))),
+                        "keys" => {
+                            Scheme::poly(only_a, Ty::fun(im(va()), Ty::List(Box::new(int()))))
+                        }
+                        "elems" => {
+                            Scheme::poly(only_a, Ty::fun(im(va()), Ty::List(Box::new(va()))))
+                        }
                         "toList" | "toAscList" => Scheme::poly(
                             only_a,
                             Ty::fun(im(va()), Ty::List(Box::new(Ty::Tuple(vec![int(), va()])))),
@@ -7478,10 +7560,7 @@ impl TyCtxt {
                         vec![a.clone(), b.clone()],
                         Ty::fun(
                             self.builtins.text_ty.clone(),
-                            Ty::fun(
-                                Ty::Var(a.clone()),
-                                Ty::fun(Ty::Var(b.clone()), Ty::Var(b)),
-                            ),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), Ty::Var(b))),
                         ),
                     )
                 }
@@ -7696,31 +7775,47 @@ impl TyCtxt {
                 ),
                 "castPtr" | "castFunPtr" | "castPtrToFunPtr" | "castFunPtrToPtr" => Scheme::poly(
                     vec![a.clone(), b.clone()],
-                    Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.ptr_of(Ty::Var(b.clone()))),
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        self.ptr_of(Ty::Var(b.clone())),
+                    ),
                 ),
                 "plusPtr" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(
                         self.ptr_of(Ty::Var(a.clone())),
-                        Ty::fun(self.builtins.int_ty.clone(), self.ptr_of(Ty::Var(b.clone()))),
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            self.ptr_of(Ty::Var(b.clone())),
+                        ),
                     ),
                 ),
                 "alignPtr" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
                         self.ptr_of(Ty::Var(a.clone())),
-                        Ty::fun(self.builtins.int_ty.clone(), self.ptr_of(Ty::Var(a.clone()))),
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            self.ptr_of(Ty::Var(a.clone())),
+                        ),
                     ),
                 ),
                 "minusPtr" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(
                         self.ptr_of(Ty::Var(a.clone())),
-                        Ty::fun(self.ptr_of(Ty::Var(b.clone())), self.builtins.int_ty.clone()),
+                        Ty::fun(
+                            self.ptr_of(Ty::Var(b.clone())),
+                            self.builtins.int_ty.clone(),
+                        ),
                     ),
                 ),
                 "ptrToIntPtr" | "ptrToWordPtr" => {
-                    let target = if def_info.name.as_str() == "ptrToIntPtr" { "IntPtr" } else { "WordPtr" };
+                    let target = if def_info.name.as_str() == "ptrToIntPtr" {
+                        "IntPtr"
+                    } else {
+                        "WordPtr"
+                    };
                     Scheme::poly(
                         vec![a.clone()],
                         Ty::fun(
@@ -7730,7 +7825,11 @@ impl TyCtxt {
                     )
                 }
                 "intPtrToPtr" | "wordPtrToPtr" => {
-                    let source = if def_info.name.as_str() == "intPtrToPtr" { "IntPtr" } else { "WordPtr" };
+                    let source = if def_info.name.as_str() == "intPtrToPtr" {
+                        "IntPtr"
+                    } else {
+                        "WordPtr"
+                    };
                     Scheme::poly(
                         vec![a.clone()],
                         Ty::fun(
@@ -7760,9 +7859,13 @@ impl TyCtxt {
                 // Data.ByteString.Lazy.Internal
                 "Data.ByteString.Lazy.Internal.chunk" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
-                    Ty::fun(self.builtins.lazy_bs_ty.clone(), self.builtins.lazy_bs_ty.clone()),
+                    Ty::fun(
+                        self.builtins.lazy_bs_ty.clone(),
+                        self.builtins.lazy_bs_ty.clone(),
+                    ),
                 )),
-                "Data.ByteString.Lazy.Internal.foldrChunks" | "Data.ByteString.Lazy.foldrChunks" => Scheme::poly(
+                "Data.ByteString.Lazy.Internal.foldrChunks"
+                | "Data.ByteString.Lazy.foldrChunks" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
                         Ty::fun(
@@ -7775,7 +7878,8 @@ impl TyCtxt {
                         ),
                     ),
                 ),
-                "Data.ByteString.Lazy.Internal.foldlChunks" | "Data.ByteString.Lazy.foldlChunks" => Scheme::poly(
+                "Data.ByteString.Lazy.Internal.foldlChunks"
+                | "Data.ByteString.Lazy.foldlChunks" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
                         Ty::fun(
@@ -7818,7 +7922,10 @@ impl TyCtxt {
                 ),
                 "peek" => Scheme::poly(
                     vec![a.clone()],
-                    Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(a.clone()))),
+                    Ty::fun(
+                        self.ptr_of(Ty::Var(a.clone())),
+                        self.io_of(Ty::Var(a.clone())),
+                    ),
                 ),
                 "poke" => Scheme::poly(
                     vec![a.clone()],
@@ -7878,7 +7985,10 @@ impl TyCtxt {
                 "alloca" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(
-                        Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(b.clone()))),
+                        Ty::fun(
+                            self.ptr_of(Ty::Var(a.clone())),
+                            self.io_of(Ty::Var(b.clone())),
+                        ),
                         self.io_of(Ty::Var(b.clone())),
                     ),
                 ),
@@ -7887,7 +7997,10 @@ impl TyCtxt {
                     Ty::fun(
                         self.builtins.int_ty.clone(),
                         Ty::fun(
-                            Ty::fun(self.ptr_of(Ty::Var(a.clone())), self.io_of(Ty::Var(b.clone()))),
+                            Ty::fun(
+                                self.ptr_of(Ty::Var(a.clone())),
+                                self.io_of(Ty::Var(b.clone())),
+                            ),
                             self.io_of(Ty::Var(b.clone())),
                         ),
                     ),
@@ -7905,7 +8018,10 @@ impl TyCtxt {
                 "foldl1'" => Scheme::poly(
                     vec![a.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone()))),
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
                         Ty::fun(Ty::List(Box::new(Ty::Var(a.clone()))), Ty::Var(a.clone())),
                     ),
                 ),
@@ -7919,17 +8035,24 @@ impl TyCtxt {
                 ),
                 // showsPrec :: Show a => Int -> a -> ShowS
                 "showsPrec" => {
-                    let shows =
-                        Ty::fun(self.builtins.string_ty.clone(), self.builtins.string_ty.clone());
+                    let shows = Ty::fun(
+                        self.builtins.string_ty.clone(),
+                        self.builtins.string_ty.clone(),
+                    );
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(self.builtins.int_ty.clone(), Ty::fun(Ty::Var(a.clone()), shows)),
+                        Ty::fun(
+                            self.builtins.int_ty.clone(),
+                            Ty::fun(Ty::Var(a.clone()), shows),
+                        ),
                     )
                 }
                 // shows :: Show a => a -> ShowS
                 "shows" => {
-                    let shows =
-                        Ty::fun(self.builtins.string_ty.clone(), self.builtins.string_ty.clone());
+                    let shows = Ty::fun(
+                        self.builtins.string_ty.clone(),
+                        self.builtins.string_ty.clone(),
+                    );
                     Scheme::poly(vec![a.clone()], Ty::fun(Ty::Var(a.clone()), shows))
                 }
                 // lex :: String -> [(String, String)]
@@ -7987,7 +8110,10 @@ impl TyCtxt {
                     );
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(eq_closure, Ty::fun(list_a.clone(), Ty::fun(list_a.clone(), list_a))),
+                        Ty::fun(
+                            eq_closure,
+                            Ty::fun(list_a.clone(), Ty::fun(list_a.clone(), list_a)),
+                        ),
                     )
                 }
                 "dropWhileEnd" => {
@@ -8014,13 +8140,19 @@ impl TyCtxt {
                 "elemIndices" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     let ints = Ty::List(Box::new(self.builtins.int_ty.clone()));
-                    Scheme::poly(vec![a.clone()], Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a, ints)))
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a, ints)),
+                    )
                 }
                 "isSubsequenceOf" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(
                         vec![a.clone()],
-                        Ty::fun(list_a.clone(), Ty::fun(list_a, self.builtins.bool_ty.clone())),
+                        Ty::fun(
+                            list_a.clone(),
+                            Ty::fun(list_a, self.builtins.bool_ty.clone()),
+                        ),
                     )
                 }
                 "uncons" => {
@@ -8034,7 +8166,10 @@ impl TyCtxt {
                 }
                 "subsequences" | "permutations" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                    Scheme::poly(vec![a.clone()], Ty::fun(list_a.clone(), Ty::List(Box::new(list_a))))
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(list_a.clone(), Ty::List(Box::new(list_a))),
+                    )
                 }
                 "zip4" => {
                     let c = TyVar::new_star(0xFFFF_0003);
@@ -8050,7 +8185,10 @@ impl TyCtxt {
                         vec![a.clone(), b.clone(), c.clone(), d.clone()],
                         Ty::fun(
                             list(&a),
-                            Ty::fun(list(&b), Ty::fun(list(&c), Ty::fun(list(&d), Ty::List(Box::new(quad))))),
+                            Ty::fun(
+                                list(&b),
+                                Ty::fun(list(&c), Ty::fun(list(&d), Ty::List(Box::new(quad)))),
+                            ),
                         ),
                     )
                 }
@@ -8078,7 +8216,10 @@ impl TyCtxt {
                 "unsnoc" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     let pair = Ty::Tuple(vec![list_a.clone(), Ty::Var(a.clone())]);
-                    Scheme::poly(vec![a.clone()], Ty::fun(list_a, self.builtins.maybe_of(pair)))
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(list_a, self.builtins.maybe_of(pair)),
+                    )
                 }
                 "iterate'" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
@@ -9337,21 +9478,29 @@ impl TyCtxt {
                 | "Text.Parsec.Combinator.skipMany"
                 | "Text.Parsec.Combinator.skipMany1"
                 | "Text.Parsec.Combinator.optional"
-                // Unqualified `optional`/`optionMaybe` (Control.Applicative /
-                // Text.Parsec): the builtin `optional` (DefKind::Value) is NOT
-                // covered by the StubValue-guarded Options.Applicative arm below,
-                // so without this it keeps whatever scheme `register_primitive_ops`
-                // happens to assign its DefId — currently `[Char] -> Bool` due to
-                // builtin-list drift — making every `p <* optional q` in a parser
-                // fail with "expected (f a), found Bool". Permissive `a -> b`
-                // (the Alternative `f a -> f (Maybe a)`, loosely) matches the
-                // other combinators here and overrides that stale scheme.
-                | "optional"
                 | "optionMaybe" => {
                     // Parser a -> Parser [a] (use a -> b as permissive)
                     Scheme::poly(
                         vec![a.clone(), b.clone()],
                         Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                    )
+                }
+                // Unqualified `optional`: the builtin (DefKind::Value)
+                // otherwise keeps whatever scheme `register_primitive_ops`
+                // assigns its DefId (builtin-list drift once made it `[Char]
+                // -> Bool`). Control.Applicative's is `f a -> f (Maybe a)` but
+                // Text.Parsec's, which reaches here under the same name, is
+                // `f a -> f ()` (pandoc's readers): `f a -> f b` serves both
+                // and keeps the parser type on the result.
+                "optional" => {
+                    let f = TyVar::new(
+                        0xFFFF_0A10,
+                        Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                    );
+                    let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
+                    Scheme::poly(
+                        vec![f.clone(), a.clone(), b.clone()],
+                        Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
                     )
                 }
                 "Text.Parsec.Combinator.choice" => {
@@ -9597,9 +9746,17 @@ impl TyCtxt {
                 ),
                 // fromIntegral :: (Integral a, Num b) => a -> b
                 // realToFrac :: (Real a, Fractional b) => a -> b
-                "realToFrac" | "toRational" => Scheme::poly(
+                "realToFrac" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                ),
+                // toRational :: Real a => a -> Rational. Typed `a -> b`, the
+                // result had no type, and a tuple holding it showed its other
+                // components as raw words (`(toRational x, d)` printed the
+                // Double's bits).
+                "toRational" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), self.builtins.rational_ty.clone()),
                 ),
 
                 // Aeson operators — need polymorphic types for applicative parsing
@@ -9653,10 +9810,10 @@ impl TyCtxt {
                 // arm above (it must fire for the builtin `DefKind::Value` too), so it
                 // is intentionally not repeated here.
                 "strOption" | "strArgument" | "switch" | "flag" | "flag'" | "argument" | "many"
-                | "some" | "execParser" | "info" | "infoOption" | "helper"
-                | "fullDesc" | "progDesc" | "header" | "footer" | "long" | "short" | "metavar"
-                | "value" | "showDefault" | "help" | "command" | "subparser" | "hsubparser"
-                | "str" | "auto" | "customExecParser" | "<**>"
+                | "some" | "execParser" | "info" | "infoOption" | "helper" | "fullDesc"
+                | "progDesc" | "header" | "footer" | "long" | "short" | "metavar" | "value"
+                | "showDefault" | "help" | "command" | "subparser" | "hsubparser" | "str"
+                | "auto" | "customExecParser" | "<**>"
                     if def_info.kind == DefKind::StubValue =>
                 {
                     // Permissive: a -> b
@@ -9738,10 +9895,7 @@ impl TyCtxt {
                         Symbol::intern("StateT"),
                         Kind::Arrow(
                             Box::new(Kind::Star),
-                            Box::new(Kind::Arrow(
-                                Box::new(m_kind.clone()),
-                                Box::new(m_kind),
-                            )),
+                            Box::new(Kind::Arrow(Box::new(m_kind.clone()), Box::new(m_kind))),
                         ),
                     );
                     // StateT s m a
@@ -9758,9 +9912,7 @@ impl TyCtxt {
                     // result inside m: evalStateT -> a, execStateT -> s, runStateT -> (a,s)
                     let inner = match name {
                         "execStateT" => Ty::Var(s.clone()),
-                        "runStateT" => {
-                            Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(s.clone())])
-                        }
+                        "runStateT" => Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(s.clone())]),
                         _ => Ty::Var(a.clone()),
                     };
                     let m_inner = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(inner));
@@ -9784,10 +9936,7 @@ impl TyCtxt {
                         Symbol::intern("ExceptT"),
                         Kind::Arrow(
                             Box::new(Kind::Star),
-                            Box::new(Kind::Arrow(
-                                Box::new(m_kind.clone()),
-                                Box::new(m_kind),
-                            )),
+                            Box::new(Kind::Arrow(Box::new(m_kind.clone()), Box::new(m_kind))),
                         ),
                     );
                     let except_t = Ty::App(
@@ -9960,6 +10109,13 @@ impl TyCtxt {
                         | "fromException"
                         // `ap`, at any monad (dlist's `(<*>) = Monad.ap`).
                         | "ap"
+                        // `import Control.Applicative`: typed fresh, `p <|> q`
+                        // at a hand-written parser had no result type, and
+                        // `many`/`some`/`optional` none for their elements.
+                        | "<|>"
+                        | "many"
+                        | "some"
+                        | "optional"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"
@@ -10056,6 +10212,9 @@ impl TyCtxt {
                         | "rights"
                         | "partitionEithers"
                         | "either"
+                        // `fromRight 'z' e` printed the Char as a number.
+                        | "fromLeft"
+                        | "fromRight"
                         | "catMaybes"
                         | "mapMaybe"
                         | "fromMaybe"

@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A class's default method that uses a builtin superclass at the class's
+  type (`class Show a => C a where render = show`, `same x y = x == y` under
+  `Eq a`) takes the method from the instance's superclass dictionary; it
+  printed addresses for instances that kept the default.
 - Local values that refer to each other (`where xs = 1 : ys; ys = 2 : xs`,
   or two parsers joined by `<|>`) build their knot; each was lifted as a
   producer calling the other's, and the program overflowed its stack or

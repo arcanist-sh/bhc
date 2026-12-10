@@ -1701,6 +1701,24 @@ impl<'a> DictContext<'a> {
             return core::Expr::Var(var, span);
         }
         let Some(scheme) = class.method_types.get(&method) else {
+            // The builtin `Show` records no method types: its `show` in a
+            // dictionary at a ground type is typed there, or codegen's
+            // builtin had nothing to show at (`(,) show 0` for `Show Bool`,
+            // reached through a class default's superclass, printed an
+            // address).
+            if class.name.as_str() == "Show"
+                && method.as_str() == "show"
+                && matches!(var.ty, Ty::Error)
+            {
+                let head = subst.apply(&instance.instance_types[0]);
+                if head.free_vars().is_empty() {
+                    let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+                        Symbol::intern("Char"),
+                        Kind::Star,
+                    ))));
+                    var.ty = Ty::fun(head, string);
+                }
+            }
             return core::Expr::Var(var, span);
         };
         let param = scheme

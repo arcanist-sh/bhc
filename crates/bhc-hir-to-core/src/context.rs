@@ -8230,6 +8230,11 @@ impl LowerContext {
         Ok(Some(Bind::NonRec(var, Box::new(body))))
     }
 
+    /// The class whose default method body is being lowered, if any.
+    pub fn current_default_class(&self) -> Option<Symbol> {
+        self.current_default_class
+    }
+
     /// Create a dictionary variable for a type class constraint.
     ///
     /// The naming convention is `$d<ClassName>` to avoid conflicts with

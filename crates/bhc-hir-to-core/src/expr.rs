@@ -2842,6 +2842,29 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                     return Ok(method_expr);
                 }
             } else if !ctx.is_user_class(class_name)
+                // `Eq`/`Ord` only where their dictionaries are evidence
+                // (closure IO model); the eager model's builtin `Eq`
+                // dictionary held an untyped `==` that answered False.
+                && (class_name.as_str() == "Show"
+                    || (io_closure_mode() && matches!(class_name.as_str(), "Eq" | "Ord")))
+                && ctx.current_default_class().is_some()
+                && ctx.lookup_dict(class_name).is_none()
+                && matches!(
+                    ctx.resolved_expr_ty_opt(def_ref.span),
+                    Some(Ty::Fun(ref a, _)) if matches!(a.as_ref(), Ty::Var(_))
+                )
+            {
+                // A class's default method using a builtin superclass at the
+                // class's own type (`class Show a => C a where r = show`):
+                // the method comes out of the class dictionary's superclass
+                // slot. The bare builtin had no type to show at and printed
+                // an address.
+                if let Some(method_expr) =
+                    ctx.select_method_via_superclass(class_name, name, def_ref.span)
+                {
+                    return Ok(method_expr);
+                }
+            } else if !ctx.is_user_class(class_name)
                 && matches!(class_name.as_str(), "Semigroup" | "Monoid" | "Default")
             {
                 // The builtin VALUE classes. `mempty` has no argument to

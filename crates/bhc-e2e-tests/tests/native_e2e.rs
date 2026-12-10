@@ -4552,6 +4552,23 @@ fn test_tier2_traversable_point_free_native() {
     run_native_test("tier2_functions/traversable_point_free", Profile::Default);
 }
 
+/// A class default using its `Show` superclass (`class Show a => C a where
+/// r = show`).
+#[test]
+fn test_tier2_superclass_default_show_native() {
+    run_native_test("tier2_functions/superclass_default_show", Profile::Default);
+}
+
+/// Class defaults using `Show`/`Eq`/`Ord` superclasses. The eager IO model's
+/// builtin `Eq`/`Ord` dictionaries are not evidence yet.
+#[test]
+fn test_tier2_superclass_defaults_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/superclass_defaults", Profile::Default);
+}
+
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
 #[test]
 fn test_tier2_float_formats_native() {

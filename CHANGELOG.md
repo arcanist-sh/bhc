@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A `State` computation started from an unannotated `[]`
+  (`execState (modify (++ [1])) []`): the list's element type was not
+  inferred through `MonadState`'s functional dependency, `modify` got no
+  dictionary, and the program crashed. Closure IO model.
 - `join` at any monad once `Control.Monad` is imported: the import's `join`
   was untyped, and `print (join [[1],[2,3]])` printed an address. The
   builtin `join` was typed at lists only, so `join (Just (Just x))` was

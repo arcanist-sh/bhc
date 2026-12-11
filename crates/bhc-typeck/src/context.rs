@@ -1713,7 +1713,22 @@ impl TyCtxt {
                         fundep.from.iter().filter_map(|&i| args.get(i)).collect();
 
                     if from_types.iter().any(|t| self.contains_unresolved_var(t)) {
-                        continue; // Not all "from" types are ground yet
+                        // Not all "from" types are ground yet. Under the
+                        // closure model the instance whose head matches them
+                        // already fixes the "to" types it determines:
+                        // `MonadState [Int] (StateT [t] Identity)` (from
+                        // `execState (modify (++ [1])) []`) is `t ~ Int`.
+                        if crate::io_closure_mode()
+                            && self.improve_by_instance_head(
+                                &args,
+                                fundep,
+                                constraint.class,
+                                constraint.span,
+                            )
+                        {
+                            changed = true;
+                        }
+                        continue;
                     }
 
                     if crate::io_closure_mode() {
@@ -1776,28 +1791,6 @@ impl TyCtxt {
         fundep: &crate::env::FunDep,
         improved: &mut rustc_hash::FxHashSet<String>,
     ) -> bool {
-        fn match_one_way(pat: &Ty, target: &Ty, theta: &mut FxHashMap<u32, Ty>) -> bool {
-            match (pat, target) {
-                (Ty::Var(v), _) => match theta.get(&v.id) {
-                    Some(bound) => bound == target,
-                    None => {
-                        theta.insert(v.id, target.clone());
-                        true
-                    }
-                },
-                (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
-                (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
-                    match_one_way(f1, f2, theta) && match_one_way(a1, a2, theta)
-                }
-                (Ty::List(a), Ty::List(b)) => match_one_way(a, b, theta),
-                (Ty::Tuple(xs), Ty::Tuple(ys)) => {
-                    xs.len() == ys.len()
-                        && xs.iter().zip(ys).all(|(x, y)| match_one_way(x, y, theta))
-                }
-                (Ty::Prim(a), Ty::Prim(b)) => a == b,
-                _ => false,
-            }
-        }
         let args: Vec<Ty> = args
             .iter()
             .map(|a| crate::unify::expand_aliases_deep(self, a))
@@ -1820,7 +1813,7 @@ impl TyCtxt {
                 .from
                 .iter()
                 .all(|&i| match (inst.types.get(i), args.get(i)) {
-                    (Some(pat), Some(arg)) => match_one_way(pat, arg, &mut theta),
+                    (Some(pat), Some(arg)) => fundep_match_one_way(pat, arg, &mut theta),
                     _ => false,
                 });
             if !matches {
@@ -1865,6 +1858,85 @@ impl TyCtxt {
             return true;
         }
         false
+    }
+
+    /// Fundep improvement through an instance head that matches the
+    /// constraint's not yet ground `from` arguments (closure IO model).
+    ///
+    /// The head is matched one-way, so a match stays a match however the
+    /// arguments' variables are solved later. Only an instance whose head
+    /// fixes every variable of the `to` positions is used, and its context
+    /// is not added: the ground step of [`Self::improve_by_instance`] does
+    /// that once the arguments are known. Returns whether the unification
+    /// changed anything, so the improvement loop reaches a fixpoint.
+    fn improve_by_instance_head(
+        &mut self,
+        args: &[Ty],
+        fundep: &crate::env::FunDep,
+        class: Symbol,
+        span: Span,
+    ) -> bool {
+        let args: Vec<Ty> = args
+            .iter()
+            .map(|a| crate::unify::expand_aliases_deep(self, a))
+            .collect();
+        // A bare variable in a `from` position would match any head.
+        if fundep
+            .from
+            .iter()
+            .any(|&i| matches!(args.get(i), Some(Ty::Var(_)) | None))
+        {
+            return false;
+        }
+        let Some(instances) = self.env.lookup_instances(class).map(<[_]>::to_vec) else {
+            return false;
+        };
+        let mut found: Option<(Ty, Ty)> = None;
+        for inst in &instances {
+            let mut theta: FxHashMap<u32, Ty> = FxHashMap::default();
+            let matches = fundep
+                .from
+                .iter()
+                .all(|&i| match (inst.types.get(i), args.get(i)) {
+                    (Some(pat), Some(arg)) => fundep_match_one_way(pat, arg, &mut theta),
+                    _ => false,
+                });
+            if !matches {
+                continue;
+            }
+            for &to in &fundep.to {
+                let (Some(arg), Some(inst_ty)) = (args.get(to), inst.types.get(to)) else {
+                    return false;
+                };
+                if inst_ty
+                    .free_vars()
+                    .iter()
+                    .any(|v| !theta.contains_key(&v.id))
+                {
+                    return false;
+                }
+                let mut subst = Subst::new();
+                for v in inst_ty.free_vars() {
+                    subst.insert(&v, theta[&v.id].clone());
+                }
+                if found.is_some() {
+                    // More than one instance (or `to` position): leave it to
+                    // the ground step.
+                    return false;
+                }
+                found = Some((arg.clone(), subst.apply(inst_ty)));
+            }
+        }
+        let Some((arg, want)) = found else {
+            return false;
+        };
+        if self.subst.apply_resolved(&arg) == self.subst.apply_resolved(&want) {
+            return false;
+        }
+        self.unify(&arg, &want, span);
+        // A failed unification (a genuine fundep conflict, reported) changed
+        // nothing to iterate on.
+        self.subst.apply_resolved(&arg) == self.subst.apply_resolved(&want)
     }
 
     /// Check if a type contains any unresolved type variables.
@@ -13093,4 +13165,32 @@ fn intmap_of_map(ty: &Ty) -> Ty {
         })
         .collect();
     rewrite(ty, &key_vars)
+}
+
+/// One-way match of an instance head type `pat` against `target`, binding
+/// the head's variables in `theta` (fundep improvement).
+fn fundep_match_one_way(pat: &Ty, target: &Ty, theta: &mut FxHashMap<u32, Ty>) -> bool {
+    match (pat, target) {
+        (Ty::Var(v), _) => match theta.get(&v.id) {
+            Some(bound) => bound == target,
+            None => {
+                theta.insert(v.id, target.clone());
+                true
+            }
+        },
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            fundep_match_one_way(f1, f2, theta) && fundep_match_one_way(a1, a2, theta)
+        }
+        (Ty::List(a), Ty::List(b)) => fundep_match_one_way(a, b, theta),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| fundep_match_one_way(x, y, theta))
+        }
+        (Ty::Prim(a), Ty::Prim(b)) => a == b,
+        _ => false,
+    }
 }

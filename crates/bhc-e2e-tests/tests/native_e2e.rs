@@ -4648,6 +4648,18 @@ fn test_tier3_state_function_native() {
     run_native_test("tier3_io/state_function", Profile::Default);
 }
 
+/// A `State` computation whose initial state is an unannotated `[]`: the
+/// `MonadState` fundep fixes the list's element type from the instance head.
+/// Closure IO model only: the eager model's built-in State runs `mapM_`/`forM`
+/// wrongly (a separate, known issue).
+#[test]
+fn test_tier3_state_untyped_initial_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/state_untyped_initial", Profile::Default);
+}
+
 /// `join` at lists, `Maybe`, `Either` and IO, with `Control.Monad` imported.
 #[test]
 fn test_tier2_join_any_monad_native() {

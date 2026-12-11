@@ -6988,9 +6988,11 @@ impl LowerContext {
                         }
                         // A hand-written `foldMap` takes its `Monoid m` the same
                         // way (typeck checks it at `Monoid m => …`, #183);
-                        // `lower_user_fold_map` passes it at every use.
-                        if bhc_types::io_closure_mode()
-                            && instance_def.class.as_str() == "Foldable"
+                        // `lower_user_fold_map` passes it at every use, under
+                        // either IO model (`Monoid` is always dictionary-passed;
+                        // gating this on the closure model left the eager
+                        // model's method one argument short of its callers).
+                        if instance_def.class.as_str() == "Foldable"
                             && method_def.name.as_str() == "foldMap"
                         {
                             method_level.push(Constraint::new(

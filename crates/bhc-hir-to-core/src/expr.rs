@@ -6867,16 +6867,13 @@ fn fold_map_monoid_dict(
 /// defines `foldMap`: `\c -> foldMap@T dict g c`. Rose trees write
 /// `foldMap f (Rose a rs) = f a <> foldMap (foldMap f) rs`; the inner
 /// `foldMap f` went to the list builtin, which walked each `Rose` as a cons
-/// cell and kept only the root.
+/// cell and kept only the root. Under either IO model.
 fn try_lower_user_fold_map_partial(
     ctx: &mut LowerContext,
     f: &hir::Expr,
     g: &hir::Expr,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
-    if !io_closure_mode() {
-        return Ok(None);
-    }
     let Expr::Var(head_ref) = f else {
         return Ok(None);
     };
@@ -6928,15 +6925,13 @@ fn try_lower_user_fold_map_partial(
 /// that defines `foldMap`: a call of that method with the `Monoid`
 /// dictionary of the result type first, as the instance method expects
 /// (#183). `None` for any other call, and when no dictionary resolves.
+/// Under either IO model: the method takes that dictionary in both.
 fn try_lower_user_fold_map(
     ctx: &mut LowerContext,
     f: &hir::Expr,
     x: &hir::Expr,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
-    if !io_closure_mode() {
-        return Ok(None);
-    }
     let Expr::App(head, g, _) = f else {
         return Ok(None);
     };
@@ -7322,6 +7317,7 @@ fn lower_monadic_lift(
 /// (`sequenceA`/`sequenceA_` with `f` the identity). `None` unless the
 /// container is a list and the instance has all three methods.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn lower_applicative_list_traversal(
     ctx: &mut LowerContext,
     args: &[&hir::Expr],
@@ -7330,11 +7326,15 @@ fn lower_applicative_list_traversal(
     elems: bool,
     flipped: bool,
     missing_list: bool,
+    head_span: Span,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
     // Closure IO model only: the eager model runs an IO action as it is
     // built, so composing them through `<*>` loses their order and output.
-    if !io_closure_mode() || applied_head_name(applicative_ty).is_none() {
+    // An applicative that is still a variable takes its methods from the
+    // in-scope dictionary (a hand-written `traverse`'s `Applicative f`).
+    let at_var = matches!(applicative_ty, Ty::Var(_));
+    if !io_closure_mode() || (applied_head_name(applicative_ty).is_none() && !at_var) {
         return Ok(None);
     }
     // The container: an argument, or (`traverse g` point-free, as async's
@@ -7370,12 +7370,16 @@ fn lower_applicative_list_traversal(
         }
     }
     let resolve = |ctx: &mut LowerContext, name: &str, class: &str| {
-        ctx.resolve_method_at_concrete_type(
-            Symbol::intern(name),
-            Symbol::intern(class),
-            applicative_ty,
-            span,
-        )
+        if at_var {
+            ctx.select_method_via_superclass(Symbol::intern(class), Symbol::intern(name), head_span)
+        } else {
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern(name),
+                Symbol::intern(class),
+                applicative_ty,
+                span,
+            )
+        }
     };
     let (Some(pure_e), Some(ap_e), Some(fmap_e)) = (
         resolve(ctx, "pure", "Applicative"),
@@ -10754,6 +10758,22 @@ fn lower_monadic_traversal_spine_inner(
         );
         if let (Some(b), Some(p)) = (bind, pure) {
             short_circuit = Some((b, p));
+        } else if let Some(e) = lower_applicative_list_traversal(
+            ctx,
+            args,
+            &monad_ty,
+            collect,
+            elems,
+            flipped,
+            missing_list,
+            head_ref.span,
+            span,
+        )? {
+            // Only an `Applicative` in scope (a hand-written `traverse`'s
+            // `Applicative f`): `traverse (traverse g) rs` inside it went to
+            // the builtin, which ran at no applicative at all, and
+            // `traverse Just (Rose 1 [])` was `Nothing`.
+            return Ok(Some(e));
         }
     }
     if short_circuit.is_none()
@@ -10808,6 +10828,7 @@ fn lower_monadic_traversal_spine_inner(
                 elems,
                 flipped,
                 missing_list,
+                head_ref.span,
                 span,
             );
         };

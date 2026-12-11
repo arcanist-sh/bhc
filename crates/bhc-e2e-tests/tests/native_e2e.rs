@@ -4217,13 +4217,9 @@ fn test_tier3_call_stack_native() {
     run_native_test("tier3_io/call_stack", Profile::Default);
 }
 
-/// Closure IO model only: a hand-written `foldMap` takes its `Monoid`
-/// dictionary there (#183).
+/// A hand-written `foldMap` takes its `Monoid` dictionary (#183).
 #[test]
 fn test_tier3_foldable_fold_map_native() {
-    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
-        return;
-    }
     run_native_test("tier3_io/foldable_fold_map", Profile::Default);
 }
 
@@ -4531,13 +4527,9 @@ fn test_tier2_comparing_semigroup_native() {
 
 /// `Foldable` consumers as values at user containers (`fmap toList m`,
 /// `map sum trees`, `map (any even) trees`) and a `foldMap`-only instance
-/// whose `foldMap` calls `foldMap (foldMap f)`. Closure IO model only: the
-/// instance's `<>` at a polymorphic monoid is not lowered under eager IO.
+/// whose `foldMap` calls `foldMap (foldMap f)`.
 #[test]
 fn test_tier2_foldable_consumer_values_native() {
-    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
-        return;
-    }
     run_native_test("tier2_functions/foldable_consumer_values", Profile::Default);
 }
 
@@ -4658,6 +4650,24 @@ fn test_tier3_state_untyped_initial_native() {
         return;
     }
     run_native_test("tier3_io/state_untyped_initial", Profile::Default);
+}
+
+/// `Data.Text`'s end-anchored functions (`dropWhileEnd`, `takeWhileEnd`,
+/// `dropAround`) on OverloadedStrings literals.
+#[test]
+fn test_tier3_text_end_functions_native() {
+    run_native_test("tier3_io/text_end_functions", Profile::Default);
+}
+
+/// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
+/// and at lists. Closure IO model only: under the eager model `Applicative`
+/// is not dictionary-passed, so `traverse` gets no dictionary.
+#[test]
+fn test_tier3_user_traversable_rose_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_traversable_rose", Profile::Default);
 }
 
 /// `join` at lists, `Maybe`, `Either` and IO, with `Control.Monad` imported.

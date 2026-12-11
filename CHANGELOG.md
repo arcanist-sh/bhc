@@ -321,6 +321,18 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.Text.dropWhileEnd`, `takeWhileEnd` and `dropAround` on an
+  OverloadedStrings literal printed an address: the literal was left
+  unpacked because the functions had no type.
+- Under the eager IO model, a hand-written `foldMap` (`foldMap f (Two a b) =
+  f a <> f b`) failed to compile with "`<>` is not implemented": the method
+  took no `Monoid` dictionary, though its callers passed one. It now takes it
+  under both IO models, and a recursive `foldMap (foldMap f) rs` calls the
+  instance's own method.
+- A user `Traversable` instance whose `traverse` recurses through a list
+  (`Rose <$> f a <*> traverse (traverse f) rs`) used the list traversal
+  without the applicative's dictionary, so `traverse Just (Rose 1 [])` gave
+  `Nothing`. Closure IO model.
 - A `State` computation started from an unannotated `[]`
   (`execState (modify (++ [1])) []`): the list's element type was not
   inferred through `MonadState`'s functional dependency, `modify` got no

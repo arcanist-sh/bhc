@@ -5124,8 +5124,17 @@ impl TyCtxt {
                     self.builtins.text_ty.clone(),
                     Ty::fun(self.builtins.text_ty.clone(), self.builtins.int_ty.clone()),
                 )),
-                // Data.Text: (Char -> Bool) -> Text -> Text
-                "Data.Text.filter" | "Data.Text.takeWhile" | "Data.Text.dropWhile" => {
+                // Data.Text: (Char -> Bool) -> Text -> Text. `dropWhileEnd`,
+                // `takeWhileEnd` and `dropAround` have no builtin DefId (codegen
+                // and hir-to-core implement them by name); typed fresh, their
+                // `OverloadedStrings` argument stayed a `String` and
+                // `T.dropWhileEnd (== '!') "hi!!"` printed an address.
+                "Data.Text.filter"
+                | "Data.Text.takeWhile"
+                | "Data.Text.dropWhile"
+                | "Data.Text.dropWhileEnd"
+                | "Data.Text.takeWhileEnd"
+                | "Data.Text.dropAround" => {
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
                         Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
@@ -11143,10 +11152,9 @@ impl TyCtxt {
         }
         // `foldMap :: Monoid m => (a -> m) -> T a -> m`: checked with its own
         // `Monoid m`, so `mempty`/`<>` in the body (and in its local helpers)
-        // get the dictionary the caller passes (#183).
-        if crate::io_closure_mode()
-            && instance.class.as_str() == "Foldable"
-            && method.as_str() == "foldMap"
+        // get the dictionary the caller passes (#183). Any IO model: `Monoid`
+        // is always dictionary-passed.
+        if instance.class.as_str() == "Foldable" && method.as_str() == "foldMap"
         {
             let m = self.fresh_ty_var_with_kind(Kind::Star);
             let a = self.fresh_ty_var_with_kind(Kind::Star);

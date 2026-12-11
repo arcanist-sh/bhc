@@ -5707,6 +5707,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             None,
         );
         self.functions.insert(VarId::new(1000546), enum_double);
+        // bhc_enum_from_then_to_double(f64, f64, f64) -> ptr and
+        // bhc_enum_from_step_double(f64, f64) -> ptr (lazy, unbounded)
+        let enum_then_to_double = self.module.llvm_module().add_function(
+            "bhc_enum_from_then_to_double",
+            i8_ptr_type.fn_type(&[f64_type.into(), f64_type.into(), f64_type.into()], false),
+            None,
+        );
+        self.functions
+            .insert(VarId::new(1000547), enum_then_to_double);
+        let enum_step_double = self.module.llvm_module().add_function(
+            "bhc_enum_from_step_double",
+            i8_ptr_type.fn_type(&[f64_type.into(), f64_type.into()], false),
+            None,
+        );
+        self.functions.insert(VarId::new(1000548), enum_step_double);
 
         // ---- Rational RTS functions (VarId 1000900-1000915) ----
         // bhc_rational_make(i64, i64) -> ptr
@@ -39047,9 +39062,61 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let from_val = self
             .lower_expr(from_expr)?
             .ok_or_else(|| CodegenError::Internal("enumFrom: from has no value".to_string()))?;
+        if self.range_at_floating(&[from_val]) {
+            let from = self.range_bound_f64(from_val)?;
+            let one = self.type_mapper().f64_type().const_float(1.0);
+            return self.call_double_range(1000548, &[from, one]);
+        }
         let from = self.to_int_value(from_val)?;
         let one = self.type_mapper().i64_type().const_int(1, false);
         self.call_enum_from_step_int(from, one)
+    }
+
+    /// Whether a range's bounds count in floating point: the checker typed
+    /// it `[Double]`/`[Float]` (stamped on the builtin) or a bound is a
+    /// floating value.
+    fn range_at_floating(&self, vals: &[BasicValueEnum<'ctx>]) -> bool {
+        matches!(&self.current_builtin_ty, Ty::Fun(a, _)
+            if self.is_double_type(a) || self.is_float_type(a))
+            || vals.iter().any(|v| v.is_float_value())
+    }
+
+    /// A range bound as an `f64` (an integer literal bound converted).
+    fn range_bound_f64(&self, v: BasicValueEnum<'ctx>) -> CodegenResult<FloatValue<'ctx>> {
+        match v {
+            // A `Float` bound widens: list cells box every float as f64 bits.
+            BasicValueEnum::FloatValue(f) if f.get_type() == self.type_mapper().f32_type() => self
+                .builder()
+                .build_float_ext(f, self.type_mapper().f64_type(), "enum_f32_f64")
+                .map_err(|e| CodegenError::Internal(format!("fpext: {:?}", e))),
+            BasicValueEnum::FloatValue(f) => Ok(f),
+            other => {
+                let i = self.to_int_value(other)?;
+                self.builder()
+                    .build_signed_int_to_float(i, self.type_mapper().f64_type(), "enum_f64")
+                    .map_err(|e| CodegenError::Internal(format!("sitofp: {:?}", e)))
+            }
+        }
+    }
+
+    /// A floating range from the RTS: `id` is `bhc_enum_from_step_double`
+    /// (`from`, `step`) or `bhc_enum_from_then_to_double` (`from`, `then`, `to`).
+    fn call_double_range(
+        &mut self,
+        id: usize,
+        args: &[FloatValue<'ctx>],
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let rts_fn = *self
+            .functions
+            .get(&VarId::new(id))
+            .ok_or_else(|| CodegenError::Internal(format!("RTS range {id} not declared")))?;
+        let args: Vec<_> = args.iter().map(|a| (*a).into()).collect();
+        Ok(self
+            .builder()
+            .build_call(rts_fn, &args, "enum_double")
+            .map_err(|e| CodegenError::Internal(format!("range call: {:?}", e)))?
+            .try_as_basic_value()
+            .basic())
     }
 
     /// `[from, from + step ..]` at `Int`: a lazy list from the RTS (#58).
@@ -39091,6 +39158,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let then_val = self
             .lower_expr(then_expr)?
             .ok_or_else(|| CodegenError::Internal("enumFromThen: then has no value".to_string()))?;
+        if self.range_at_floating(&[from_val, then_val]) {
+            let from = self.range_bound_f64(from_val)?;
+            let then_f = self.range_bound_f64(then_val)?;
+            let step = self
+                .builder()
+                .build_float_sub(then_f, from, "step")
+                .map_err(|e| CodegenError::Internal(format!("enumFromThen: fsub: {:?}", e)))?;
+            return self.call_double_range(1000548, &[from, step]);
+        }
         let from = self.to_int_value(from_val)?;
         let then_v = self.to_int_value(then_val)?;
 
@@ -39127,6 +39203,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let to_val = self
             .lower_expr(to_expr)?
             .ok_or_else(|| CodegenError::Internal("enumFromThenTo: to has no value".to_string()))?;
+        if self.range_at_floating(&[from_val, then_val, to_val]) {
+            let from = self.range_bound_f64(from_val)?;
+            let then_f = self.range_bound_f64(then_val)?;
+            let to = self.range_bound_f64(to_val)?;
+            return self.call_double_range(1000547, &[from, then_f, to]);
+        }
         let from = self.to_int_value(from_val)?;
         let then_v = self.to_int_value(then_val)?;
         let to = self.to_int_value(to_val)?;
@@ -42177,7 +42259,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
         let cur_tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
 
-        // Call cmp(cur_head, best) - cmp is a flat 2-arg closure: (env, arg1, arg2) -> Ordering
+        // Call cmp(best, cur_head), as base's `foldl1` does - cmp is a flat
+        // 2-arg closure: (env, arg1, arg2) -> Ordering
         let cmp_fn_ptr = self.extract_closure_fn_ptr(cmp_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
         let ordering_result = self
@@ -42187,8 +42270,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 cmp_fn_ptr,
                 &[
                     cmp_ptr.into(),
-                    cur_head.into(),
                     best_phi.as_basic_value().into_pointer_value().into(),
+                    cur_head.into(),
                 ],
                 &format!("{}_ord", label),
             )
@@ -42197,14 +42280,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .basic()
             .ok_or_else(|| CodegenError::Internal(format!("{}: cmp returned void", label)))?;
 
-        // Check Ordering ADT tag: 0=LT, 1=EQ, 2=GT
+        // Check Ordering ADT tag: 0=LT, 1=EQ, 2=GT. base keeps the LAST of
+        // equal maxima (`maximumBy`: `GT -> x; _ -> y`) and the FIRST of
+        // equal minima (`minimumBy`: `GT -> y; _ -> x`): the current element
+        // wins unless `best` is greater, or only when it is.
         let ord_tag = self.extract_adt_tag(ordering_result.into_pointer_value())?;
         let should_update = self
             .builder()
             .build_int_compare(
-                inkwell::IntPredicate::EQ,
+                if update_tag == 2 {
+                    inkwell::IntPredicate::NE
+                } else {
+                    inkwell::IntPredicate::EQ
+                },
                 ord_tag,
-                i64_type.const_int(update_tag, false),
+                i64_type.const_int(2, false),
                 "should_update",
             )
             .map_err(|e| CodegenError::Internal(format!("{}: cmp: {:?}", label, e)))?;

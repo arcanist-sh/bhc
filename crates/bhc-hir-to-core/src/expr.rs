@@ -1745,6 +1745,82 @@ fn lower_function_arrow_combinator(
     ))
 }
 
+/// Whether `ty` is `(->) r a`: a value of the function functor.
+fn is_function_functor_app(ty: &Ty) -> bool {
+    matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::App(arrow, _)
+        if matches!(arrow.as_ref(), Ty::Con(c) if c.name.as_str() == "->")))
+}
+
+/// A builtin Applicative/Monad method used at the function instance
+/// (`(->) r`), as base defines it:
+///
+/// - `pure a`/`return a` is `\_ -> a`
+/// - `fmap f g`/`f <$> g` is `\x -> f (g x)`
+/// - `f <*> g` is `\x -> f x (g x)`
+/// - `m >>= k` is `\x -> k (m x) x`
+/// - `f *> g`/`f >> g` is `g`, and `f <* g` is `f`
+///
+/// The builtins had no such instance: `zip <*> tail` printed nothing,
+/// `(+) <$> (*2) <*> (+10)` added the wrong things (a function `fmap`
+/// given more arguments than its two), and a `do` block over
+/// functions crashed. `None` at any other type.
+fn lower_function_monad_method(
+    ctx: &mut LowerContext,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    // Under the eager IO model an infix operator carries its whole
+    // application's span, so the type there is the result: a function-functor
+    // value for every method but `pure`/`return`, which are never infix.
+    let eager_infix_result = !matches!(method, "pure" | "return") && is_function_functor_app(&occ);
+    let Ty::Fun(first, rest) = occ else {
+        return eager_infix_result.then(|| function_monad_lambda(ctx, method, span))?;
+    };
+    let at_function = if matches!(method, "pure" | "return") {
+        is_function_functor_app(&rest)
+    } else if matches!(method, "fmap" | "<$>") {
+        matches!(rest.as_ref(), Ty::Fun(g, _) if is_function_functor_app(g))
+    } else {
+        // A do block's `>>=` carries the span of `m >>=`, typed
+        // `(a -> m b) -> m b`: the monad shows in the result.
+        is_function_functor_app(&first) || is_function_functor_app(&rest)
+    };
+    if !at_function {
+        return None;
+    }
+    function_monad_lambda(ctx, method, span)
+}
+
+/// The function-instance definition of `method` (see
+/// [`lower_function_monad_method`]).
+fn function_monad_lambda(ctx: &mut LowerContext, method: &str, span: Span) -> Option<core::Expr> {
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let a = ctx.fresh_var("$fm_a", Ty::Error, span);
+    let b = ctx.fresh_var("$fm_b", Ty::Error, span);
+    let x = ctx.fresh_var("$fm_x", Ty::Error, span);
+    Some(match method {
+        "pure" | "return" => lam(a.clone(), lam(x, var(&a))),
+        "<*>" => {
+            let body = app(app(var(&a), var(&x)), app(var(&b), var(&x)));
+            lam(a, lam(b, lam(x, body)))
+        }
+        ">>=" => {
+            let body = app(app(var(&b), app(var(&a), var(&x))), var(&x));
+            lam(a, lam(b, lam(x, body)))
+        }
+        "fmap" | "<$>" => {
+            let body = app(var(&a), app(var(&b), var(&x)));
+            lam(a, lam(b, lam(x, body)))
+        }
+        "*>" | ">>" => lam(a, lam(b.clone(), lam(x.clone(), app(var(&b), var(&x))))),
+        "<*" => lam(a.clone(), lam(b, lam(x.clone(), app(var(&a), var(&x))))),
+        _ => return None,
+    })
+}
+
 /// `minBound`/`maxBound` resolved at a builtin bounded type, as the literal.
 /// Codegen answers a bare `maxBound` with the program's only user `Bounded`
 /// type when there is one, so `maxBound :: Int` printed that type's last
@@ -1757,7 +1833,47 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         _ => return None,
     };
     let ty = ctx.resolved_expr_ty_opt(def_ref.span)?;
-    let Ty::Con(c) = &ty else {
+    bound_at_type(&ty, is_max, def_ref.span)
+}
+
+/// `minBound`/`maxBound` at `ty`: the literal at a builtin bounded type, and
+/// at a (ground) tuple the tuple of its components' bounds, as base's
+/// `Bounded (a, b)` instance builds it. A component that is no literal is a
+/// bare `minBound`/`maxBound` typed at it, which code generation answers for
+/// `Bool`, `Ordering`, `()` and a derived `Bounded`. A bare bound at a tuple
+/// reached code generation untyped and crashed.
+fn bound_at_type(ty: &Ty, is_max: bool, span: Span) -> Option<core::Expr> {
+    if let Ty::Tuple(elems) = ty {
+        if elems.len() < 2 || !ty.is_ground() {
+            return None;
+        }
+        let name = if is_max { "maxBound" } else { "minBound" };
+        let tuple = Var {
+            name: Symbol::intern(&format!("({})", ",".repeat(elems.len() - 1))),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        };
+        return Some(
+            elems
+                .iter()
+                .fold(core::Expr::Var(tuple, span), |acc, elem| {
+                    let field = bound_at_type(elem, is_max, span).unwrap_or_else(|| {
+                        core::Expr::Var(
+                            Var {
+                                name: Symbol::intern(name),
+                                id: VarId::new(0),
+                                ty: elem.clone(),
+                                checked_ty: elem.clone(),
+                            },
+                            span,
+                        )
+                    });
+                    core::Expr::App(Box::new(acc), Box::new(field), span)
+                }),
+        );
+    }
+    let Ty::Con(c) = ty else {
         return None;
     };
     let lit = match c.name.as_str() {
@@ -1774,7 +1890,7 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         "Char" => Literal::Char(if is_max { char::MAX } else { '\0' }),
         _ => return None,
     };
-    Some(core::Expr::Lit(lit, ty, def_ref.span))
+    Some(core::Expr::Lit(lit, ty.clone(), span))
 }
 
 /// Whether `ty` is one of the numeric types code generation implements
@@ -2166,11 +2282,7 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
         };
         if range_arity > 0 && matches!(v.ty, Ty::Error) {
             if let Some(Ty::List(elem)) = ctx.resolved_expr_ty_opt(def_ref.span) {
-                let wanted = if v.name.as_str() == "enumFromTo" {
-                    &["Double", "Float", "Integer"][..]
-                } else {
-                    &["Integer"][..]
-                };
+                let wanted = ["Double", "Float", "Integer"];
                 if matches!(elem.as_ref(), Ty::Con(c) if wanted.contains(&c.name.as_str())) {
                     let e = elem.as_ref().clone();
                     v.ty = (0..range_arity)
@@ -2603,6 +2715,22 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
     if var_name.is_some_and(|n| n.as_str().rsplit('.').next() == Some("mconcat")) {
         if let Some(e) = lower_maybe_mconcat(ctx, def_ref.span) {
             return Ok(e);
+        }
+    }
+
+    // The function instances of Applicative/Monad (`(->) r`).
+    if let Some(bare) = var_name.map(|n| n.as_str().rsplit('.').next().unwrap_or("")) {
+        if matches!(
+            bare,
+            "pure" | "return" | "fmap" | "<$>" | "<*>" | ">>=" | "*>" | "<*" | ">>"
+        ) && !ctx.is_local_value_def(def_ref.def_id)
+            && !ctx.is_local_binder(def_ref.def_id)
+            && ctx.lookup_scheme(def_ref.def_id).is_none()
+        {
+            let bare = bare.to_string();
+            if let Some(e) = lower_function_monad_method(ctx, &bare, def_ref.span) {
+                return Ok(e);
+            }
         }
     }
 

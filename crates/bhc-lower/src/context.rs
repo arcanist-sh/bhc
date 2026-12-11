@@ -1525,7 +1525,7 @@ impl LowerContext {
         // The builtins that desugarings refer to, under names no source can
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
-        for name in ["show", "pure", "trace", "compare", "fmap", "<*>"] {
+        for name in ["show", "pure", "trace", "compare", "fmap", "<*>", "-"] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -2874,6 +2874,9 @@ impl LowerContext {
                         | "isIllegalOperation"
                         | "unsafeCoerce"
                         | "coerce"
+                        // `Data.Maybe (fromJust)` imports a stub; code
+                        // generation implements it by name.
+                        | "fromJust"
                         | "oneShot"
                         | "lazy"
                         | "inline"
@@ -2908,30 +2911,16 @@ impl LowerContext {
             // builtins (`list_library::lower_map_library_fn`). A qualified
             // import names the definition bare; a same-named stub of another
             // container module still fails in code generation, by name.
-            let map_library = info.kind == DefKind::StubValue
-                && matches!(
-                    def_name.strip_prefix("Data.Map.").unwrap_or(def_name),
-                    "lookupMin"
-                        | "lookupMax"
-                        | "findMin"
-                        | "findMax"
-                        | "deleteMin"
-                        | "deleteMax"
-                        | "minView"
-                        | "maxView"
-                        | "minViewWithKey"
-                        | "maxViewWithKey"
-                        | "partition"
-                        | "foldr'"
-                        | "elemAt"
-                        | "restrictKeys"
-                        | "withoutKeys"
-                        | "unionsWith"
-                        | "lookupLT"
-                        | "lookupGT"
-                        | "lookupLE"
-                        | "lookupGE"
-                );
+            let map_library = info.kind == DefKind::StubValue && {
+                use bhc_types::container_library::{INTMAP_VIA_MAP, MAP_LIBRARY, SET_LIBRARY};
+                if let Some(op) = def_name.strip_prefix("Data.Set.") {
+                    SET_LIBRARY.contains(&op)
+                } else if let Some(op) = def_name.strip_prefix("Data.IntMap.") {
+                    MAP_LIBRARY.contains(&op) || INTMAP_VIA_MAP.contains(&op)
+                } else {
+                    MAP_LIBRARY.contains(&def_name.strip_prefix("Data.Map.").unwrap_or(def_name))
+                }
+            };
             if info.kind.is_stub() && !implemented && !list_library && !map_library {
                 let kind = match info.kind {
                     DefKind::StubValue => "function",

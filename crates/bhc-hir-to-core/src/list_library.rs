@@ -667,6 +667,9 @@ pub(crate) fn lower_map_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> 
         .as_str()
         .strip_prefix("Data.Map.")
         .or_else(|| name.as_str().strip_prefix("Data.IntMap."))?;
+    if !bhc_types::container_library::MAP_LIBRARY.contains(&base) {
+        return None;
+    }
     let arity = match base {
         "foldr'" => 3,
         "partition" | "elemAt" | "restrictKeys" | "withoutKeys" | "unionsWith" | "lookupLT"
@@ -1447,6 +1450,9 @@ pub(crate) fn lower_set_library_fn(ctx: &mut LowerContext, def_ref: &DefRef) -> 
     }
     let name = ctx.lookup_var(def_ref.def_id)?.name;
     let base = name.as_str().strip_prefix("Data.Set.")?;
+    if !bhc_types::container_library::SET_LIBRARY.contains(&base) {
+        return None;
+    }
     let arity = match base {
         "minView" | "maxView" => 1,
         "split" | "splitMember" | "elemAt" | "findIndex" | "lookupIndex" | "take" | "drop"

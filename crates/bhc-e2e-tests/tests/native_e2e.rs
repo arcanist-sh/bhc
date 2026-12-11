@@ -4610,6 +4610,20 @@ fn test_tier2_instance_alias_context_method_native() {
     );
 }
 
+/// The function instances of Functor/Applicative/Monad: `zip <*> tail`,
+/// `(+) <$> (*2) <*> (+10)`, `>>=`, `*>`/`<*` and a `do` block over `(->) r`.
+#[test]
+fn test_tier2_function_monad_native() {
+    run_native_test("tier2_functions/function_monad", Profile::Default);
+}
+
+/// Floating ranges, `subtract` at `Double`/`Integer`, tuple `minBound`/
+/// `maxBound`, and which equal extremum `maximumBy`/`minimumBy` return.
+#[test]
+fn test_tier2_float_ranges_bounds_native() {
+    run_native_test("tier2_functions/float_ranges_bounds", Profile::Default);
+}
+
 /// `numerator`/`denominator` at `Integer`, beside a `fromRational` in a tuple.
 #[test]
 fn test_tier2_rational_integer_parts_native() {

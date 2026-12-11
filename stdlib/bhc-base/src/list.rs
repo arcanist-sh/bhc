@@ -768,24 +768,127 @@ pub unsafe extern "C" fn bhc_list_map_accum_r(f: *mut u8, acc: *mut u8, list: *m
     alloc_tuple(current_acc, ys_list)
 }
 
+/// The `k`th element of a floating range from `from` by `step`: base's
+/// `numericEnumFrom`/`numericEnumFromThen` compute `from + k * step` (with
+/// `k` counted in the element type), not a running sum, so the error does
+/// not accumulate.
+fn double_range_elem(from: f64, step: f64, k: f64) -> f64 {
+    from + k * step
+}
+
+/// `[from, from + step ..]` while the element is on the near side of
+/// `limit` (at most it for a rising range, at least it for a falling one).
+fn double_range_bounded(from: f64, step: f64, limit: f64) -> *mut u8 {
+    let mut elems: Vec<*mut u8> = Vec::new();
+    let mut k = 0.0;
+    loop {
+        let x = double_range_elem(from, step, k);
+        let within = if step >= 0.0 { x <= limit } else { x >= limit };
+        if !within {
+            break;
+        }
+        elems.push(bhc_rts_alloc::object::word_of_double(x));
+        k += 1.0;
+    }
+    unsafe { vec_to_list(&elems) }
+}
+
 /// `enumFromTo :: Double -> Double -> [Double]`: `[from, from + 1 ..]` while
 /// the element is at most `to + 1/2`, as Haskell's `numericEnumFromTo`.
 /// Elements are boxed as their bit patterns, like every `Double` value.
 #[no_mangle]
 pub extern "C" fn bhc_enum_from_to_double(from: f64, to: f64) -> *mut u8 {
-    let limit = to + 0.5;
-    let mut elems: Vec<*mut u8> = Vec::new();
-    let mut x = from;
-    while x <= limit {
-        elems.push(bhc_rts_alloc::object::word_of_double(x));
-        x += 1.0;
+    double_range_bounded(from, 1.0, to + 0.5)
+}
+
+/// `enumFromThenTo` at `Double`/`Float`: base's `numericEnumFromThenTo`,
+/// `[from, then ..]` while within `to` plus half a step.
+#[no_mangle]
+pub extern "C" fn bhc_enum_from_then_to_double(from: f64, then: f64, to: f64) -> *mut u8 {
+    let step = then - from;
+    double_range_bounded(from, step, to + step / 2.0)
+}
+
+/// A thunk for the rest of an unbounded floating range: `[tag -1, eval_fn,
+/// env_size 3, from, step, k]` (the three as `f64` bits), forced into
+/// `from + k * step : <thunk for k + 1>`.
+fn double_enum_thunk(from: f64, step: f64, k: f64) -> *mut u8 {
+    extern "C" fn resume(env: *mut u8) -> *mut u8 {
+        // SAFETY: `env` is the captured-values area `double_enum_thunk`
+        // filled with three words.
+        unsafe {
+            let from = f64::from_bits(*(env as *const u64));
+            let step = f64::from_bits(*(env.add(8) as *const u64));
+            let k = f64::from_bits(*(env.add(16) as *const u64));
+            alloc_cons(
+                bhc_rts_alloc::object::word_of_double(double_range_elem(from, step, k)),
+                double_enum_thunk(from, step, k + 1.0),
+            )
+        }
     }
-    unsafe { vec_to_list(&elems) }
+    let size = bhc_rts_alloc::object::thunk_size(3);
+    // SAFETY: a fresh allocation of the thunk's size, initialised whole by
+    // `init_thunk`; the captured words are plain bit patterns.
+    unsafe {
+        let obj = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(size, 8));
+        let captured = [
+            from.to_bits() as usize as *mut u8,
+            step.to_bits() as usize as *mut u8,
+            k.to_bits() as usize as *mut u8,
+        ];
+        bhc_rts_alloc::object::init_thunk(obj, resume as *const u8, &captured);
+        obj
+    }
+}
+
+/// `enumFrom` (`step` 1) and `enumFromThen` (`step` = `then - from`) at
+/// `Double`/`Float`: `[from, from + step ..]`, produced lazily.
+#[no_mangle]
+pub extern "C" fn bhc_enum_from_step_double(from: f64, step: f64) -> *mut u8 {
+    // The head cell is built eagerly: callers take the result as a list in
+    // weak head normal form, as with `bhc_enum_from_step_int`.
+    // SAFETY: `alloc_cons` takes a boxed head word and a list (here a thunk).
+    unsafe {
+        alloc_cons(
+            bhc_rts_alloc::object::word_of_double(double_range_elem(from, step, 0.0)),
+            double_enum_thunk(from, step, 1.0),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe fn collect_f64(list: *mut u8) -> Vec<f64> {
+        list_to_vec(list)
+            .into_iter()
+            .map(|p| bhc_rts_alloc::object::double_of(p))
+            .collect()
+    }
+
+    #[test]
+    fn double_ranges_follow_base() {
+        unsafe {
+            assert_eq!(
+                collect_f64(bhc_enum_from_then_to_double(1.0, 1.5, 3.0)),
+                vec![1.0, 1.5, 2.0, 2.5, 3.0]
+            );
+            assert_eq!(
+                collect_f64(bhc_enum_from_then_to_double(3.0, 2.5, 1.0)),
+                vec![3.0, 2.5, 2.0, 1.5, 1.0]
+            );
+            // `[1.5 .. 3.0]` overshoots by up to half a step, as in base.
+            assert_eq!(
+                collect_f64(bhc_enum_from_to_double(1.5, 3.0)),
+                vec![1.5, 2.5, 3.5]
+            );
+            assert_eq!(
+                collect_f64(bhc_enum_from_then_to_double(0.1, 0.2, 0.5)),
+                vec![0.1, 0.2, 0.1 + 2.0 * 0.1, 0.1 + 3.0 * 0.1, 0.1 + 4.0 * 0.1]
+            );
+        }
+    }
 
     unsafe fn make_list(elems: &[i64]) -> *mut u8 {
         let ptrs: Vec<*mut u8> = elems

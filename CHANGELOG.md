@@ -321,6 +321,19 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- The function instances of `Functor`, `Applicative` and `Monad`:
+  `zip <*> tail` printed nothing, `(+) <$> (*2) <*> (+10)` added the wrong
+  things, and a `do` block over functions crashed.
+- Floating-point ranges (`[1.0, 1.5 .. 3.0]`, `[0.5 ..]`, `[1, 1.25 .. 2 ::
+  Float]`) failed with "expected integer value"; they now count as base does,
+  overshooting `[1.5 .. 3.0]` by up to half a step.
+- `subtract` at `Double` and `Integer` failed to type-check, and `subtract` and
+  `fromJust` warned that they were stubs.
+- `minBound`/`maxBound` at a tuple type segfaulted.
+- `maximumBy` returned the first of several equal maxima; base returns the
+  last.
+- No stub warnings for `Data.Set`, `Data.Map` and `Data.IntMap` functions bhc
+  implements, such as `S.elemAt`, `M.splitLookup` and `IM.fromListWith`.
 - `numerator`/`denominator` are typed `Integer` and return a boxed
   `Integer`, so `Integer` arithmetic on them works and a tuple holding
   one no longer prints a `fromRational … :: Double` beside it as raw

@@ -3195,7 +3195,7 @@ impl TyCtxt {
             // `Map` one (the two share a runtime representation).
             let via_map = raw_name
                 .strip_prefix("Data.IntMap.")
-                .filter(|op| INTMAP_VIA_MAP.contains(op));
+                .filter(|op| bhc_types::container_library::INTMAP_VIA_MAP.contains(op));
             let map_name;
             let name = match via_map {
                 Some(op) => {
@@ -13011,50 +13011,6 @@ fn replace_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
         other => other.clone(),
     }
 }
-
-/// The `Data.IntMap` functions typed (and lowered) as their `Data.Map`
-/// namesakes at `Int` keys.
-pub(crate) const INTMAP_VIA_MAP: &[&str] = &[
-    "fromListWith",
-    "alter",
-    "foldrWithKey",
-    "unions",
-    "notMember",
-    "filterWithKey",
-    "mapMaybe",
-    "mapMaybeWithKey",
-    "toDescList",
-    "intersectionWith",
-    "unionWithKey",
-    "differenceWith",
-    "insertWithKey",
-    "insertLookupWithKey",
-    "adjustWithKey",
-    "updateLookupWithKey",
-    "lookupMin",
-    "lookupMax",
-    "findMin",
-    "findMax",
-    "deleteMin",
-    "deleteMax",
-    "minView",
-    "maxView",
-    "minViewWithKey",
-    "maxViewWithKey",
-    "partition",
-    "lookupLT",
-    "lookupGT",
-    "lookupLE",
-    "lookupGE",
-    "split",
-    "splitLookup",
-    "partitionWithKey",
-    "mapEither",
-    "mapAccum",
-    "mapAccumWithKey",
-    "fromListWithKey",
-    "unionsWith",
-];
 
 /// `ty` with every `Map k v` an `IntMap v` and the keys `Int`.
 fn intmap_of_map(ty: &Ty) -> Ty {

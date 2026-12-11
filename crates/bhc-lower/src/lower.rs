@@ -9814,7 +9814,8 @@ fn operator_is_builtin(ctx: &LowerContext, name: Symbol) -> bool {
 /// - `on op f a b`    is `op (f a) (f b)`
 /// - `comparing f a b` is `compare (f a) (f b)`
 ///
-/// and `liftA2 f a b`, which is `fmap f a <*> b`.
+/// `liftA2 f a b`, which is `fmap f a <*> b`, and `subtract x y`, which is
+/// `y - x`.
 ///
 /// Desugared here rather than given codegen of their own so `show` and
 /// `compare` resolve through the usual class machinery, user types with
@@ -9830,7 +9831,14 @@ fn desugar_base_helper(
     let helper = name.as_str();
     if !matches!(
         helper,
-        "traceShow" | "traceShowId" | "traceM" | "traceShowM" | "comparing" | "on" | "liftA2"
+        "traceShow"
+            | "traceShowId"
+            | "traceM"
+            | "traceShowM"
+            | "comparing"
+            | "on"
+            | "liftA2"
+            | "subtract"
     ) {
         return None;
     }
@@ -9845,7 +9853,7 @@ fn desugar_base_helper(
         None => ctx.lookup_value(name)?,
     };
     let info = ctx.lookup_def(def_id)?;
-    if matches!(helper, "comparing" | "on" | "liftA2") {
+    if matches!(helper, "comparing" | "on" | "liftA2" | "subtract") {
         // `comparing` is a real builtin, but its codegen compared the keys as
         // machine integers (and its scheme fixed them to `Int`): `sortBy
         // (comparing area)` with a `Double` key was a type error. As in base,
@@ -9931,6 +9939,18 @@ fn desugar_base_helper(
                         ),
                         var("liftA2$b"),
                     ),
+                ),
+            ),
+        ),
+        // `subtract x y = y - x`, at any `Num` (its builtin was `Int`-only:
+        // `map (subtract 1.5) ds` did not type-check).
+        "subtract" => lam(
+            "subtract$x",
+            lam(
+                "subtract$y",
+                app(
+                    app(method("builtin$-", 0), var("subtract$y")),
+                    var("subtract$x"),
                 ),
             ),
         ),

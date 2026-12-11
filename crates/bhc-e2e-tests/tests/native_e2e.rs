@@ -4648,6 +4648,19 @@ fn test_tier3_state_function_native() {
     run_native_test("tier3_io/state_function", Profile::Default);
 }
 
+/// `join` at lists, `Maybe`, `Either` and IO, with `Control.Monad` imported.
+#[test]
+fn test_tier2_join_any_monad_native() {
+    run_native_test("tier2_functions/join_any_monad", Profile::Default);
+}
+
+/// Hand-written `showsPrec` of constrained Show instances under
+/// `ScopedTypeVariables`, at element types other than `Int`.
+#[test]
+fn test_tier3_scoped_show_instance_native() {
+    run_native_test("tier3_io/scoped_show_instance", Profile::Default);
+}
+
 /// `numerator`/`denominator` at `Integer`, beside a `fromRational` in a tuple.
 #[test]
 fn test_tier2_rational_integer_parts_native() {

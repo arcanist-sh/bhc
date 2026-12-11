@@ -10074,6 +10074,9 @@ impl TyCtxt {
                     // `fmap sequence` was expanded at the enclosing monad.
                     "when"
                         | "unless"
+                        // `join`: typed fresh, `print (join [[1],[2,3]])`
+                        // printed an address, the list's type unknown.
+                        | "join"
                         // `import Data.Ratio`: typed fresh, `numerator r`
                         // left a tuple it sat in half-typed, and the
                         // `fromRational r :: Double` beside it showed its bits.
@@ -11893,6 +11896,24 @@ impl TyCtxt {
                 if let Ty::Var(w) = ty {
                     if w.id != *sig_id {
                         self.sig_var_origins.insert(w.id, *sig_id);
+                    }
+                }
+            }
+        }
+        // With ScopedTypeVariables a signature with no quantified variables
+        // is checked as written, not through a copy: an instance method's
+        // shape over the head's copies (`showsPrec :: Int -> Wrap a -> ShowS`)
+        // has nothing in `sig_instance`. The body's variables, unified with
+        // those copies, were then not traced to the head's, and lowering
+        // showed `showsPrec 11 x` at the instance's `a` as a machine int:
+        // `print (Wrap (Just 1))` printed an address.
+        if self.scoped_type_variables {
+            if let Some(sig) = value_def.sig.as_ref().filter(|sig| sig.vars.is_empty()) {
+                for v in sig.ty.free_vars() {
+                    if let Ty::Var(w) = self.subst.apply_resolved(&Ty::Var(v.clone())) {
+                        if w.id != v.id {
+                            self.sig_var_origins.entry(w.id).or_insert(v.id);
+                        }
                     }
                 }
             }

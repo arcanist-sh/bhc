@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `join` at any monad once `Control.Monad` is imported: the import's `join`
+  was untyped, and `print (join [[1],[2,3]])` printed an address. The
+  builtin `join` was typed at lists only, so `join (Just (Just x))` was
+  rejected without the import.
+- A hand-written `showsPrec` of `instance Show a => Show (T a)` under
+  `ScopedTypeVariables`: `showsPrec 11 x` at the instance's `a` showed
+  anything but an `Int` as an address (`print (Wrap "s")`).
 - A user `Num`/`Fractional` instance with a numeric context
   (`instance Num a => Num (V a)`) is used: `V 1 2 + V 3 4` reached the
   builtin `+` and crashed, and so did `Data.Complex` arithmetic. Closure IO

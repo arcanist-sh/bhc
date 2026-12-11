@@ -938,10 +938,14 @@ impl Builtins {
                 Scheme::poly(vec![f, a.clone()], Ty::fun(Ty::Var(a.clone()), fa))
             }),
             ("join", {
-                // join :: [[a]] -> [a] (same as concat for lists)
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let list_list_a = Ty::List(Box::new(list_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_list_a, list_a))
+                // join :: Monad m => m (m a) -> m a. hir-to-core rewrites an
+                // applied `join m` to `m >>= id`, which dispatches on `m`;
+                // the list-only scheme rejected `join (Just (Just x))`.
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let ma = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+                let mma = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(ma.clone()));
+                Scheme::poly(vec![m, a.clone()], Ty::fun(mma, ma))
             }),
             ("liftM", {
                 // liftM :: Monad m => (a -> b) -> m a -> m b

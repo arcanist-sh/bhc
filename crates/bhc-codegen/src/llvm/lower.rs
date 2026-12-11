@@ -9230,8 +9230,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
             // Rational operations
             "%" => self.lower_builtin_rational_make(args[0], args[1]),
-            "numerator" => self.lower_builtin_rational_unary(args[0], 1000901, "numerator"),
-            "denominator" => self.lower_builtin_rational_unary(args[0], 1000902, "denominator"),
+            // `Ratio Integer` parts are `Integer`s; the RTS hands back the
+            // i64 a bhc `Rational` holds, so box it.
+            "numerator" | "denominator" => {
+                let id = if name == "numerator" {
+                    1000901
+                } else {
+                    1000902
+                };
+                match self.lower_builtin_rational_unary(args[0], id, name)? {
+                    Some(v) => Ok(Some(self.promote_to_integer(v)?)),
+                    None => Ok(None),
+                }
+            }
             "toRational" => self.lower_builtin_to_rational(args[0]),
             "fromRational" => self.lower_builtin_from_rational(args[0]),
             // `recip` at a floating type is `1 / x`; it called the Rational
@@ -18852,8 +18863,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // The exception type the handler takes: from `catch`'s own type
         // (`IO a -> (e -> IO a) -> IO a`), which the checker resolves even
         // where the handler's parameter is an erased pattern variable
-        // (`\(_ :: Boom) -> …`); else from the handler's lambda.
+        // (`\(_ :: Boom) -> …`); else from the handler's lambda. `handle`
+        // takes the handler first (`(e -> IO a) -> IO a -> IO a`).
         let handled_ty = match &self.current_builtin_ty {
+            Ty::Fun(first, _) if matches!(first.as_ref(), Ty::Fun(..)) => match first.as_ref() {
+                Ty::Fun(e, _) => Some(e.as_ref().clone()),
+                _ => None,
+            },
             Ty::Fun(_, rest) => match rest.as_ref() {
                 Ty::Fun(handler, _) => match handler.as_ref() {
                     Ty::Fun(e, _) => Some(e.as_ref().clone()),

@@ -3765,11 +3765,11 @@ impl Builtins {
             // Data.Ratio accessors
             (
                 "numerator",
-                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.integer_ty.clone())),
             ),
             (
                 "denominator",
-                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.integer_ty.clone())),
             ),
             // Data.Function (additional)
             ("$!", {

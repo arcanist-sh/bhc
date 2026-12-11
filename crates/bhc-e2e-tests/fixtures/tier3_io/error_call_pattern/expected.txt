@@ -1,0 +1,7 @@
+error: boom
+2
+left two
+thrown
+ok user error (a)
+ok user error (b)
+ok user error (c)

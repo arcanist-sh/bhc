@@ -1278,7 +1278,11 @@ fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Opt
             let dict = ctx.resolve_dictionary(&Constraint::new(eq, t.clone(), span), span)?;
             let dict_var = ctx.fresh_var("$dEqIdx", Ty::Error, span);
             let sel = ctx.select_method_from_dict(&dict_var, eq, Symbol::intern("=="), span)?;
-            core::Expr::Let(Box::new(Bind::NonRec(dict_var, Box::new(dict))), Box::new(sel), span)
+            core::Expr::Let(
+                Box::new(Bind::NonRec(dict_var, Box::new(dict))),
+                Box::new(sel),
+                span,
+            )
         }
         _ => return None,
     };
@@ -1315,7 +1319,10 @@ fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Opt
             builtin("not"),
             app(app(builtin("any"), test), core::Expr::Var(xs.clone(), span)),
         ),
-        "elemIndex" => app(app(builtin("findIndex"), test), core::Expr::Var(xs.clone(), span)),
+        "elemIndex" => app(
+            app(builtin("findIndex"), test),
+            core::Expr::Var(xs.clone(), span),
+        ),
         _ => return None,
     };
     Some(core::Expr::Lam(
@@ -2792,7 +2799,13 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             }
             if matches!(
                 bare,
-                "nub" | "group" | "delete" | "union" | "intersect" | "elem" | "notElem"
+                "nub"
+                    | "group"
+                    | "delete"
+                    | "union"
+                    | "intersect"
+                    | "elem"
+                    | "notElem"
                     | "elemIndex"
             ) {
                 if let Some(e) = lower_eq_list_via_dict(ctx, bare, def_ref.span) {
@@ -2952,9 +2965,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 && ctx
                     .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
                     .is_some_and(|params| {
-                        params.first().is_some_and(|p| {
-                            matches!(ctx.to_signature_vars_pub(p), Ty::Var(_))
-                        })
+                        params
+                            .first()
+                            .is_some_and(|p| matches!(ctx.to_signature_vars_pub(p), Ty::Var(_)))
                     });
             if ctx.is_instance_alias(def_ref.span) && !at_context_var {
                 // Only through an instance the program declares: `sh = show`
@@ -11363,9 +11376,7 @@ fn try_lower_printf(
                 let formatted = match conv {
                     's' | 'v' if is_string => lowered,
                     // text's `PrintfArg Text` formats the characters.
-                    's' | 'v' if is_text => {
-                        app(nullary_var("Data.Text.unpack", span), lowered)
-                    }
+                    's' | 'v' if is_text => app(nullary_var("Data.Text.unpack", span), lowered),
                     'c' => app(app(nullary_var("replicate", span), lit_int(1)), lowered),
                     'f' => app(
                         app(

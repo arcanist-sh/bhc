@@ -4594,14 +4594,37 @@ fn test_tier2_eq_dict_list_functions_native() {
 /// `readDec` at `Int` and `Integer`.
 #[test]
 fn test_tier2_printf_strings_numeric_reads_native() {
-    run_native_test("tier2_functions/printf_strings_numeric_reads", Profile::Default);
+    run_native_test(
+        "tier2_functions/printf_strings_numeric_reads",
+        Profile::Default,
+    );
 }
 
 /// `instance Pretty a => Pretty [a] where pretty = prettyList`: the alias is
 /// the element's `prettyList`, from the context's dictionary.
 #[test]
 fn test_tier2_instance_alias_context_method_native() {
-    run_native_test("tier2_functions/instance_alias_context_method", Profile::Default);
+    run_native_test(
+        "tier2_functions/instance_alias_context_method",
+        Profile::Default,
+    );
+}
+
+/// `numerator`/`denominator` at `Integer`, beside a `fromRational` in a tuple.
+#[test]
+fn test_tier2_rational_integer_parts_native() {
+    run_native_test("tier2_functions/rational_integer_parts", Profile::Default);
+}
+
+/// base's `ErrorCall msg` pattern, and `handle`/`catch` with a handler at
+/// `ErrorCall` passing other exceptions on. Closure IO model only, like the
+/// other typed handlers (eager `catch` does not see a pattern handler's type).
+#[test]
+fn test_tier3_error_call_pattern_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/error_call_pattern", Profile::Default);
 }
 
 /// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.

@@ -10074,6 +10074,11 @@ impl TyCtxt {
                     // `fmap sequence` was expanded at the enclosing monad.
                     "when"
                         | "unless"
+                        // `import Data.Ratio`: typed fresh, `numerator r`
+                        // left a tuple it sat in half-typed, and the
+                        // `fromRational r :: Double` beside it showed its bits.
+                        | "numerator"
+                        | "denominator"
                         // `Data.Bits`, whose builtin schemes are the class
                         // methods' types: typed fresh, `complement zeroBits
                         // \`shiftR\` n :: Word64` lost the `Word64` that

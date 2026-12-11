@@ -2877,7 +2877,11 @@ impl LowerContext {
                         | "oneShot"
                         | "lazy"
                         | "inline"
-                );
+                )
+                // base's `ErrorCall msg`: code generation builds the RTS
+                // exception, and a pattern on it is a view (`error_call_view`).
+                || (info.kind == DefKind::StubConstructor
+                    && name.rsplit('.').next().unwrap_or(name) == "ErrorCall");
             // The `Data.List` functions hir-to-core writes over the list
             // builtins (`bhc_hir_to_core::list_library`).
             // Tested on the definition's own name: the name as written may

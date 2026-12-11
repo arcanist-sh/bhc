@@ -675,8 +675,14 @@ fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
     (module_name == "Numeric"
         && matches!(
             export,
-            "showFFloat" | "showEFloat" | "showGFloat" | "showHex" | "showOct" | "readHex"
-                | "readOct" | "readDec"
+            "showFFloat"
+                | "showEFloat"
+                | "showGFloat"
+                | "showHex"
+                | "showOct"
+                | "readHex"
+                | "readOct"
+                | "readDec"
         ))
         || (module_name == "Data.Time.Clock.POSIX" && export == "getPOSIXTime")
         || (module_name == "System.CPUTime" && matches!(export, "getCPUTime" | "cpuTimePrecision"))
@@ -9478,6 +9484,9 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
 
         ast::Pat::Con(ident, pats, span) => {
             let con_name = ident.name;
+            if let Some(view) = error_call_view(ctx, con_name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
             if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| !pats.is_empty()) {
@@ -9631,6 +9640,9 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
         }
 
         ast::Pat::QualCon(module_name, ident, pats, span) => {
+            if let Some(view) = error_call_view(ctx, ident.name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
             // `GHCST.ST m`: GHC's `ST` constructor, qualified (see
             // `state_view_con`).
             if let Some((_, to)) = state_view_con(ctx, ident.name).filter(|_| !pats.is_empty()) {
@@ -10014,6 +10026,42 @@ fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'s
             .lookup_constructor(name)
             .is_none_or(|def| ctx.is_stub(def)))
     .then_some(names)
+}
+
+/// base's `ErrorCall msg` pattern (a pattern synonym over
+/// `ErrorCallWithLocation` in GHC) as the view `((show :: ErrorCall -> String)
+/// -> msg)`: bhc's `ErrorCall` exception is an RTS object whose `show` is the
+/// message, not a constructor a pattern can match. The annotation also types
+/// a handler `\(ErrorCall m) -> …` at `ErrorCall`, so `catch`/`handle` catch
+/// only that. A program's own `ErrorCall` constructor is left alone.
+fn error_call_view(
+    ctx: &LowerContext,
+    name: Symbol,
+    pats: &[ast::Pat],
+    span: Span,
+) -> Option<ast::Pat> {
+    if name.as_str() != "ErrorCall"
+        || pats.len() != 1
+        || ctx
+            .lookup_constructor(name)
+            .is_some_and(|def| !ctx.is_stub(def))
+    {
+        return None;
+    }
+    let con = |s: &str| ast::Type::Con(Ident::new(Symbol::intern(s)), span);
+    let shown = ast::Expr::Ann(
+        Box::new(ast::Expr::Var(
+            Ident::new(Symbol::intern("builtin$show")),
+            span,
+        )),
+        ast::Type::Fun(Box::new(con("ErrorCall")), Box::new(con("String")), span),
+        span,
+    );
+    Some(ast::Pat::View(
+        Box::new(shown),
+        Box::new(pats[0].clone()),
+        span,
+    ))
 }
 
 /// Whether a constructor view of `state_view_con` matches only some values:

@@ -321,6 +321,14 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `numerator`/`denominator` are typed `Integer` and return a boxed
+  `Integer`, so `Integer` arithmetic on them works and a tuple holding
+  one no longer prints a `fromRational … :: Double` beside it as raw
+  bits.
+- A pattern on base's `ErrorCall msg` binds the message (it was a stub
+  constructor that never matched), and `handle` honours its handler's
+  exception type like `catch` (an `ErrorCall` handler under `handle`
+  caught `IOException`s too).
 - An instance method defined as another method of its class at the
   instance context's type (`instance Pretty a => Pretty [a] where pretty =
   prettyList`, the `showList` pattern) takes that method from the context's

@@ -321,6 +321,14 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A user `Num`/`Fractional` instance with a numeric context
+  (`instance Num a => Num (V a)`) is used: `V 1 2 + V 3 4` reached the
+  builtin `+` and crashed, and so did `Data.Complex` arithmetic. Closure IO
+  model only.
+- `fromInteger` in a `Num`-polymorphic body used at `Int` returned the
+  `Integer`'s address (`conv n = fromInteger n + 1`).
+- `state` from `Control.Monad.State` under the eager IO model, which had
+  typed it but generated no code for it.
 - The function instances of `Functor`, `Applicative` and `Monad`:
   `zip <*> tail` printed nothing, `(+) <$> (*2) <*> (+10)` added the wrong
   things, and a `do` block over functions crashed.

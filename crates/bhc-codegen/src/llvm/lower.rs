@@ -9280,6 +9280,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "fromIntegral" | "fromInteger" if self.is_integer_to_machine_int(args[0]) => {
                 self.lower_integer_to_i64(args[0])
             }
+            // `fromInteger` at a type variable is the copy of a polymorphic
+            // body that serves the machine-int types (numeric specialization
+            // copies it for `Integer`, `Double` and the rest): the `Integer`
+            // reads back as one. As the identity, `conv n = fromInteger n + 1`
+            // at `Int` returned the bignum's address.
+            "fromInteger" if self.builtin_result_is_type_var() => {
+                self.lower_integer_to_i64(args[0])
+            }
             "fromIntegral" | "fromInteger" if self.is_integer_to_floating() => {
                 self.lower_integer_to_floating(args[0])
             }
@@ -55365,6 +55373,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             )
         );
         machine && (self.is_integer_type(param) || self.is_integer_type(&arg.ty()))
+    }
+
+    /// Whether the builtin being lowered returns a bare type variable.
+    fn builtin_result_is_type_var(&self) -> bool {
+        let mut t = &self.current_builtin_ty;
+        while let Ty::Forall(_, body) = t {
+            t = body;
+        }
+        matches!(t, Ty::Fun(_, r) if matches!(r.as_ref(), Ty::Var(_)))
     }
 
     /// Whether the builtin being lowered widens a machine integer to an

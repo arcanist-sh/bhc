@@ -541,7 +541,7 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             .and_then(|t| {
                 ctx.class_registry()
                     .resolve_instance(Symbol::intern("Fractional"), t)
-                    .filter(|(inst, _)| inst.instance_constraints.is_empty())
+                    .filter(|(inst, _)| numeric_instance_callable(ctx, "Fractional", inst))
                     .and_then(|(inst, _)| {
                         inst.methods.get(&Symbol::intern("fromRational")).copied()
                     })
@@ -588,7 +588,7 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             .and_then(|t| {
                 ctx.class_registry()
                     .resolve_instance(Symbol::intern("Num"), t)
-                    .filter(|(inst, _)| inst.instance_constraints.is_empty())
+                    .filter(|(inst, _)| numeric_instance_callable(ctx, "Num", inst))
                     .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
             })
             .and_then(|id| ctx.lookup_var(id).cloned())
@@ -1933,6 +1933,32 @@ fn is_builtin_numeric_type(ty: &Ty) -> bool {
     }
 }
 
+/// Whether a user instance of a numeric class (`Num`, `Fractional`) can be
+/// called directly, with no dictionary arguments. An unconstrained one can.
+/// A constrained one needs its context's dictionaries, which a direct call
+/// does not pass. But the numeric classes are not dictionary-passed, so an
+/// instance constrained only by them (`Num a => Num (V a)`, `RealFloat a =>
+/// Num (Complex a)`) has methods that take none: `V 1 2 + V 3 4` reached the
+/// builtin `+` and crashed. That holds only under the closure IO model,
+/// whose numeric specialization clones such a method at the element type;
+/// the eager model left its `a + c` at a type variable as machine-int
+/// addition, and `V 1.5 2 * V 3 4 :: V Double` printed zeros.
+fn numeric_instance_callable(
+    ctx: &LowerContext,
+    class: &str,
+    inst: &crate::dictionary::InstanceInfo,
+) -> bool {
+    if inst.instance_constraints.is_empty() {
+        return true;
+    }
+    let registry = ctx.class_registry();
+    io_closure_mode()
+        && !inst
+            .instance_constraints
+            .iter()
+            .any(|c| registry.instance_context_needs_dict_param(Symbol::intern(class), c.class))
+}
+
 /// A `Num`/`Fractional` method used at a type the program gives its own
 /// instance: that instance's method. Those classes are not dictionary-passed,
 /// so `V 1 2 + V 3 4` (`data V = V Int Int; instance Num V`) reached the
@@ -1982,9 +2008,7 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
         let (inst, _) = ctx
             .class_registry()
             .resolve_instance(Symbol::intern(class), &class_ty)?;
-        // A constrained instance (`Num a => Num (Sum a)`) needs the context's
-        // dictionaries, which a direct call does not pass: its own path.
-        if !inst.instance_constraints.is_empty() {
+        if !numeric_instance_callable(ctx, class, inst) {
             return None;
         }
         inst.methods.clone()

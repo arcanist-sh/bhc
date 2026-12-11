@@ -9814,8 +9814,10 @@ fn operator_is_builtin(ctx: &LowerContext, name: Symbol) -> bool {
 /// - `on op f a b`    is `op (f a) (f b)`
 /// - `comparing f a b` is `compare (f a) (f b)`
 ///
-/// `liftA2 f a b`, which is `fmap f a <*> b`, and `subtract x y`, which is
-/// `y - x`.
+/// `liftA2 f a b`, which is `fmap f a <*> b`, `subtract x y`, which is
+/// `y - x`, and (under the eager IO model, whose built-in State typed it but
+/// never generated code for it) `MonadState`'s `state f`, which is
+/// `get >>= \s -> let (a, s') = f s in put s' >> return a`.
 ///
 /// Desugared here rather than given codegen of their own so `show` and
 /// `compare` resolve through the usual class machinery, user types with
@@ -9839,6 +9841,7 @@ fn desugar_base_helper(
             | "on"
             | "liftA2"
             | "subtract"
+            | "state"
     ) {
         return None;
     }
@@ -9848,12 +9851,17 @@ fn desugar_base_helper(
     if helper == "liftA2" && !bhc_types::io_closure_mode() {
         return None;
     }
+    // `state` is the eager model's: its built-in State has a scheme for it but
+    // no code. The closure model's transformers library defines its own.
+    if helper == "state" && bhc_types::io_closure_mode() {
+        return None;
+    }
     let def_id = match qualifier {
         Some(q) => ctx.resolve_qualified_var(q, name)?,
         None => ctx.lookup_value(name)?,
     };
     let info = ctx.lookup_def(def_id)?;
-    if matches!(helper, "comparing" | "on" | "liftA2" | "subtract") {
+    if matches!(helper, "comparing" | "on" | "liftA2" | "subtract" | "state") {
         // `comparing` is a real builtin, but its codegen compared the keys as
         // machine integers (and its scheme fixed them to `Int`): `sortBy
         // (comparing area)` with a `Double` key was a type error. As in base,
@@ -9966,6 +9974,27 @@ fn desugar_base_helper(
                             app(var("comparing$key"), var("comparing$a")),
                         ),
                         app(var("comparing$key"), var("comparing$b")),
+                    ),
+                ),
+            ),
+        ),
+        // `state f = get >>= \s -> (\r -> put (snd r) >> return (fst r)) (f s)`:
+        // the eager model's built-in State has no `state` of its own.
+        "state" => lam(
+            "state$f",
+            app(
+                app(var(">>="), var("get")),
+                lam(
+                    "state$s",
+                    app(
+                        lam(
+                            "state$r",
+                            app(
+                                app(var(">>"), app(var("put"), app(var("snd"), var("state$r")))),
+                                app(var("return"), app(var("fst"), var("state$r"))),
+                            ),
+                        ),
+                        app(var("state$f"), var("state$s")),
                     ),
                 ),
             ),

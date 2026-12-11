@@ -4624,6 +4624,30 @@ fn test_tier2_float_ranges_bounds_native() {
     run_native_test("tier2_functions/float_ranges_bounds", Profile::Default);
 }
 
+/// `fromInteger` in a `Num`-polymorphic body used at `Int` (the copy that
+/// serves the machine-int types), `Double` and `Integer`.
+#[test]
+fn test_tier2_poly_from_integer_native() {
+    run_native_test("tier2_functions/poly_from_integer", Profile::Default);
+}
+
+/// User `Num` instances with a numeric context (`Num a => Num (V a)`), and
+/// `Data.Complex`. Closure IO model only: the eager model has neither the
+/// numeric specialization such methods need nor the bundled `Data.Complex`.
+#[test]
+fn test_tier3_constrained_num_instance_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/constrained_num_instance", Profile::Default);
+}
+
+/// `MonadState`'s `state` (the eager model's built-in State had none).
+#[test]
+fn test_tier3_state_function_native() {
+    run_native_test("tier3_io/state_function", Profile::Default);
+}
+
 /// `numerator`/`denominator` at `Integer`, beside a `fromRational` in a tuple.
 #[test]
 fn test_tier2_rational_integer_parts_native() {

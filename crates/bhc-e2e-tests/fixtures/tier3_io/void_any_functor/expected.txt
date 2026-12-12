@@ -1,0 +1,6 @@
+Just ()
+[(),()]
+(Right (),Left "no")
+True
+1
+()

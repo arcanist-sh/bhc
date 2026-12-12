@@ -4127,6 +4127,18 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(b.clone()), Ty::List(Box::new(Ty::Var(a.clone())))),
                     ),
                 ),
+                // void :: Functor f => f a -> f (). Without it the application
+                // had no type, and the rewrite to `>>=`/`pure` took the
+                // enclosing binding's monad: `void (Just 3)` in `main` was
+                // built at IO and printed an address.
+                "void" => {
+                    let f = TyVar::new(0xFFFD_0003, Kind::star_to_star());
+                    let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
+                    Scheme::poly(
+                        vec![f.clone(), a.clone()],
+                        Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::unit())),
+                    )
+                }
                 // repeat :: a -> [a]
                 "repeat" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));

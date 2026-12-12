@@ -4695,6 +4695,20 @@ fn test_tier3_builtin_schemes_scan_either_native() {
     run_native_test("tier3_io/builtin_schemes_scan_either", Profile::Default);
 }
 
+/// A throwing function's result read by a builtin (`fst`, `maybe`, `length`,
+/// `show`) inside `try (evaluate ..)`: caught, where it segfaulted.
+#[test]
+fn test_tier3_try_evaluate_builtin_arg_native() {
+    run_native_test("tier3_io/try_evaluate_builtin_arg", Profile::Default);
+}
+
+/// `void` at `Maybe`, lists and `Either` inside `main` (it was built at IO and
+/// printed an address), and at IO.
+#[test]
+fn test_tier3_void_any_functor_native() {
+    run_native_test("tier3_io/void_any_functor", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

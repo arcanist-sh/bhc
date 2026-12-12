@@ -321,6 +321,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A function that throws, its result read by a builtin (`fst`, `snd`,
+  `maybe`, `length`, `show`), segfaulted inside `try (evaluate ..)` instead
+  of being caught: a call's null result with an exception pending now
+  returns from the caller, and a builtin's argument is no longer lowered as
+  a tail call.
+- `void` had no type in the checker, so `void (Just 3)` inside `main` was
+  built at IO and printed an address.
 - `isLeft`, `isRight`, `isOctDigit`, `scanl`, `scanr`, `scanl1`, `scanr1`
   and `unfoldr` had no type in the checker: `map isRight` printed `0`/`1`,
   and a `scanl` or `unfoldr` producing strings printed addresses.

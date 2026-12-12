@@ -8287,7 +8287,38 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
             }
         }
+        // A builtin that reads its arguments (`snd`, `length`, `maybe`) does
+        // not return a call it makes for one, so that call is not in tail
+        // position even when the builtin is: it must not be lowered as a tail
+        // call, and its result must be checked for a pending exception before
+        // the builtin reads it. The builtins listed here hand an argument's
+        // call on as their own result, and keep the position.
+        let passes_tail = matches!(
+            name,
+            "seq"
+                | "id"
+                | "unsafeCoerce"
+                | "coerce"
+                | "oneShot"
+                | "lazy"
+                | "inline"
+                | "const"
+                | "$"
+                | "$!"
+                | "flip"
+                | "."
+                | ">>="
+                | ">>"
+                | "*>"
+                | "when"
+                | "unless"
+        );
+        let was_tail = self.in_tail_position;
+        if !passes_tail {
+            self.in_tail_position = false;
+        }
         let result = self.lower_builtin_dispatch(name, args);
+        self.in_tail_position = was_tail;
         for key in expected {
             self.expected_fn_arity.remove(&key);
         }
@@ -66908,7 +66939,87 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             call.set_tail_call(true);
         }
 
-        Ok(call.try_as_basic_value().basic())
+        let result = call.try_as_basic_value().basic();
+        // A tail call's result is returned as it is, sentinel included.
+        if !self.in_tail_position {
+            if let Some(BasicValueEnum::PointerValue(value)) = result {
+                self.propagate_pending_exception(value, "call")?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Return null from the current function when `value`, a call's result,
+    /// is null while an exception is pending: the call threw, and the code
+    /// that would read `value` (a builtin's `fst`, `length` or `maybe`) must
+    /// not dereference the sentinel. A null with nothing pending is a real
+    /// value (`()`), and goes on. Does nothing in a function that does not
+    /// return a pointer, which has no way to pass the sentinel on.
+    fn propagate_pending_exception(
+        &mut self,
+        value: PointerValue<'ctx>,
+        what: &str,
+    ) -> CodegenResult<()> {
+        let Some(current_fn) = self
+            .builder()
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+        else {
+            return Ok(());
+        };
+        let returns_ptr = current_fn
+            .get_type()
+            .get_return_type()
+            .is_some_and(|t| matches!(t, inkwell::types::BasicTypeEnum::PointerType(_)));
+        if !returns_ptr {
+            return Ok(());
+        }
+        let pending_fn = match self.module.get_function("bhc_exception_is_pending") {
+            Some(f) => f,
+            None => self.module.add_function(
+                "bhc_exception_is_pending",
+                self.type_mapper().i64_type().fn_type(&[], false),
+            ),
+        };
+        let err = |e: inkwell::builder::BuilderError| {
+            CodegenError::Internal(format!("pending exception check: {e:?}"))
+        };
+        let ctx = self.llvm_context();
+        let null_block = ctx.append_basic_block(current_fn, &format!("{what}_null"));
+        let raise_block = ctx.append_basic_block(current_fn, &format!("{what}_raised"));
+        let cont_block = ctx.append_basic_block(current_fn, &format!("{what}_cont"));
+        let builder = self.builder();
+        let is_null = builder
+            .build_is_null(value, &format!("{what}_is_null"))
+            .map_err(err)?;
+        builder
+            .build_conditional_branch(is_null, null_block, cont_block)
+            .map_err(err)?;
+        builder.position_at_end(null_block);
+        let pending = builder
+            .build_call(pending_fn, &[], "pending")
+            .map_err(err)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("pending check: void".to_string()))?
+            .into_int_value();
+        let is_pending = builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                pending,
+                pending.get_type().const_zero(),
+                "is_pending",
+            )
+            .map_err(err)?;
+        builder
+            .build_conditional_branch(is_pending, raise_block, cont_block)
+            .map_err(err)?;
+        builder.position_at_end(raise_block);
+        builder
+            .build_return(Some(&self.type_mapper().ptr_type().const_null()))
+            .map_err(err)?;
+        builder.position_at_end(cont_block);
+        Ok(())
     }
 
     /// Lower a closure call (indirect call through closure struct).

@@ -4751,6 +4751,20 @@ fn test_tier3_float_to_double_native() {
     run_native_test("tier3_io/float_to_double", Profile::Default);
 }
 
+/// `concat`, `and` and `or` at a derived `Foldable`, `Maybe` and
+/// `Either`, with the other `Foldable` consumers.
+#[test]
+fn test_tier3_foldable_any_container_native() {
+    run_native_test("tier3_io/foldable_any_container", Profile::Default);
+}
+
+/// A local function matching a numeric literal, at `Integer`, `Int` and
+/// `Double`, recursive, with two arguments and with a defaulted result.
+#[test]
+fn test_tier3_local_literal_patterns_native() {
+    run_native_test("tier3_io/local_literal_patterns", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

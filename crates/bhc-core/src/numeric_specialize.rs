@@ -356,6 +356,11 @@ fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     let mut copy = substitute(&body, &subst);
     freshen_binders(&mut copy, &mut FxHashMap::default());
     propagate(&mut copy, &mut FxHashMap::default());
+    type_literal_cases(
+        &mut copy,
+        &mut FxHashMap::default(),
+        &mut FxHashMap::default(),
+    );
     redirect(&mut copy, Some(&subst), ctx);
     // `BHC_DUMP_NUMSPEC=<substring>` dumps matching copies with their types.
     if let Ok(filter) = std::env::var("BHC_DUMP_NUMSPEC") {
@@ -668,6 +673,11 @@ fn specialize_multi(
     let mut copy = substitute(&retyped, &subst);
     freshen_binders(&mut copy, &mut FxHashMap::default());
     propagate(&mut copy, &mut FxHashMap::default());
+    type_literal_cases(
+        &mut copy,
+        &mut FxHashMap::default(),
+        &mut FxHashMap::default(),
+    );
     redirect(&mut copy, Some(&subst), ctx);
     if let Ok(filter) = std::env::var("BHC_DUMP_NUMSPEC") {
         if orig.name.as_str().contains(filter.as_str()) {
@@ -829,8 +839,42 @@ fn needs_copy(ty: &Ty) -> bool {
 }
 
 /// Whether `e` uses a builtin whose implementation depends on its operands'
-/// type (arithmetic, comparison, numeric conversion, `show`, …).
+/// type (arithmetic, comparison, numeric conversion, `show`, …), or matches
+/// a numeric literal pattern (an `==` against the literal).
 fn uses_class_builtin(e: &Expr) -> bool {
+    matches_numeric_literal(e) || mentions_class_builtin(e)
+}
+
+/// Whether a case in `e` has an integer literal alternative.
+fn matches_numeric_literal(e: &Expr) -> bool {
+    match e {
+        Expr::App(f, x, _) => matches_numeric_literal(f) || matches_numeric_literal(x),
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => matches_numeric_literal(f),
+        Expr::Let(bind, body, _) => {
+            let in_bind = match bind.as_ref() {
+                Bind::NonRec(_, r) => matches_numeric_literal(r),
+                Bind::Rec(bs) => bs.iter().any(|(_, r)| matches_numeric_literal(r)),
+            };
+            in_bind || matches_numeric_literal(body)
+        }
+        Expr::Case(scrut, alts, _, _) => {
+            matches_numeric_literal(scrut)
+                || alts.iter().any(|a| {
+                    matches!(a.con, crate::AltCon::Lit(Literal::Int(_)))
+                        || matches_numeric_literal(&a.rhs)
+                })
+        }
+        Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => false,
+    }
+}
+
+/// [`uses_class_builtin`]'s builtins.
+fn mentions_class_builtin(e: &Expr) -> bool {
     mentions(e, &|bare| {
         matches!(
             bare,
@@ -1334,6 +1378,144 @@ fn propagate(e: &mut Expr, env: &mut FxHashMap<VarId, Ty>) {
     }
 }
 
+/// In a copy, a `case` on a variable whose type is now concrete: an integer
+/// literal alternative takes that type (`isZ 0 = …` at `Integer` compares a
+/// boxed integer, not a machine word), and a default alternative's binder,
+/// which is the scrutinee, takes it too, with its uses. A local's clause
+/// binder could carry the whole function's type, and `n - 1` in an `Integer`
+/// copy then did `Int` arithmetic on the boxed integer and never reached 0.
+fn type_literal_cases(
+    e: &mut Expr,
+    env: &mut FxHashMap<VarId, Ty>,
+    retyped: &mut FxHashMap<VarId, Ty>,
+) {
+    let concrete = |t: &Ty| !has_free_tyvar(t) && !matches!(t, Ty::Error);
+    match e {
+        Expr::Var(v, _) => {
+            if let Some(t) = retyped.get(&v.id) {
+                v.ty = t.clone();
+            }
+        }
+        Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+        Expr::App(f, x, _) => {
+            type_literal_cases(f, env, retyped);
+            type_literal_cases(x, env, retyped);
+        }
+        Expr::Lam(v, b, _) => {
+            if concrete(&v.ty) {
+                env.insert(v.id, v.ty.clone());
+            }
+            type_literal_cases(b, env, retyped);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => type_literal_cases(f, env, retyped),
+        Expr::Let(bind, body, _) => {
+            match bind.as_mut() {
+                Bind::NonRec(v, r) => {
+                    type_literal_cases(r, env, retyped);
+                    if concrete(&v.ty) {
+                        env.insert(v.id, v.ty.clone());
+                    } else if let Some(t) = built_tuple_ty(r, env) {
+                        // A multi-argument clause matches the tuple of its
+                        // arguments (`let scrut = (,) _arg0 _arg1`).
+                        env.insert(v.id, t);
+                    }
+                }
+                Bind::Rec(bs) => {
+                    for (v, _) in bs.iter() {
+                        if concrete(&v.ty) {
+                            env.insert(v.id, v.ty.clone());
+                        }
+                    }
+                    for (_, r) in bs.iter_mut() {
+                        type_literal_cases(r, env, retyped);
+                    }
+                }
+            }
+            type_literal_cases(body, env, retyped);
+        }
+        Expr::Case(scrut, alts, _, _) => {
+            type_literal_cases(scrut, env, retyped);
+            let scrut_ty = match scrut.as_ref() {
+                Expr::Var(v, _) => env
+                    .get(&v.id)
+                    .cloned()
+                    .or_else(|| concrete(&v.ty).then(|| v.ty.clone())),
+                _ => None,
+            };
+            let numeric = match &scrut_ty {
+                Some(Ty::Con(tc)) => match tc.name.as_str() {
+                    "Integer" => Some(true),
+                    "Double" | "Float" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            for a in alts.iter_mut() {
+                if let (crate::AltCon::Lit(Literal::Int(n)), Some(integer)) = (&a.con, numeric) {
+                    a.con = if integer {
+                        crate::AltCon::Lit(Literal::Integer(i128::from(*n)))
+                    } else {
+                        #[allow(clippy::cast_precision_loss)]
+                        crate::AltCon::Lit(Literal::Double(*n as f64))
+                    };
+                }
+                if let (crate::AltCon::DataCon(_), Some(Ty::Tuple(parts))) = (&a.con, &scrut_ty) {
+                    if parts.len() == a.binders.len() {
+                        for (b, part) in a.binders.iter_mut().zip(parts) {
+                            if concrete(part) && b.ty != *part {
+                                b.ty = part.clone();
+                                retyped.insert(b.id, part.clone());
+                            }
+                        }
+                    }
+                }
+                if let (crate::AltCon::Default, Some(st), Some(_)) = (&a.con, &scrut_ty, numeric) {
+                    for b in &mut a.binders {
+                        if b.ty != *st {
+                            b.ty = st.clone();
+                            retyped.insert(b.id, st.clone());
+                        }
+                    }
+                }
+                for b in &a.binders {
+                    if concrete(&b.ty) {
+                        env.insert(b.id, b.ty.clone());
+                    }
+                }
+                type_literal_cases(&mut a.rhs, env, retyped);
+            }
+        }
+    }
+}
+
+/// The type of a saturated tuple construction `(,) x y` whose components
+/// are all variables of known concrete type.
+fn built_tuple_ty(e: &Expr, env: &FxHashMap<VarId, Ty>) -> Option<Ty> {
+    let mut parts = Vec::new();
+    let mut head = e;
+    while let Expr::App(f, x, _) = head {
+        let Expr::Var(v, _) = x.as_ref() else {
+            return None;
+        };
+        parts.push(env.get(&v.id)?.clone());
+        head = f;
+    }
+    let Expr::Var(con, _) = head else {
+        return None;
+    };
+    let name = con.name.as_str();
+    let arity = name.strip_prefix('(')?.strip_suffix(')')?;
+    if parts.len() < 2 || !arity.chars().all(|c| c == ',') || arity.len() + 1 != parts.len() {
+        return None;
+    }
+    parts.reverse();
+    Some(Ty::Tuple(parts))
+}
+
 /// Give argument `x` the parameter type `p`: an untyped lambda's binders
 /// (through nested lambdas), or a machine literal at `Integer`/`Double`.
 fn type_arg(x: &mut Expr, p: &Ty, env: &mut FxHashMap<VarId, Ty>) {
@@ -1506,8 +1688,11 @@ fn retarget_multi_local(
             else {
                 return;
             };
-            if images.iter().any(has_free_tyvar)
-                || !images.iter().any(|i| copy_needed(i, local.rhs, ctx))
+            // A variable still open here (a result type left to defaulting)
+            // stays polymorphic in the copy; the concrete ones are fixed.
+            if !images
+                .iter()
+                .any(|i| !has_free_tyvar(i) && copy_needed(i, local.rhs, ctx))
             {
                 return;
             }
@@ -1517,11 +1702,17 @@ fn retarget_multi_local(
             } else {
                 let mut s2 = local.subst.cloned().unwrap_or_else(Subst::new);
                 for (v, image) in local.vars.iter().zip(&images) {
-                    s2.insert(v, image.clone());
+                    if !has_free_tyvar(image) {
+                        s2.insert(v, image.clone());
+                    }
                 }
                 for copy_id in ctx.sig_var_origins.keys() {
                     let sig_id = signature_var(*copy_id, ctx.sig_var_origins);
-                    let found = local.vars.iter().zip(&images).find(|(v, _)| v.id == sig_id);
+                    let found = local
+                        .vars
+                        .iter()
+                        .zip(&images)
+                        .find(|(v, i)| v.id == sig_id && !has_free_tyvar(i));
                     if let Some((v, image)) = found {
                         s2.insert(&TyVar::new(*copy_id, v.kind.clone()), image.clone());
                     }
@@ -1535,6 +1726,11 @@ fn retarget_multi_local(
                 call_the_copy(&mut copy, local.v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());
                 propagate(&mut copy, &mut FxHashMap::default());
+                type_literal_cases(
+                    &mut copy,
+                    &mut FxHashMap::default(),
+                    &mut FxHashMap::default(),
+                );
                 redirect(&mut copy, Some(&s2), ctx);
                 copies.insert(key, cv.clone());
                 new_binds.push((cv.clone(), copy));
@@ -1638,6 +1834,11 @@ fn retarget_local(
                 call_the_copy(&mut copy, v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());
                 propagate(&mut copy, &mut FxHashMap::default());
+                type_literal_cases(
+                    &mut copy,
+                    &mut FxHashMap::default(),
+                    &mut FxHashMap::default(),
+                );
                 redirect(&mut copy, Some(&s2), ctx);
                 copies.insert(key, cv.clone());
                 new_binds.push((cv.clone(), copy));

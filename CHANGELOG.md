@@ -321,6 +321,15 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A local function matching a numeric literal (`let isZ 0 = True; isZ _ =
+  False`, `go 0 acc = acc; go n acc = …`) never matched it when used at
+  `Integer` or `Double`: `isZ (0 :: Integer)` was `False`, and a recursive
+  one overflowed the stack. Its copy at that type now compares the literal
+  at the type, types the argument it recurses on, and is also made when the
+  result type is left to defaulting.
+- `concat`, `and` and `or` at a `Foldable` other than a list (a derived
+  instance, `Maybe`, `Either`) were type errors; they now consume the
+  container's elements, as `sum` and `length` do.
 - The value in `Right v` of a `try` whose exception type is given only by
   a pattern (`Left (e :: SomeException)`) had no type, and `print v`
   printed an address. `try` applied to an IO action now has

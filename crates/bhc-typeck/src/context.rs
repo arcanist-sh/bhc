@@ -3635,13 +3635,18 @@ impl TyCtxt {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(vec![a.clone()], Ty::fun(list_a.clone(), list_a))
                 }
-                // concat :: [[a]] -> [a]
+                // concat :: Foldable t => t [a] -> [a]. Any container, like
+                // `length` (#63): hir-to-core hands the builtin the
+                // container's list (`lower_foldable_consumer`).
                 "concat" => {
+                    let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                    let list_list_a = Ty::List(Box::new(list_a.clone()));
-                    Scheme::poly(vec![a.clone()], Ty::fun(list_list_a, list_a))
+                    let t_list_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(list_a.clone()));
+                    Scheme::poly(vec![a.clone(), t], Ty::fun(t_list_a, list_a))
                 }
-                // concatMap :: (a -> [b]) -> [a] -> [b]
+                // concatMap :: (a -> [b]) -> [a] -> [b]. List-only: a list
+                // comprehension's generator desugars to it, and the list type
+                // is what fixes `x <- "pq"` (OverloadedStrings) as a String.
                 "concatMap" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
@@ -4405,15 +4410,14 @@ impl TyCtxt {
                         ),
                     )
                 }
-                // and :: [Bool] -> Bool
-                "and" => {
-                    let list_bool = Ty::List(Box::new(self.builtins.bool_ty.clone()));
-                    Scheme::mono(Ty::fun(list_bool, self.builtins.bool_ty.clone()))
-                }
-                // or :: [Bool] -> Bool
-                "or" => {
-                    let list_bool = Ty::List(Box::new(self.builtins.bool_ty.clone()));
-                    Scheme::mono(Ty::fun(list_bool, self.builtins.bool_ty.clone()))
+                // and, or :: Foldable t => t Bool -> Bool
+                "and" | "or" => {
+                    let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
+                    let t_bool = Ty::App(
+                        Box::new(Ty::Var(t.clone())),
+                        Box::new(self.builtins.bool_ty.clone()),
+                    );
+                    Scheme::poly(vec![t], Ty::fun(t_bool, self.builtins.bool_ty.clone()))
                 }
                 // lines :: String -> [String]
                 "lines" => {

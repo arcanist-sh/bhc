@@ -10274,7 +10274,11 @@ fn lower_foldable_consumer(
         }
     }
     let container_pos = match (bare, args.len()) {
-        ("sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList", 1) => 0,
+        (
+            "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" | "concat"
+            | "and" | "or",
+            1,
+        ) => 0,
         ("elem" | "notElem" | "any" | "all" | "mapM_" | "traverse_", 2) => 1,
         ("maximumBy" | "minimumBy" | "foldr1" | "foldl1" | "concatMap" | "find", 2) => 1,
         ("forM_" | "for_", 2) => 0,
@@ -10363,7 +10367,8 @@ fn lower_foldable_consumer_value(
         Some(_) => return Ok(None),
     };
     let (arity, container_pos) = match bare {
-        "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" => (1, 0),
+        "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" | "concat"
+        | "and" | "or" => (1, 0),
         "elem" | "notElem" | "any" | "all" | "concatMap" | "find" => (2, 1),
         "maximumBy" | "minimumBy" | "foldr1" | "foldl1" => (2, 1),
         "foldl" | "foldl'" => (3, 2),

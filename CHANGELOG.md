@@ -321,6 +321,16 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `floor`, `ceiling`, `round`, `truncate` and `properFraction` of a
+  `Rational` read the ratio's pointer as a Double: `truncate (10 / 3 ::
+  Rational)` was `0`. They are now exact.
+- `(==)`, `(/=)`, `(<)`, `(<=)`, `(>)` and `(>=)` passed as a function at a
+  string, list, `Maybe`, tuple or `Integer` compared addresses:
+  `groupBy (==) ["a", "a"]` grouped nothing and `zipWith (==)` on strings
+  answered `False`.
+- `ArithException`'s constructors (`DivideByZero`, `Overflow`, …) were not
+  in scope as patterns, so `Left DivideByZero -> …` on a caught exception
+  did not compile.
 - A function that throws, its result read by a builtin (`fst`, `snd`,
   `maybe`, `length`, `show`), segfaulted inside `try (evaluate ..)` instead
   of being caught: a call's null result with an exception pending now

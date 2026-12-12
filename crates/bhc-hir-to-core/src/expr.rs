@@ -1631,9 +1631,16 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     if matches!(v.name.as_str(), "floor" | "ceiling" | "round" | "truncate") {
         // At `Integer` the result is a bignum; codegen's rounding answers a
         // machine word unless the occurrence says so.
+        // At a `Rational` argument codegen rounds the ratio, not a Double.
         if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
-            if matches!(&resolved, Ty::Fun(_, r)
-                if matches!(r.as_ref(), Ty::Con(c) if c.name.as_str() == "Integer"))
+            let is_ratio = |t: &Ty| match t {
+                Ty::Con(c) => c.name.as_str() == "Rational",
+                Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
+                _ => false,
+            };
+            if matches!(&resolved, Ty::Fun(a, r)
+                if is_ratio(a)
+                    || matches!(r.as_ref(), Ty::Con(c) if c.name.as_str() == "Integer"))
             {
                 v.ty = resolved;
             }

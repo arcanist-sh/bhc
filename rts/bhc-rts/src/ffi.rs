@@ -2049,6 +2049,29 @@ pub extern "C" fn bhc_rational_to_double(r: *mut u8) -> f64 {
     n as f64 / d as f64
 }
 
+/// `floor` (mode 0), `ceiling` (1), `round` (2, half to even) or `truncate`
+/// (3) of a Rational, exactly: the modes of `bhc_double_to_integer`.
+#[no_mangle]
+pub extern "C" fn bhc_rational_round(r: *mut u8, mode: i64) -> i64 {
+    let (n, d) = rational_parts(r);
+    let (n, d) = (i128::from(n), i128::from(d));
+    // A normalized Rational's denominator is positive.
+    let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let floor = n.div_euclid(d);
+    let rem = n - floor * d;
+    let q = match mode {
+        0 => floor,
+        1 => floor + i128::from(rem != 0),
+        2 => match (2 * rem).cmp(&d) {
+            std::cmp::Ordering::Less => floor,
+            std::cmp::Ordering::Greater => floor + 1,
+            std::cmp::Ordering::Equal => floor + floor.rem_euclid(2),
+        },
+        _ => n / d,
+    };
+    q as i64
+}
+
 /// Rational reciprocal: (a/b) -> (b/a)
 #[no_mangle]
 pub extern "C" fn bhc_rational_recip(r: *mut u8) -> *mut u8 {

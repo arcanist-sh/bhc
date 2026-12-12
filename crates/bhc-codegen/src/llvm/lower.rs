@@ -30458,19 +30458,50 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let val = self
             .lower_expr(expr)?
             .ok_or_else(|| CodegenError::Internal(format!("{}: no value", name)))?;
-        let f64_val = self.coerce_to_f64(val)?;
         // At `Integer` the result is a bignum, not the machine word: handed
         // on raw it was dereferenced (`floor 2.7 :: Integer` crashed), and
         // the machine rounding saturates at 64 bits.
         let to_integer =
             matches!(&self.current_builtin_ty, Ty::Fun(_, r) if self.is_integer_type(r));
-        if to_integer {
-            let mode = match name {
-                "floor" => 0,
-                "ceiling" => 1,
-                "round" => 2,
-                _ => 3,
+        let mode = match name {
+            "floor" => 0,
+            "ceiling" => 1,
+            "round" => 2,
+            _ => 3,
+        };
+        // A Rational is rounded exactly by the RTS: read as a Double, its
+        // pointer gave 0 (`truncate (10 / 3 :: Rational)`).
+        let rational_arg = matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_rational_type(a))
+            || self.is_rational_expr(expr);
+        if rational_arg && val.is_pointer_value() {
+            let ptr_type = self.type_mapper().ptr_type();
+            let i64_type = self.type_mapper().i64_type();
+            let round_fn = match self.module.get_function("bhc_rational_round") {
+                Some(f) => f,
+                None => self.module.add_function(
+                    "bhc_rational_round",
+                    i64_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+                ),
             };
+            let rounded = self
+                .builder()
+                .build_call(
+                    round_fn,
+                    &[val.into(), i64_type.const_int(mode, false).into()],
+                    name,
+                )
+                .map_err(|e| CodegenError::Internal(format!("{name} call failed: {e:?}")))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal(format!("{name}: returned void")))?
+                .into_int_value();
+            if to_integer {
+                return Ok(Some(self.promote_to_integer(rounded.into())?));
+            }
+            return Ok(Some(self.int_to_ptr(rounded)?.into()));
+        }
+        let f64_val = self.coerce_to_f64(val)?;
+        if to_integer {
             let ptr_type = self.type_mapper().ptr_type();
             let i64_type = self.type_mapper().i64_type();
             let f64_type = self.type_mapper().f64_type();
@@ -31970,6 +32001,59 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let x = self
             .lower_expr(x_expr)?
             .ok_or_else(|| CodegenError::Internal("properFraction: no value".to_string()))?;
+        // A Rational splits exactly: read as a Double, its pointer gave
+        // `(0, x)` for `properFraction (10 / 3 :: Rational)`.
+        if x.is_pointer_value() && self.is_rational_expr(x_expr) {
+            let err = |e: inkwell::builder::BuilderError| {
+                CodegenError::Internal(format!("properFraction: {e:?}"))
+            };
+            let ptr_type = self.type_mapper().ptr_type();
+            let i64_type = self.type_mapper().i64_type();
+            let declare = |this: &mut Self, name: &str, ty: inkwell::types::FunctionType<'ctx>| {
+                this.module
+                    .get_function(name)
+                    .unwrap_or_else(|| this.module.add_function(name, ty))
+            };
+            let round_fn = declare(
+                self,
+                "bhc_rational_round",
+                i64_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+            );
+            let from_int_fn = declare(
+                self,
+                "bhc_rational_from_int",
+                ptr_type.fn_type(&[i64_type.into()], false),
+            );
+            let sub_fn = declare(
+                self,
+                "bhc_rational_sub",
+                ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+            );
+            let call = |this: &mut Self,
+                        f: inkwell::values::FunctionValue<'ctx>,
+                        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+                        name: &str|
+             -> CodegenResult<BasicValueEnum<'ctx>> {
+                this.builder()
+                    .build_call(f, args, name)
+                    .map_err(err)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal(format!("{name}: void")))
+            };
+            // Mode 3 truncates toward zero, as `properFraction` does.
+            let whole = call(
+                self,
+                round_fn,
+                &[x.into(), i64_type.const_int(3, false).into()],
+                "pf_whole",
+            )?
+            .into_int_value();
+            let whole_ratio = call(self, from_int_fn, &[whole.into()], "pf_whole_ratio")?;
+            let frac = call(self, sub_fn, &[x.into(), whole_ratio.into()], "pf_frac")?;
+            let frac_word = self.ptr_to_int(frac.into_pointer_value())?;
+            return self.allocate_int_pair_tuple(whole, frac_word, "proper_fraction");
+        }
         let x = self.coerce_to_f64(x)?;
         let i64_type = self.type_mapper().i64_type();
         let f64_type = self.llvm_context().f64_type();
@@ -58555,8 +58639,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     // it is arithmetic typed at Integer/Double/Float, which the
                     // untyped wrapper would do in machine ints.
                     // `negate`/`abs`/`signum` at `Integer` likewise (#57).
-                    if let Some(lam) =
-                        Self::typed_arith_lambda(name, var).or_else(|| self.typed_functor_eta(var))
+                    if let Some(lam) = Self::typed_arith_lambda(name, var)
+                        .or_else(|| Self::typed_comparison_lambda(name, var))
+                        .or_else(|| self.typed_functor_eta(var))
                     {
                         return self.lower_expr(&lam);
                     }
@@ -58624,6 +58709,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         self.lower_builtin(name, &[])
                     } else if let Some(lam) = Self::typed_show_lambda(name, var)
                         .or_else(|| Self::typed_arith_lambda(name, var))
+                        .or_else(|| Self::typed_comparison_lambda(name, var))
                         .or_else(|| Self::typed_conversion_lambda(name, var))
                         .or_else(|| Self::saturating_eta(name, var, arity))
                         .or_else(|| self.container_key_eta(name, var, arity))
@@ -59298,6 +59384,59 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// `\\x y -> x op y` for a bare `+`/`-`/`*` typed at `Integer`, `Double`
     /// or `Float` (`foldr (+) 0 xs`): a generic wrapper closure has no operand
     /// types and did machine-int arithmetic on bignums and doubles.
+    /// `(==)`, `(/=)`, `(<)`, `(<=)`, `(>)` or `(>=)` as a value, at a type
+    /// with a concrete head, as `\x y -> x op y` with the binders at that
+    /// type: the generic wrapper closure knows nothing of its arguments and
+    /// compared two strings' addresses (`groupBy (==) ["a", "a"]` grouped
+    /// nothing). The applied operator dispatches on its operands' types.
+    fn typed_comparison_lambda(name: &str, var: &Var) -> Option<Expr> {
+        if !matches!(name, "==" | "/=" | "<" | "<=" | ">" | ">=") {
+            return None;
+        }
+        let operand = [&var.ty, &var.checked_ty]
+            .into_iter()
+            .find_map(|t| match t {
+                Ty::Fun(a, rest) if matches!(rest.as_ref(), Ty::Fun(b, _) if b == a) => {
+                    Some(a.as_ref().clone())
+                }
+                _ => None,
+            })?;
+        let mut head = &operand;
+        while let Ty::App(f, _) = head {
+            head = f;
+        }
+        if !matches!(head, Ty::Con(_) | Ty::List(_) | Ty::Tuple(_)) {
+            return None;
+        }
+        let span = bhc_span::Span::default();
+        let x = Var {
+            name: Symbol::intern("$cmp_x"),
+            id: VarId::new(usize::MAX - 3001),
+            ty: operand.clone(),
+            checked_ty: Ty::Error,
+        };
+        let y = Var {
+            name: Symbol::intern("$cmp_y"),
+            id: VarId::new(usize::MAX - 3002),
+            ty: operand,
+            checked_ty: Ty::Error,
+        };
+        let body = Expr::App(
+            Box::new(Expr::App(
+                Box::new(Expr::Var(var.clone(), span)),
+                Box::new(Expr::Var(x.clone(), span)),
+                span,
+            )),
+            Box::new(Expr::Var(y.clone(), span)),
+            span,
+        );
+        Some(Expr::Lam(
+            x,
+            Box::new(Expr::Lam(y, Box::new(body), span)),
+            span,
+        ))
+    }
+
     fn typed_arith_lambda(name: &str, var: &Var) -> Option<Expr> {
         if !matches!(name, "+" | "-" | "*" | "/") {
             return None;

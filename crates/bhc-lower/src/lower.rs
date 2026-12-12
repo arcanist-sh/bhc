@@ -1245,6 +1245,14 @@ fn register_standard_module_exports(
             "AsyncException",
             "IOException",
             "ErrorCall",
+            // `ArithException`'s constructors, matched by their message
+            // (`arith_exception_view`).
+            "Overflow",
+            "Underflow",
+            "LossOfPrecision",
+            "DivideByZero",
+            "Denormal",
+            "RatioZeroDenominator",
             "catch",
             "try",
             "throw",
@@ -9487,6 +9495,9 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
             if let Some(view) = error_call_view(ctx, con_name, pats, *span) {
                 return lower_pat(ctx, &view);
             }
+            if let Some(view) = arith_exception_view(ctx, con_name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
             if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| !pats.is_empty()) {
@@ -9641,6 +9652,9 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
 
         ast::Pat::QualCon(module_name, ident, pats, span) => {
             if let Some(view) = error_call_view(ctx, ident.name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
+            if let Some(view) = arith_exception_view(ctx, ident.name, pats, *span) {
                 return lower_pat(ctx, &view);
             }
             // `GHCST.ST m`: GHC's `ST` constructor, qualified (see
@@ -10136,6 +10150,55 @@ fn error_call_view(
     Some(ast::Pat::View(
         Box::new(shown),
         Box::new(pats[0].clone()),
+        span,
+    ))
+}
+
+/// base's `ArithException` constructors (`DivideByZero`, `Overflow`, …) as
+/// the view `((show :: ArithException -> String) -> "divide by zero")`:
+/// bhc's `ArithException` is an RTS object carrying GHC's message, not a
+/// constructor a pattern can match. The annotation types the scrutinee at
+/// `ArithException`, so a `Left DivideByZero` alternative of a `try` result
+/// fixes the exception type `try` catches. A program's own constructor of
+/// the same name is left alone.
+fn arith_exception_view(
+    ctx: &LowerContext,
+    name: Symbol,
+    pats: &[ast::Pat],
+    span: Span,
+) -> Option<ast::Pat> {
+    let message = match name.as_str() {
+        "Overflow" => "arithmetic overflow",
+        "Underflow" => "arithmetic underflow",
+        "LossOfPrecision" => "loss of precision",
+        "DivideByZero" => "divide by zero",
+        "Denormal" => "denormal",
+        "RatioZeroDenominator" => "Ratio has zero denominator",
+        _ => return None,
+    };
+    if !pats.is_empty()
+        || ctx
+            .lookup_constructor(name)
+            .is_none_or(|def| !ctx.is_stub(def))
+    {
+        return None;
+    }
+    let con = |s: &str| ast::Type::Con(Ident::new(Symbol::intern(s)), span);
+    let shown = ast::Expr::Ann(
+        Box::new(ast::Expr::Var(
+            Ident::new(Symbol::intern("builtin$show")),
+            span,
+        )),
+        ast::Type::Fun(
+            Box::new(con("ArithException")),
+            Box::new(con("String")),
+            span,
+        ),
+        span,
+    );
+    Some(ast::Pat::View(
+        Box::new(shown),
+        Box::new(ast::Pat::Lit(ast::Lit::String(message.to_string()), span)),
         span,
     ))
 }

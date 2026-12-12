@@ -4709,6 +4709,27 @@ fn test_tier3_void_any_functor_native() {
     run_native_test("tier3_io/void_any_functor", Profile::Default);
 }
 
+/// `floor`, `ceiling`, `round`, `truncate` and `properFraction` of a
+/// `Rational`, exactly (they read the ratio as a Double and answered 0).
+#[test]
+fn test_tier3_rational_rounding_native() {
+    run_native_test("tier3_io/rational_rounding", Profile::Default);
+}
+
+/// `(==)`, `(/=)`, `(<)`, … passed as functions at non-scalar types (the
+/// wrapper closure compared addresses: `groupBy (==)` grouped no strings).
+#[test]
+fn test_tier3_bare_comparison_operators_native() {
+    run_native_test("tier3_io/bare_comparison_operators", Profile::Default);
+}
+
+/// `ArithException`'s constructors (`DivideByZero`, `Overflow`) as patterns
+/// on a caught exception (they were not in scope).
+#[test]
+fn test_tier3_arith_exception_patterns_native() {
+    run_native_test("tier3_io/arith_exception_patterns", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

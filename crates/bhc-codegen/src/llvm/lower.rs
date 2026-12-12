@@ -9232,10 +9232,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // passes through, narrowed to single precision when the result is
             // a `Float`. It was a stub that aborted.
             "realToFrac" => {
+                // A `Float` is held as a double but computed as one too
+                // (`0.1 * 3`), so one converted either way is rounded to
+                // single precision: `realToFrac (0.1 :: Float) :: Double` is
+                // 0.10000000149011612.
                 let (from_integral, to_float) = match &self.current_builtin_ty {
                     Ty::Fun(a, r) => (
                         self.is_int_type(a),
-                        self.is_float_type(r) && !self.is_double_type(r),
+                        (self.is_float_type(r) && !self.is_double_type(r))
+                            || (self.is_float_type(a) && !self.is_double_type(a)),
                     ),
                     _ => (false, false),
                 };
@@ -37096,6 +37101,40 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .get_insert_block()
             .and_then(|b| b.get_parent())
             .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
+        // At `Maybe`, `Either` or a list, `forever m` is `m` when `m` is the
+        // short-circuiting constructor (`Nothing`, `Left e`, `[]`, all tag 0)
+        // and diverges otherwise, as `m *> forever m` does in GHC.
+        if self.current_value_monad(action_expr).is_some() {
+            let err = |e: inkwell::builder::BuilderError| {
+                CodegenError::Internal(format!("forever: {e:?}"))
+            };
+            let action = self
+                .lower_expr(action_expr)?
+                .ok_or_else(|| CodegenError::Internal("forever: no action".to_string()))?;
+            let action = self.build_force(action)?.into_pointer_value();
+            let tag = self.extract_adt_tag(action)?;
+            let ctx = self.llvm_context();
+            let stop_block = ctx.append_basic_block(current_fn, "forever_stop");
+            let spin_block = ctx.append_basic_block(current_fn, "forever_spin");
+            let builder = self.builder();
+            let stops = builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    tag,
+                    tag.get_type().const_zero(),
+                    "forever_stops",
+                )
+                .map_err(err)?;
+            builder
+                .build_conditional_branch(stops, stop_block, spin_block)
+                .map_err(err)?;
+            builder.position_at_end(spin_block);
+            builder
+                .build_unconditional_branch(spin_block)
+                .map_err(err)?;
+            builder.position_at_end(stop_block);
+            return Ok(Some(action.into()));
+        }
         let loop_block = self
             .llvm_context()
             .append_basic_block(current_fn, "forever_loop");

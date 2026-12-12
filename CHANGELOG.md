@@ -321,6 +321,16 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- The value in `Right v` of a `try` whose exception type is given only by
+  a pattern (`Left (e :: SomeException)`) had no type, and `print v`
+  printed an address. `try` applied to an IO action now has
+  `Control.Exception`'s type there.
+- `realToFrac` from a `Float` gave the double the value was held as:
+  `realToFrac (0.1 :: Float) :: Double` was `0.1`, not
+  `0.10000000149011612`.
+- `forever` at `Maybe`, `Either` or a list: `forever Nothing` was `Just ()`
+  under the closure IO model and never returned under the eager one. It
+  now stops at `Nothing`, `Left e` or `[]`, as in GHC.
 - `floor`, `ceiling`, `round`, `truncate` and `properFraction` of a
   `Rational` read the ratio's pointer as a Double: `truncate (10 / 3 ::
   Rational)` was `0`. They are now exact.

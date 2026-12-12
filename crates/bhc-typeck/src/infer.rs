@@ -135,8 +135,22 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             // Standard case: infer argument type and unify
             let arg_ty = infer_expr(ctx, arg);
             let result_ty = ctx.fresh_ty();
-            let expected_func_ty = Ty::fun(arg_ty, result_ty.clone());
+            let expected_func_ty = Ty::fun(arg_ty.clone(), result_ty.clone());
             ctx.unify(&func_ty, &expected_func_ty, *span);
+
+            // `try` is typed `a -> b` (it may be Parsec's); applied to an IO
+            // action it is Control.Exception's, and `Right v`'s `v` needs
+            // the action's result type (`print v` printed an address). The
+            // monad may be known only later (`try (return x)`), so the
+            // application is looked at again when its binding is checked.
+            if let Expr::Var(def_ref) = func.as_ref() {
+                if ctx.exception_try_defs.contains(&def_ref.def_id)
+                    && !ctx.refine_exception_try(&arg_ty, &result_ty, *span)
+                {
+                    ctx.pending_try_apps
+                        .push((arg_ty, result_ty.clone(), *span));
+                }
+            }
 
             result_ty
         }

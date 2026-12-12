@@ -256,6 +256,13 @@ pub struct TyCtxt {
     /// them defaults to `Double`: the builtin types carry no `Fractional`
     /// constraint, so `(2 ** 3, n)` defaulted `2 ** 3` to `Int`.
     pub(crate) fractional_operands: Vec<Ty>,
+    /// The builtin `try`'s definitions. Its scheme is `a -> b`, so it can
+    /// also stand for Parsec's `try`; an application to an `IO x` action is
+    /// given `IO (Either e x)` where it stands (see `infer_expr`).
+    pub(crate) exception_try_defs: rustc_hash::FxHashSet<DefId>,
+    /// Applications of `try` whose monad was not yet known: (argument
+    /// type, result type, span), refined when their binding is checked.
+    pub(crate) pending_try_apps: Vec<(Ty, Ty, Span)>,
     /// The data types and newtypes this module declares, each with the
     /// classes a standalone `deriving instance` gives it. Their instances
     /// are all visible here, so a `Show`, `Eq` or `Ord` operation at one of
@@ -424,6 +431,8 @@ impl TyCtxt {
             class_op_uses: Vec::new(),
             def_names: FxHashMap::default(),
             fractional_operands: Vec::new(),
+            exception_try_defs: rustc_hash::FxHashSet::default(),
+            pending_try_apps: Vec::new(),
             local_types: FxHashMap::default(),
             local_class_methods: FxHashMap::default(),
             local_classes: rustc_hash::FxHashSet::default(),
@@ -3276,6 +3285,9 @@ impl TyCtxt {
                 }
                 None => name,
             };
+            if matches!(name, "try" | "Control.Exception.try") {
+                self.exception_try_defs.insert(def_info.id);
+            }
             // `Set e`, as `Data.Set.fromList` and the other Set schemes
             // below spell it.
             let set_of = |elem: Ty| {
@@ -11876,6 +11888,35 @@ impl TyCtxt {
         }
     }
 
+    /// Type an application of the builtin `try` (scheme `a -> b`, see
+    /// `exception_try_defs`) as Control.Exception's, `IO x -> IO (Either e
+    /// x)`, once its argument or its result is known to be an IO action.
+    /// Returns whether it was.
+    pub(crate) fn refine_exception_try(&mut self, arg: &Ty, result: &Ty, span: Span) -> bool {
+        let is_io = |t: &Ty| {
+            matches!(t, Ty::App(io, _)
+                if matches!(io.as_ref(), Ty::Con(c) if c.name.as_str() == "IO"))
+        };
+        if !is_io(&self.subst.apply_resolved(arg)) && !is_io(&self.subst.apply_resolved(result)) {
+            return false;
+        }
+        let io = Ty::Con(self.builtins.io_con.clone());
+        let x = self.fresh_ty();
+        let e = self.fresh_ty();
+        let either = Ty::App(
+            Box::new(Ty::App(
+                Box::new(Ty::Con(self.builtins.either_con.clone())),
+                Box::new(e),
+            )),
+            Box::new(x.clone()),
+        );
+        let io_x = Ty::App(Box::new(io.clone()), Box::new(x));
+        let io_either = Ty::App(Box::new(io), Box::new(either));
+        self.unify(arg, &io_x, span);
+        self.unify(result, &io_either, span);
+        true
+    }
+
     /// Check a single item.
     fn check_item(&mut self, item: &Item) {
         match item {
@@ -12009,6 +12050,9 @@ impl TyCtxt {
         let deferred = std::mem::replace(&mut self.deferred_family_eqs, outer_deferred);
         for (t1, t2, span) in deferred.into_iter().flatten() {
             self.unify(&t1, &t2, span);
+        }
+        for (arg, result, span) in std::mem::take(&mut self.pending_try_apps) {
+            self.refine_exception_try(&arg, &result, span);
         }
         if let Some(declared) = &declared_ty {
             if self.diag.error_count() == errors_before && !self.checking_instance_methods {

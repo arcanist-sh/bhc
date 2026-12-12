@@ -4730,6 +4730,27 @@ fn test_tier3_arith_exception_patterns_native() {
     run_native_test("tier3_io/arith_exception_patterns", Profile::Default);
 }
 
+/// `forever` at `Maybe`, `Either` or a list stops at `Nothing`, `Left` or
+/// `[]` (it was looped or built as an IO action).
+#[test]
+fn test_tier3_forever_value_monads_native() {
+    run_native_test("tier3_io/forever_value_monads", Profile::Default);
+}
+
+/// The value in `Right v` of a `try` whose exception type only a pattern
+/// fixes has the action's result type (`print v` printed an address).
+#[test]
+fn test_tier3_try_result_types_native() {
+    run_native_test("tier3_io/try_result_types", Profile::Default);
+}
+
+/// `realToFrac` from a `Float` rounds to single precision (it gave the
+/// double the `Float` literal was held as).
+#[test]
+fn test_tier3_float_to_double_native() {
+    run_native_test("tier3_io/float_to_double", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

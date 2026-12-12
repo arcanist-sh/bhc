@@ -1618,6 +1618,23 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         }
         return;
     }
+    if matches!(v.name.as_str(), "forever" | "Control.Monad.forever") {
+        // Codegen loops an IO action, but at `Maybe`, `Either` or a list
+        // `forever m` is `m` when it short-circuits; it tells the two apart
+        // by the monad in this type.
+        if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
+            let resolved = crate::context::canonical_list_spelling(&resolved);
+            if matches!(&resolved, Ty::Fun(a, _) if matches!(a.as_ref(), Ty::List(_))
+                || matches!(a.as_ref(), Ty::App(f, _) if matches!(f.as_ref(),
+                    Ty::Con(c) if c.name.as_str() == "Maybe")
+                    || matches!(f.as_ref(), Ty::App(g, _) if matches!(g.as_ref(),
+                        Ty::Con(c) if c.name.as_str() == "Either"))))
+            {
+                v.ty = resolved;
+            }
+        }
+        return;
+    }
     if v.name.as_str() == "^" {
         // `(^)`'s base and exponent types differ (`Integer ^ Int`); codegen
         // picks the multiplication from the resolved base type.

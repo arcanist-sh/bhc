@@ -321,6 +321,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A local value whose type holds an unannotated literal's type (`let m =
+  M.fromList [(1, "a")]`) was generalized over it, so `print (M.toList m)`
+  printed the strings as addresses. The monomorphism restriction now keeps
+  that type, under both IO models.
 - A `Show` instance that defines only `show` was parenthesized inside
   another value: `print (Just (C 4))` gave `Just (C 4)`, where base's default
   `showsPrec` gives `Just C 4`. An instance defining `showsPrec` keeps its own

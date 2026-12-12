@@ -356,6 +356,19 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                                 constrained_local_vars(ctx, &mut applied);
                                 value_class_constrained_vars(ctx, &mut applied);
                             }
+                            // A VALUE binding keeps its numeric literal's
+                            // variable, as the restriction says, so it is
+                            // defaulted once: generalized, `let m = M.fromList
+                            // [(1, "a")]` was instantiated afresh at `print
+                            // (M.toList m)`, whose key type was never
+                            // defaulted, and the strings printed as addresses.
+                            // A bare number (`let n = 2`) stays general, as
+                            // before: each use fixes its type.
+                            if !matches!(binding.rhs, Expr::Lam(..))
+                                && !matches!(ctx.apply_subst(&var_ty), Ty::Var(_))
+                            {
+                                numeric_constrained_vars(ctx, &mut applied);
+                            }
                             scheme
                                 .vars
                                 .retain(|v| !applied.iter().any(|a| a.id == v.id));
@@ -959,6 +972,30 @@ pub(crate) fn is_builtin_class(class: Symbol) -> bool {
 /// and the use at a user `IsString` type instantiated a fresh copy while the
 /// literals defaulted to `String` (pandoc's footnote `className` was built
 /// with list append and read as an attribute value).
+/// The variables of pending numeric-class constraints (a literal's `Num a`),
+/// along the substitution's chain as [`value_class_constrained_vars`] reads it.
+fn numeric_constrained_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {
+    for c in &ctx.constraints {
+        if !matches!(
+            c.class.as_str(),
+            "Num" | "Integral" | "Fractional" | "Floating" | "Real" | "RealFrac" | "RealFloat"
+        ) {
+            continue;
+        }
+        for arg in &c.args {
+            let mut layer = arg.clone();
+            for _ in 0..100 {
+                out.extend(layer.free_vars());
+                let next = ctx.apply_subst(&layer);
+                if next == layer {
+                    break;
+                }
+                layer = next;
+            }
+        }
+    }
+}
+
 fn value_class_constrained_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {
     for c in &ctx.constraints {
         if c.class.as_str() != "IsString" {

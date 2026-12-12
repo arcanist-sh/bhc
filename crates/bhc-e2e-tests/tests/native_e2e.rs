@@ -4673,6 +4673,13 @@ fn test_tier3_map_fold_map_with_key_native() {
     run_native_test("tier3_io/map_fold_map_with_key", Profile::Default);
 }
 
+/// A local `Map` keyed by unannotated literals keeps its key type (the
+/// monomorphism restriction), so its values print as strings.
+#[test]
+fn test_tier3_let_map_literal_keys_native() {
+    run_native_test("tier3_io/let_map_literal_keys", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

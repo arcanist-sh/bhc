@@ -2314,6 +2314,15 @@ impl LowerContext {
             self.bind_value(sym, def_id);
         }
 
+        // As the `builtin$` aliases above, but taken once every fixed-DefId
+        // builtin is bound: `foldMap` is rebound to its Foldable DefId
+        // (10809) after the aliases above are made.
+        for name in ["foldMap", "Data.Map.toList"] {
+            if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
+                self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
+            }
+        }
+
         // Ensure next_def_id is past the fixed DefId ranges
         if self.next_def_id <= BUILTIN_DEF_LIMIT as u32 {
             self.next_def_id = BUILTIN_DEF_LIMIT as u32;

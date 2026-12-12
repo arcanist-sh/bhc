@@ -5134,12 +5134,10 @@ impl TyCtxt {
                 | "Data.Text.dropWhile"
                 | "Data.Text.dropWhileEnd"
                 | "Data.Text.takeWhileEnd"
-                | "Data.Text.dropAround" => {
-                    Scheme::mono(Ty::fun(
-                        Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
-                    ))
-                }
+                | "Data.Text.dropAround" => Scheme::mono(Ty::fun(
+                    Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
+                    Ty::fun(self.builtins.text_ty.clone(), self.builtins.text_ty.clone()),
+                )),
                 // Data.Text: foldl' :: (a -> Char -> a) -> a -> Text -> a
                 "Data.Text.foldl'" => Scheme::poly(
                     vec![a.clone()],
@@ -11154,8 +11152,7 @@ impl TyCtxt {
         // `Monoid m`, so `mempty`/`<>` in the body (and in its local helpers)
         // get the dictionary the caller passes (#183). Any IO model: `Monoid`
         // is always dictionary-passed.
-        if instance.class.as_str() == "Foldable" && method.as_str() == "foldMap"
-        {
+        if instance.class.as_str() == "Foldable" && method.as_str() == "foldMap" {
             let m = self.fresh_ty_var_with_kind(Kind::Star);
             let a = self.fresh_ty_var_with_kind(Kind::Star);
             let fun = |x: Ty, y: Ty| Ty::Fun(Box::new(x), Box::new(y));

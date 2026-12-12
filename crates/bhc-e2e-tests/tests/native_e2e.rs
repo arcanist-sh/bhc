@@ -4659,6 +4659,20 @@ fn test_tier3_text_end_functions_native() {
     run_native_test("tier3_io/text_end_functions", Profile::Default);
 }
 
+/// A `Show` instance defining only `show` is not parenthesized inside another
+/// value (`Just C 4`), one defining `showsPrec` keeps its own parentheses.
+#[test]
+fn test_tier3_show_only_instance_native() {
+    run_native_test("tier3_io/show_only_instance", Profile::Default);
+}
+
+/// `Data.Map.foldMapWithKey`, and `print` of a list from a lambda applied in
+/// place, whose result type is a variable in Core.
+#[test]
+fn test_tier3_map_fold_map_with_key_native() {
+    run_native_test("tier3_io/map_fold_map_with_key", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

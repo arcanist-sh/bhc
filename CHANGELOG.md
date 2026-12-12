@@ -321,6 +321,14 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A `Show` instance that defines only `show` was parenthesized inside
+  another value: `print (Just (C 4))` gave `Just (C 4)`, where base's default
+  `showsPrec` gives `Just C 4`. An instance defining `showsPrec` keeps its own
+  parentheses.
+- `Data.Map.foldMapWithKey` was a stub, so a program using it did not
+  compile.
+- `print` of a list built by a lambda applied in place, whose element type
+  is left to defaulting, printed the list's address.
 - `Data.Text.dropWhileEnd`, `takeWhileEnd` and `dropAround` on an
   OverloadedStrings literal printed an address: the literal was left
   unpacked because the functions had no type.

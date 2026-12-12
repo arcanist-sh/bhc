@@ -487,6 +487,13 @@ pub struct Lowering<'ctx, 'm> {
     writer_t_functions: FxHashSet<String>,
     /// Map from type name → VarId of the $derived_show_TypeName function.
     derived_show_fns: FxHashMap<String, VarId>,
+    /// Types whose `show` in `derived_show_fns` is hand-written
+    /// (`$instance_show_T`), and those whose instance also defines
+    /// `showsPrec` (`$instance_showsPrec_T`). One in the first and not the
+    /// second has only `show`, which base's default `showsPrec` never
+    /// parenthesizes: its descriptor is tag 23, not 14.
+    manual_show_types: FxHashSet<String>,
+    show_prec_types: FxHashSet<String>,
     /// Type name -> its `$derived_showt_<T>` (a parameterized type's show,
     /// taking the type arguments' descriptors first; #59).
     derived_showt_fns: FxHashMap<String, VarId>,
@@ -652,6 +659,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             except_t_functions: FxHashSet::default(),
             writer_t_functions: FxHashSet::default(),
             derived_show_fns: FxHashMap::default(),
+            manual_show_types: FxHashSet::default(),
+            show_prec_types: FxHashSet::default(),
             derived_showt_fns: FxHashMap::default(),
             derived_eqt_fns: FxHashMap::default(),
             derived_comparet_fns: FxHashMap::default(),
@@ -724,6 +733,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             except_t_functions: FxHashSet::default(),
             writer_t_functions: FxHashSet::default(),
             derived_show_fns: FxHashMap::default(),
+            manual_show_types: FxHashSet::default(),
+            show_prec_types: FxHashSet::default(),
             derived_showt_fns: FxHashMap::default(),
             derived_eqt_fns: FxHashMap::default(),
             derived_comparet_fns: FxHashMap::default(),
@@ -2099,6 +2110,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let show = sym.name.as_str().strip_prefix("$derived_show_");
             let manual = sym.name.as_str().strip_prefix("$instance_show_");
             let manual_t = sym.name.as_str().strip_prefix("$instance_showt_");
+            if let Some(rest) = manual {
+                self.manual_show_types
+                    .insert(Self::instance_head_key(rest).to_string());
+            }
+            if let Some(rest) = sym.name.as_str().strip_prefix("$instance_showsPrec_") {
+                self.show_prec_types
+                    .insert(Self::instance_head_key(rest).to_string());
+            }
             let (rest, table_is_showt, arity) = match (showt, show, manual, manual_t) {
                 (Some(rest), _, _, _) => (Some(rest), true, 2),
                 (None, Some(rest), _, _) => (Some(rest), false, 1),
@@ -20337,6 +20356,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             {
                 a.as_ref().clone()
             }
+            // An argument whose own type is erased or unresolved (a
+            // desugaring's lambda applied, `M.foldMapWithKey f m`) takes this
+            // `print`'s argument type when that is a list: the list printed
+            // as its address otherwise.
+            Ty::Fun(a, _)
+                if matches!(expr_ty, Ty::Error | Ty::Var(_))
+                    && matches!(a.as_ref(), Ty::List(_)) =>
+            {
+                a.as_ref().clone()
+            }
             _ => expr_ty,
         };
 
@@ -20743,8 +20772,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // The type checker's ground argument type, when hir-to-core stamped one
         // on this `print`, describes values the expression's syntax cannot:
         // `print (map (\x -> (x, True)) xs)` showed the Bools as addresses.
+        // So does a non-ground list type, when the expression's
+        // own type is erased or a bare variable (a lambda applied in place):
+        // its descriptor was otherwise an integer's, and a list printed its
+        // address.
         let stamped = match &self.current_builtin_ty {
             Ty::Fun(a, _) if Self::is_ground_ty(a) => Some(a.as_ref().clone()),
+            Ty::Fun(a, _)
+                if matches!(val_expr.ty(), Ty::Error | Ty::Var(_))
+                    && matches!(a.as_ref(), Ty::List(_)) =>
+            {
+                Some(a.as_ref().clone())
+            }
             _ => None,
         };
         let desc = match stamped.and_then(|t| self.descriptor_from_ty(&t)) {
@@ -34811,7 +34850,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if show_fn.is_none() && eq_fn.is_none() && cmp_fn.is_none() {
             return None;
         }
-        Some(self.create_desc_global(14, show_fn, None, eq_fn, cmp_fn))
+        // A hand-written instance with only `show`: shown as it is (tag 23).
+        let tag = if self.manual_show_types.contains(&type_name)
+            && !self.show_prec_types.contains(&type_name)
+        {
+            23
+        } else {
+            14
+        };
+        Some(self.create_desc_global(tag, show_fn, None, eq_fn, cmp_fn))
     }
 
     /// A null-terminated global array of descriptor pointers (tag 19's
@@ -57351,7 +57398,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .map(Self::instance_head_key)
                 {
                     self.derived_show_fns.insert(type_name.to_string(), var.id);
+                    self.manual_show_types.insert(type_name.to_string());
                     self.tag_constructors_with_type(expr, type_name);
+                } else if let Some(type_name) = name
+                    .strip_prefix("$instance_showsPrec_")
+                    .map(Self::instance_head_key)
+                {
+                    self.show_prec_types.insert(type_name.to_string());
                 } else if let Some(type_name) = name
                     .strip_prefix("$instance_==_")
                     .map(Self::instance_head_key)

@@ -3095,6 +3095,8 @@ pub extern "C" fn bhc_show_unit(_unit_ptr: *const u8) -> *mut c_char {
 ///      `child2` a null-terminated array of the type arguments' descriptors.
 ///   20=exception object (`IOException`, `ErrorCall`, `ArithException`, …):
 ///      shown by `bhc_show_exception`, never parenthesized.
+///   23=Adt whose hand-written `Show` instance defines only `show`: as 14,
+///   but never parenthesized, as base's default `showsPrec` gives it
 #[repr(C)]
 pub struct ShowTypeDesc {
     /// Type tag (see table above).
@@ -3232,7 +3234,7 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                     .collect();
                 format!("({})", parts.join(","))
             }
-            14 => {
+            14 | 23 => {
                 // User-defined ADT: child1 is repurposed to hold the value's
                 // derived `Show` function pointer (not a child descriptor).
                 // Signature: extern "C" fn(env, value) -> [Char]. Call it and
@@ -3742,7 +3744,7 @@ unsafe fn compare_any_with(
                 }
                 Ordering::Equal
             }
-            14 | 19 => compare_user(a, b, desc, eq_only),
+            14 | 19 | 23 => compare_user(a, b, desc, eq_only),
             // A map or set: its ascending list, as base orders them. Compared
             // as words, a `Map (Map Int Int) v` was ordered by address.
             16 | 17 => {

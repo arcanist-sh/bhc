@@ -9817,7 +9817,9 @@ fn operator_is_builtin(ctx: &LowerContext, name: Symbol) -> bool {
 /// `liftA2 f a b`, which is `fmap f a <*> b`, `subtract x y`, which is
 /// `y - x`, and (under the eager IO model, whose built-in State typed it but
 /// never generated code for it) `MonadState`'s `state f`, which is
-/// `get >>= \s -> let (a, s') = f s in put s' >> return a`.
+/// `get >>= \s -> let (a, s') = f s in put s' >> return a`, and the
+/// containers' `foldMapWithKey f m`, which is `foldMap (\(k, v) -> f k v)
+/// (toList m)` (`IntMap` and `HashMap` share `Map`'s representation).
 ///
 /// Desugared here rather than given codegen of their own so `show` and
 /// `compare` resolve through the usual class machinery, user types with
@@ -9842,6 +9844,7 @@ fn desugar_base_helper(
             | "liftA2"
             | "subtract"
             | "state"
+            | "foldMapWithKey"
     ) {
         return None;
     }
@@ -9996,6 +9999,30 @@ fn desugar_base_helper(
                         ),
                         app(var("state$f"), var("state$s")),
                     ),
+                ),
+            ),
+        ),
+        // `foldMap` gets its own span, so its Monoid comes from its type.
+        "foldMapWithKey" => lam(
+            "fmwk$f",
+            lam(
+                "fmwk$m",
+                app(
+                    app(
+                        method("builtin$foldMap", 0),
+                        ast::Expr::Lam(
+                            vec![ast::Pat::Tuple(
+                                vec![
+                                    ast::Pat::Var(ident("fmwk$k"), span),
+                                    ast::Pat::Var(ident("fmwk$v"), span),
+                                ],
+                                span,
+                            )],
+                            Box::new(app(app(var("fmwk$f"), var("fmwk$k")), var("fmwk$v"))),
+                            span,
+                        ),
+                    ),
+                    app(var("builtin$Data.Map.toList"), var("fmwk$m")),
                 ),
             ),
         ),

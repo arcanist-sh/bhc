@@ -10337,7 +10337,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "Data.Map.findWithDefault" => {
                 self.lower_builtin_map_find_with_default(args[0], args[1], args[2])
             }
-            "Data.Map.!" => self.lower_builtin_map_find_with_default(args[1], args[0], args[1]),
+            "Data.Map.!" => self.lower_builtin_map_index(args[0], args[1]),
             "Data.Map.insert" => self.lower_builtin_map_insert(args[0], args[1], args[2]),
             "Data.Map.delete" => self.lower_builtin_map_delete(args[0], args[1]),
             "Data.Map.union" => self.lower_builtin_map_union(args[0], args[1]),
@@ -10500,6 +10500,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "Data.IntMap.findWithDefault" => {
                 self.lower_builtin_map_find_with_default(args[0], args[1], args[2])
             }
+            "Data.IntMap.!" => self.lower_builtin_map_index(args[0], args[1]),
             "Data.IntMap.insert" => self.lower_builtin_map_insert(args[0], args[1], args[2]),
             "Data.IntMap.delete" => self.lower_builtin_map_delete(args[0], args[1]),
             "Data.IntMap.union" => self.lower_builtin_map_union(args[0], args[1]),
@@ -47660,6 +47661,73 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(result))
     }
 
+    /// Lower `m ! k`: the value at `k`, or GHC's error when `k` is absent.
+    ///
+    /// The lookup passes a null default, which no stored value can be, so
+    /// a null result means the key is missing.
+    fn lower_builtin_map_index(
+        &mut self,
+        map_expr: &Expr,
+        key_expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let key = self
+            .lower_expr(key_expr)?
+            .ok_or_else(|| CodegenError::Internal("map_index: no key".to_string()))?;
+        let map_val = self
+            .lower_expr(map_expr)?
+            .ok_or_else(|| CodegenError::Internal("map_index: no map".to_string()))?;
+        let key_int = self.value_word_bits(key)?;
+        let kind = self.container_key_kind(Some(key_expr), Some(map_expr));
+        let key_int = self.canonical_container_key(key_int, kind)?;
+        let map_ptr = self.value_to_ptr(map_val)?;
+        self.emit_container_canon(map_ptr, kind, false)?;
+        let rts_fn = self.functions.get(&VarId::new(1000106)).ok_or_else(|| {
+            CodegenError::Internal("bhc_map_find_with_default not declared".to_string())
+        })?;
+        let null = self.type_mapper().ptr_type().const_null();
+        let result = self
+            .builder()
+            .build_call(
+                *rts_fn,
+                &[null.into(), key_int.into(), map_ptr.into()],
+                "map_index",
+            )
+            .map_err(|e| CodegenError::Internal(format!("map_index call failed: {:?}", e)))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("map_index: returned void".to_string()))?
+            .into_pointer_value();
+
+        let current_fn = self
+            .builder()
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+            .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
+        let missing_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, "map_index_missing");
+        let found_block = self
+            .llvm_context()
+            .append_basic_block(current_fn, "map_index_found");
+        let is_missing = self
+            .builder()
+            .build_is_null(result, "map_index_is_missing")
+            .map_err(|e| CodegenError::Internal(format!("map_index: null check: {:?}", e)))?;
+        self.builder()
+            .build_conditional_branch(is_missing, missing_block, found_block)
+            .map_err(|e| CodegenError::Internal(format!("map_index: branch: {:?}", e)))?;
+
+        self.builder().position_at_end(missing_block);
+        let error_msg = self.module.add_global_string(
+            "map_index_missing_error",
+            "Map.!: given key is not an element in the map",
+        );
+        self.emit_throw_and_return(EXC_TAG_ERROR_CALL, error_msg)?;
+
+        self.builder().position_at_end(found_block);
+        Ok(Some(result.into()))
+    }
+
     /// Lower `Data.Map.insert` - insert key-value pair.
     fn lower_builtin_map_insert(
         &mut self,
@@ -72304,6 +72372,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "Data.IntMap.member" => Some(2),
         "Data.IntMap.lookup" => Some(2),
         "Data.IntMap.findWithDefault" => Some(3),
+        "Data.IntMap.!" => Some(2),
         "Data.IntMap.insert" => Some(3),
         "Data.IntMap.insertWith" => Some(4),
         "Data.IntMap.delete" => Some(2),

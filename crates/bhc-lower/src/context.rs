@@ -1494,6 +1494,8 @@ impl LowerContext {
             // here so the closure IO model knows them as IO primitives.
             "Data.ByteString.hGetContents",
             "Data.ByteString.hGet",
+            // Last, so the DefIds above keep their values.
+            "Data.IntMap.!",
         ];
 
         for name in builtin_funcs {

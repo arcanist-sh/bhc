@@ -4928,6 +4928,16 @@ impl Builtins {
                 ),
             ),
             (
+                "Data.IntMap.!",
+                Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::fun(self.int_ty.clone(), Ty::Var(b.clone())),
+                    ),
+                ),
+            ),
+            (
                 "Data.IntMap.findWithDefault",
                 Scheme::poly(
                     vec![a.clone()],

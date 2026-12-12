@@ -321,6 +321,9 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Data.Map`'s `m ! k` crashed on every use: the map and key reached the
+  lookup in the wrong places. A missing key now raises GHC's error, which
+  `try` catches. `Data.IntMap`'s `!` was unbound and now works.
 - A local value whose type holds an unannotated literal's type (`let m =
   M.fromList [(1, "a")]`) was generalized over it, so `print (M.toList m)`
   printed the strings as addresses. The monomorphism restriction now keeps

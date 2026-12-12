@@ -4680,6 +4680,13 @@ fn test_tier3_let_map_literal_keys_native() {
     run_native_test("tier3_io/let_map_literal_keys", Profile::Default);
 }
 
+/// `m ! k` on `Data.Map` (its arguments reached the lookup in the wrong
+/// places, and every use crashed) and `Data.IntMap` (it was unbound).
+#[test]
+fn test_tier3_map_index_operator_native() {
+    run_native_test("tier3_io/map_index_operator", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

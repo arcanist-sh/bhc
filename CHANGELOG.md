@@ -321,6 +321,9 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `isLeft`, `isRight`, `isOctDigit`, `scanl`, `scanr`, `scanl1`, `scanr1`
+  and `unfoldr` had no type in the checker: `map isRight` printed `0`/`1`,
+  and a `scanl` or `unfoldr` producing strings printed addresses.
 - `Data.Map`'s `m ! k` crashed on every use: the map and key reached the
   lookup in the wrong places. A missing key now raises GHC's error, which
   `try` catches. `Data.IntMap`'s `!` was unbound and now works.

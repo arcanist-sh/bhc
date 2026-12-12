@@ -3917,6 +3917,7 @@ impl TyCtxt {
                 | "isLatin1"
                 | "isAsciiLower"
                 | "isAsciiUpper"
+                | "isOctDigit"
                 | "isMark"
                 | "isSeparator"
                 | "isOtherLetter"
@@ -4066,6 +4067,66 @@ impl TyCtxt {
                         ),
                     )
                 }
+                // scanl :: (b -> a -> b) -> b -> [a] -> [b]
+                "scanl" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                        ),
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            Ty::fun(
+                                Ty::List(Box::new(Ty::Var(a.clone()))),
+                                Ty::List(Box::new(Ty::Var(b.clone()))),
+                            ),
+                        ),
+                    ),
+                ),
+                // scanr :: (a -> b -> b) -> b -> [a] -> [b]
+                "scanr" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(b.clone()), Ty::Var(b.clone())),
+                        ),
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            Ty::fun(
+                                Ty::List(Box::new(Ty::Var(a.clone()))),
+                                Ty::List(Box::new(Ty::Var(b.clone()))),
+                            ),
+                        ),
+                    ),
+                ),
+                // scanl1, scanr1 :: (a -> a -> a) -> [a] -> [a]
+                "scanl1" | "scanr1" => {
+                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                    Scheme::poly(
+                        vec![a.clone()],
+                        Ty::fun(
+                            Ty::fun(
+                                Ty::Var(a.clone()),
+                                Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                            ),
+                            Ty::fun(list_a.clone(), list_a),
+                        ),
+                    )
+                }
+                // unfoldr :: (b -> Maybe (a, b)) -> b -> [a]
+                "unfoldr" => Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            self.builtins
+                                .maybe_of(Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())])),
+                        ),
+                        Ty::fun(Ty::Var(b.clone()), Ty::List(Box::new(Ty::Var(a.clone())))),
+                    ),
+                ),
                 // repeat :: a -> [a]
                 "repeat" => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
@@ -4153,6 +4214,20 @@ impl TyCtxt {
                                 Ty::fun(either_ab, Ty::Var(c.clone())),
                             ),
                         ),
+                    )
+                }
+                // isLeft, isRight :: Either a b -> Bool
+                "isLeft" | "isRight" => {
+                    let either_ab = Ty::App(
+                        Box::new(Ty::App(
+                            Box::new(Ty::Con(self.builtins.either_con.clone())),
+                            Box::new(Ty::Var(a.clone())),
+                        )),
+                        Box::new(Ty::Var(b.clone())),
+                    );
+                    Scheme::poly(
+                        vec![a.clone(), b.clone()],
+                        Ty::fun(either_ab, self.builtins.bool_ty.clone()),
                     )
                 }
                 // min, max :: a -> a -> a (polymorphic)

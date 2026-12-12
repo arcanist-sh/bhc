@@ -4687,6 +4687,14 @@ fn test_tier3_map_index_operator_native() {
     run_native_test("tier3_io/map_index_operator", Profile::Default);
 }
 
+/// `isLeft`, `isRight`, `isOctDigit`, `scanl`, `scanr`, `scanl1`, `scanr1`
+/// and `unfoldr` at their GHC types (they had none, so a `Bool` printed as
+/// a number and a `String` element as an address).
+#[test]
+fn test_tier3_builtin_schemes_scan_either_native() {
+    run_native_test("tier3_io/builtin_schemes_scan_either", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

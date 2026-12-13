@@ -107,6 +107,18 @@ pub fn io_closure_mode() -> bool {
     *IO_CLOSURE_MODE.get_or_init(|| io_model_from_env().unwrap_or(true))
 }
 
+/// Whether a `Num` constraint on a type variable is dictionary-passed
+/// (spec/BHC-BRIEF-0011, the numeric step): closure IO model, and while it is
+/// being brought up, only with `BHC_NUM_DICTS=1`. The type checker and the
+/// lowering both read this one switch.
+#[must_use]
+pub fn num_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        io_closure_mode() && matches!(std::env::var("BHC_NUM_DICTS").as_deref(), Ok("1"))
+    })
+}
+
 /// Fix the IO model for a compilation to `target_triple` before any stage
 /// asks for it. `BHC_IO_MODEL` wins; otherwise WebAssembly targets use the
 /// eager model, whose monad rewrite the WASM backend is built on, and every

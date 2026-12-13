@@ -4765,6 +4765,20 @@ fn test_tier3_local_literal_patterns_native() {
     run_native_test("tier3_io/local_literal_patterns", Profile::Default);
 }
 
+/// `(^)` at types the program gives its own `Num` instance (repeated
+/// squaring over the instance's `*`), `Num`'s class default for `(-)`,
+/// `fromInteger` at each builtin number, and `(^)` at `Double`/`Float`
+/// rounding as GHC's does. Closure IO model only: under the eager model the
+/// operator's recorded type is the application's, which does not say the
+/// exponent's type.
+#[test]
+fn test_tier3_user_num_power_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_num_power", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

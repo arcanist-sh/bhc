@@ -2638,6 +2638,32 @@ pub extern "C" fn bhc_round_double(a: f64) -> i64 {
     a.round_ties_even() as i64
 }
 
+/// `x ^ n` at `Double` (or, with `single` set, at `Float`, each step
+/// rounded to single precision), by GHC's repeated squaring (`GHC.Real`'s
+/// `(^)`): the same multiplications in the same order, so the result rounds
+/// as GHC's does. Multiplying an accumulator `n` times gave `1.1 ^ 5` as
+/// `1.6105100000000008`, not `…06`. `n <= 0` answers 1.
+#[no_mangle]
+pub extern "C" fn bhc_double_pow_int(x: f64, n: i64, single: i64) -> f64 {
+    let round = |v: f64| if single != 0 { f64::from(v as f32) } else { v };
+    if n <= 0 {
+        return 1.0;
+    }
+    let (mut x, mut y) = (round(x), n);
+    // The product of the squares at the exponent's set bits, lowest first.
+    let mut acc: Option<f64> = None;
+    loop {
+        if y & 1 == 1 {
+            acc = Some(acc.map_or(x, |z| round(x * z)));
+            if y == 1 {
+                return acc.unwrap_or(x);
+            }
+        }
+        x = round(x * x);
+        y >>= 1;
+    }
+}
+
 /// Ceiling of Double
 #[no_mangle]
 pub extern "C" fn bhc_ceiling_double(a: f64) -> i64 {

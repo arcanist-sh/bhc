@@ -569,6 +569,27 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
         }
     }
     if let Lit::Int(n) = lit {
+        // At a type variable with a `Num` dictionary in scope (BHC-BRIEF-0011):
+        // that dictionary's `fromInteger`, as GHC desugars every literal.
+        if let Some(dict) = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|t| num_dict_at_var(ctx, &t, span))
+        {
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let from_integer =
+                select_num_method(ctx, dict, "fromInteger", span).ok_or_else(|| {
+                    crate::LowerError::Internal("Num dictionary without fromInteger".into())
+                })?;
+            return Ok(core::Expr::App(
+                Box::new(from_integer),
+                Box::new(core::Expr::Lit(
+                    Literal::Integer(i128::from(*n)),
+                    integer,
+                    span,
+                )),
+                span,
+            ));
+        }
         // An integer literal typeck resolved at `Integer` is a bignum: as a
         // machine int it reached an `Integer` constructor field or argument
         // unboxed (`ModifiedJulianDay 0` stored a raw 0 the field's readers
@@ -599,6 +620,34 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
                 Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
                 span,
             ));
+        }
+        // A `Num` instance whose context takes a dictionary (`instance Num a
+        // => Num (Poly a)`, BHC-BRIEF-0011): `fromInteger` of its dictionary.
+        if crate::dictionary::num_dicts_enabled() {
+            if let Some(from_integer) = resolved
+                .clone()
+                .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t))
+                .filter(|t| {
+                    ctx.class_registry()
+                        .resolve_instance(Symbol::intern("Num"), t)
+                        .is_some()
+                })
+                .and_then(|t| {
+                    ctx.resolve_method_at_concrete_type(
+                        Symbol::intern("fromInteger"),
+                        Symbol::intern("Num"),
+                        &t,
+                        span,
+                    )
+                })
+            {
+                let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+                return Ok(core::Expr::App(
+                    Box::new(from_integer),
+                    Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
+                    span,
+                ));
+            }
         }
         match resolved.as_ref().and_then(con_name).as_deref() {
             Some("Integer") => {
@@ -1983,6 +2032,26 @@ fn numeric_instance_callable(
             .any(|c| registry.instance_context_needs_dict_param(Symbol::intern(class), c.class))
 }
 
+/// `foldl op (fromInteger unit)`: `sum`/`product` of a user `Num` type.
+fn foldl_from(op: core::Expr, from_integer: core::Expr, unit: i128, span: Span) -> core::Expr {
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let start = app(
+        from_integer,
+        core::Expr::Lit(core::Literal::Integer(unit), integer, span),
+    );
+    let foldl = core::Expr::Var(
+        Var {
+            name: Symbol::intern("foldl"),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    app(app(foldl, op), start)
+}
+
 /// A `Num`/`Fractional` method used at a type the program gives its own
 /// instance: that instance's method. Those classes are not dictionary-passed,
 /// so `V 1 2 + V 3 4` (`data V = V Int Int; instance Num V`) reached the
@@ -2033,6 +2102,35 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
             .class_registry()
             .resolve_instance(Symbol::intern(class), &class_ty)?;
         if !numeric_instance_callable(ctx, class, inst) {
+            // A context that takes a dictionary (`instance Num a => Num
+            // (Poly a)` with dictionary-passed `Num`, BHC-BRIEF-0011): the
+            // method of the instance's dictionary, built with the context's.
+            if class == "Num" && crate::dictionary::num_dicts_enabled() {
+                let num = Symbol::intern(class);
+                if !matches!(bare, "sum" | "product") {
+                    return ctx.resolve_method_at_concrete_type(
+                        Symbol::intern(bare),
+                        num,
+                        &class_ty,
+                        span,
+                    );
+                }
+                // `sum`/`product` over a list: a left fold of the
+                // dictionary's `+`/`*` from its `fromInteger 0`/`1`.
+                if !is_list_ty(&param) {
+                    return None;
+                }
+                let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
+                let op =
+                    ctx.resolve_method_at_concrete_type(Symbol::intern(op), num, &class_ty, span)?;
+                let from_integer = ctx.resolve_method_at_concrete_type(
+                    Symbol::intern("fromInteger"),
+                    num,
+                    &class_ty,
+                    span,
+                )?;
+                return Some(foldl_from(op, from_integer, unit, span));
+            }
             return None;
         }
         inst.methods.clone()
@@ -2044,31 +2142,17 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
     };
     if matches!(bare, "sum" | "product") {
         // Only over a list: `sum` of another `Foldable` keeps its own path.
-        if !matches!(&param, Ty::List(_))
-            && !matches!(&param, Ty::App(f, _)
-                if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List")))
-        {
+        if !is_list_ty(&param) {
             return None;
         }
         let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
         let (op, from_integer) = (method(ctx, op)?, method(ctx, "fromInteger")?);
-        let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
-        let start = core::Expr::App(
-            Box::new(core::Expr::Var(from_integer, span)),
-            Box::new(core::Expr::Lit(core::Literal::Integer(unit), integer, span)),
+        return Some(foldl_from(
+            core::Expr::Var(op, span),
+            core::Expr::Var(from_integer, span),
+            unit,
             span,
-        );
-        let foldl = core::Expr::Var(
-            Var {
-                name: Symbol::intern("foldl"),
-                id: VarId::new(0),
-                ty: Ty::Error,
-                checked_ty: Ty::Error,
-            },
-            span,
-        );
-        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
-        return Some(app(app(foldl, core::Expr::Var(op, span)), start));
+        ));
     }
     if let Some(v) = method(ctx, bare) {
         return Some(core::Expr::Var(v, span));
@@ -2835,6 +2919,12 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             if let Some(e) = lower_show_at_type_var(ctx, name, def_ref.span) {
                 return Ok(e);
             }
+            if let Some(e) = lower_num_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_power_at_user_num(ctx, def_ref) {
+                return Ok(e);
+            }
             if let Some(e) = lower_eq_ord_at_type_var(ctx, name, def_ref.span) {
                 return Ok(e);
             }
@@ -3177,9 +3267,14 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 ctx.lookup_dict_exact_at_occurrence(class_name, def_ref.def_id, def_ref.span);
             let dict_matches =
                 exact.is_some() || in_scope_dict_matches(ctx, class_name, def_ref.span);
+            // `Num` methods at a type variable were selected already
+            // (`lower_num_at_type_var`, by the occurrence's exact variable);
+            // one that was not is at a machine number, not the dictionary
+            // in scope (`n - 1` at `Int` inside `power :: Num a => …`).
+            let num_method = class_name.as_str() == "Num" && crate::dictionary::num_dicts_enabled();
             let occurrence_dict = exact
                 .or_else(|| ctx.lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span))
-                .filter(|_| dict_matches);
+                .filter(|_| dict_matches && !num_method);
             if let Some(dict_var) = occurrence_dict.as_ref() {
                 // Select the method from the dictionary. `<$>` is `fmap`: the
                 // Functor dictionary has no slot under the operator's name, so
@@ -5412,8 +5507,28 @@ fn resolve_constrained_fn_dicts(
                 let mut hint = bhc_types::Subst::new();
                 match_ty(&occ_result, result_of(&expected), &mut hint);
                 for v in occ_result.free_vars() {
+                    // With dictionary-passed `Num` (BHC-BRIEF-0011), the
+                    // enclosing signature's own (rigid) variable under a
+                    // `Num` constraint is not instantiated by a hint: `sq x`
+                    // in `sumSq :: Num a => [a] -> a` recorded a defaulted
+                    // `Int -> Int`, and its `Num a` dictionary was then `Num
+                    // Int`'s. Only there: for every class, the hint is what
+                    // picks a monad's dictionary under `lift`, and pandoc's
+                    // writers got the wrong `StateT` one.
+                    let rigid = crate::dictionary::num_dicts_enabled()
+                        && user_constraints.iter().any(|c| {
+                            c.class.as_str() == "Num"
+                                && c.args
+                                    .iter()
+                                    .any(|a| matches!(a, Ty::Var(x) if x.id == v.id))
+                        })
+                        && matches!(
+                            ctx.to_signature_vars_pub(&Ty::Var(v.clone())),
+                            Ty::Var(w) if w.id != v.id
+                        );
                     match hint.get(&v) {
                         Some(Ty::Var(w)) if w.id == v.id => {}
+                        Some(_) if rigid => {}
                         Some(t) if !subst.contains(&v) => subst.insert(&v, t.clone()),
                         _ => {}
                     }
@@ -7656,7 +7771,9 @@ fn list_ap_lambda(ctx: &mut LowerContext, span: Span) -> core::Expr {
 fn is_list_ty(ty: &Ty) -> bool {
     match ty {
         Ty::List(_) => true,
-        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
+        Ty::App(f, _) => {
+            matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List"))
+        }
         _ => false,
     }
 }
@@ -16757,4 +16874,321 @@ fn try_lower_maybe_semigroup_app(
         e = core::Expr::App(Box::new(e), Box::new(a), span);
     }
     Ok(Some(e))
+}
+
+/// The `Num` dictionary in scope for `ty` when `ty` is a type variable
+/// (BHC-BRIEF-0011, numeric step): the one registered for that variable.
+/// `None` when numeric dictionaries are off, the
+/// type is not a variable, or no dictionary is in scope.
+fn num_dict_at_var(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::num_dicts_enabled() || !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let num = Symbol::intern("Num");
+    let want = [ctx.to_signature_vars_pub(ty)];
+    // Only the dictionary for this very variable: another variable's (or
+    // a defaulted machine number's) operation is not this one.
+    match ctx.lookup_dict_for(num, &want) {
+        Ok(Some(d)) => Some(core::Expr::Var(d, span)),
+        _ => None,
+    }
+}
+
+/// `method` of the `Num` dictionary `dict`, bound first so the selection is
+/// from a variable.
+fn select_num_method(
+    ctx: &mut LowerContext,
+    dict: core::Expr,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let num = Symbol::intern("Num");
+    let dv = match dict {
+        core::Expr::Var(v, _) => v,
+        other => {
+            let dv = ctx.fresh_var("$num_dict", Ty::Error, span);
+            let selected = ctx.select_method_from_dict(&dv, num, Symbol::intern(method), span)?;
+            return Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(other))),
+                Box::new(selected),
+                span,
+            ));
+        }
+    };
+    ctx.select_method_from_dict(&dv, num, Symbol::intern(method), span)
+}
+
+/// A `Num` method (or `subtract`) at a type variable with a `Num` dictionary
+/// in scope (BHC-BRIEF-0011): selected from the dictionary. The type-directed
+/// operators assume a machine number, and multiplied a user `Num` type's
+/// values as raw words (`sq :: Num a => a -> a` at `V2`).
+fn lower_num_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::num_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(
+        bare,
+        "+" | "-" | "*" | "negate" | "abs" | "signum" | "fromInteger" | "subtract"
+    ) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let at = match bare {
+        "fromInteger" => fun_result(&occ)?,
+        _ => fun_arg(&occ)?,
+    };
+    let dict = num_dict_at_var(ctx, &at, span)?;
+    if bare == "subtract" {
+        // subtract a b = b - a
+        let minus = select_num_method(ctx, dict, "-", span)?;
+        let a = ctx.fresh_var("$sub_a", Ty::Error, span);
+        let b = ctx.fresh_var("$sub_b", Ty::Error, span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let body = app(
+            app(minus, core::Expr::Var(b.clone(), span)),
+            core::Expr::Var(a.clone(), span),
+        );
+        return Some(core::Expr::Lam(
+            a,
+            Box::new(core::Expr::Lam(b, Box::new(body), span)),
+            span,
+        ));
+    }
+    select_num_method(ctx, dict, bare, span)
+}
+
+/// `(^)` whose base is a type variable with a `Num` dictionary
+/// (BHC-BRIEF-0011) or a type the program gives its own `Num` instance, at a
+/// builtin integral exponent: GHC's repeated squaring over that `Num`'s
+/// `*`. Codegen's `^` multiplies machine numbers, and `Poly [1, 2] ^ 3`
+/// multiplied two constructors' addresses.
+fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    if name
+        .as_str()
+        .strip_prefix("Prelude.")
+        .unwrap_or(name.as_str())
+        != "^"
+    {
+        return None;
+    }
+    let span = def_ref.span;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(base, rest) = &occ else {
+        return None;
+    };
+    let Ty::Fun(exp, _) = rest.as_ref() else {
+        return None;
+    };
+    let exp = ctx.expand_type_aliases(exp);
+    let integral = matches!(&exp, Ty::Con(c) if matches!(c.name.as_str(),
+        "Int" | "Integer" | "Word" | "Int8" | "Int16" | "Int32" | "Int64"
+            | "Word8" | "Word16" | "Word32" | "Word64"));
+    if !integral {
+        return None;
+    }
+    let base = ctx.expand_type_aliases(base);
+    let (mul, from_integer) = if let Some(dict) = num_dict_at_var(ctx, &base, span) {
+        (
+            select_num_method(ctx, dict.clone(), "*", span)?,
+            select_num_method(ctx, dict, "fromInteger", span)?,
+        )
+    } else if has_concrete_head(&base) && !is_builtin_numeric_type(&base) {
+        (
+            user_num_method(ctx, &base, "*", span)?,
+            user_num_method(ctx, &base, "fromInteger", span)?,
+        )
+    } else {
+        return None;
+    };
+    Some(ghc_power(ctx, mul, from_integer, &exp, span))
+}
+
+/// `method` of the program's `Num` instance at the concrete type `t`: the
+/// instance's own definition, or, when its context takes a dictionary, the
+/// method of the instance's dictionary.
+fn user_num_method(ctx: &mut LowerContext, t: &Ty, method: &str, span: Span) -> Option<core::Expr> {
+    let num = Symbol::intern("Num");
+    let direct = {
+        let (inst, _) = ctx.class_registry().resolve_instance(num, t)?;
+        numeric_instance_callable(ctx, "Num", inst)
+            .then(|| inst.methods.get(&Symbol::intern(method)).copied())
+            .flatten()
+    };
+    if let Some(v) = direct.and_then(|id| ctx.lookup_var(id).cloned()) {
+        return Some(core::Expr::Var(v, span));
+    }
+    ctx.resolve_method_at_concrete_type(Symbol::intern(method), num, t, span)
+}
+
+/// GHC's `(^)` (`GHC.Real`) over `mul` and `fromInteger`, at the exponent
+/// type `exp`:
+///
+/// ```text
+/// \x0 y0 -> if y0 < 0 then error "Negative exponent"
+///           else if y0 == 0 then fromInteger 1 else f x0 y0
+///   where f x y | even y = f (x * x) (y `quot` 2)
+///               | y == 1 = x
+///               | otherwise = g (x * x) (y `quot` 2) x
+///         g x y z | even y = g (x * x) (y `quot` 2) z
+///                 | y == 1 = x * z
+///                 | otherwise = g (x * x) (y `quot` 2) (x * z)
+/// ```
+///
+/// The same multiplications in the same order, so a floating base rounds
+/// as GHC's does.
+fn ghc_power(
+    ctx: &mut LowerContext,
+    mul: core::Expr,
+    from_integer: core::Expr,
+    exp: &Ty,
+    span: Span,
+) -> core::Expr {
+    let boolean = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let builtin = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let lit = |n: i128| match exp {
+        Ty::Con(c) if c.name.as_str() == "Integer" => {
+            core::Expr::Lit(Literal::Integer(n), exp.clone(), span)
+        }
+        _ => core::Expr::Lit(Literal::Int(n as i64), exp.clone(), span),
+    };
+    let cmp = |op: &str, y: &Var, n: i128| {
+        app(
+            app(
+                builtin(
+                    op,
+                    Ty::fun(exp.clone(), Ty::fun(exp.clone(), boolean.clone())),
+                ),
+                core::Expr::Var(y.clone(), span),
+            ),
+            lit(n),
+        )
+    };
+    let even = |y: &Var| {
+        app(
+            builtin("even", Ty::fun(exp.clone(), boolean.clone())),
+            core::Expr::Var(y.clone(), span),
+        )
+    };
+    let half = |y: &Var| {
+        app(
+            app(
+                builtin(
+                    "quot",
+                    Ty::fun(exp.clone(), Ty::fun(exp.clone(), exp.clone())),
+                ),
+                core::Expr::Var(y.clone(), span),
+            ),
+            lit(2),
+        )
+    };
+    let times = |a: core::Expr, b: core::Expr| app(app(mul.clone(), a), b);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+
+    let f = ctx.fresh_var("$pow_f", Ty::Error, span);
+    let g = ctx.fresh_var("$pow_g", Ty::Error, span);
+    // f x y
+    let (fx, fy) = (
+        ctx.fresh_var("$pow_x", Ty::Error, span),
+        ctx.fresh_var("$pow_y", exp.clone(), span),
+    );
+    let f_body = make_if_expr(
+        even(&fy),
+        app(app(v(&f), times(v(&fx), v(&fx))), half(&fy)),
+        make_if_expr(
+            cmp("==", &fy, 1),
+            v(&fx),
+            app(app(app(v(&g), times(v(&fx), v(&fx))), half(&fy)), v(&fx)),
+            span,
+        ),
+        span,
+    );
+    let f_rhs = core::Expr::Lam(
+        fx,
+        Box::new(core::Expr::Lam(fy, Box::new(f_body), span)),
+        span,
+    );
+    // g x y z
+    let (gx, gy, gz) = (
+        ctx.fresh_var("$pow_x", Ty::Error, span),
+        ctx.fresh_var("$pow_y", exp.clone(), span),
+        ctx.fresh_var("$pow_z", Ty::Error, span),
+    );
+    let g_body = make_if_expr(
+        even(&gy),
+        app(app(app(v(&g), times(v(&gx), v(&gx))), half(&gy)), v(&gz)),
+        make_if_expr(
+            cmp("==", &gy, 1),
+            times(v(&gx), v(&gz)),
+            app(
+                app(app(v(&g), times(v(&gx), v(&gx))), half(&gy)),
+                times(v(&gx), v(&gz)),
+            ),
+            span,
+        ),
+        span,
+    );
+    let g_rhs = core::Expr::Lam(
+        gx,
+        Box::new(core::Expr::Lam(
+            gy,
+            Box::new(core::Expr::Lam(gz, Box::new(g_body), span)),
+            span,
+        )),
+        span,
+    );
+    // \x0 y0 -> …
+    let (x0, y0) = (
+        ctx.fresh_var("$pow_x0", Ty::Error, span),
+        ctx.fresh_var("$pow_y0", exp.clone(), span),
+    );
+    let one = app(
+        from_integer,
+        core::Expr::Lit(Literal::Integer(1), integer, span),
+    );
+    let negative = app(
+        builtin("error", Ty::Error),
+        core::Expr::Lit(
+            Literal::String(Symbol::intern("Negative exponent")),
+            Ty::Error,
+            span,
+        ),
+    );
+    let body = make_if_expr(
+        cmp("<", &y0, 0),
+        negative,
+        make_if_expr(
+            cmp("==", &y0, 0),
+            one,
+            app(app(v(&f), v(&x0)), v(&y0)),
+            span,
+        ),
+        span,
+    );
+    let body = core::Expr::Let(
+        Box::new(Bind::Rec(vec![(f, Box::new(f_rhs)), (g, Box::new(g_rhs))])),
+        Box::new(body),
+        span,
+    );
+    core::Expr::Lam(
+        x0,
+        Box::new(core::Expr::Lam(y0, Box::new(body), span)),
+        span,
+    )
 }

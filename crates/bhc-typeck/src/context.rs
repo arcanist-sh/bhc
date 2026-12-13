@@ -291,6 +291,12 @@ pub struct TyCtxt {
     /// class's, specialised by the checker, not ones the program wrote, so
     /// they are not held to [`Self::check_signature_variables_rigid`].
     checking_instance_methods: bool,
+    /// While an instance's methods are checked: this instance's copies of
+    /// the head variables its context gives a dictionary-passed `Num`
+    /// (`instance Num a => Num (Poly a)`, BHC-BRIEF-0011). They stay rigid
+    /// in each method: defaulted, the method's inner `+` at `Poly a` was
+    /// `Poly Int`'s, whatever the dictionary passed.
+    instance_num_context: Vec<Ty>,
     /// While a binding is inferred: equalities between an irreducible type
     /// family application whose arguments are not solved yet and another
     /// type, retried once the binding's signature is unified (see
@@ -440,6 +446,7 @@ impl TyCtxt {
             reported_instance_methods: rustc_hash::FxHashSet::default(),
             saw_error_expr: false,
             checking_instance_methods: false,
+            instance_num_context: Vec::new(),
             deferred_family_eqs: None,
             dict_constraint_args: Vec::new(),
             explicit_sig_defs: std::collections::HashSet::new(),
@@ -4380,6 +4387,15 @@ impl TyCtxt {
                 "fromIntegral" => Scheme::poly(
                     vec![a.clone(), b.clone()],
                     Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                ),
+                // fromInteger :: Num a => Integer -> a. Without an entry it
+                // took no argument type at all: `fromInteger True` was
+                // accepted, and the literal of `fromInteger 7 :: Double`
+                // defaulted to a machine `Int` whose bits were read as the
+                // double.
+                "fromInteger" => Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.builtins.integer_ty.clone(), Ty::Var(a.clone())),
                 ),
                 // toInteger :: Integral a => a -> Integer
                 "toInteger" => Scheme::poly(
@@ -11068,6 +11084,21 @@ impl TyCtxt {
         let head_scoped_ids: Vec<u32> = head_scoped.keys().copied().collect();
         self.push_scoped_type_vars(&head_scoped);
         let outer = std::mem::replace(&mut self.checking_instance_methods, true);
+        let num_context: Vec<Ty> = if bhc_types::num_dicts_enabled() {
+            instance
+                .constraints
+                .iter()
+                .filter(|c| c.class.as_str() == "Num")
+                .flat_map(|c| c.args.iter())
+                .filter_map(|t| match t {
+                    Ty::Var(v) => own.get(v).cloned(),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let outer_num_context = std::mem::replace(&mut self.instance_num_context, num_context);
         for method in &instance.methods {
             if class_known {
                 // At a ground instance (`instance Default Int8`) a method with
@@ -11209,6 +11240,7 @@ impl TyCtxt {
             }
         }
         self.checking_instance_methods = outer;
+        self.instance_num_context = outer_num_context;
         self.pop_scoped_type_vars(&head_scoped_ids);
     }
 
@@ -11469,7 +11501,13 @@ impl TyCtxt {
         // Constrained method variables (`walkM :: Monad m => …`) are left
         // to the bare check too: a quantified signature with a constraint
         // changes how the method takes its dictionary (eager IO model).
-        if !own_constraints.is_empty() {
+        // A dictionary-passed `Num` is the exception (BHC-BRIEF-0011): the
+        // lowering gives the method the dictionary parameter, and checked
+        // bare, `csum (Box xs) = foldr (+) 0 xs` for `csum :: Num a => f a
+        // -> a` had its `+` defaulted to `Int`.
+        let num_only = bhc_types::num_dicts_enabled()
+            && own_constraints.iter().all(|c| c.class.as_str() == "Num");
+        if !own_constraints.is_empty() && !num_only {
             return None;
         }
         (only_known && constraints_whole).then_some(Scheme {
@@ -12071,10 +12109,31 @@ impl TyCtxt {
         let check_context = value_def.sig.is_some()
             && !self.checking_instance_methods
             && self.diag.error_count() == errors_at_start;
+        // An instance method checked against its class signature with a
+        // dictionary-passed `Num` of its own (`csum :: Num a => f a -> a`,
+        // BHC-BRIEF-0011) keeps that variable too: defaulted, the body's
+        // `+` was `Int`'s whatever the dictionary passed.
+        let num_method = self.checking_instance_methods
+            && bhc_types::num_dicts_enabled()
+            && value_def.sig.as_ref().is_some_and(|sig| {
+                !sig.constraints.is_empty()
+                    && sig.constraints.iter().all(|c| c.class.as_str() == "Num")
+            });
         let outer_rigid = std::mem::take(&mut self.rigid_vars);
-        if check_context {
+        if check_context || num_method {
             for ty in sig_instance.values() {
                 if let Ty::Var(v) = self.subst.apply_resolved(ty) {
+                    self.rigid_vars.insert(v.id);
+                }
+            }
+        }
+        // The signature checked here may itself be over those copies, and
+        // instantiated afresh (`sig_instance`): its copy of one is rigid too.
+        for ty in &self.instance_num_context {
+            let Ty::Var(copy) = ty else { continue };
+            let images = [Some(ty.clone()), sig_instance.get(&copy.id).cloned()];
+            for image in images.into_iter().flatten() {
+                if let Ty::Var(v) = self.subst.apply_resolved(&image) {
                     self.rigid_vars.insert(v.id);
                 }
             }

@@ -12948,6 +12948,37 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             self.coerce_to_int(exp_val)?
         };
 
+        // At a floating base, GHC's order of multiplications (repeated
+        // squaring), so the result rounds as GHC's does.
+        if matches!(rep, Rep::Double) {
+            let single = [&head_base, &base_expr.ty()]
+                .iter()
+                .any(|t| matches!(t, Ty::Con(c) if c.name.as_str() == "Float"));
+            let base = self.coerce_to_f64(base_val)?;
+            let tm = self.type_mapper();
+            let f64_ty = tm.f64_type();
+            let pow_fn = match self.module.get_function("bhc_double_pow_int") {
+                Some(f) => f,
+                None => self.module.add_function(
+                    "bhc_double_pow_int",
+                    f64_ty.fn_type(&[f64_ty.into(), i64_ty.into(), i64_ty.into()], false),
+                ),
+            };
+            let flag = i64_ty.const_int(u64::from(single), false);
+            let result = self
+                .builder()
+                .build_call(
+                    pow_fn,
+                    &[base.into(), exponent.into(), flag.into()],
+                    "pow_f",
+                )
+                .map_err(|e| CodegenError::Internal(format!("^ double: {:?}", e)))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal("^ double: void".to_string()))?;
+            return Ok(Some(result));
+        }
+
         // The accumulator's initial value and the base, in the chosen representation.
         let (one, base): (BasicValueEnum<'ctx>, BasicValueEnum<'ctx>) = match rep {
             Rep::Int => (
@@ -56677,9 +56708,30 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Whether a value of type `ty` may be a raw scalar that a thunk cannot
     /// stand in for: a bare type variable (#64), and under the eager IO model
     /// a type headed by one, `m a`, whose value at `IO` is the result (#65).
+    ///
+    /// So is a machine scalar (`Int`, `Double`, `Char`, …): a specialized
+    /// copy of a `Num a =>` function has its variable replaced by `Double`,
+    /// and `x * g x (n - 1)` handed the dictionary's `*` a thunk it read as
+    /// the number's bits.
     fn knot_type_is_opaque(ty: &Ty) -> bool {
         match ty {
             Ty::Var(_) => true,
+            Ty::Con(c) => matches!(
+                c.name.as_str(),
+                "Int"
+                    | "Int8"
+                    | "Int16"
+                    | "Int32"
+                    | "Int64"
+                    | "Word"
+                    | "Word8"
+                    | "Word16"
+                    | "Word32"
+                    | "Word64"
+                    | "Double"
+                    | "Float"
+                    | "Char"
+            ),
             Ty::App(..) if !crate::io_closure_mode() => {
                 let mut head = ty;
                 while let Ty::App(f, _) = head {

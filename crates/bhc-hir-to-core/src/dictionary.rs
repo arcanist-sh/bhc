@@ -479,6 +479,9 @@ impl ClassRegistry {
         if name == "Typeable" {
             return true;
         }
+        if name == "Num" && num_dicts_enabled() {
+            return true;
+        }
         matches!(name, "Semigroup" | "Monoid")
             || (!is_builtin_class_name(name) && self.lookup_class(class_name).is_some())
     }
@@ -1010,6 +1013,22 @@ impl<'a> DictContext<'a> {
             );
         }
 
+        // A builtin number's `Num` dictionary, with each method typed at the
+        // number (BHC-BRIEF-0011): the instance's untyped builtins compute
+        // as `Int` whatever the type (`instance Num a => Num (Poly a)` at
+        // `Poly Integer`).
+        if constraint.class.as_str() == "Num" && num_dicts_enabled() {
+            if let Some(t) = constraint.args.first().filter(|t| builtin_num_type(t)) {
+                let t = t.clone();
+                let dict_expr =
+                    builtin_num_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
+                let dict_var = self.fresh_var("$dictNum", Ty::Error, span);
+                self.dict_bindings
+                    .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                self.dict_cache.insert(cache_key, dict_var.clone());
+                return Some(core::Expr::Var(dict_var, span));
+            }
+        }
         if let Some(dict_expr) = self.maybe_monoid_dict(constraint, span) {
             let dict_var = self.fresh_var(
                 &format!("$dict{}_Maybe", constraint.class.as_str()),
@@ -2161,6 +2180,54 @@ fn missing_method_field(
             _ => {}
         }
     }
+    // `Num`'s class defaults, which the builtin class carries no bodies
+    // for: `x - y = x + negate y`, `negate x = fromInteger 0 - x`. A
+    // dictionary-passed `Num` (BHC-BRIEF-0011) reaches every slot, and an
+    // instance without `-` had an error closure there.
+    if class_name.as_str() == "Num" {
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        match method_name.as_str() {
+            "-" => {
+                if let (Some(plus), Some(negate)) = (method(ctx, "+"), method(ctx, "negate")) {
+                    let x = ctx.fresh_var("$num_x", Ty::Error, span);
+                    let y = ctx.fresh_var("$num_y", Ty::Error, span);
+                    let body = app(
+                        app(plus, core::Expr::Var(x.clone(), span)),
+                        app(negate, core::Expr::Var(y.clone(), span)),
+                    );
+                    return core::Expr::Lam(
+                        x,
+                        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                        span,
+                    );
+                }
+            }
+            "negate" => {
+                if let (Some(minus), Some(from_integer)) =
+                    (method(ctx, "-"), method(ctx, "fromInteger"))
+                {
+                    let integer = Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Integer"),
+                        bhc_types::Kind::Star,
+                    ));
+                    let zero = app(
+                        from_integer,
+                        core::Expr::Lit(core::Literal::Integer(0), integer, span),
+                    );
+                    let x = ctx.fresh_var("$num_x", Ty::Error, span);
+                    let body = app(app(minus, zero), core::Expr::Var(x.clone(), span));
+                    return core::Expr::Lam(x, Box::new(body), span);
+                }
+            }
+            _ => {}
+        }
+    }
     if method_name.as_str() == "<$" {
         if let Some(&fmap_id) = class_methods.get(&Symbol::intern("fmap")) {
             let fmap_ref = ctx.method_reference(fmap_id, span);
@@ -2789,6 +2856,119 @@ fn substitute_vars(ty: &Ty, binds: &FxHashMap<u32, Ty>) -> Ty {
 /// under the closure IO model.
 pub(crate) fn builtin_show_dicts_enabled() -> bool {
     bhc_types::io_closure_mode()
+}
+
+/// Whether a `Num` constraint on a type variable is dictionary-passed: see
+/// [`bhc_types::num_dicts_enabled`].
+pub(crate) fn num_dicts_enabled() -> bool {
+    bhc_types::num_dicts_enabled()
+}
+
+/// The `Num` class's methods, in the class registry's (and so the
+/// dictionary's) order.
+pub(crate) const NUM_METHODS: &[&str] = &["+", "-", "*", "negate", "abs", "signum", "fromInteger"];
+
+/// The builtin numeric types a `Num` dictionary is written out for: each
+/// method is the type-directed operation at that type, which codegen
+/// chooses from the operator's and the operands' types.
+pub(crate) fn builtin_num_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(
+        c.name.as_str(),
+        "Int" | "Integer" | "Double" | "Float" | "Word"
+            | "Int8" | "Int16" | "Int32" | "Int64"
+            | "Word8" | "Word16" | "Word32" | "Word64"
+    ))
+}
+
+/// The `Num` dictionary of a builtin numeric type `t`: a tuple of the
+/// methods in [`NUM_METHODS`] order, each a lambda over typed binders around
+/// the builtin operator typed at `t` (`\(x :: t) (y :: t) -> x + y`).
+pub(crate) fn builtin_num_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let integer = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Integer"),
+        bhc_types::Kind::Star,
+    ));
+    let op = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    // A method's argument can arrive as a thunk (an argument passed lazily to
+    // the dictionary's method, such as a recursive call's result), and the
+    // builtin operator takes evaluated operands: each is forced first,
+    // `(\\x' -> …) $! x`. (A `case` with only a default alternative binds
+    // without forcing.)
+    // Only an `Integer` is a heap object that can be a thunk; the machine
+    // numbers travel as evaluated immediates, which `$!` cannot force.
+    let heap = matches!(t, Ty::Con(c) if c.name.as_str() == "Integer");
+    let forced = |x: &Var, v: Var, rhs: core::Expr| {
+        if !heap && !matches!(v.ty, Ty::Con(ref c) if c.name.as_str() == "Integer") {
+            return core::Expr::App(
+                Box::new(core::Expr::Lam(v, Box::new(rhs), span)),
+                Box::new(core::Expr::Var(x.clone(), span)),
+                span,
+            );
+        }
+        app(
+            app(
+                named_var("$!", span),
+                core::Expr::Lam(v, Box::new(rhs), span),
+            ),
+            core::Expr::Var(x.clone(), span),
+        )
+    };
+    let mut fields = Vec::new();
+    for m in NUM_METHODS {
+        let field = match *m {
+            "+" | "-" | "*" => {
+                let x = fresh("$num_x", Ty::Error);
+                let y = fresh("$num_y", Ty::Error);
+                let xv = fresh("$num_v", t.clone());
+                let yv = fresh("$num_v", t.clone());
+                let call = app(
+                    app(
+                        op(m, Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()))),
+                        core::Expr::Var(xv.clone(), span),
+                    ),
+                    core::Expr::Var(yv.clone(), span),
+                );
+                let body = forced(&x, xv, forced(&y, yv, call));
+                core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span)
+            }
+            "fromInteger" => {
+                let n = fresh("$num_n", Ty::Error);
+                let nv = fresh("$num_v", integer.clone());
+                let call = app(
+                    op(m, Ty::fun(integer.clone(), t.clone())),
+                    core::Expr::Var(nv.clone(), span),
+                );
+                core::Expr::Lam(n.clone(), Box::new(forced(&n, nv, call)), span)
+            }
+            _ => {
+                let x = fresh("$num_x", Ty::Error);
+                let xv = fresh("$num_v", t.clone());
+                let call = app(
+                    op(m, Ty::fun(t.clone(), t.clone())),
+                    core::Expr::Var(xv.clone(), span),
+                );
+                core::Expr::Lam(x.clone(), Box::new(forced(&x, xv, call)), span)
+            }
+        };
+        fields.push(field);
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    fields.into_iter().fold(tuple, app)
 }
 
 /// The fields of a descriptor-backed `Show` dictionary (BHC-BRIEF-0011), in

@@ -321,6 +321,23 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `x ^ n` at a type the program gives its own `Num` instance (`V2 2 3 ^ 4`,
+  a polynomial type) multiplied two constructors' addresses and crashed. It
+  is now GHC's repeated squaring over the instance's `*` (closure IO model).
+- `x ^ n` at `Double` and `Float` multiplied in a different order from GHC
+  and rounded differently: `1.1 ^ 5` was `1.6105100000000008`, not
+  `1.6105100000000006`. It now multiplies as GHC does, at `Float` in single
+  precision.
+- `fromInteger` had no argument type: `fromInteger True` was accepted, and
+  in `fromInteger 7 :: Double` the literal was a machine `Int` whose bits were
+  read as the double (`3.5e-323`); `fromInteger 7 :: Integer` crashed.
+- A `Num` instance without `-` or `negate` takes the class defaults, `x - y
+  = x + negate y` and `negate x = fromInteger 0 - x`, in its dictionary,
+  where the slot held an error.
+- A recursive call passed to an unknown function at `Int`, `Double` or
+  another machine number (`x * g x (n - 1)` in a specialized copy) was passed
+  as a thunk, which a machine number cannot be; the callee read the thunk's
+  address as the number.
 - A local function matching a numeric literal (`let isZ 0 = True; isZ _ =
   False`, `go 0 acc = acc; go n acc = …`) never matched it when used at
   `Integer` or `Double`: `isZ (0 :: Integer)` was `False`, and a recursive

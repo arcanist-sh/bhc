@@ -350,7 +350,7 @@ fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
 
     let id = fresh_var_id();
     let name = Symbol::intern(&format!("{}$$num{}", orig.name.as_str(), id.index()));
-    let spec = Var::new(name, id, subst.apply(&orig.ty));
+    let spec = Var::new(name, id, with_dict_params(subst.apply(&orig.ty), &body));
     // Memoize before recursing, so a recursive body calls this same copy.
     ctx.memo.insert(key, spec.clone());
     let mut copy = substitute(&body, &subst);
@@ -668,7 +668,7 @@ fn specialize_multi(
 
     let id = fresh_var_id();
     let name = Symbol::intern(&format!("{}$$num{}", orig.name.as_str(), id.index()));
-    let spec = Var::new(name, id, subst.apply(&orig.ty));
+    let spec = Var::new(name, id, with_dict_params(subst.apply(&orig.ty), body));
     ctx.memo.insert(key, spec.clone());
     let mut copy = substitute(&retyped, &subst);
     freshen_binders(&mut copy, &mut FxHashMap::default());
@@ -836,6 +836,25 @@ fn needs_copy(ty: &Ty) -> bool {
         Ty::Tuple(ts) => ts.iter().any(needs_copy),
         _ => false,
     }
+}
+
+/// `ty` with a leading parameter for each dictionary the binding's value
+/// takes first (`power :: Num a => a -> Int -> a` is `\$dNum -> \x -> \n
+/// -> …`): the scheme's type has none, and a call's arguments are typed by
+/// position from the copy's type, so its dictionary took the `Integer`
+/// slot and the `Int` argument became a bignum. The dictionary's parameter
+/// is untyped.
+fn with_dict_params(ty: Ty, value: &Expr) -> Ty {
+    let mut n = 0;
+    let mut e = value;
+    while let Expr::Lam(v, body, _) = e {
+        if !matches!(&v.checked_ty, Ty::Con(c) if c.name.as_str() == "$Dictionary") {
+            break;
+        }
+        n += 1;
+        e = body;
+    }
+    (0..n).fold(ty, |t, _| Ty::fun(Ty::Error, t))
 }
 
 /// Whether `e` uses a builtin whose implementation depends on its operands'
@@ -1721,7 +1740,7 @@ fn retarget_multi_local(
                 retype_occurrences(&mut retyped, &s2, ctx.resolved);
                 let id = fresh_var_id();
                 let name = Symbol::intern(&format!("{}$$num{}", local.v.name.as_str(), id.index()));
-                let cv = Var::new(name, id, s2.apply(&local.v.ty));
+                let cv = Var::new(name, id, with_dict_params(s2.apply(&local.v.ty), local.rhs));
                 let mut copy = substitute(&retyped, &s2);
                 call_the_copy(&mut copy, local.v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());
@@ -1829,7 +1848,7 @@ fn retarget_local(
                 s2.insert(tv, image.clone());
                 let id = fresh_var_id();
                 let name = Symbol::intern(&format!("{}$$num{}", v.name.as_str(), id.index()));
-                let cv = Var::new(name, id, s2.apply(&v.ty));
+                let cv = Var::new(name, id, with_dict_params(s2.apply(&v.ty), rhs));
                 let mut copy = substitute(rhs, &s2);
                 call_the_copy(&mut copy, v, &cv);
                 freshen_binders(&mut copy, &mut FxHashMap::default());

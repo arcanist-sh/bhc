@@ -3556,6 +3556,17 @@ impl LowerContext {
         if let Some(dict) = self.storable_dict(constraint, span) {
             return Some(dict);
         }
+        if constraint.class.as_str() == "Num" && crate::dictionary::num_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(crate::dictionary::builtin_num_type)
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_num_dict(&t, &mut fresh, span));
+            }
+        }
         if let Some(dict) = self.show_desc_dict(constraint, span) {
             return Some(dict);
         }
@@ -4509,6 +4520,9 @@ impl LowerContext {
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
                 && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (crate::dictionary::num_dicts_enabled()
+                && c.class.as_str() == "Num"
+                && matches!(c.args.first(), Some(Ty::Var(_))))
             // Under the closure IO model the monad family is dictionary-passed
             // too (spec/BHC-BRIEF-0005): the transformers library's `lift ::
             // Monad m => m a -> t m a` binds in the inner monad through it.
@@ -4762,6 +4776,9 @@ impl LowerContext {
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (crate::dictionary::num_dicts_enabled()
+                && c.class.as_str() == "Num"
                 && matches!(c.args.first(), Some(Ty::Var(_))))
     }
 

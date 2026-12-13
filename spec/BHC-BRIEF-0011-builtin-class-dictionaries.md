@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28
+**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28; `Num` behind `BHC_NUM_DICTS=1` 2026-12-12
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -192,3 +192,27 @@ Dictionaries for `Num`/`Fractional`/`Integral` remain the general fix (user
 imported body) and are not started. Known gap: an imported `(Enum a,
 Bounded a) =>` body at `Bool` or `Ordering`, whose builtins carry no type
 in the library's Core (`Var::checked_ty` is not serialized).
+
+### `Num` dictionaries: behind `BHC_NUM_DICTS=1` (2026-12-12)
+
+`Num` is dictionary-passed at a type variable when `BHC_NUM_DICTS=1` (closure
+IO model; `bhc_types::num_dicts_enabled`, read by the checker and the
+lowering alike). Off by default until it passes the whole suite:
+
+- A builtin number's dictionary holds each method typed at the number
+  (`builtin_num_dict`), forcing an `Integer` operand first (`$!`).
+- `+ - * negate abs signum fromInteger subtract` and integer literals at a
+  variable with a dictionary are selected from it (`lower_num_at_type_var`,
+  `lower_lit_at`), by that variable's dictionary only.
+- A class method's own `Num a` (`csum :: Num a => f a -> a`) and an
+  instance context's (`instance Num a => Num (Poly a)`) keep their variable
+  rigid in the method; a `Num` method, literal, `sum` or `product` at such an
+  instance's type is taken from its dictionary.
+- `Num`'s class defaults for `-` and `negate` fill a dictionary's missing
+  slots; `^` over a dictionary or a user instance is GHC's repeated
+  squaring (`ghc_power`).
+
+With it on, the native e2e suite is 737 passed and 2 failed (2026-12-12):
+`tier3_io/foreign_c_types` (`CBool`'s `Num` instance has no `fromInteger`
+slot) and `tier2_functions/local_recursive_helper_types`. `Fractional` and
+`Integral` (and `Num` as their superclass) are not started.

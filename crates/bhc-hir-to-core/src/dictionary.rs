@@ -198,6 +198,11 @@ pub fn with_functor_from_traversable(constraints: &[Constraint]) -> Vec<Constrai
 pub struct ClassRegistry {
     /// Class information by name.
     pub classes: FxHashMap<Symbol, ClassInfo>,
+    /// Parameterless newtypes over a builtin number (`CBool` → `Word8`),
+    /// from their constructors. With dictionary-passed `Num`, such a type
+    /// whose instance has no methods (newtype-derived in another module) is
+    /// given the wrapped number's dictionary: the newtype is erased.
+    pub num_newtype_reps: FxHashMap<Symbol, Ty>,
     /// Instances indexed by (class name, instance type hash).
     /// Since we can't use Ty as a key directly, we use a list and linear search.
     pub instances: FxHashMap<Symbol, Vec<InstanceInfo>>,
@@ -378,6 +383,20 @@ impl ClassRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The builtin number `ty` is a newtype over (see `num_newtype_reps`),
+    /// when its `Num` instance has no methods of its own.
+    #[must_use]
+    pub fn num_newtype_rep(&self, ty: &Ty) -> Option<Ty> {
+        let Ty::Con(tc) = ty else {
+            return None;
+        };
+        let rep = self.num_newtype_reps.get(&tc.name)?;
+        let own_methods = self
+            .resolve_instance(Symbol::intern("Num"), ty)
+            .is_some_and(|(inst, _)| !inst.methods.is_empty());
+        (!own_methods).then(|| rep.clone())
     }
 
     /// The parameter positions of `class` that its functional dependencies
@@ -1018,8 +1037,17 @@ impl<'a> DictContext<'a> {
         // as `Int` whatever the type (`instance Num a => Num (Poly a)` at
         // `Poly Integer`).
         if constraint.class.as_str() == "Num" && num_dicts_enabled() {
-            if let Some(t) = constraint.args.first().filter(|t| builtin_num_type(t)) {
-                let t = t.clone();
+            let rep = constraint
+                .args
+                .first()
+                .and_then(|t| self.registry.num_newtype_rep(t));
+            if let Some(t) = rep.or_else(|| {
+                constraint
+                    .args
+                    .first()
+                    .filter(|t| builtin_num_type(t))
+                    .cloned()
+            }) {
                 let dict_expr =
                     builtin_num_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
                 let dict_var = self.fresh_var("$dictNum", Ty::Error, span);

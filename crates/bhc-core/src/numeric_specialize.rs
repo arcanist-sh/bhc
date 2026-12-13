@@ -1628,9 +1628,21 @@ fn specialize_local_let(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
 fn call_the_copy(e: &mut Expr, v: &Var, cv: &Var) {
     match e {
         Expr::Var(occ, _) if occ.id == v.id => {
+            // The copy's type leads with its dictionary parameters (see
+            // `with_dict_params`); an occurrence's recorded type has none, so
+            // a recursive call inside a dictionary-taking local copy kept
+            // calling the generic one.
+            let mut undicted = &cv.ty;
+            while let Ty::Fun(p, r) = undicted {
+                if !matches!(p.as_ref(), Ty::Error) {
+                    break;
+                }
+                undicted = r.as_ref();
+            }
             if has_free_tyvar(&occ.ty)
                 || matches!(occ.ty, Ty::Error)
                 || expand_string(&occ.ty) == expand_string(&cv.ty)
+                || expand_string(&occ.ty) == expand_string(undicted)
             {
                 *occ = cv.clone();
             }

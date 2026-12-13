@@ -421,6 +421,13 @@ impl LowerContext {
         self.type_schemes = schemes;
     }
 
+    /// Record a LOCAL binding's declared scheme, so its occurrences get
+    /// their dictionaries applied the way a top-level callee's do. The
+    /// scheme table is otherwise filled for top-level definitions only.
+    pub(crate) fn insert_local_scheme(&mut self, def_id: DefId, scheme: Scheme) {
+        self.type_schemes.insert(def_id, scheme);
+    }
+
     /// Set the per-HIR-node inferred types from the type checker
     /// (spec/BHC-BRIEF-0002).
     pub fn set_expr_types(&mut self, expr_types: crate::ExprTypeMap) {
@@ -2486,6 +2493,14 @@ impl LowerContext {
     /// Register a data constructor with its metadata.
     pub fn register_constructor(&mut self, def_id: DefId, info: ConstructorInfo) {
         self.ambiguous_con_names = None;
+        if info.is_newtype && info.field_types.len() == 1 {
+            let field = self.expand_type_aliases(&info.field_types[0]);
+            if crate::dictionary::builtin_num_type(&field) {
+                self.class_registry
+                    .num_newtype_reps
+                    .insert(info.type_name, field);
+            }
+        }
         self.constructor_map.insert(def_id, info);
     }
 
@@ -3214,6 +3229,29 @@ impl LowerContext {
         Ok(best.map(|(_, v)| v.clone()))
     }
 
+    /// The in-scope `class` dictionary registered for exactly the type
+    /// variable `ty` (after mapping to the enclosing signature's variables).
+    /// Unlike `lookup_dict_for`, another variable's dictionary never fits:
+    /// inside `go :: (Integral a, Num b) => a -> b` the only `Num`
+    /// dictionary is `b`'s, and `a`'s arithmetic is not done with it.
+    pub(crate) fn lookup_dict_for_var_exact(&self, class: Symbol, ty: &Ty) -> Option<Var> {
+        let Ty::Var(want) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(c, args, _)| {
+                *c == class
+                    && matches!(args.as_slice(), [a] if matches!(
+                        self.to_signature_vars(a),
+                        Ty::Var(v) if v.id == want.id
+                    ))
+            })
+            .map(|(_, _, v)| v.clone())
+    }
+
     /// The first argument of the enclosing instance's context constraint on
     /// `class_name`, when it is a type variable (`m` in `instance Monad m =>
     /// HasQuoteContext ParserState m`). Those dictionaries are registered
@@ -3562,6 +3600,19 @@ impl LowerContext {
                 .first()
                 .map(|t| self.expand_type_aliases(t))
                 .filter(crate::dictionary::builtin_num_type)
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_num_dict(&t, &mut fresh, span));
+            }
+            // A newtype over a builtin number with a method-less (newtype-
+            // derived) instance — `CBool` from `Foreign.C.Types`, whose
+            // derived dictionary stays in that module — is that number at
+            // runtime, so its dictionary is the number's.
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .and_then(|t| self.class_registry.num_newtype_rep(&t))
             {
                 let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
                 return Some(crate::dictionary::builtin_num_dict(&t, &mut fresh, span));
@@ -4821,11 +4872,23 @@ impl LowerContext {
         {
             return None;
         }
-        let (last, init) = newtype_def.params.split_last()?;
         let field = match &newtype_def.con.fields {
             bhc_hir::ConFields::Positional(tys) => tys.first()?.clone(),
             bhc_hir::ConFields::Named(fields) => fields.first()?.ty.clone(),
         };
+        // A parameterless newtype over a builtin number (`newtype CBool =
+        // CBool Word8 deriving Num`) with dictionary-passed `Num`: the
+        // instance is the wrapped number's, or its dictionary was built from
+        // the method-less derived instance and `0 :: CBool` raised "No
+        // implementation for method 'fromInteger'".
+        if newtype_def.params.is_empty()
+            && clause.class.as_str() == "Num"
+            && crate::dictionary::num_dicts_enabled()
+            && crate::dictionary::builtin_num_type(&field)
+        {
+            return self.derive_instance_from_target(deriv_ctx, newtype_def, clause, field, &[]);
+        }
+        let (last, init) = newtype_def.params.split_last()?;
         let Ty::App(wrapped, arg) = field else {
             return None;
         };
@@ -8258,7 +8321,7 @@ impl LowerContext {
     ///
     /// The naming convention is `$d<ClassName>` to avoid conflicts with
     /// user-defined variables.
-    fn make_dict_var(&mut self, constraint: &bhc_types::Constraint) -> Var {
+    pub(crate) fn make_dict_var(&mut self, constraint: &bhc_types::Constraint) -> Var {
         let dict_name = format!("$d{}", constraint.class.as_str());
         self.fresh_var(&dict_name, Ty::Error, constraint.span)
     }

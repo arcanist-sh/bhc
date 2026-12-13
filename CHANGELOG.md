@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A local helper with its own class constraint (`where sh :: Show b => b ->
+  String`) used the enclosing function's dictionary instead of its own:
+  inside `f :: Show a => a -> …`, `sh True` printed a number. It now takes
+  its own dictionaries, like a top-level function, including in its
+  recursive calls.
 - `x ^ n` at a type the program gives its own `Num` instance (`V2 2 3 ^ 4`,
   a polynomial type) multiplied two constructors' addresses and crashed. It
   is now GHC's repeated squaring over the instance's `*` (closure IO model).

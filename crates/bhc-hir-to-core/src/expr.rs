@@ -5517,10 +5517,19 @@ fn resolve_constrained_fn_dicts(
                     // writers got the wrong `StateT` one.
                     let rigid = crate::dictionary::num_dicts_enabled()
                         && user_constraints.iter().any(|c| {
+                            // The constraint names the scheme's variable;
+                            // the occurrence's own is its image in `subst`.
                             c.class.as_str() == "Num"
-                                && c.args
-                                    .iter()
-                                    .any(|a| matches!(a, Ty::Var(x) if x.id == v.id))
+                                && c.args.iter().any(|a| match a {
+                                    Ty::Var(x) => {
+                                        x.id == v.id
+                                            || matches!(
+                                                subst.get(x),
+                                                Some(Ty::Var(w)) if w.id == v.id
+                                            )
+                                    }
+                                    _ => false,
+                                })
                         })
                         && matches!(
                             ctx.to_signature_vars_pub(&Ty::Var(v.clone())),
@@ -14682,6 +14691,20 @@ fn lower_let(
     // when lowering the body (and for recursive references in RHSes)
     let vars = preregister_bindings(ctx, bindings)?;
 
+    // A local function with its own constraint (`where sh :: Show b => b ->
+    // String`) takes its own dictionaries (see `local_dict_constraints`):
+    // its signature is its scheme, so the body's calls (`sh True`) — and its
+    // own recursive ones — apply them. Without it every use reached the
+    // ENCLOSING function's dictionary, and `sh True` showed a Bool with an
+    // Int's `show`.
+    for binding in bindings {
+        if let (hir::Pat::Var(_, def_id, _), Some(sig)) = (&binding.pat, &binding.sig) {
+            if !local_dict_constraints(ctx, binding).is_empty() {
+                ctx.insert_local_scheme(*def_id, sig.clone());
+            }
+        }
+    }
+
     // Hand each binder's type down to its right-hand side, so a `let`-bound
     // FUNCTION can type its parameters from it (see `lower_lambda`). A local
     // binding has no entry in the scheme table — that is filled for top-level
@@ -15145,9 +15168,49 @@ fn lower_local_binding_rhs(
     // unresolved types against this signature; without it only the enclosing
     // definition's signature is visible and the inner constraint stays open.
     let saved_sig = ctx.set_current_binding_sig(expected.clone());
+    // Its own constraints' dictionaries are in scope for the RHS and become
+    // its leading parameters, as `lower_value_def` does at top level.
+    let constraints = local_dict_constraints(ctx, binding);
+    let dict_vars: Vec<Var> = constraints.iter().map(|c| ctx.make_dict_var(c)).collect();
+    if !dict_vars.is_empty() {
+        ctx.push_dict_scope();
+        for (c, d) in constraints.iter().zip(&dict_vars) {
+            if c.args.is_empty() {
+                ctx.register_dict(c.class, d.clone());
+            } else {
+                ctx.register_dict_at(c.class, c.args.clone(), d.clone());
+            }
+        }
+    }
     let lowered = lower_value_arg(ctx, &binding.rhs, expected.as_ref());
+    if !dict_vars.is_empty() {
+        ctx.pop_dict_scope();
+    }
     ctx.restore_current_binding_sig(saved_sig);
-    lowered
+    let span = binding.span;
+    Ok(dict_vars
+        .into_iter()
+        .rev()
+        .fold(lowered?, |body, d| core::Expr::Lam(d, Box::new(body), span)))
+}
+
+/// The dictionary-passed constraints a local function binding's own
+/// signature declares (`where pw :: Num b => b -> Int -> b`), each a
+/// leading dictionary parameter of the binding. Only a variable binding
+/// with a signature: an unsigned local is not generalized over a class.
+fn local_dict_constraints(
+    ctx: &LowerContext,
+    binding: &hir::Binding,
+) -> Vec<bhc_types::Constraint> {
+    match (&binding.pat, &binding.sig) {
+        (hir::Pat::Var(..), Some(sig)) => sig
+            .constraints
+            .iter()
+            .filter(|c| ctx.constraint_is_dict_passed(c))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn lower_single_let_binding(
@@ -16885,10 +16948,31 @@ fn num_dict_at_var(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr
         return None;
     }
     let num = Symbol::intern("Num");
-    let want = [ctx.to_signature_vars_pub(ty)];
-    // Only the dictionary for this very variable: another variable's (or
-    // a defaulted machine number's) operation is not this one.
-    match ctx.lookup_dict_for(num, &want) {
+    if let Some(d) = ctx.lookup_dict_for_var_exact(num, ty) {
+        return Some(core::Expr::Var(d, span));
+    }
+    // A variable of the enclosing signature with no dictionary of its own
+    // is not another one's: `a`'s `Num` in `(Integral a, Num b) => a -> b`
+    // is not `b`'s dictionary.
+    let sig_var = ctx.to_signature_vars_pub(ty);
+    let other_sig_var = ctx.current_binding_sig().is_some_and(|sig| {
+        let in_sig =
+            |t: &Ty| matches!(t, Ty::Var(v) if sig.free_vars().iter().any(|w| w.id == v.id));
+        in_sig(&sig_var)
+            && ctx.lookup_dict_args(num).is_some_and(|args| match args {
+                [a] => {
+                    let a = ctx.to_signature_vars_pub(a);
+                    in_sig(&a) && a != sig_var
+                }
+                _ => false,
+            })
+    });
+    if other_sig_var {
+        return None;
+    }
+    // An unresolved variable (`acc + x` in an unsigned local `go`) may be
+    // the one the dictionary in scope is for.
+    match ctx.lookup_dict_for(num, &[sig_var]) {
         Ok(Some(d)) => Some(core::Expr::Var(d, span)),
         _ => None,
     }

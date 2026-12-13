@@ -1,0 +1,4 @@
+("3!","True!")
+("\"s\"!","True!")
+(False,True)
+["Just 'x'","Just 'x'","Just 'x'"]

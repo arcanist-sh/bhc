@@ -212,7 +212,17 @@ lowering alike). Off by default until it passes the whole suite:
   slots; `^` over a dictionary or a user instance is GHC's repeated
   squaring (`ghc_power`).
 
-With it on, the native e2e suite is 737 passed and 2 failed (2026-12-12):
-`tier3_io/foreign_c_types` (`CBool`'s `Num` instance has no `fromInteger`
-slot) and `tier2_functions/local_recursive_helper_types`. `Fractional` and
-`Integral` (and `Num` as their superclass) are not started.
+With it on, the native e2e suite passes, 741 of 741 (2026-12-13). Getting
+there took:
+
+- a local helper with its own constraint (`where pw :: Num b => b -> Int ->
+  b`) taking its own dictionaries, as a top-level function does (it used
+  the enclosing function's, a bug for `Show` and `Eq` too);
+- a `Num` method at a signature variable with no dictionary of its own
+  (`a` in `(Integral a, Num b) => a -> b`) not taking another variable's;
+- `Num` at a newtype over a builtin number whose instance is
+  newtype-derived in another module (`CBool`) using the number's
+  dictionary (`ClassRegistry::num_newtype_reps`).
+
+The default stays off until the pandoc chain also passes with it on.
+`Fractional` and `Integral` (and `Num` as their superclass) are not started.

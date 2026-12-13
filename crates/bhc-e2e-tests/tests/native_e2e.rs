@@ -4779,6 +4779,13 @@ fn test_tier3_user_num_power_native() {
     run_native_test("tier3_io/user_num_power", Profile::Default);
 }
 
+/// A local helper with its own constraint (`where sh :: Show b => b ->
+/// String`) takes its own dictionary instead of the enclosing function's.
+#[test]
+fn test_tier3_local_constrained_helper_native() {
+    run_native_test("tier3_io/local_constrained_helper", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

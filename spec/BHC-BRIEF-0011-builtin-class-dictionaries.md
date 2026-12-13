@@ -224,5 +224,23 @@ there took:
   newtype-derived in another module (`CBool`) using the number's
   dictionary (`ClassRegistry::num_newtype_reps`).
 
-The default stays off until the pandoc chain also passes with it on.
+The pandoc chain (221 of 221) and the HTML writer comparison (19 of 21, as
+without it) pass with it on as well (2026-12-13). The default still stays
+off, for one gap: an UNSIGNED local function whose arithmetic is
+`Num`-constrained. The checker generalizes it (`where twice y = y + y`
+is `forall t. t -> t`) but keeps no `Num t` on its scheme, and the
+lowering has no scheme for it at all, so it cannot take its own
+dictionaries the way a signed local does. Its arithmetic then resolves
+through whatever `Num` dictionary is in scope:
+
+- `g :: Num a => a -> (a, Int); g v = (twice v, twice 3)` crashes at
+  `twice 3` (the `Int` argument goes through `a`'s dictionary);
+- `pw :: Num a => a -> Int -> a; pw b k = go b k where go c j = … c *
+  go c (j - 1)` did `j`'s `Int` arithmetic through `a`'s dictionary
+  (`link_objects::imported_numeric_functions_at_several_types`).
+
+Keeping such a local monomorphic instead fixes `pw` but rejects `g`, which
+GHC accepts. The fix is GHC's: the checker keeps a generalized local's
+`Num` constraints on its scheme and records the scheme, and the lowering
+abstracts them as for a signed local (`local_dict_constraints`).
 `Fractional` and `Integral` (and `Num` as their superclass) are not started.

@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28; `Num` behind `BHC_NUM_DICTS=1` 2026-12-12
+**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28; `Num` 2026-12-12 (on by default 2026-12-14)
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -193,11 +193,12 @@ imported body) and are not started. Known gap: an imported `(Enum a,
 Bounded a) =>` body at `Bool` or `Ordering`, whose builtins carry no type
 in the library's Core (`Var::checked_ty` is not serialized).
 
-### `Num` dictionaries: behind `BHC_NUM_DICTS=1` (2026-12-12)
+### `Num` dictionaries (2026-12-12; on by default 2026-12-14)
 
-`Num` is dictionary-passed at a type variable when `BHC_NUM_DICTS=1` (closure
-IO model; `bhc_types::num_dicts_enabled`, read by the checker and the
-lowering alike). Off by default until it passes the whole suite:
+`Num` is dictionary-passed at a type variable under the closure IO model,
+unless `BHC_NUM_DICTS=0` turns it off (`bhc_types::num_dicts_enabled`, read
+by the checker and the lowering alike). It was brought up behind
+`BHC_NUM_DICTS=1`:
 
 - A builtin number's dictionary holds each method typed at the number
   (`builtin_num_dict`), forcing an `Integer` operand first (`$!`).
@@ -255,5 +256,9 @@ as it does a signed one (`local_dict_constraints`), and at a call site a
 `Num` variable bound to the enclosing signature's own variable is not
 overridden by a literal argument's type (`sumP = go 0` had passed `Int`'s
 dictionary). Fixture `tier3_io/local_numeric_helper`.
+
+With that, the whole suite passes with it on (native e2e 742 of 742, the
+pandoc chain 221 of 221, the HTML writer comparison 19 of 21 as without
+it), and it is the default since 2026-12-14.
 
 `Fractional` and `Integral` (and `Num` as their superclass) are not started.

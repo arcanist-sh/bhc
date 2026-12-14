@@ -317,6 +317,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Changed
 
+- A `Num a =>` function takes `a`'s `Num` dictionary, as in GHC, under the
+  closure IO model (spec/BHC-BRIEF-0011): arithmetic at a type variable
+  uses the caller's number type, also for user `Num` instances and
+  newtype-derived ones. `BHC_NUM_DICTS=0` turns it off.
 - `showList` is `[a] -> ShowS`, as in base (it gave a `String`).
 
 ### Fixed

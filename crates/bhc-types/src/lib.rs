@@ -108,14 +108,14 @@ pub fn io_closure_mode() -> bool {
 }
 
 /// Whether a `Num` constraint on a type variable is dictionary-passed
-/// (spec/BHC-BRIEF-0011, the numeric step): closure IO model, and while it is
-/// being brought up, only with `BHC_NUM_DICTS=1`. The type checker and the
-/// lowering both read this one switch.
+/// (spec/BHC-BRIEF-0011, the numeric step): under the closure IO model,
+/// unless `BHC_NUM_DICTS=0` turns it off. The type checker and the lowering
+/// both read this one switch.
 #[must_use]
 pub fn num_dicts_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        io_closure_mode() && matches!(std::env::var("BHC_NUM_DICTS").as_deref(), Ok("1"))
+        io_closure_mode() && !matches!(std::env::var("BHC_NUM_DICTS").as_deref(), Ok("0"))
     })
 }
 

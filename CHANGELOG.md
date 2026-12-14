@@ -8,6 +8,16 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Added
 
+- `BHC_FRAC_DICTS=1` passes `Fractional` dictionaries, as in GHC
+  (spec/BHC-BRIEF-0011): a `Fractional a =>` function takes `a`'s
+  dictionary, its `Num` dictionary first, and `/`, `recip`, `fromRational`,
+  `realToFrac`, fractional literals and the `Num` methods at `a` use it, so
+  `avg :: Fractional a => [a] -> a` works at a user type (it divided two
+  constructors' addresses). A user instance defining only `/` or `recip`
+  gets the other from the class default, and an instance with a context
+  (`instance Fractional a => Fractional (V a)`) is used through its
+  dictionary, literals at its type too. Off by default while it is brought
+  up.
 - `Data.Map`'s `lookupMin`, `lookupMax`, `findMin`, `findMax`,
   `deleteMin`, `deleteMax`, `minView`, `maxView`, `minViewWithKey`,
   `maxViewWithKey`, `partition`, `foldr'`, `elemAt`, `restrictKeys`,
@@ -325,6 +335,12 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `sum`, `product` and `fromIntegral` at a type variable with a `Num`
+  dictionary went through the builtins, which add and convert machine
+  numbers, not the dictionary's methods. They now use the dictionary
+  (`fromIntegral` from a concrete integral type), so `total :: Num a => [a]
+  -> a; total xs = sum xs + fromIntegral (length xs)` gives GHC's result at
+  a user `Num` type.
 - The playground's evaluator knew tuples only up to five elements and none
   of the operations a builtin `Eq` or `Ord` dictionary calls, so a program
   passing one (a local `factorial n = if n <= 1 then 1 else …`) failed with

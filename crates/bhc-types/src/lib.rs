@@ -119,6 +119,28 @@ pub fn num_dicts_enabled() -> bool {
     })
 }
 
+/// Whether a `Fractional` constraint on a type variable is
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, while it is brought
+/// up behind `BHC_FRAC_DICTS=1`.
+#[must_use]
+pub fn fractional_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        num_dicts_enabled() && matches!(std::env::var("BHC_FRAC_DICTS").as_deref(), Ok("1"))
+    })
+}
+
+/// Whether the numeric class `class` is dictionary-passed at a type
+/// variable: `Num`, and `Fractional` when [`fractional_dicts_enabled`].
+#[must_use]
+pub fn numeric_class_dict_passed(class: &str) -> bool {
+    match class {
+        "Num" => num_dicts_enabled(),
+        "Fractional" => fractional_dicts_enabled(),
+        _ => false,
+    }
+}
+
 /// Fix the IO model for a compilation to `target_triple` before any stage
 /// asks for it. `BHC_IO_MODEL` wins; otherwise WebAssembly targets use the
 /// eager model, whose monad rewrite the WASM backend is built on, and every

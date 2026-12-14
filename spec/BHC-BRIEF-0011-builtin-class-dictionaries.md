@@ -261,4 +261,39 @@ With that, the whole suite passes with it on (native e2e 742 of 742, the
 pandoc chain 221 of 221, the HTML writer comparison 19 of 21 as without
 it), and it is the default since 2026-12-14.
 
-`Fractional` and `Integral` (and `Num` as their superclass) are not started.
+### `Fractional` dictionaries: behind `BHC_FRAC_DICTS=1` (2026-12-14)
+
+`Fractional` is dictionary-passed at a type variable when `BHC_FRAC_DICTS=1`
+(with `Num`'s; `bhc_types::fractional_dicts_enabled`). The checker and the
+lowering ask one question for both classes,
+`bhc_types::numeric_class_dict_passed`, wherever `Num` alone was named.
+
+- A `Fractional` dictionary is its `Num` dictionary, then `/`, `recip`,
+  `fromRational` (superclass first, as `Ord` holds `Eq`). A builtin
+  fractional type's is written out (`builtin_fractional_dict`, `Double` and
+  `Float`); a user instance's missing `/` or `recip` is the class default,
+  with `*` and `fromInteger` from the `Num` field.
+- At a variable, `/`, `recip`, `fromRational` and `realToFrac` (from a
+  concrete source) are selected from the variable's `Fractional` dictionary
+  (`lower_fractional_at_type_var`), and a fractional literal is its
+  `fromRational (toRational d)`. A `Num` method at a variable with only a
+  `Fractional` dictionary takes the dictionary's first field
+  (`LowerContext::lookup_superclass_dict_for_var_exact`, or, for a class
+  method's own constraint, which is registered without its variable, the
+  `Fractional` dictionary in scope).
+- At a type whose instance has a dictionary-taking context (`instance
+  Fractional a => Fractional (V a)`), a `Fractional` method or a literal is
+  taken from that instance's dictionary.
+- With it, `sum`/`product` over a list and `fromIntegral` from a concrete
+  integral type at a `Num` variable go through the dictionary too (also
+  with only `Num` dictionaries).
+
+Fixture `tier2_functions/fractional_dictionaries` (ignored unless run with
+the switch). With it on, native e2e passes 742 of 742, the pandoc chain 221
+of 221 and the HTML writer comparison 19 of 21, as without it.
+
+Open: `realToFrac` from a type variable needs `Real`'s `toRational`, which
+is not dictionary-passed (`toF :: (Real r, Fractional a) => r -> a`); it
+comes with `Integral`, whose superclasses are `Real` and `Enum`. `Integral`
+(and `Real`) are not started; a user `Integral` instance's methods are not
+dispatched to even at a concrete type (`toInteger` on one crashes).

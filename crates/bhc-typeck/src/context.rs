@@ -11098,7 +11098,7 @@ impl TyCtxt {
             instance
                 .constraints
                 .iter()
-                .filter(|c| c.class.as_str() == "Num")
+                .filter(|c| bhc_types::numeric_class_dict_passed(c.class.as_str()))
                 .flat_map(|c| c.args.iter())
                 .filter_map(|t| match t {
                     Ty::Var(v) => own.get(v).cloned(),
@@ -11516,7 +11516,9 @@ impl TyCtxt {
         // bare, `csum (Box xs) = foldr (+) 0 xs` for `csum :: Num a => f a
         // -> a` had its `+` defaulted to `Int`.
         let num_only = bhc_types::num_dicts_enabled()
-            && own_constraints.iter().all(|c| c.class.as_str() == "Num");
+            && own_constraints
+                .iter()
+                .all(|c| bhc_types::numeric_class_dict_passed(c.class.as_str()));
         if !own_constraints.is_empty() && !num_only {
             return None;
         }
@@ -12127,7 +12129,10 @@ impl TyCtxt {
             && bhc_types::num_dicts_enabled()
             && value_def.sig.as_ref().is_some_and(|sig| {
                 !sig.constraints.is_empty()
-                    && sig.constraints.iter().all(|c| c.class.as_str() == "Num")
+                    && sig
+                        .constraints
+                        .iter()
+                        .all(|c| bhc_types::numeric_class_dict_passed(c.class.as_str()))
             });
         let outer_rigid = std::mem::take(&mut self.rigid_vars);
         if check_context || num_method {

@@ -1526,6 +1526,14 @@ fn test_tier2_multi_var_numeric_native() {
     run_native_test("tier2_functions/multi_var_numeric", Profile::Default);
 }
 
+/// `Fractional` dictionaries (spec/BHC-BRIEF-0011). Run with
+/// `BHC_FRAC_DICTS=1 cargo test … -- --ignored` while that is off by default.
+#[test]
+#[ignore = "needs BHC_FRAC_DICTS=1 until it is the default"]
+fn test_tier2_fractional_dictionaries_native() {
+    run_native_test("tier2_functions/fractional_dictionaries", Profile::Default);
+}
+
 #[test]
 fn test_tier2_quantified_constraints_view_lambdas_native() {
     run_native_test(

@@ -498,7 +498,7 @@ impl ClassRegistry {
         if name == "Typeable" {
             return true;
         }
-        if name == "Num" && num_dicts_enabled() {
+        if bhc_types::numeric_class_dict_passed(name) {
             return true;
         }
         matches!(name, "Semigroup" | "Monoid")
@@ -1051,6 +1051,22 @@ impl<'a> DictContext<'a> {
                 let dict_expr =
                     builtin_num_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
                 let dict_var = self.fresh_var("$dictNum", Ty::Error, span);
+                self.dict_bindings
+                    .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                self.dict_cache.insert(cache_key, dict_var.clone());
+                return Some(core::Expr::Var(dict_var, span));
+            }
+        }
+        if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .filter(|t| builtin_fractional_type(t))
+                .cloned()
+            {
+                let dict_expr =
+                    builtin_fractional_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
+                let dict_var = self.fresh_var("$dictFractional", Ty::Error, span);
                 self.dict_bindings
                     .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
                 self.dict_cache.insert(cache_key, dict_var.clone());
@@ -2208,6 +2224,74 @@ fn missing_method_field(
             _ => {}
         }
     }
+    // `Fractional`'s class defaults (BHC-BRIEF-0011): `x / y = x * recip y`
+    // and `recip x = fromInteger 1 / x`, with `*` and `fromInteger` from the
+    // `Num` superclass field.
+    if class_name.as_str() == "Fractional" {
+        let num_field = |idx: usize| -> Option<core::Expr> {
+            let num = super_fields.first()?;
+            if matches!(num, core::Expr::Lit(..)) {
+                return None; // unresolved superclass placeholder
+            }
+            let sel = Var {
+                name: Symbol::intern(&format!("$sel_{idx}")),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            Some(core::Expr::App(
+                Box::new(core::Expr::Var(sel, span)),
+                Box::new(num.clone()),
+                span,
+            ))
+        };
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let position = |m: &str| NUM_METHODS.iter().position(|n| *n == m);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        match method_name.as_str() {
+            "/" => {
+                if let (Some(recip), Some(times)) =
+                    (method(ctx, "recip"), position("*").and_then(num_field))
+                {
+                    let x = ctx.fresh_var("$frac_x", Ty::Error, span);
+                    let y = ctx.fresh_var("$frac_y", Ty::Error, span);
+                    let body = app(
+                        app(times, core::Expr::Var(x.clone(), span)),
+                        app(recip, core::Expr::Var(y.clone(), span)),
+                    );
+                    return core::Expr::Lam(
+                        x,
+                        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                        span,
+                    );
+                }
+            }
+            "recip" => {
+                if let (Some(divide), Some(from_integer)) = (
+                    method(ctx, "/"),
+                    position("fromInteger").and_then(num_field),
+                ) {
+                    let integer = Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Integer"),
+                        bhc_types::Kind::Star,
+                    ));
+                    let one = app(
+                        from_integer,
+                        core::Expr::Lit(core::Literal::Integer(1), integer, span),
+                    );
+                    let x = ctx.fresh_var("$frac_x", Ty::Error, span);
+                    let body = app(app(divide, one), core::Expr::Var(x.clone(), span));
+                    return core::Expr::Lam(x, Box::new(body), span);
+                }
+            }
+            _ => {}
+        }
+    }
     // `Num`'s class defaults, which the builtin class carries no bodies
     // for: `x - y = x + negate y`, `negate x = fromInteger 0 - x`. A
     // dictionary-passed `Num` (BHC-BRIEF-0011) reaches every slot, and an
@@ -2991,6 +3075,98 @@ pub(crate) fn builtin_num_dict(
                     core::Expr::Var(xv.clone(), span),
                 );
                 core::Expr::Lam(x.clone(), Box::new(forced(&x, xv, call)), span)
+            }
+        };
+        fields.push(field);
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    fields.into_iter().fold(tuple, app)
+}
+
+/// The `Fractional` class's own methods, in the dictionary's order (after
+/// its `Num` superclass dictionary).
+pub(crate) const FRACTIONAL_METHODS: &[&str] = &["/", "recip", "fromRational"];
+
+/// The builtin types a `Fractional` dictionary is written out for.
+pub(crate) fn builtin_fractional_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(c.name.as_str(), "Double" | "Float"))
+}
+
+/// The `Fractional` dictionary of a builtin fractional type `t`
+/// (BHC-BRIEF-0011): its `Num` dictionary, then `/`, `recip` and
+/// `fromRational`, each the builtin operation typed at `t`.
+pub(crate) fn builtin_fractional_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let rational = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Rational"),
+        bhc_types::Kind::Star,
+    ));
+    let op = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    // The machine numbers travel evaluated (see `builtin_num_dict`); a
+    // `Rational` is a heap object, forced before the conversion.
+    let bind = |x: &Var, v: Var, rhs: core::Expr| {
+        core::Expr::App(
+            Box::new(core::Expr::Lam(v, Box::new(rhs), span)),
+            Box::new(core::Expr::Var(x.clone(), span)),
+            span,
+        )
+    };
+    let mut fields = vec![builtin_num_dict(t, fresh, span)];
+    for m in FRACTIONAL_METHODS {
+        let field = match *m {
+            "/" => {
+                let x = fresh("$frac_x", Ty::Error);
+                let y = fresh("$frac_y", Ty::Error);
+                let xv = fresh("$frac_v", t.clone());
+                let yv = fresh("$frac_v", t.clone());
+                let call = app(
+                    app(
+                        op("/", Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()))),
+                        core::Expr::Var(xv.clone(), span),
+                    ),
+                    core::Expr::Var(yv.clone(), span),
+                );
+                let body = bind(&x, xv, bind(&y, yv, call));
+                core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span)
+            }
+            "recip" => {
+                let x = fresh("$frac_x", Ty::Error);
+                let xv = fresh("$frac_v", t.clone());
+                let call = app(
+                    op("recip", Ty::fun(t.clone(), t.clone())),
+                    core::Expr::Var(xv.clone(), span),
+                );
+                core::Expr::Lam(x.clone(), Box::new(bind(&x, xv, call)), span)
+            }
+            _ => {
+                let r = fresh("$frac_r", Ty::Error);
+                let rv = fresh("$frac_v", rational.clone());
+                let call = app(
+                    op("fromRational", Ty::fun(rational.clone(), t.clone())),
+                    core::Expr::Var(rv.clone(), span),
+                );
+                let body = app(
+                    app(
+                        named_var("$!", span),
+                        core::Expr::Lam(rv, Box::new(call), span),
+                    ),
+                    core::Expr::Var(r.clone(), span),
+                );
+                core::Expr::Lam(r, Box::new(body), span)
             }
         };
         fields.push(field);

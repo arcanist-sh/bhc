@@ -3252,6 +3252,54 @@ impl LowerContext {
             .map(|(_, _, v)| v.clone())
     }
 
+    /// A `class` dictionary for exactly the type variable `ty` taken through
+    /// the superclass fields of another in-scope dictionary for it: `Num a`
+    /// from `Fractional a`'s first field (BHC-BRIEF-0011). The shortest path
+    /// wins, innermost first.
+    pub(crate) fn lookup_superclass_dict_for_var_exact(
+        &self,
+        class: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let Ty::Var(want) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        let mut best: Option<(&Var, Vec<usize>)> = None;
+        for (have, args, var) in self
+            .dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+        {
+            if *have == class
+                || !matches!(args.as_slice(), [a] if matches!(
+                    self.to_signature_vars(a),
+                    Ty::Var(v) if v.id == want.id
+                ))
+            {
+                continue;
+            }
+            if let Some(path) = self.superclass_field_path(*have, class, 0) {
+                if !path.is_empty() && best.as_ref().is_none_or(|(_, b)| path.len() < b.len()) {
+                    best = Some((var, path));
+                }
+            }
+        }
+        let (var, path) = best?;
+        let mut cur = core::Expr::Var(var.clone(), span);
+        for idx in path {
+            let sel = Var {
+                name: Symbol::intern(&format!("$sel_{idx}")),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            cur = core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(cur), span);
+        }
+        Some(cur)
+    }
+
     /// The first argument of the enclosing instance's context constraint on
     /// `class_name`, when it is a type variable (`m` in `instance Monad m =>
     /// HasQuoteContext ParserState m`). Those dictionaries are registered
@@ -3593,6 +3641,19 @@ impl LowerContext {
         }
         if let Some(dict) = self.storable_dict(constraint, span) {
             return Some(dict);
+        }
+        if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(crate::dictionary::builtin_fractional_type)
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_fractional_dict(
+                    &t, &mut fresh, span,
+                ));
+            }
         }
         if constraint.class.as_str() == "Num" && crate::dictionary::num_dicts_enabled() {
             if let Some(t) = constraint
@@ -4571,8 +4632,7 @@ impl LowerContext {
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
                 && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (crate::dictionary::num_dicts_enabled()
-                && c.class.as_str() == "Num"
+            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             // Under the closure IO model the monad family is dictionary-passed
             // too (spec/BHC-BRIEF-0005): the transformers library's `lift ::
@@ -4828,8 +4888,7 @@ impl LowerContext {
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
                 && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (crate::dictionary::num_dicts_enabled()
-                && c.class.as_str() == "Num"
+            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
                 && matches!(c.args.first(), Some(Ty::Var(_))))
     }
 

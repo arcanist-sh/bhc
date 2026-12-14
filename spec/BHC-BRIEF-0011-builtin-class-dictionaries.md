@@ -225,22 +225,31 @@ there took:
   dictionary (`ClassRegistry::num_newtype_reps`).
 
 The pandoc chain (221 of 221) and the HTML writer comparison (19 of 21, as
-without it) pass with it on as well (2026-12-13). The default still stays
-off, for one gap: an UNSIGNED local function whose arithmetic is
-`Num`-constrained. The checker generalizes it (`where twice y = y + y`
-is `forall t. t -> t`) but keeps no `Num t` on its scheme, and the
-lowering has no scheme for it at all, so it cannot take its own
-dictionaries the way a signed local does. Its arithmetic then resolves
-through whatever `Num` dictionary is in scope:
+without it) pass with it on as well (2026-12-13). The default stayed
+off for one gap, closed 2026-12-14: an UNSIGNED local function whose
+arithmetic is `Num`-constrained. The checker generalized it (`where twice y
+= y + y` was `forall t. t -> t`) but kept no `Num t` on its scheme, since
+the builtin operations carry no constraint (`(+) :: a -> a -> a`), so its
+arithmetic resolved through whatever `Num` dictionary was in scope: `g ::
+Num a => a -> (a, Int); g v = (twice v, twice 3)` crashed at `twice 3`.
 
-- `g :: Num a => a -> (a, Int); g v = (twice v, twice 3)` crashes at
-  `twice 3` (the `Int` argument goes through `a`'s dictionary);
-- `pw :: Num a => a -> Int -> a; pw b k = go b k where go c j = … c *
-  go c (j - 1)` did `j`'s `Int` arithmetic through `a`'s dictionary
-  (`link_objects::imported_numeric_functions_at_several_types`).
+Now, as in GHC, the checker reads the let group's uses of the standard
+classes' operations (`TyCtxt::class_op_uses`) and, for a quantified
+variable with a `Num` use, moves its `Num`, `Eq`, `Ord` and `Show`
+constraints onto the local's scheme (out of the pending set, so defaulting
+no longer fixes it) and records the scheme (`abstract_local_num_constraints`).
+A variable that also carries another class (`Integral`, `Fractional`, …) is
+left as before, and so is a local that matches one of its variables against
+an integer literal (`isZ 0 = True`): a literal pattern is not compiled
+through the dictionary (`TyCtxt::literal_pattern_tys`). Only a binding
+written with arguments is abstracted (its lambda spans the binding): `f =
+(,10)` stays monomorphic, as the monomorphism restriction says. Each use
+of such a local emits its `Num` constraint at the instantiated type, and a
+value binding that uses one stays monomorphic too (`total = count xs + 0`,
+else `count`'s result type was never solved). The lowering abstracts such a local over its dictionaries
+as it does a signed one (`local_dict_constraints`), and at a call site a
+`Num` variable bound to the enclosing signature's own variable is not
+overridden by a literal argument's type (`sumP = go 0` had passed `Int`'s
+dictionary). Fixture `tier3_io/local_numeric_helper`.
 
-Keeping such a local monomorphic instead fixes `pw` but rejects `g`, which
-GHC accepts. The fix is GHC's: the checker keeps a generalized local's
-`Num` constraints on its scheme and records the scheme, and the lowering
-abstracts them as for a signed local (`local_dict_constraints`).
 `Fractional` and `Integral` (and `Num` as their superclass) are not started.

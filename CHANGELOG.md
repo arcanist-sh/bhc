@@ -321,6 +321,17 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- With `BHC_NUM_DICTS=1`, a local function without a signature that does
+  arithmetic on its argument (`where twice y = y + y`) used the enclosing
+  function's `Num` dictionary at every type: inside `both :: Num a => a ->
+  (a, Int)`, `twice 3` crashed. As in GHC it is now generalized over its
+  `Num` (and `Eq`, `Ord`, `Show`) constraints and each use passes its own
+  type's dictionary, and a literal argument (`sumP = go 0`) no longer fixes
+  the enclosing signature's type variable at `Int`. A binding written
+  without arguments (`f = (,10)`) stays monomorphic, as the monomorphism
+  restriction says, and so does one that uses such a function (`total =
+  count xs + 0`). A local matching a literal (`isZ 0 = True`) is compiled
+  as before.
 - A local helper with its own class constraint (`where sh :: Show b => b ->
   String`) used the enclosing function's dictionary instead of its own:
   inside `f :: Show a => a -> …`, `sh True` printed a number. It now takes

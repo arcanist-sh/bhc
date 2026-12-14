@@ -5410,10 +5410,40 @@ fn resolve_constrained_fn_dicts(
         let occ_ty = crate::context::canonical_list_spelling(&ctx.expand_type_aliases(&occ_ty));
         match_ty(&scheme_ty, &occ_ty, &mut subst);
     }
+    // A `Num`-constrained variable the occurrence binds to the enclosing
+    // signature's own (rigid) variable stays there: an argument's type does
+    // not override it. `sumP :: Num a => [a] -> a; sumP = go 0` with a
+    // generalized local `go` had `go`'s variable bound to `a`, then to the
+    // literal `0`'s `Int`, and `go` was handed `Int`'s dictionary.
+    let pinned: Vec<(bhc_types::TyVar, Ty)> = if crate::dictionary::num_dicts_enabled() {
+        user_constraints
+            .iter()
+            .filter(|c| c.class.as_str() == "Num")
+            .filter_map(|c| match c.args.first() {
+                Some(Ty::Var(x)) => match subst.get(x) {
+                    Some(Ty::Var(w))
+                        if matches!(
+                            ctx.to_signature_vars_pub(&Ty::Var(w.clone())),
+                            Ty::Var(s) if s.id != w.id
+                        ) =>
+                    {
+                        Some((x.clone(), Ty::Var(w.clone())))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (p, arg) in param_tys.iter().zip(args.iter()) {
         if let Some(at) = try_infer_arg_type(ctx, arg) {
             match_ty(p, &at, &mut subst);
         }
+    }
+    for (x, w) in pinned {
+        subst.insert(&x, w);
     }
     // Arguments alone may not pin the constrained variables — inside a
     // top-level CAF (`p1 = choice [char 'y', char 'x'] :: Parser Char`) no
@@ -15140,7 +15170,12 @@ fn lower_local_binding_rhs(
     // signature's result and parameter types and substitute what they pin.
     // Without this the constraint stays `Stream ?s ?m Char`, resolves to
     // nothing, and the value is emitted still awaiting its dictionary.
-    if let Some(ty) = expected.as_mut() {
+    //
+    // Not for a local that takes its own dictionaries: its variables are its
+    // own (`twice :: forall t. Num t => t -> t` under `g :: Num a => a -> …`
+    // is not at `a`).
+    let own_dicts = binding.sig.is_none() && !local_dict_constraints(ctx, binding).is_empty();
+    if let Some(ty) = expected.as_mut().filter(|_| !own_dicts) {
         if has_type_variables(ty) {
             if let Some(sig) = ctx.current_binding_sig().cloned() {
                 let mut candidates = Vec::new();
@@ -15209,6 +15244,20 @@ fn local_dict_constraints(
             .filter(|c| ctx.constraint_is_dict_passed(c))
             .cloned()
             .collect(),
+        // Without a signature, the scheme the checker recorded for a local
+        // function it generalized over a numeric variable (`where twice y =
+        // y + y`, `forall t. Num t => t -> t`); see the checker's
+        // `abstract_local_num_constraints`.
+        (hir::Pat::Var(_, def_id, _), None) if crate::dictionary::num_dicts_enabled() => ctx
+            .lookup_scheme(*def_id)
+            .map(|s| {
+                s.constraints
+                    .iter()
+                    .filter(|c| ctx.constraint_is_dict_passed(c))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }

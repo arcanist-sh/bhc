@@ -248,6 +248,14 @@ pub struct TyCtxt {
     /// checked once the module is solved
     /// ([`Self::check_class_ops_not_at_functions`]).
     pub(crate) class_op_uses: Vec<(&'static str, Ty, bhc_span::Span)>,
+    /// The type of each integer literal pattern, in order: a local function
+    /// matching one is not abstracted over its `Num` dictionary
+    /// (`infer::abstract_local_num_constraints`).
+    pub(crate) literal_pattern_tys: Vec<Ty>,
+    /// Local functions given `Num` constraints by
+    /// `infer::abstract_local_num_constraints`: each use emits them at its
+    /// instantiated types, as the constraints were pending before.
+    pub(crate) local_num_abstracted: rustc_hash::FxHashSet<DefId>,
     /// The source names of the module's definitions, for messages about a
     /// `DefId` (an unbound variable printed as `DefId(1234)`, #146).
     pub(crate) def_names: FxHashMap<DefId, Symbol>,
@@ -435,6 +443,8 @@ impl TyCtxt {
             numeric_conversion_defs: rustc_hash::FxHashSet::default(),
             class_op_defs: FxHashMap::default(),
             class_op_uses: Vec::new(),
+            literal_pattern_tys: Vec::new(),
+            local_num_abstracted: rustc_hash::FxHashSet::default(),
             def_names: FxHashMap::default(),
             fractional_operands: Vec::new(),
             exception_try_defs: rustc_hash::FxHashSet::default(),

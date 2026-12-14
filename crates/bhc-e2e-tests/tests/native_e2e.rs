@@ -4786,6 +4786,14 @@ fn test_tier3_local_constrained_helper_native() {
     run_native_test("tier3_io/local_constrained_helper", Profile::Default);
 }
 
+/// Local functions without signatures, generalized over a number type
+/// (`where twice y = y + y`, `sumP = go 0`): each use passes its own type's
+/// arithmetic, also with `Num` dictionaries on (spec/BHC-BRIEF-0011).
+#[test]
+fn test_tier3_local_numeric_helper_native() {
+    run_native_test("tier3_io/local_numeric_helper", Profile::Default);
+}
+
 /// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
 /// and at lists. Closure IO model only: under the eager model `Applicative`
 /// is not dictionary-passed, so `traverse` gets no dictionary.

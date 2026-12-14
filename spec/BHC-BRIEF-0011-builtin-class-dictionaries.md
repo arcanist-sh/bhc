@@ -297,3 +297,14 @@ is not dictionary-passed (`toF :: (Real r, Fractional a) => r -> a`); it
 comes with `Integral`, whose superclasses are `Real` and `Enum`. `Integral`
 (and `Real`) are not started; a user `Integral` instance's methods are not
 dispatched to even at a concrete type (`toInteger` on one crashes).
+
+At a concrete type that is fixed (2026-12-14): a user `Integral`/`Real`
+instance's methods are type-checked against their class shapes
+(`numeric_method_shape`) and dispatched to (`lower_user_numeric_method`),
+the missing ones by `Integral`'s class defaults (`quot`/`rem` from
+`quotRem`, `div`/`mod` from `divMod`, else through `Integer`), and
+`fromIntegral`/`realToFrac`/`even`/`odd`/`gcd`/`lcm` from such a type go
+through its `toInteger`/`toRational`. Fixture
+`tier2_functions/user_integral_instance`. Under the eager model a
+`let`-bound `divMod` of one is still not dispatched, nor is `^` at a user
+`Num` type (both as before).

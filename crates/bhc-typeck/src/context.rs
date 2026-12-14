@@ -13072,6 +13072,16 @@ fn numeric_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
         ("Num", "negate" | "abs" | "signum") | ("Fractional", "recip") => Some(fun(t.clone(), t)),
         ("Num", "fromInteger") => Some(fun(con("Integer"), t)),
         ("Fractional", "fromRational") => Some(fun(con("Rational"), t)),
+        // `Real` and `Integral` too: unchecked, `toInteger (M a) = toInteger
+        // a` had no type on its `toInteger` and returned the machine `Int`
+        // as the `Integer`.
+        ("Real", "toRational") => Some(fun(t, con("Rational"))),
+        ("Integral", "quot" | "rem" | "div" | "mod") => Some(fun(t.clone(), fun(t.clone(), t))),
+        ("Integral", "quotRem" | "divMod") => Some(fun(
+            t.clone(),
+            fun(t.clone(), Ty::Tuple(vec![t.clone(), t])),
+        )),
+        ("Integral", "toInteger") => Some(fun(t, con("Integer"))),
         _ => None,
     }
 }

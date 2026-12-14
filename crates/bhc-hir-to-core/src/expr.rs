@@ -2139,6 +2139,14 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
     let class = match bare {
         "+" | "-" | "*" | "negate" | "abs" | "signum" | "fromInteger" | "sum" | "product" => "Num",
         "/" | "recip" | "fromRational" => "Fractional",
+        "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" | "toInteger" => "Integral",
+        "toRational" => "Real",
+        "fromIntegral" | "realToFrac" => {
+            return lower_conversion_from_user_type(ctx, bare, def_ref.span)
+        }
+        "even" | "odd" | "gcd" | "lcm" => {
+            return lower_integral_function_at_user_type(ctx, bare, def_ref.span)
+        }
         _ => return None,
     };
     let span = def_ref.span;
@@ -2155,7 +2163,17 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
             };
             (param.as_ref().clone(), class_ty)
         }
-        result if !matches!(bare, "sum" | "product" | "fromInteger" | "fromRational") => {
+        // `quotRem`/`divMod`'s result is a pair of the class's type.
+        Ty::Tuple(halves) if matches!(bare, "quotRem" | "divMod") => match halves.as_slice() {
+            [t, _] => (t.clone(), t.clone()),
+            _ => return None,
+        },
+        result
+            if !matches!(
+                bare,
+                "sum" | "product" | "fromInteger" | "fromRational" | "toInteger" | "toRational"
+            ) =>
+        {
             (result.clone(), result.clone())
         }
         _ => return None,
@@ -2280,8 +2298,255 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
             );
             Some(core::Expr::Lam(x, Box::new(body), span))
         }
+        "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" => {
+            integral_default(ctx, &class_ty, bare, &method, span)
+        }
         _ => None,
     }
+}
+
+/// `even`/`odd`/`gcd`/`lcm` at a type the program gives its own `Integral`
+/// instance: the builtin on the values' `toInteger`s (and `gcd`/`lcm`'s
+/// result back with the type's `fromInteger`), which for a lawful instance is
+/// GHC's definition through `rem`. The builtins took the constructor for a
+/// machine number (`even (M 4)` crashed).
+fn lower_integral_function_at_user_type(
+    ctx: &mut LowerContext,
+    bare: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    let Ty::Fun(t, _) = &occurrence else {
+        return None;
+    };
+    let t = ctx.expand_type_aliases(t);
+    if !has_concrete_head(&t) || is_builtin_numeric_type(&t) {
+        return None;
+    }
+    let method_of = |ctx: &LowerContext, class: &str, m: &str| {
+        let (inst, _) = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern(class), &t)?;
+        if !numeric_instance_callable(ctx, class, inst) {
+            return None;
+        }
+        inst.methods
+            .get(&Symbol::intern(m))
+            .copied()
+            .and_then(|id| ctx.lookup_var(id).cloned())
+    };
+    let to_integer = method_of(ctx, "Integral", "toInteger")?;
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let builtin = |ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(bare),
+                id: VarId::new(0),
+                ty: ty.clone(),
+                checked_ty: ty,
+            },
+            Span::default(),
+        )
+    };
+    let x = ctx.fresh_var("$int_x", t.clone(), span);
+    let on = |v: &Var| {
+        app(
+            core::Expr::Var(to_integer.clone(), span),
+            core::Expr::Var(v.clone(), span),
+        )
+    };
+    if matches!(bare, "even" | "odd") {
+        let body = app(builtin(Ty::fun(integer, bool_ty)), on(&x));
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
+    let from_integer = method_of(ctx, "Num", "fromInteger")?;
+    let y = ctx.fresh_var("$int_y", t, span);
+    let op = builtin(Ty::fun(integer.clone(), Ty::fun(integer.clone(), integer)));
+    let body = app(
+        core::Expr::Var(from_integer, span),
+        app(app(op, on(&x)), on(&y)),
+    );
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+        span,
+    ))
+}
+
+/// `fromIntegral`/`realToFrac` from a type the program gives its own
+/// `Integral`/`Real` instance: `fromInteger . toInteger` (`fromRational .
+/// toRational`) with that instance's method. The builtins convert a machine
+/// number, and `fromIntegral (M 42) :: Double` read the constructor's
+/// address. The target's conversion is the builtin typed at it, or a
+/// dictionary's at a type variable.
+fn lower_conversion_from_user_type(
+    ctx: &mut LowerContext,
+    bare: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    let Ty::Fun(source, target) = &occurrence else {
+        return None;
+    };
+    let source = ctx.expand_type_aliases(source);
+    if !has_concrete_head(&source) || is_builtin_numeric_type(&source) {
+        return None;
+    }
+    let (class, to, from, via) = if bare == "fromIntegral" {
+        ("Integral", "toInteger", "fromInteger", "Integer")
+    } else {
+        ("Real", "toRational", "fromRational", "Rational")
+    };
+    let (inst, _) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern(class), &source)?;
+    if !numeric_instance_callable(ctx, class, inst) {
+        return None;
+    }
+    let to_method = inst
+        .methods
+        .get(&Symbol::intern(to))
+        .copied()
+        .and_then(|id| ctx.lookup_var(id).cloned())?;
+    let via_ty = Ty::Con(TyCon::new(Symbol::intern(via), Kind::Star));
+    let target = target.as_ref().clone();
+    let convert = if let Some(dict) = if bare == "fromIntegral" {
+        num_dict_at_var(ctx, &target, span)
+    } else {
+        None
+    } {
+        select_num_method(ctx, dict, from, span)?
+    } else if let Some(dict) = (bare == "realToFrac")
+        .then(|| fractional_dict_at_var(ctx, &target))
+        .flatten()
+    {
+        ctx.select_method_from_dict(
+            &dict,
+            Symbol::intern("Fractional"),
+            Symbol::intern(from),
+            span,
+        )?
+    } else if is_builtin_numeric_type(&target) {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(from),
+                id: VarId::new(0),
+                ty: Ty::fun(via_ty.clone(), target.clone()),
+                checked_ty: Ty::fun(via_ty.clone(), target.clone()),
+            },
+            Span::default(),
+        )
+    } else {
+        return None;
+    };
+    let x = ctx.fresh_var("$conv_x", source, span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = app(
+        convert,
+        app(
+            core::Expr::Var(to_method, span),
+            core::Expr::Var(x.clone(), span),
+        ),
+    );
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
+/// `Integral`'s class defaults at a user instance's type `class_ty`, for a
+/// method the instance does not define: `quot`/`rem` are `quotRem`'s halves
+/// and `div`/`mod` `divMod`'s; with neither, the operation on the values'
+/// `toInteger`s, converted back with the type's `fromInteger` (the same
+/// result for a lawful instance). `quotRem`/`divMod` pair their halves.
+fn integral_default(
+    ctx: &mut LowerContext,
+    class_ty: &Ty,
+    bare: &str,
+    method: &dyn Fn(&LowerContext, &str) -> Option<Var>,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let named = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let x = ctx.fresh_var("$int_x", class_ty.clone(), span);
+    let y = ctx.fresh_var("$int_y", class_ty.clone(), span);
+    let (xe, ye) = (
+        core::Expr::Var(x.clone(), span),
+        core::Expr::Var(y.clone(), span),
+    );
+    let lam2 = |body: core::Expr| {
+        core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(y.clone(), Box::new(body), span)),
+            span,
+        )
+    };
+    // One half of a pair method the instance defines.
+    let half = |pair: &str, first: bool| -> Option<core::Expr> {
+        let pair = method(ctx, pair)?;
+        let sel = if first { "fst" } else { "snd" };
+        Some(app(
+            named(sel, Ty::Error),
+            app(app(core::Expr::Var(pair, span), xe.clone()), ye.clone()),
+        ))
+    };
+    // The operation through `Integer`.
+    let via_integer = |ctx: &LowerContext, op: &str| -> Option<core::Expr> {
+        let to_integer = method(ctx, "toInteger")?;
+        let from_integer = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern("Num"), class_ty)
+            .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())?;
+        let int_op = named(
+            op,
+            Ty::fun(integer.clone(), Ty::fun(integer.clone(), integer.clone())),
+        );
+        let on = |v: &core::Expr| app(core::Expr::Var(to_integer.clone(), span), v.clone());
+        Some(app(
+            core::Expr::Var(from_integer, span),
+            app(app(int_op, on(&xe)), on(&ye)),
+        ))
+    };
+    let one = |ctx: &LowerContext, op: &str| -> Option<core::Expr> {
+        match op {
+            "quot" => half("quotRem", true).or_else(|| via_integer(ctx, "quot")),
+            "rem" => half("quotRem", false).or_else(|| via_integer(ctx, "rem")),
+            "div" => half("divMod", true).or_else(|| via_integer(ctx, "div")),
+            "mod" => half("divMod", false).or_else(|| via_integer(ctx, "mod")),
+            _ => None,
+        }
+    };
+    let body = match bare {
+        "quotRem" | "divMod" => {
+            let (a, b) = if bare == "quotRem" {
+                ("quot", "rem")
+            } else {
+                ("div", "mod")
+            };
+            let (first, second) = (one(ctx, a)?, one(ctx, b)?);
+            // Typed: the eager model's codegen builds an untyped pair's
+            // first field wrong (`(,M (-7))`).
+            let pair = Ty::Tuple(vec![class_ty.clone(), class_ty.clone()]);
+            let con = named(
+                "(,)",
+                Ty::fun(class_ty.clone(), Ty::fun(class_ty.clone(), pair)),
+            );
+            app(app(con, first), second)
+        }
+        op => one(ctx, op)?,
+    };
+    Some(lam2(body))
 }
 
 /// `>>`/`*>` at the list monad, as `\m k -> m >>= \_ -> k` with `>>=` typed

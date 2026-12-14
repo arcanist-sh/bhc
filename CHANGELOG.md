@@ -335,6 +335,14 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A user `Integral` or `Real` instance's methods were not used at its type:
+  `toInteger (M 7)`, `` M 47 `div` M 10 ``, `fromIntegral (M 42) :: Double`
+  and `even (M 4)` ran the builtins on the constructor (`toInteger (M 7)`
+  crashed; a newtype over `Int` only worked because it is erased). They now call the
+  instance (its method bodies are type-checked, so `toInteger a` inside
+  converts the `Int`), with `Integral`'s class defaults for the methods it
+  leaves out, and `realToFrac`, `even`, `odd`, `gcd` and `lcm` go through
+  its `toInteger`/`toRational`.
 - `sum`, `product` and `fromIntegral` at a type variable with a `Num`
   dictionary went through the builtins, which add and convert machine
   numbers, not the dictionary's methods. They now use the dictionary

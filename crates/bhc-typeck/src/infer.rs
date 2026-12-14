@@ -496,6 +496,7 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                                 *def_id,
                                 class_op_start,
                                 literal_pattern_start,
+                                &binding.rhs,
                             );
                         }
                         ctx.local_generalized_vars
@@ -1085,8 +1086,28 @@ fn abstract_local_num_constraints(
     def_id: DefId,
     class_op_start: usize,
     literal_pattern_start: usize,
+    rhs: &Expr,
 ) {
     if !crate::io_closure_mode() || !bhc_types::num_dicts_enabled() || scheme.vars.is_empty() {
+        return;
+    }
+    // A local calling a function with class constraints of its own stays as
+    // it was: those constraints leave nothing pending here, so they cannot be
+    // abstracted with the rest. pandoc's JATS reader has `toWidth c = do { …;
+    // n <- safeRead …; if n > 0 then Just n else Nothing }`, whose `n` also
+    // needs `safeRead`'s `Read`. The local itself and the locals abstracted
+    // here are fine.
+    let mut references = Vec::new();
+    crate::binding_groups::collect_expr_references(rhs, &mut references);
+    let calls_constrained = references.iter().any(|r| {
+        *r != def_id
+            && !ctx.local_num_abstracted.contains(r)
+            && ctx
+                .env
+                .lookup_def_id(*r)
+                .is_some_and(|s| !s.constraints.is_empty())
+    });
+    if calls_constrained {
         return;
     }
     let quantified: Vec<u32> = scheme.vars.iter().map(|v| v.id).collect();

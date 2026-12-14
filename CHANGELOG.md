@@ -330,8 +330,9 @@ All notable changes to BHC are recorded here. The format follows
   the enclosing signature's type variable at `Int`. A binding written
   without arguments (`f = (,10)`) stays monomorphic, as the monomorphism
   restriction says, and so does one that uses such a function (`total =
-  count xs + 0`). A local matching a literal (`isZ 0 = True`) is compiled
-  as before.
+  count xs + 0`). A local matching a literal (`isZ 0 = True`), or calling
+  a function with class constraints of its own (`n <- safeRead w`, which
+  needs `Read`), is compiled as before.
 - A local helper with its own class constraint (`where sh :: Show b => b ->
   String`) used the enclosing function's dictionary instead of its own:
   inside `f :: Show a => a -> …`, `sh True` printed a number. It now takes

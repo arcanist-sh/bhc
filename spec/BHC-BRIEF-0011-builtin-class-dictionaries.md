@@ -241,7 +241,11 @@ no longer fixes it) and records the scheme (`abstract_local_num_constraints`).
 A variable that also carries another class (`Integral`, `Fractional`, …) is
 left as before, and so is a local that matches one of its variables against
 an integer literal (`isZ 0 = True`): a literal pattern is not compiled
-through the dictionary (`TyCtxt::literal_pattern_tys`). Only a binding
+through the dictionary (`TyCtxt::literal_pattern_tys`). So is one that
+calls a function with class constraints of its own: those leave nothing
+pending, so they could not be abstracted with the rest (pandoc's JATS and
+DocBook readers' `toWidth`, whose `n <- safeRead …` also needs `Read`, failed
+in code generation). Only a binding
 written with arguments is abstracted (its lambda spans the binding): `f =
 (,10)` stays monomorphic, as the monomorphism restriction says. Each use
 of such a local emits its `Num` constraint at the instantiated type, and a

@@ -8,6 +8,18 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Added
 
+- `BHC_INT_DICTS=1` passes `Real` and `Integral` dictionaries, as in GHC
+  (spec/BHC-BRIEF-0011): an `Integral a =>` or `Real a =>` function takes
+  `a`'s dictionary, and the class methods, `fromIntegral`, `realToFrac`,
+  `toRational`, `even`, `odd`, `gcd` and `lcm` at `a` use it, as do the
+  `Num` methods and literals (its `Real` field holds `Num`) and `==`/`<`
+  (it holds `Ord`). Integer literal patterns at `a` (`collatz 1 = 0`,
+  ``case n `mod` 3 of 0 -> …``) are tested with the dictionary's `==` and
+  `fromInteger`, and a local function with one (`go acc 0 = acc`) takes its
+  own dictionaries. `half :: Integral a => a -> a` and `digits`, `gcd`,
+  `collatz` and the like work at a user type (they computed on its
+  constructor's address). A user instance gets `Integral`'s class defaults
+  for the methods it leaves out. Off by default while it is brought up.
 - `BHC_FRAC_DICTS=1` passes `Fractional` dictionaries, as in GHC
   (spec/BHC-BRIEF-0011): a `Fractional a =>` function takes `a`'s
   dictionary, its `Num` dictionary first, and `/`, `recip`, `fromRational`,

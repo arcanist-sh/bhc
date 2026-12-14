@@ -1176,6 +1176,33 @@ impl LowerContext {
         };
         self.class_registry.register_class(fractional_class);
 
+        // === Register Real and Integral (BHC-BRIEF-0011) ===
+        // Only when they are dictionary-passed: their dictionaries are
+        // `(Num, Ord, toRational)` and `(Real, quot, …, toInteger)`;
+        // `Integral`'s `Enum` superclass has no field.
+        if bhc_types::integral_dicts_enabled() {
+            let class = |name: &str, methods: &[&str], superclasses: &[&str]| ClassInfo {
+                name: Symbol::intern(name),
+                param_count: 1,
+                methods: methods.iter().map(|m| Symbol::intern(m)).collect(),
+                method_types: FxHashMap::default(),
+                superclasses: superclasses.iter().map(|c| Symbol::intern(c)).collect(),
+                superclass_params: vec![],
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            };
+            self.class_registry.register_class(class(
+                "Real",
+                crate::dictionary::REAL_METHODS,
+                &["Num", "Ord"],
+            ));
+            self.class_registry.register_class(class(
+                "Integral",
+                crate::dictionary::INTEGRAL_METHODS,
+                &["Real"],
+            ));
+        }
+
         // === Register Show class ===
         // Methods: show
         // DefIds: show is 92
@@ -3642,6 +3669,33 @@ impl LowerContext {
         if let Some(dict) = self.storable_dict(constraint, span) {
             return Some(dict);
         }
+        if matches!(constraint.class.as_str(), "Real" | "Integral")
+            && bhc_types::integral_dicts_enabled()
+        {
+            let real = constraint.class.as_str() == "Real";
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(|t| {
+                    if real {
+                        crate::dictionary::builtin_num_type(t)
+                    } else {
+                        crate::dictionary::builtin_integral_type(t)
+                    }
+                })
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                let dict = if real {
+                    crate::dictionary::builtin_real_dict(&t, &mut fresh, span)
+                } else {
+                    crate::dictionary::builtin_integral_dict(&t, &mut fresh, span)
+                };
+                if dict.is_some() {
+                    return dict;
+                }
+            }
+        }
         if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
             if let Some(t) = constraint
                 .args
@@ -3848,6 +3902,21 @@ impl LowerContext {
                     span,
                 ) {
                     return Some(superclass_expr);
+                }
+            }
+        }
+
+        // 1c. The same through several superclass levels: `Num a` inside
+        // `Integral a`'s `Real` field (BHC-BRIEF-0011), for a local such as
+        // `go` in `sumTo :: Integral a => a -> a` that takes `a`'s `Num`.
+        if bhc_types::integral_dicts_enabled() {
+            if let [want] = constraint.args.as_slice() {
+                if matches!(want, Ty::Var(_)) {
+                    if let Some(dict) =
+                        self.lookup_superclass_dict_for_var_exact(constraint.class, want, span)
+                    {
+                        return Some(dict);
+                    }
                 }
             }
         }

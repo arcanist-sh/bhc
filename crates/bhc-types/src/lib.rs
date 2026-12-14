@@ -130,13 +130,26 @@ pub fn fractional_dicts_enabled() -> bool {
     })
 }
 
+/// Whether `Real` and `Integral` constraints on a type variable are
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, while they are
+/// brought up behind `BHC_INT_DICTS=1`.
+#[must_use]
+pub fn integral_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        num_dicts_enabled() && matches!(std::env::var("BHC_INT_DICTS").as_deref(), Ok("1"))
+    })
+}
+
 /// Whether the numeric class `class` is dictionary-passed at a type
-/// variable: `Num`, and `Fractional` when [`fractional_dicts_enabled`].
+/// variable: `Num`, `Fractional` when [`fractional_dicts_enabled`], and
+/// `Real`/`Integral` when [`integral_dicts_enabled`].
 #[must_use]
 pub fn numeric_class_dict_passed(class: &str) -> bool {
     match class {
         "Num" => num_dicts_enabled(),
         "Fractional" => fractional_dicts_enabled(),
+        "Real" | "Integral" => integral_dicts_enabled(),
         _ => false,
     }
 }

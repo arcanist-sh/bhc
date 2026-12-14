@@ -1168,21 +1168,41 @@ fn abstract_local_num_constraints(
     // A local matching one of its variables against an integer literal
     // (`isZ 0 = True`, `cnt 0 = 0; cnt n = 1 + cnt (n - 1)`) stays as it
     // was: a literal pattern at a dictionary-passed type is not compiled
-    // through the dictionary.
-    let literal_pattern = ctx
-        .literal_pattern_tys
-        .get(literal_pattern_start..)
-        .unwrap_or_default()
-        .iter()
-        .any(|ty| {
-            ctx.subst
-                .apply_resolved(ty)
-                .free_vars()
-                .iter()
-                .any(|v| quantified.contains(&v.id))
-        });
+    // through the dictionary. With `Integral` dictionaries it is (the
+    // lowering's `dictionary_literal_test`), and `go acc 0 = acc` under
+    // `sumTo :: Integral a => a -> a` takes `a`'s dictionaries.
+    let literal_pattern = !bhc_types::integral_dicts_enabled()
+        && ctx
+            .literal_pattern_tys
+            .get(literal_pattern_start..)
+            .unwrap_or_default()
+            .iter()
+            .any(|ty| {
+                ctx.subst
+                    .apply_resolved(ty)
+                    .free_vars()
+                    .iter()
+                    .any(|v| quantified.contains(&v.id))
+            });
     if literal_pattern {
         return;
+    }
+    // With `Integral` dictionaries a literal pattern is compiled through
+    // `Eq`'s `==`: the variable it is at needs `Eq` (`cnt 0 = 0` is `(Eq
+    // t, Num t, Num u) => t -> u`).
+    if bhc_types::integral_dicts_enabled() {
+        let tys: Vec<Ty> = ctx
+            .literal_pattern_tys
+            .get(literal_pattern_start..)
+            .unwrap_or_default()
+            .to_vec();
+        for ty in tys {
+            if let Ty::Var(v) = ctx.subst.apply_resolved(&ty) {
+                if quantified.contains(&v.id) && !used.contains(&("Eq", v.id)) {
+                    used.push(("Eq", v.id));
+                }
+            }
+        }
     }
     numeric.retain(|id| !other.contains(id));
     if numeric.is_empty() {

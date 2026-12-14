@@ -1540,6 +1540,12 @@ fn test_tier2_fractional_dictionaries_native() {
 }
 
 #[test]
+#[ignore = "needs BHC_INT_DICTS=1 until it is the default"]
+fn test_tier2_integral_dictionaries_native() {
+    run_native_test("tier2_functions/integral_dictionaries", Profile::Default);
+}
+
+#[test]
 fn test_tier2_quantified_constraints_view_lambdas_native() {
     run_native_test(
         "tier2_functions/quantified_constraints_view_lambdas",

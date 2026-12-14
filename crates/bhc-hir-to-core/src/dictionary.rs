@@ -1057,6 +1057,41 @@ impl<'a> DictContext<'a> {
                 return Some(core::Expr::Var(dict_var, span));
             }
         }
+        if matches!(constraint.class.as_str(), "Real" | "Integral")
+            && bhc_types::integral_dicts_enabled()
+        {
+            let real = constraint.class.as_str() == "Real";
+            if let Some(t) = constraint
+                .args
+                .first()
+                .filter(|t| {
+                    if real {
+                        builtin_num_type(t)
+                    } else {
+                        builtin_integral_type(t)
+                    }
+                })
+                .cloned()
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                let dict_expr = if real {
+                    builtin_real_dict(&t, &mut fresh, span)
+                } else {
+                    builtin_integral_dict(&t, &mut fresh, span)
+                };
+                if let Some(dict_expr) = dict_expr {
+                    let dict_var = self.fresh_var(
+                        &format!("$dict{}", constraint.class.as_str()),
+                        Ty::Error,
+                        span,
+                    );
+                    self.dict_bindings
+                        .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                    self.dict_cache.insert(cache_key, dict_var.clone());
+                    return Some(core::Expr::Var(dict_var, span));
+                }
+            }
+        }
         if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
             if let Some(t) = constraint
                 .args
@@ -2292,6 +2327,98 @@ fn missing_method_field(
             _ => {}
         }
     }
+    // `Integral`'s class defaults (BHC-BRIEF-0011): `quot`/`rem` are
+    // `quotRem`'s halves and `div`/`mod` `divMod`'s; with neither, the
+    // operation on the values' `toInteger`s, back with `fromInteger` from
+    // the `Num` dictionary inside the `Real` superclass field (the same
+    // result for a lawful instance). `quotRem`/`divMod` pair their halves.
+    if class_name.as_str() == "Integral" {
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let sel = |i: usize, d: core::Expr| app(named_var(&format!("$sel_{i}"), span), d);
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let from_integer = super_fields
+            .first()
+            .filter(|real| !matches!(real, core::Expr::Lit(..)))
+            .and_then(|real| {
+                let at = NUM_METHODS.iter().position(|n| *n == "fromInteger")?;
+                Some(sel(at, sel(0, real.clone())))
+            });
+        let x = ctx.fresh_var("$int_x", Ty::Error, span);
+        let y = ctx.fresh_var("$int_y", Ty::Error, span);
+        let (xe, ye) = (
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        // `op x y` from what the instance defines.
+        let half = |ctx: &mut DictContext, op: &str| -> Option<core::Expr> {
+            if let Some(m) = method(ctx, op) {
+                return Some(app(app(m, xe.clone()), ye.clone()));
+            }
+            let (pair, first) = match op {
+                "quot" => ("quotRem", true),
+                "rem" => ("quotRem", false),
+                "div" => ("divMod", true),
+                _ => ("divMod", false),
+            };
+            if let Some(p) = method(ctx, pair) {
+                let projection = named_var(if first { "fst" } else { "snd" }, span);
+                return Some(app(projection, app(app(p, xe.clone()), ye.clone())));
+            }
+            let to_integer = method(ctx, "toInteger")?;
+            let on = |v: &core::Expr| app(to_integer.clone(), v.clone());
+            Some(app(
+                from_integer.clone()?,
+                app(app(named_var(op, span), on(&xe)), on(&ye)),
+            ))
+        };
+        let body = match method_name.as_str() {
+            op @ ("quot" | "rem" | "div" | "mod") => half(ctx, op),
+            pair @ ("quotRem" | "divMod") => {
+                let (a, b) = if pair == "quotRem" {
+                    ("quot", "rem")
+                } else {
+                    ("div", "mod")
+                };
+                // A missing half defined by its pair would loop back here.
+                let first = if method(ctx, a).is_some() {
+                    half(ctx, a)
+                } else {
+                    None
+                };
+                let second = if method(ctx, b).is_some() {
+                    half(ctx, b)
+                } else {
+                    None
+                };
+                match (first, second) {
+                    (Some(f), Some(s)) => Some(app(app(named_var("(,)", span), f), s)),
+                    _ => {
+                        // Through `Integer`, neither half being defined.
+                        let to_integer = method(ctx, "toInteger");
+                        match (to_integer, from_integer.clone()) {
+                            (Some(t), Some(fi)) => {
+                                let on = |v: &core::Expr| app(t.clone(), v.clone());
+                                let through = |op: &str| {
+                                    app(fi.clone(), app(app(named_var(op, span), on(&xe)), on(&ye)))
+                                };
+                                Some(app(app(named_var("(,)", span), through(a)), through(b)))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            return core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span);
+        }
+    }
     // `Num`'s class defaults, which the builtin class carries no bodies
     // for: `x - y = x + negate y`, `negate x = fromInteger 0 - x`. A
     // dictionary-passed `Num` (BHC-BRIEF-0011) reaches every slot, and an
@@ -3173,6 +3300,141 @@ pub(crate) fn builtin_fractional_dict(
     }
     let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
     fields.into_iter().fold(tuple, app)
+}
+
+/// The `Real` class's own method, after its `Num` and `Ord` superclass
+/// dictionaries.
+pub(crate) const REAL_METHODS: &[&str] = &["toRational"];
+
+/// The `Integral` class's own methods, in the dictionary's order (after its
+/// `Real` superclass dictionary). `Enum`, its other superclass, is not
+/// dictionary-passed and has no field.
+pub(crate) const INTEGRAL_METHODS: &[&str] = &[
+    "quot",
+    "rem",
+    "div",
+    "mod",
+    "quotRem",
+    "divMod",
+    "toInteger",
+];
+
+/// The builtin types an `Integral` dictionary is written out for.
+pub(crate) fn builtin_integral_type(ty: &Ty) -> bool {
+    builtin_num_type(ty) && !builtin_fractional_type(ty)
+}
+
+/// A unary or binary builtin operation `name` of type `ty`, as a lambda over
+/// its `arity` arguments, each bound evaluated first: with `$!` for an
+/// `Integer` (a heap object that can be a thunk), by application for the
+/// machine numbers, which travel evaluated (see `builtin_num_dict`).
+fn builtin_typed_op(
+    name: &str,
+    t: &Ty,
+    ty: Ty,
+    arity: usize,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let heap = matches!(t, Ty::Con(c) if c.name.as_str() == "Integer");
+    let params: Vec<(Var, Var)> = (0..arity)
+        .map(|_| (fresh("$int_x", Ty::Error), fresh("$int_v", t.clone())))
+        .collect();
+    let op = core::Expr::Var(
+        Var {
+            name: Symbol::intern(name),
+            id: VarId::new(0),
+            ty,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    let mut body = params
+        .iter()
+        .fold(op, |f, (_, v)| app(f, core::Expr::Var(v.clone(), span)));
+    for (x, v) in params.iter().rev() {
+        let lam = core::Expr::Lam(v.clone(), Box::new(body), span);
+        body = if heap {
+            app(
+                app(named_var("$!", span), lam),
+                core::Expr::Var(x.clone(), span),
+            )
+        } else {
+            app(lam, core::Expr::Var(x.clone(), span))
+        };
+    }
+    params
+        .into_iter()
+        .rev()
+        .fold(body, |b, (x, _)| core::Expr::Lam(x, Box::new(b), span))
+}
+
+/// The `Real` dictionary of a builtin numeric type `t` (BHC-BRIEF-0011): its
+/// `Num` dictionary, its descriptor-backed `Ord` dictionary, and
+/// `toRational` typed at `t`.
+pub(crate) fn builtin_real_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let rational = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Rational"),
+        bhc_types::Kind::Star,
+    ));
+    let num = builtin_num_dict(t, fresh, span);
+    let ord = desc_dict_expr(
+        "Ord",
+        type_desc_of(t.clone(), span),
+        &mut |n| fresh(n, Ty::Error),
+        span,
+    )?;
+    let to_rational = builtin_typed_op(
+        "toRational",
+        t,
+        Ty::fun(t.clone(), rational),
+        1,
+        fresh,
+        span,
+    );
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    Some(
+        [num, ord, to_rational]
+            .into_iter()
+            .fold(named_var("(,,)", span), app),
+    )
+}
+
+/// The `Integral` dictionary of a builtin integral type `t`
+/// (BHC-BRIEF-0011): its `Real` dictionary, then [`INTEGRAL_METHODS`], each
+/// the builtin operation typed at `t`.
+pub(crate) fn builtin_integral_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let integer = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Integer"),
+        bhc_types::Kind::Star,
+    ));
+    let mut fields = vec![builtin_real_dict(t, fresh, span)?];
+    let binary = Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()));
+    let pair = Ty::fun(
+        t.clone(),
+        Ty::fun(t.clone(), Ty::Tuple(vec![t.clone(), t.clone()])),
+    );
+    for m in INTEGRAL_METHODS {
+        fields.push(match *m {
+            "quotRem" | "divMod" => builtin_typed_op(m, t, pair.clone(), 2, fresh, span),
+            "toInteger" => {
+                builtin_typed_op(m, t, Ty::fun(t.clone(), integer.clone()), 1, fresh, span)
+            }
+            _ => builtin_typed_op(m, t, binary.clone(), 2, fresh, span),
+        });
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    Some(fields.into_iter().fold(tuple, app))
 }
 
 /// The fields of a descriptor-backed `Show` dictionary (BHC-BRIEF-0011), in

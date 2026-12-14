@@ -308,3 +308,52 @@ through its `toInteger`/`toRational`. Fixture
 `tier2_functions/user_integral_instance`. Under the eager model a
 `let`-bound `divMod` of one is still not dispatched, nor is `^` at a user
 `Num` type (both as before).
+
+### `Real` and `Integral` dictionaries: behind `BHC_INT_DICTS=1` (2026-12-15)
+
+`Real` and `Integral` are dictionary-passed at a type variable when
+`BHC_INT_DICTS=1` (with `Num`'s; `bhc_types::integral_dicts_enabled`), through
+the same `numeric_class_dict_passed` question. The lowering registers the two
+classes only then.
+
+- A `Real` dictionary is its `Num` dictionary, its `Ord` dictionary, then
+  `toRational`; an `Integral` dictionary is its `Real` dictionary, then
+  `quot`, `rem`, `div`, `mod`, `quotRem`, `divMod`, `toInteger`. `Enum`,
+  `Integral`'s other superclass, is not dictionary-passed and has no field.
+  A builtin number's are written out (`builtin_real_dict`,
+  `builtin_integral_dict`; the `Ord` field is the descriptor-backed one). A
+  user instance's missing methods are `Integral`'s class defaults (halves of
+  `quotRem`/`divMod`, or through `Integer`).
+- At a variable (`lower_integral_at_type_var`): the methods are selected from
+  the dictionary; `fromIntegral`, `even`, `odd`, `gcd` and `lcm` go through
+  its `toInteger`, `toRational`/`realToFrac` through the `Real` dictionary
+  (its own, or the `Integral` one's first field), the target's conversion
+  from its dictionary, a builtin, or its instance. `Num` methods and literals
+  reach `Num` two fields down, `==`/`<` reach `Ord` (`Real`'s second field)
+  and `Eq` inside it.
+- A subclass dictionary found for an unresolved variable is used only if it
+  is registered for that variable (or without one): `b`'s `Integral` in
+  `(Integral b, Fractional a) => …` is not `a`'s, nor is the enclosing
+  `Integral i`'s that of a local `scale x = x / 4`.
+- `resolve_dictionary` extracts a superclass through several levels
+  (`Num a` from `Integral a`), so a local abstracted over its own `Num`
+  (`go` in `sumTo :: Integral a => a -> a`) is passed `a`'s.
+- Integer literal patterns at such a variable are tested with the
+  dictionary's `==` against its `fromInteger n` (`dictionary_literal_chain`,
+  `dictionary_literal_test`): top-level clauses (`collatz 1 = 0`), case
+  expressions (``case n `mod` 3 of 0 -> …``, and the `case` a local
+  multi-clause function becomes), and literals nested in a constructor
+  pattern. A local with a literal pattern is now abstracted over its
+  dictionaries, and its pattern's variable gets an `Eq` constraint
+  (`cnt 0 = 0` is `(Eq t, Num t, Num u) => t -> u`).
+
+Fixture `tier2_functions/integral_dictionaries` (ignored unless run with the
+switch). Native e2e passes 745 of 745 with both switches (the two switched
+fixtures included) and 743 of 743 with `BHC_INT_DICTS` alone; with both, the
+pandoc chain is 221 of 221, `MDV2` relinks and runs, and the HTML writer
+comparison is 19 of 21, as without them. With them `toF :: (Real r,
+Fractional a) => r -> a` matches GHC.
+
+Open: `Enum` is not dictionary-passed (`[1 .. n]` at a user `Integral`
+type); `^`'s exponent at a user type; the eager IO model passes no numeric
+dictionaries. Next: turn `Fractional`, `Real` and `Integral` on by default.

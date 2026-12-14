@@ -149,6 +149,54 @@ pub fn lower_pat_to_alt_with_fallthrough(
                         // Wildcard: use a fresh variable
                         binders.push(binder);
                     }
+                    Pat::Lit(lit, lit_span)
+                        if literal_integer(lit).is_some()
+                            && ctx
+                                .resolved_expr_ty_opt(*lit_span)
+                                .is_some_and(|t| matches!(t, Ty::Var(_))) =>
+                    {
+                        // An integer literal at a dictionary-passed type
+                        // (BHC-BRIEF-0011): tested with its `==`.
+                        let lit_ty = ctx.resolved_expr_ty_opt(*lit_span).unwrap_or(Ty::Error);
+                        let default_rhs = fallthrough
+                            .clone()
+                            .unwrap_or_else(|| make_pattern_error(span));
+                        let test = literal_integer(lit).and_then(|n| {
+                            crate::expr::dictionary_literal_test(
+                                ctx,
+                                core::Expr::Var(binder.clone(), span),
+                                &lit_ty,
+                                n,
+                                span,
+                            )
+                        });
+                        inner_rhs = match test {
+                            Some(test) => make_if(test, inner_rhs, default_rhs, span),
+                            None => {
+                                let sub_alt = lower_pat_to_alt_with_fallthrough(
+                                    ctx,
+                                    sub_pat,
+                                    inner_rhs.clone(),
+                                    span,
+                                    fallthrough.clone(),
+                                )?;
+                                core::Expr::Case(
+                                    Box::new(core::Expr::Var(binder.clone(), span)),
+                                    vec![
+                                        sub_alt,
+                                        Alt {
+                                            con: AltCon::Default,
+                                            binders: vec![],
+                                            rhs: default_rhs,
+                                        },
+                                    ],
+                                    Ty::Error,
+                                    span,
+                                )
+                            }
+                        };
+                        binders.push(binder);
+                    }
                     _ => {
                         // Complex sub-pattern: need nested case
                         let sub_alt = lower_pat_to_alt_with_fallthrough(
@@ -1498,6 +1546,16 @@ fn tree_to_core(ctx: &mut LowerContext, tree: DecisionTree) -> LowerResult<core:
                 return Ok(make_pattern_error(span));
             }
 
+            // Integer literals at a type variable whose `Eq` and `Num` come
+            // from dictionaries (BHC-BRIEF-0011): tested with the
+            // dictionary's `==` against its `fromInteger n`, as GHC does. A
+            // machine-literal case compared a user type's value as a word:
+            // `collatz 1 = 0` at a user `Integral` type never matched.
+            if let Some(chain) = crate::expr::dictionary_literal_chain(ctx, &scrutinee, &alts, span)
+            {
+                return Ok(chain);
+            }
+
             Ok(core::Expr::Case(
                 Box::new(scrut_expr),
                 alts,
@@ -2197,7 +2255,20 @@ fn args_tuple(args: &[Var], span: Span) -> core::Expr {
 }
 
 /// Create an if expression (case on Bool).
-fn make_if(cond: core::Expr, then_br: core::Expr, else_br: core::Expr, span: Span) -> core::Expr {
+/// An integer literal pattern's value.
+fn literal_integer(lit: &hir::Lit) -> Option<i128> {
+    match lit {
+        hir::Lit::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+pub(crate) fn make_if(
+    cond: core::Expr,
+    then_br: core::Expr,
+    else_br: core::Expr,
+    span: Span,
+) -> core::Expr {
     let bool_tycon = TyCon::new(Symbol::intern("Bool"), Kind::Star);
     let true_con = DataCon {
         name: Symbol::intern("True"),

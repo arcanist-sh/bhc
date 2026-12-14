@@ -321,6 +321,11 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- The playground's evaluator knew tuples only up to five elements and none
+  of the operations a builtin `Eq` or `Ord` dictionary calls, so a program
+  passing one (a local `factorial n = if n <= 1 then 1 else …`) failed with
+  `unbound variable`. Tuples now go up to 15, as in GHC, and the dictionary
+  operations compare as the evaluator's own `==` and `compare` do.
 - With `BHC_NUM_DICTS=1`, a local function without a signature that does
   arithmetic on its argument (`where twice y = y + y`) used the enclosing
   function's `Num` dictionary at every type: inside `both :: Num a => a ->

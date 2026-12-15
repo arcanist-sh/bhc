@@ -21498,7 +21498,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// orders (`Int`, `Char`, the narrower sized integers), nor an unknown
     /// type.
     fn is_compared_key_ty(&self, ty: &Ty) -> bool {
-        if ty.free_vars().len() > 0 || matches!(ty, Ty::Error | Ty::Var(_) | Ty::Fun(..)) {
+        if !ty.free_vars().is_empty() || matches!(ty, Ty::Error | Ty::Var(_) | Ty::Fun(..)) {
             return false;
         }
         match ty {

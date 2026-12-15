@@ -573,8 +573,8 @@ pub fn emit_nat_occurs_check_error(ctx: &mut TyCtxt, var: &TyVar, n: &TyNat, spa
 ///
 /// Includes a visual diagram showing the rank difference.
 pub fn emit_shape_length_mismatch(ctx: &mut TyCtxt, s1: &TyList, s2: &TyList, span: Span) {
-    let len1 = s1.static_len().map_or(0, |n| n);
-    let len2 = s2.static_len().map_or(0, |n| n);
+    let len1 = s1.static_len().unwrap_or(0);
+    let len2 = s2.static_len().unwrap_or(0);
 
     let len1_str = s1.static_len().map_or("?".to_string(), |n| n.to_string());
     let len2_str = s2.static_len().map_or("?".to_string(), |n| n.to_string());

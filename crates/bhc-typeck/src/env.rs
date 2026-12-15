@@ -938,6 +938,57 @@ fn collect_scheme_free_vars(scheme: &Scheme, vars: &mut Vec<TyVar>) {
         }
     }
 }
+/// A strict `Data.ByteString` function's scheme with its elements as `Word8`,
+/// as in base. The schemes were written with `Int` elements (a byte is a
+/// machine word either way), so binary's `getWord8 = readN 1 B.unsafeHead`
+/// could not check against `Get Word8`. Only the element positions change:
+/// lengths, counts and indices stay `Int`. Any other scheme is unchanged.
+pub(crate) fn strict_bytestring_word8(name: &str, scheme: Scheme) -> Scheme {
+    let Some(op) = name.strip_prefix("Data.ByteString.") else {
+        return scheme;
+    };
+    let int = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Int"),
+        bhc_types::Kind::Star,
+    ));
+    let word8 = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Word8"),
+        bhc_types::Kind::Star,
+    ));
+    let is_int = |t: &Ty| *t == int;
+    let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
+    let ty = match (op, &scheme.ty) {
+        // [Int] <-> ByteString
+        ("pack", Ty::Fun(a, r)) if matches!(a.as_ref(), Ty::List(e) if is_int(e)) => {
+            fun(Ty::List(Box::new(word8)), r.as_ref().clone())
+        }
+        ("unpack", Ty::Fun(a, r)) if matches!(r.as_ref(), Ty::List(e) if is_int(e)) => {
+            fun(a.as_ref().clone(), Ty::List(Box::new(word8)))
+        }
+        // Int -> ...
+        ("singleton" | "cons" | "elem" | "notElem", Ty::Fun(a, r)) if is_int(a) => {
+            fun(word8, r.as_ref().clone())
+        }
+        // ByteString -> Int
+        ("head" | "last", Ty::Fun(a, r)) if is_int(r) => fun(a.as_ref().clone(), word8),
+        // ByteString -> Int -> ByteString
+        ("snoc", Ty::Fun(a, r)) => match r.as_ref() {
+            Ty::Fun(x, y) if is_int(x) => fun(a.as_ref().clone(), fun(word8, y.as_ref().clone())),
+            _ => return scheme,
+        },
+        // ByteString -> Int -> Int (the index stays Int)
+        ("index", Ty::Fun(a, r)) => match r.as_ref() {
+            Ty::Fun(x, y) if is_int(y) => fun(a.as_ref().clone(), fun(x.as_ref().clone(), word8)),
+            _ => return scheme,
+        },
+        _ => return scheme,
+    };
+    Scheme {
+        vars: scheme.vars,
+        constraints: scheme.constraints,
+        ty,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1549,57 +1600,5 @@ mod tests {
         // F Int Int = None (no match)
         let result = env.reduce_type_family(f, &[int_ty.clone(), int_ty]);
         assert!(result.is_none());
-    }
-}
-
-/// A strict `Data.ByteString` function's scheme with its elements as `Word8`,
-/// as in base. The schemes were written with `Int` elements (a byte is a
-/// machine word either way), so binary's `getWord8 = readN 1 B.unsafeHead`
-/// could not check against `Get Word8`. Only the element positions change:
-/// lengths, counts and indices stay `Int`. Any other scheme is unchanged.
-pub(crate) fn strict_bytestring_word8(name: &str, scheme: Scheme) -> Scheme {
-    let Some(op) = name.strip_prefix("Data.ByteString.") else {
-        return scheme;
-    };
-    let int = Ty::Con(bhc_types::TyCon::new(
-        Symbol::intern("Int"),
-        bhc_types::Kind::Star,
-    ));
-    let word8 = Ty::Con(bhc_types::TyCon::new(
-        Symbol::intern("Word8"),
-        bhc_types::Kind::Star,
-    ));
-    let is_int = |t: &Ty| *t == int;
-    let fun = |a: Ty, b: Ty| Ty::Fun(Box::new(a), Box::new(b));
-    let ty = match (op, &scheme.ty) {
-        // [Int] <-> ByteString
-        ("pack", Ty::Fun(a, r)) if matches!(a.as_ref(), Ty::List(e) if is_int(e)) => {
-            fun(Ty::List(Box::new(word8)), r.as_ref().clone())
-        }
-        ("unpack", Ty::Fun(a, r)) if matches!(r.as_ref(), Ty::List(e) if is_int(e)) => {
-            fun(a.as_ref().clone(), Ty::List(Box::new(word8)))
-        }
-        // Int -> ...
-        ("singleton" | "cons" | "elem" | "notElem", Ty::Fun(a, r)) if is_int(a) => {
-            fun(word8, r.as_ref().clone())
-        }
-        // ByteString -> Int
-        ("head" | "last", Ty::Fun(a, r)) if is_int(r) => fun(a.as_ref().clone(), word8),
-        // ByteString -> Int -> ByteString
-        ("snoc", Ty::Fun(a, r)) => match r.as_ref() {
-            Ty::Fun(x, y) if is_int(x) => fun(a.as_ref().clone(), fun(word8, y.as_ref().clone())),
-            _ => return scheme,
-        },
-        // ByteString -> Int -> Int (the index stays Int)
-        ("index", Ty::Fun(a, r)) => match r.as_ref() {
-            Ty::Fun(x, y) if is_int(y) => fun(a.as_ref().clone(), fun(x.as_ref().clone(), word8)),
-            _ => return scheme,
-        },
-        _ => return scheme,
-    };
-    Scheme {
-        vars: scheme.vars,
-        constraints: scheme.constraints,
-        ty,
     }
 }

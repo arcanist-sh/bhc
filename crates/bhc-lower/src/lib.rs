@@ -414,21 +414,6 @@ impl std::fmt::Display for LowerWarning {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_lower_error_display() {
-        let err = LowerError::UnboundVar {
-            name: "foo".to_string(),
-            span: Span::default(),
-        };
-        assert!(err.to_string().contains("unbound variable"));
-    }
-}
-
 /// GHC's comparison primops, which bhc's boxed approximation answers as an
 /// `Int`, and `build`/`augment` (`GHC.PrimOps`).
 const PRIM_COMPARISONS: &[&str] = &[
@@ -1377,4 +1362,18 @@ pub fn companion_provides(module: &str, name: &str) -> bool {
         && COMPANION_IMPORTS
             .iter()
             .any(|(builtin, _, names)| *builtin == module && names.contains(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lower_error_display() {
+        let err = LowerError::UnboundVar {
+            name: "foo".to_string(),
+            span: Span::default(),
+        };
+        assert!(err.to_string().contains("unbound variable"));
+    }
 }

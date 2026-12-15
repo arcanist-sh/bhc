@@ -13129,6 +13129,117 @@ fn builtin_value_method_shape(instance: &InstanceDef, method: Symbol) -> Option<
 
 /// The variable of `stimes`'s count in `builtin_value_method_shape`.
 const STIMES_COUNT_TYVAR: u32 = 0x7fff_5317;
+/// `ty` with every occurrence of `from` replaced by `to`.
+fn replace_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
+    if ty == from {
+        return to.clone();
+    }
+    match ty {
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(replace_ty(a, from, to)),
+            Box::new(replace_ty(b, from, to)),
+        ),
+        Ty::App(f, x) => Ty::App(
+            Box::new(replace_ty(f, from, to)),
+            Box::new(replace_ty(x, from, to)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(replace_ty(e, from, to))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| replace_ty(t, from, to)).collect()),
+        Ty::Forall(vs, b) => Ty::Forall(vs.clone(), Box::new(replace_ty(b, from, to))),
+        other => other.clone(),
+    }
+}
+
+/// `ty` with every `Map k v` an `IntMap v` and the keys `Int`.
+fn intmap_of_map(ty: &Ty) -> Ty {
+    fn keys(ty: &Ty, out: &mut Vec<Ty>) {
+        match ty {
+            Ty::App(f, v) => {
+                if let Ty::App(c, k) = f.as_ref() {
+                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
+                        out.push(k.as_ref().clone());
+                    }
+                }
+                keys(f, out);
+                keys(v, out);
+            }
+            Ty::Fun(a, b) => {
+                keys(a, out);
+                keys(b, out);
+            }
+            Ty::List(e) => keys(e, out),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| keys(t, out)),
+            _ => {}
+        }
+    }
+    fn rewrite(ty: &Ty, key_vars: &[TyVar]) -> Ty {
+        match ty {
+            Ty::Var(v) if key_vars.contains(v) => {
+                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))
+            }
+            Ty::App(f, v) => {
+                if let Ty::App(c, _) = f.as_ref() {
+                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
+                        return Ty::App(
+                            Box::new(Ty::Con(TyCon::new(
+                                Symbol::intern("IntMap"),
+                                Kind::star_to_star(),
+                            ))),
+                            Box::new(rewrite(v, key_vars)),
+                        );
+                    }
+                }
+                Ty::App(
+                    Box::new(rewrite(f, key_vars)),
+                    Box::new(rewrite(v, key_vars)),
+                )
+            }
+            Ty::Fun(a, b) => Ty::fun(rewrite(a, key_vars), rewrite(b, key_vars)),
+            Ty::List(e) => Ty::List(Box::new(rewrite(e, key_vars))),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| rewrite(t, key_vars)).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut found = Vec::new();
+    keys(ty, &mut found);
+    let key_vars: Vec<TyVar> = found
+        .into_iter()
+        .filter_map(|k| match k {
+            Ty::Var(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    rewrite(ty, &key_vars)
+}
+
+/// One-way match of an instance head type `pat` against `target`, binding
+/// the head's variables in `theta` (fundep improvement).
+fn fundep_match_one_way(pat: &Ty, target: &Ty, theta: &mut FxHashMap<u32, Ty>) -> bool {
+    match (pat, target) {
+        (Ty::Var(v), _) => match theta.get(&v.id) {
+            Some(bound) => bound == target,
+            None => {
+                theta.insert(v.id, target.clone());
+                true
+            }
+        },
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            fundep_match_one_way(f1, f2, theta) && fundep_match_one_way(a1, a2, theta)
+        }
+        (Ty::List(a), Ty::List(b)) => fundep_match_one_way(a, b, theta),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| fundep_match_one_way(x, y, theta))
+        }
+        (Ty::Prim(a), Ty::Prim(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13305,116 +13416,5 @@ mod tests {
         let user_ty = con("MyRecord", Kind::Star);
         assert!(!ctx.is_builtin_instance(Symbol::intern("Functor"), &user_ty));
         assert!(!ctx.is_builtin_instance(Symbol::intern("Foldable"), &user_ty));
-    }
-}
-
-/// `ty` with every occurrence of `from` replaced by `to`.
-fn replace_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
-    if ty == from {
-        return to.clone();
-    }
-    match ty {
-        Ty::Fun(a, b) => Ty::Fun(
-            Box::new(replace_ty(a, from, to)),
-            Box::new(replace_ty(b, from, to)),
-        ),
-        Ty::App(f, x) => Ty::App(
-            Box::new(replace_ty(f, from, to)),
-            Box::new(replace_ty(x, from, to)),
-        ),
-        Ty::List(e) => Ty::List(Box::new(replace_ty(e, from, to))),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| replace_ty(t, from, to)).collect()),
-        Ty::Forall(vs, b) => Ty::Forall(vs.clone(), Box::new(replace_ty(b, from, to))),
-        other => other.clone(),
-    }
-}
-
-/// `ty` with every `Map k v` an `IntMap v` and the keys `Int`.
-fn intmap_of_map(ty: &Ty) -> Ty {
-    fn keys(ty: &Ty, out: &mut Vec<Ty>) {
-        match ty {
-            Ty::App(f, v) => {
-                if let Ty::App(c, k) = f.as_ref() {
-                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
-                        out.push(k.as_ref().clone());
-                    }
-                }
-                keys(f, out);
-                keys(v, out);
-            }
-            Ty::Fun(a, b) => {
-                keys(a, out);
-                keys(b, out);
-            }
-            Ty::List(e) => keys(e, out),
-            Ty::Tuple(ts) => ts.iter().for_each(|t| keys(t, out)),
-            _ => {}
-        }
-    }
-    fn rewrite(ty: &Ty, key_vars: &[TyVar]) -> Ty {
-        match ty {
-            Ty::Var(v) if key_vars.contains(v) => {
-                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))
-            }
-            Ty::App(f, v) => {
-                if let Ty::App(c, _) = f.as_ref() {
-                    if matches!(c.as_ref(), Ty::Con(tc) if tc.name.as_str() == "Map") {
-                        return Ty::App(
-                            Box::new(Ty::Con(TyCon::new(
-                                Symbol::intern("IntMap"),
-                                Kind::star_to_star(),
-                            ))),
-                            Box::new(rewrite(v, key_vars)),
-                        );
-                    }
-                }
-                Ty::App(
-                    Box::new(rewrite(f, key_vars)),
-                    Box::new(rewrite(v, key_vars)),
-                )
-            }
-            Ty::Fun(a, b) => Ty::fun(rewrite(a, key_vars), rewrite(b, key_vars)),
-            Ty::List(e) => Ty::List(Box::new(rewrite(e, key_vars))),
-            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| rewrite(t, key_vars)).collect()),
-            other => other.clone(),
-        }
-    }
-    let mut found = Vec::new();
-    keys(ty, &mut found);
-    let key_vars: Vec<TyVar> = found
-        .into_iter()
-        .filter_map(|k| match k {
-            Ty::Var(v) => Some(v),
-            _ => None,
-        })
-        .collect();
-    rewrite(ty, &key_vars)
-}
-
-/// One-way match of an instance head type `pat` against `target`, binding
-/// the head's variables in `theta` (fundep improvement).
-fn fundep_match_one_way(pat: &Ty, target: &Ty, theta: &mut FxHashMap<u32, Ty>) -> bool {
-    match (pat, target) {
-        (Ty::Var(v), _) => match theta.get(&v.id) {
-            Some(bound) => bound == target,
-            None => {
-                theta.insert(v.id, target.clone());
-                true
-            }
-        },
-        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
-        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
-            fundep_match_one_way(f1, f2, theta) && fundep_match_one_way(a1, a2, theta)
-        }
-        (Ty::List(a), Ty::List(b)) => fundep_match_one_way(a, b, theta),
-        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| fundep_match_one_way(x, y, theta))
-        }
-        (Ty::Prim(a), Ty::Prim(b)) => a == b,
-        _ => false,
     }
 }

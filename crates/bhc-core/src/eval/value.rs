@@ -868,6 +868,13 @@ pub enum PrimOp {
     // Seq (for strict evaluation)
     /// Evaluate first arg to WHNF, return second.
     Seq,
+    /// Strict application (`$!`): evaluate the argument to WHNF, then apply
+    /// the function. The builtin `Num` dictionaries' methods use it.
+    StrictApply,
+    /// `fromInteger`: an `Integer` that fits a machine word becomes an `Int`
+    /// (the evaluator is untyped; the builtin `Num` dictionaries' literals
+    /// arrive through it).
+    FromInteger,
 
     // Error
     /// Throw an error.
@@ -1896,6 +1903,7 @@ impl PrimOp {
             | Self::DoubleToInt
             | Self::CharToInt
             | Self::IntToChar
+            | Self::FromInteger
             | Self::Error
             | Self::UArrayFromList
             | Self::UArrayToList
@@ -2374,6 +2382,8 @@ impl PrimOp {
             "ord" | "ord#" => Some(Self::CharToInt),
             "chr" | "chr#" => Some(Self::IntToChar),
             "seq" => Some(Self::Seq),
+            "$!" => Some(Self::StrictApply),
+            "fromInteger" => Some(Self::FromInteger),
             "error" => Some(Self::Error),
             // UArray operations
             "uarrayFromList" | "fromList" => Some(Self::UArrayFromList),

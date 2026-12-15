@@ -1034,7 +1034,6 @@ impl<'src> Parser<'src> {
                     // e.g. `(W a) <> (W b) = rhs`. Speculatively parse the
                     // parenthesized pattern; if an infix variable operator
                     // follows, it is the latter (otherwise, a pattern binding).
-                    let saved = self.pos;
                     if let Ok(left_pat) = self.parse_pattern() {
                         if self.is_infix_var_op_start() {
                             return self.finish_infix_op_def(start, doc.clone(), left_pat);

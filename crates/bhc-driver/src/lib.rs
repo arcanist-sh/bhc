@@ -2294,6 +2294,7 @@ impl Compiler {
     /// so importing modules can specialize its polymorphic-monad bodies at a
     /// concrete monad (cross-module monomorphization). Best-effort: a failure
     /// just means cross-module specialization will not fire for this module.
+    #[allow(clippy::too_many_arguments)]
     fn write_core_sidecar(
         &self,
         hidir: Option<&Utf8Path>,

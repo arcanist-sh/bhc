@@ -9416,20 +9416,6 @@ pub(crate) fn canonical_list_spelling(ty: &Ty) -> Ty {
         other => other.clone(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_fresh_var() {
-        let mut ctx = LowerContext::new();
-        let v1 = ctx.fresh_var("x", Ty::Error, Span::default());
-        let v2 = ctx.fresh_var("x", Ty::Error, Span::default());
-        assert_ne!(v1.id, v2.id);
-    }
-}
-
 /// The methods of `Storable`, in its dictionary's order.
 pub(crate) const STORABLE_METHODS: &[&str] = &[
     "sizeOf",
@@ -9450,5 +9436,18 @@ fn mentions_generic_rep(ty: &Ty) -> bool {
         Ty::List(x) => mentions_generic_rep(x),
         Ty::Tuple(xs) => xs.iter().any(mentions_generic_rep),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fresh_var() {
+        let mut ctx = LowerContext::new();
+        let v1 = ctx.fresh_var("x", Ty::Error, Span::default());
+        let v2 = ctx.fresh_var("x", Ty::Error, Span::default());
+        assert_ne!(v1.id, v2.id);
     }
 }

@@ -1715,6 +1715,17 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     }
     None
 }
+/// The number of fields of a GADT constructor: the arguments of its
+/// signature, under any `forall` and context.
+fn gadt_con_arity(ty: &ast::Type) -> usize {
+    match ty {
+        ast::Type::Forall(_, inner, _)
+        | ast::Type::Constrained(_, inner, _)
+        | ast::Type::Paren(inner, _) => gadt_con_arity(inner),
+        ast::Type::Fun(_, rest, _) => 1 + gadt_con_arity(rest),
+        _ => 0,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1768,17 +1779,5 @@ mod tests {
 
         exports.values.insert(Symbol::intern("foo"), DefId::new(0));
         assert!(!exports.is_empty());
-    }
-}
-
-/// The number of fields of a GADT constructor: the arguments of its
-/// signature, under any `forall` and context.
-fn gadt_con_arity(ty: &ast::Type) -> usize {
-    match ty {
-        ast::Type::Forall(_, inner, _)
-        | ast::Type::Constrained(_, inner, _)
-        | ast::Type::Paren(inner, _) => gadt_con_arity(inner),
-        ast::Type::Fun(_, rest, _) => 1 + gadt_con_arity(rest),
-        _ => 0,
     }
 }

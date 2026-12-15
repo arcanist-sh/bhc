@@ -2593,418 +2593,6 @@ fn type_name(ty: &Ty) -> String {
         _ => "Unknown".to_string(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bhc_types::{types_match, TyCon};
-
-    #[test]
-    fn test_types_match_simple() {
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
-
-        // Same types match with empty substitution
-        assert!(types_match(&int_ty, &int_ty).is_some());
-        // Different types don't match
-        assert!(types_match(&int_ty, &bool_ty).is_none());
-    }
-
-    #[test]
-    fn test_class_registry() {
-        let mut registry = ClassRegistry::new();
-
-        // Register Eq class
-        let eq_class = ClassInfo {
-            name: Symbol::intern("Eq"),
-            param_count: 1,
-            methods: vec![Symbol::intern("=="), Symbol::intern("/=")],
-            method_types: FxHashMap::default(),
-            superclasses: vec![],
-            superclass_params: vec![],
-            defaults: FxHashMap::default(),
-            assoc_types: vec![],
-        };
-        registry.register_class(eq_class);
-
-        // Register Eq Int instance
-        let mut methods = FxHashMap::default();
-        methods.insert(Symbol::intern("=="), DefId::new(100));
-        methods.insert(Symbol::intern("/="), DefId::new(101));
-
-        let eq_int = InstanceInfo {
-            class: Symbol::intern("Eq"),
-            instance_types: vec![Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))],
-            methods,
-            superclass_instances: vec![],
-            assoc_type_impls: FxHashMap::default(),
-            instance_constraints: vec![],
-        };
-        registry.register_instance(eq_int);
-
-        // Test lookup
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let result = registry.resolve_instance(Symbol::intern("Eq"), &int_ty);
-        assert!(result.is_some());
-        let (instance, subst) = result.unwrap();
-        assert_eq!(instance.class, Symbol::intern("Eq"));
-        // For concrete type matching, substitution should be empty
-        assert!(subst.is_empty());
-
-        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
-        let no_instance = registry.resolve_instance(Symbol::intern("Eq"), &bool_ty);
-        assert!(no_instance.is_none());
-    }
-
-    #[test]
-    fn test_multi_param_type_class() {
-        let mut registry = ClassRegistry::new();
-
-        // Register Convert class (multi-parameter: class Convert a b where convert :: a -> b)
-        let convert_class = ClassInfo {
-            name: Symbol::intern("Convert"),
-            param_count: 2,
-            methods: vec![Symbol::intern("convert")],
-            method_types: FxHashMap::default(),
-            superclasses: vec![],
-            superclass_params: vec![],
-            defaults: FxHashMap::default(),
-            assoc_types: vec![],
-        };
-        registry.register_class(convert_class);
-
-        // Register instance Convert Int String
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
-
-        let mut methods = FxHashMap::default();
-        methods.insert(Symbol::intern("convert"), DefId::new(200));
-
-        let convert_int_string = InstanceInfo::new_multi(
-            Symbol::intern("Convert"),
-            vec![int_ty.clone(), string_ty.clone()],
-            methods.clone(),
-        );
-        registry.register_instance(convert_int_string);
-
-        // Register instance Convert Int Bool
-        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
-        methods.insert(Symbol::intern("convert"), DefId::new(201));
-
-        let convert_int_bool = InstanceInfo::new_multi(
-            Symbol::intern("Convert"),
-            vec![int_ty.clone(), bool_ty.clone()],
-            methods,
-        );
-        registry.register_instance(convert_int_bool);
-
-        // Test multi-param lookup: Convert Int String should resolve
-        let result = registry.resolve_instance_multi(
-            Symbol::intern("Convert"),
-            &[int_ty.clone(), string_ty.clone()],
-        );
-        assert!(result.is_some());
-        let (instance, _subst) = result.unwrap();
-        assert_eq!(instance.instance_types.len(), 2);
-
-        // Test multi-param lookup: Convert Int Bool should resolve
-        let result2 = registry.resolve_instance_multi(
-            Symbol::intern("Convert"),
-            &[int_ty.clone(), bool_ty.clone()],
-        );
-        assert!(result2.is_some());
-
-        // Test multi-param lookup: Convert String Int should NOT resolve
-        let no_instance = registry.resolve_instance_multi(
-            Symbol::intern("Convert"),
-            &[string_ty.clone(), int_ty.clone()],
-        );
-        assert!(no_instance.is_none());
-
-        // Test that wrong number of args fails
-        let wrong_arity = registry.resolve_instance_multi(
-            Symbol::intern("Convert"),
-            std::slice::from_ref(&int_ty), // Only one arg instead of two
-        );
-        assert!(wrong_arity.is_none());
-    }
-
-    #[test]
-    fn test_types_match_multi() {
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
-        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
-
-        // Same types match (returns Some with empty substitution)
-        let result = types_match_multi(
-            &[int_ty.clone(), string_ty.clone()],
-            &[int_ty.clone(), string_ty.clone()],
-        );
-        assert!(result.is_some());
-        assert!(result.unwrap().is_empty());
-
-        // Different types don't match
-        assert!(types_match_multi(
-            &[int_ty.clone(), string_ty.clone()],
-            &[int_ty.clone(), bool_ty.clone()]
-        )
-        .is_none());
-
-        // Different lengths don't match
-        assert!(types_match_multi(
-            &[int_ty.clone(), string_ty.clone()],
-            std::slice::from_ref(&int_ty)
-        )
-        .is_none());
-
-        // Empty matches empty
-        assert!(types_match_multi(&[], &[]).is_some());
-    }
-
-    #[test]
-    fn test_instance_info_constructors() {
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
-        let methods = FxHashMap::default();
-
-        // Test single constructor
-        let single =
-            InstanceInfo::new_single(Symbol::intern("Eq"), int_ty.clone(), methods.clone());
-        assert_eq!(single.instance_types.len(), 1);
-        assert!(single.first_type().is_some());
-
-        // Test multi constructor
-        let multi = InstanceInfo::new_multi(
-            Symbol::intern("Convert"),
-            vec![int_ty.clone(), string_ty.clone()],
-            methods,
-        );
-        assert_eq!(multi.instance_types.len(), 2);
-        assert!(multi.first_type().is_some());
-    }
-
-    #[test]
-    fn test_associated_types() {
-        let mut registry = ClassRegistry::new();
-
-        // Create a class with an associated type:
-        // class Container c where
-        //   type Element c
-        //   empty :: c
-        //   insert :: Element c -> c -> c
-        let container_class = ClassInfo {
-            name: Symbol::intern("Container"),
-            param_count: 1,
-            methods: vec![Symbol::intern("empty"), Symbol::intern("insert")],
-            method_types: FxHashMap::default(),
-            superclasses: vec![],
-            superclass_params: vec![],
-            defaults: FxHashMap::default(),
-            assoc_types: vec![AssocTypeInfo {
-                name: Symbol::intern("Element"),
-                params: vec![],
-                kind: Kind::Star,
-                default: None,
-            }],
-        };
-        registry.register_class(container_class);
-
-        // Register instance Container [a] where type Element [a] = a
-        let a_tyvar = bhc_types::TyVar::new_star(0);
-        let list_a = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(Ty::Var(a_tyvar.clone())),
-        );
-
-        let a_ty = Ty::Var(a_tyvar);
-
-        let mut methods = FxHashMap::default();
-        methods.insert(Symbol::intern("empty"), DefId::new(500));
-        methods.insert(Symbol::intern("insert"), DefId::new(501));
-
-        let mut assoc_impls = FxHashMap::default();
-        assoc_impls.insert(Symbol::intern("Element"), a_ty.clone());
-
-        let list_instance = InstanceInfo {
-            class: Symbol::intern("Container"),
-            instance_types: vec![list_a.clone()],
-            methods,
-            superclass_instances: vec![],
-            assoc_type_impls: assoc_impls,
-            instance_constraints: vec![],
-        };
-        registry.register_instance(list_instance);
-
-        // Test associated type lookup
-        let assoc_types = registry.class_assoc_types(Symbol::intern("Container"));
-        assert_eq!(assoc_types.len(), 1);
-        assert_eq!(assoc_types[0], Symbol::intern("Element"));
-
-        // Test lookup_assoc_type_class
-        let class_name = registry.lookup_assoc_type_class(Symbol::intern("Element"));
-        assert_eq!(class_name, Some(Symbol::intern("Container")));
-
-        // Test lookup_assoc_type
-        let assoc_info = registry.lookup_assoc_type(Symbol::intern("Element"));
-        assert!(assoc_info.is_some());
-        assert_eq!(assoc_info.unwrap().name, Symbol::intern("Element"));
-
-        // Test that non-existent associated types return None
-        let no_assoc = registry.lookup_assoc_type(Symbol::intern("NotAnAssocType"));
-        assert!(no_assoc.is_none());
-    }
-
-    #[test]
-    fn test_polymorphic_instance_matching() {
-        let mut registry = ClassRegistry::new();
-
-        // Register Eq class
-        let eq_class = ClassInfo {
-            name: Symbol::intern("Eq"),
-            param_count: 1,
-            methods: vec![Symbol::intern("==")],
-            method_types: FxHashMap::default(),
-            superclasses: vec![],
-            superclass_params: vec![],
-            defaults: FxHashMap::default(),
-            assoc_types: vec![],
-        };
-        registry.register_class(eq_class);
-
-        // Register a polymorphic instance: instance Eq a => Eq [a]
-        // This means: if we have Eq a, we can derive Eq [a]
-        let a_tyvar = bhc_types::TyVar::new_star(0);
-        let a_ty = Ty::Var(a_tyvar.clone());
-
-        // [a] type = List applied to a
-        let list_a = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(a_ty.clone()),
-        );
-
-        let mut methods = FxHashMap::default();
-        methods.insert(Symbol::intern("=="), DefId::new(100));
-
-        let eq_list_instance = InstanceInfo {
-            class: Symbol::intern("Eq"),
-            instance_types: vec![list_a.clone()],
-            methods,
-            // Superclass instance: the Eq a constraint gets stored here as just `a`
-            // When we match Eq [Int], we substitute a -> Int to get Eq Int
-            superclass_instances: vec![a_ty.clone()],
-            assoc_type_impls: FxHashMap::default(),
-            instance_constraints: vec![],
-        };
-        registry.register_instance(eq_list_instance);
-
-        // Now try to resolve Eq [Int]
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let list_int = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(int_ty.clone()),
-        );
-
-        let result = registry.resolve_instance(Symbol::intern("Eq"), &list_int);
-        assert!(result.is_some(), "Should find Eq [Int] via Eq [a] instance");
-
-        let (instance, subst) = result.unwrap();
-        assert_eq!(instance.class, Symbol::intern("Eq"));
-
-        // The substitution should map type variable 'a' (id=0) to Int
-        assert!(!subst.is_empty(), "Substitution should not be empty");
-
-        // Apply the substitution to the superclass instance type
-        // This should give us Int (the type for the Eq a constraint)
-        let superclass_ty = &instance.superclass_instances[0];
-        let concrete_superclass_ty = subst.apply(superclass_ty);
-
-        // The concrete superclass type should be Int
-        match &concrete_superclass_ty {
-            Ty::Con(c) => assert_eq!(c.name, Symbol::intern("Int")),
-            _ => panic!("Expected Int type, got {:?}", concrete_superclass_ty),
-        }
-    }
-
-    #[test]
-    fn test_polymorphic_multi_param_instance() {
-        let mut registry = ClassRegistry::new();
-
-        // Register a multi-param class: class Convert a b where convert :: a -> b
-        let convert_class = ClassInfo {
-            name: Symbol::intern("Convert"),
-            param_count: 2,
-            methods: vec![Symbol::intern("convert")],
-            method_types: FxHashMap::default(),
-            superclasses: vec![],
-            superclass_params: vec![],
-            defaults: FxHashMap::default(),
-            assoc_types: vec![],
-        };
-        registry.register_class(convert_class);
-
-        // Register a polymorphic instance: instance Convert a [a]
-        // This converts any type to a singleton list
-        let a_tyvar = bhc_types::TyVar::new_star(0);
-        let a_ty = Ty::Var(a_tyvar.clone());
-
-        let list_a = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(a_ty.clone()),
-        );
-
-        let mut methods = FxHashMap::default();
-        methods.insert(Symbol::intern("convert"), DefId::new(200));
-
-        let convert_a_lista = InstanceInfo::new_multi(
-            Symbol::intern("Convert"),
-            vec![a_ty.clone(), list_a.clone()],
-            methods,
-        );
-        registry.register_instance(convert_a_lista);
-
-        // Try to resolve Convert Int [Int]
-        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
-        let list_int = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(int_ty.clone()),
-        );
-
-        let result = registry.resolve_instance_multi(
-            Symbol::intern("Convert"),
-            &[int_ty.clone(), list_int.clone()],
-        );
-        assert!(
-            result.is_some(),
-            "Should find Convert Int [Int] via Convert a [a]"
-        );
-
-        let (instance, subst) = result.unwrap();
-        assert_eq!(instance.class, Symbol::intern("Convert"));
-        assert!(!subst.is_empty(), "Substitution should map a -> Int");
-
-        // Apply substitution to 'a' should give Int
-        let applied = subst.apply(&a_ty);
-        match &applied {
-            Ty::Con(c) => assert_eq!(c.name, Symbol::intern("Int")),
-            _ => panic!("Expected Int, got {:?}", applied),
-        }
-
-        // Try to resolve Convert Int [Bool] - should NOT match
-        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
-        let list_bool = Ty::App(
-            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
-            Box::new(bool_ty.clone()),
-        );
-
-        let no_match = registry
-            .resolve_instance_multi(Symbol::intern("Convert"), &[int_ty.clone(), list_bool]);
-        assert!(
-            no_match.is_none(),
-            "Convert Int [Bool] should NOT match Convert a [a]"
-        );
-    }
-}
-
 /// `ty` with each `Rep T …` replaced by `T`'s generic representation: its
 /// `Generic` instance's `Rep`, the instance head's variables replaced by
 /// `T`'s arguments (BHC-BRIEF-0010). A dictionary at `GDefault (Rep T)` is
@@ -3871,4 +3459,415 @@ pub(crate) fn typeable_rep(
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bhc_types::{types_match, TyCon};
+
+    #[test]
+    fn test_types_match_simple() {
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+
+        // Same types match with empty substitution
+        assert!(types_match(&int_ty, &int_ty).is_some());
+        // Different types don't match
+        assert!(types_match(&int_ty, &bool_ty).is_none());
+    }
+
+    #[test]
+    fn test_class_registry() {
+        let mut registry = ClassRegistry::new();
+
+        // Register Eq class
+        let eq_class = ClassInfo {
+            name: Symbol::intern("Eq"),
+            param_count: 1,
+            methods: vec![Symbol::intern("=="), Symbol::intern("/=")],
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        registry.register_class(eq_class);
+
+        // Register Eq Int instance
+        let mut methods = FxHashMap::default();
+        methods.insert(Symbol::intern("=="), DefId::new(100));
+        methods.insert(Symbol::intern("/="), DefId::new(101));
+
+        let eq_int = InstanceInfo {
+            class: Symbol::intern("Eq"),
+            instance_types: vec![Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))],
+            methods,
+            superclass_instances: vec![],
+            assoc_type_impls: FxHashMap::default(),
+            instance_constraints: vec![],
+        };
+        registry.register_instance(eq_int);
+
+        // Test lookup
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let result = registry.resolve_instance(Symbol::intern("Eq"), &int_ty);
+        assert!(result.is_some());
+        let (instance, subst) = result.unwrap();
+        assert_eq!(instance.class, Symbol::intern("Eq"));
+        // For concrete type matching, substitution should be empty
+        assert!(subst.is_empty());
+
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+        let no_instance = registry.resolve_instance(Symbol::intern("Eq"), &bool_ty);
+        assert!(no_instance.is_none());
+    }
+
+    #[test]
+    fn test_multi_param_type_class() {
+        let mut registry = ClassRegistry::new();
+
+        // Register Convert class (multi-parameter: class Convert a b where convert :: a -> b)
+        let convert_class = ClassInfo {
+            name: Symbol::intern("Convert"),
+            param_count: 2,
+            methods: vec![Symbol::intern("convert")],
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        registry.register_class(convert_class);
+
+        // Register instance Convert Int String
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
+
+        let mut methods = FxHashMap::default();
+        methods.insert(Symbol::intern("convert"), DefId::new(200));
+
+        let convert_int_string = InstanceInfo::new_multi(
+            Symbol::intern("Convert"),
+            vec![int_ty.clone(), string_ty.clone()],
+            methods.clone(),
+        );
+        registry.register_instance(convert_int_string);
+
+        // Register instance Convert Int Bool
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+        methods.insert(Symbol::intern("convert"), DefId::new(201));
+
+        let convert_int_bool = InstanceInfo::new_multi(
+            Symbol::intern("Convert"),
+            vec![int_ty.clone(), bool_ty.clone()],
+            methods,
+        );
+        registry.register_instance(convert_int_bool);
+
+        // Test multi-param lookup: Convert Int String should resolve
+        let result = registry.resolve_instance_multi(
+            Symbol::intern("Convert"),
+            &[int_ty.clone(), string_ty.clone()],
+        );
+        assert!(result.is_some());
+        let (instance, _subst) = result.unwrap();
+        assert_eq!(instance.instance_types.len(), 2);
+
+        // Test multi-param lookup: Convert Int Bool should resolve
+        let result2 = registry.resolve_instance_multi(
+            Symbol::intern("Convert"),
+            &[int_ty.clone(), bool_ty.clone()],
+        );
+        assert!(result2.is_some());
+
+        // Test multi-param lookup: Convert String Int should NOT resolve
+        let no_instance = registry.resolve_instance_multi(
+            Symbol::intern("Convert"),
+            &[string_ty.clone(), int_ty.clone()],
+        );
+        assert!(no_instance.is_none());
+
+        // Test that wrong number of args fails
+        let wrong_arity = registry.resolve_instance_multi(
+            Symbol::intern("Convert"),
+            std::slice::from_ref(&int_ty), // Only one arg instead of two
+        );
+        assert!(wrong_arity.is_none());
+    }
+
+    #[test]
+    fn test_types_match_multi() {
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+
+        // Same types match (returns Some with empty substitution)
+        let result = types_match_multi(
+            &[int_ty.clone(), string_ty.clone()],
+            &[int_ty.clone(), string_ty.clone()],
+        );
+        assert!(result.is_some());
+        assert!(result.unwrap().is_empty());
+
+        // Different types don't match
+        assert!(types_match_multi(
+            &[int_ty.clone(), string_ty.clone()],
+            &[int_ty.clone(), bool_ty.clone()]
+        )
+        .is_none());
+
+        // Different lengths don't match
+        assert!(types_match_multi(
+            &[int_ty.clone(), string_ty.clone()],
+            std::slice::from_ref(&int_ty)
+        )
+        .is_none());
+
+        // Empty matches empty
+        assert!(types_match_multi(&[], &[]).is_some());
+    }
+
+    #[test]
+    fn test_instance_info_constructors() {
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let string_ty = Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star));
+        let methods = FxHashMap::default();
+
+        // Test single constructor
+        let single =
+            InstanceInfo::new_single(Symbol::intern("Eq"), int_ty.clone(), methods.clone());
+        assert_eq!(single.instance_types.len(), 1);
+        assert!(single.first_type().is_some());
+
+        // Test multi constructor
+        let multi = InstanceInfo::new_multi(
+            Symbol::intern("Convert"),
+            vec![int_ty.clone(), string_ty.clone()],
+            methods,
+        );
+        assert_eq!(multi.instance_types.len(), 2);
+        assert!(multi.first_type().is_some());
+    }
+
+    #[test]
+    fn test_associated_types() {
+        let mut registry = ClassRegistry::new();
+
+        // Create a class with an associated type:
+        // class Container c where
+        //   type Element c
+        //   empty :: c
+        //   insert :: Element c -> c -> c
+        let container_class = ClassInfo {
+            name: Symbol::intern("Container"),
+            param_count: 1,
+            methods: vec![Symbol::intern("empty"), Symbol::intern("insert")],
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![AssocTypeInfo {
+                name: Symbol::intern("Element"),
+                params: vec![],
+                kind: Kind::Star,
+                default: None,
+            }],
+        };
+        registry.register_class(container_class);
+
+        // Register instance Container [a] where type Element [a] = a
+        let a_tyvar = bhc_types::TyVar::new_star(0);
+        let list_a = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(Ty::Var(a_tyvar.clone())),
+        );
+
+        let a_ty = Ty::Var(a_tyvar);
+
+        let mut methods = FxHashMap::default();
+        methods.insert(Symbol::intern("empty"), DefId::new(500));
+        methods.insert(Symbol::intern("insert"), DefId::new(501));
+
+        let mut assoc_impls = FxHashMap::default();
+        assoc_impls.insert(Symbol::intern("Element"), a_ty.clone());
+
+        let list_instance = InstanceInfo {
+            class: Symbol::intern("Container"),
+            instance_types: vec![list_a.clone()],
+            methods,
+            superclass_instances: vec![],
+            assoc_type_impls: assoc_impls,
+            instance_constraints: vec![],
+        };
+        registry.register_instance(list_instance);
+
+        // Test associated type lookup
+        let assoc_types = registry.class_assoc_types(Symbol::intern("Container"));
+        assert_eq!(assoc_types.len(), 1);
+        assert_eq!(assoc_types[0], Symbol::intern("Element"));
+
+        // Test lookup_assoc_type_class
+        let class_name = registry.lookup_assoc_type_class(Symbol::intern("Element"));
+        assert_eq!(class_name, Some(Symbol::intern("Container")));
+
+        // Test lookup_assoc_type
+        let assoc_info = registry.lookup_assoc_type(Symbol::intern("Element"));
+        assert!(assoc_info.is_some());
+        assert_eq!(assoc_info.unwrap().name, Symbol::intern("Element"));
+
+        // Test that non-existent associated types return None
+        let no_assoc = registry.lookup_assoc_type(Symbol::intern("NotAnAssocType"));
+        assert!(no_assoc.is_none());
+    }
+
+    #[test]
+    fn test_polymorphic_instance_matching() {
+        let mut registry = ClassRegistry::new();
+
+        // Register Eq class
+        let eq_class = ClassInfo {
+            name: Symbol::intern("Eq"),
+            param_count: 1,
+            methods: vec![Symbol::intern("==")],
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        registry.register_class(eq_class);
+
+        // Register a polymorphic instance: instance Eq a => Eq [a]
+        // This means: if we have Eq a, we can derive Eq [a]
+        let a_tyvar = bhc_types::TyVar::new_star(0);
+        let a_ty = Ty::Var(a_tyvar.clone());
+
+        // [a] type = List applied to a
+        let list_a = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(a_ty.clone()),
+        );
+
+        let mut methods = FxHashMap::default();
+        methods.insert(Symbol::intern("=="), DefId::new(100));
+
+        let eq_list_instance = InstanceInfo {
+            class: Symbol::intern("Eq"),
+            instance_types: vec![list_a.clone()],
+            methods,
+            // Superclass instance: the Eq a constraint gets stored here as just `a`
+            // When we match Eq [Int], we substitute a -> Int to get Eq Int
+            superclass_instances: vec![a_ty.clone()],
+            assoc_type_impls: FxHashMap::default(),
+            instance_constraints: vec![],
+        };
+        registry.register_instance(eq_list_instance);
+
+        // Now try to resolve Eq [Int]
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let list_int = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(int_ty.clone()),
+        );
+
+        let result = registry.resolve_instance(Symbol::intern("Eq"), &list_int);
+        assert!(result.is_some(), "Should find Eq [Int] via Eq [a] instance");
+
+        let (instance, subst) = result.unwrap();
+        assert_eq!(instance.class, Symbol::intern("Eq"));
+
+        // The substitution should map type variable 'a' (id=0) to Int
+        assert!(!subst.is_empty(), "Substitution should not be empty");
+
+        // Apply the substitution to the superclass instance type
+        // This should give us Int (the type for the Eq a constraint)
+        let superclass_ty = &instance.superclass_instances[0];
+        let concrete_superclass_ty = subst.apply(superclass_ty);
+
+        // The concrete superclass type should be Int
+        match &concrete_superclass_ty {
+            Ty::Con(c) => assert_eq!(c.name, Symbol::intern("Int")),
+            _ => panic!("Expected Int type, got {:?}", concrete_superclass_ty),
+        }
+    }
+
+    #[test]
+    fn test_polymorphic_multi_param_instance() {
+        let mut registry = ClassRegistry::new();
+
+        // Register a multi-param class: class Convert a b where convert :: a -> b
+        let convert_class = ClassInfo {
+            name: Symbol::intern("Convert"),
+            param_count: 2,
+            methods: vec![Symbol::intern("convert")],
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        registry.register_class(convert_class);
+
+        // Register a polymorphic instance: instance Convert a [a]
+        // This converts any type to a singleton list
+        let a_tyvar = bhc_types::TyVar::new_star(0);
+        let a_ty = Ty::Var(a_tyvar.clone());
+
+        let list_a = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(a_ty.clone()),
+        );
+
+        let mut methods = FxHashMap::default();
+        methods.insert(Symbol::intern("convert"), DefId::new(200));
+
+        let convert_a_lista = InstanceInfo::new_multi(
+            Symbol::intern("Convert"),
+            vec![a_ty.clone(), list_a.clone()],
+            methods,
+        );
+        registry.register_instance(convert_a_lista);
+
+        // Try to resolve Convert Int [Int]
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let list_int = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(int_ty.clone()),
+        );
+
+        let result = registry.resolve_instance_multi(
+            Symbol::intern("Convert"),
+            &[int_ty.clone(), list_int.clone()],
+        );
+        assert!(
+            result.is_some(),
+            "Should find Convert Int [Int] via Convert a [a]"
+        );
+
+        let (instance, subst) = result.unwrap();
+        assert_eq!(instance.class, Symbol::intern("Convert"));
+        assert!(!subst.is_empty(), "Substitution should map a -> Int");
+
+        // Apply substitution to 'a' should give Int
+        let applied = subst.apply(&a_ty);
+        match &applied {
+            Ty::Con(c) => assert_eq!(c.name, Symbol::intern("Int")),
+            _ => panic!("Expected Int, got {:?}", applied),
+        }
+
+        // Try to resolve Convert Int [Bool] - should NOT match
+        let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+        let list_bool = Ty::App(
+            Box::new(Ty::Con(TyCon::new(Symbol::intern("[]"), Kind::Star))),
+            Box::new(bool_ty.clone()),
+        );
+
+        let no_match = registry
+            .resolve_instance_multi(Symbol::intern("Convert"), &[int_ty.clone(), list_bool]);
+        assert!(
+            no_match.is_none(),
+            "Convert Int [Bool] should NOT match Convert a [a]"
+        );
+    }
 }

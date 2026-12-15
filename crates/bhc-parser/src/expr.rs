@@ -211,7 +211,6 @@ impl<'src> Parser<'src> {
         while let Some(TokenKind::Pragma(content)) = self.current_kind() {
             let word = content
                 .trim_start_matches("{-#")
-                .trim_start()
                 .split_whitespace()
                 .next()
                 .unwrap_or("");

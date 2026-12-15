@@ -3380,6 +3380,80 @@ impl LowerContext {
             .map(|(name, (args, pat))| (*name, args.as_slice(), pat))
     }
 }
+/// The modules whose `ByteString` is the lazy one.
+pub(crate) fn is_lazy_bytestring_module(module: &str) -> bool {
+    matches!(
+        module,
+        "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
+    )
+}
+
+/// The methods a Prelude class brings with `Class (..)`, for
+/// [`LowerContext::prelude_in_scope`].
+fn prelude_class_methods(class: &str) -> &'static [&'static str] {
+    match class {
+        "Eq" => &["==", "/="],
+        "Ord" => &["compare", "<", "<=", ">", ">=", "max", "min"],
+        "Show" => &["showsPrec", "show", "showList"],
+        "Read" => &["readsPrec", "readList"],
+        "Enum" => &[
+            "succ",
+            "pred",
+            "toEnum",
+            "fromEnum",
+            "enumFrom",
+            "enumFromThen",
+            "enumFromTo",
+            "enumFromThenTo",
+        ],
+        "Bounded" => &["minBound", "maxBound"],
+        "Num" => &["+", "-", "*", "negate", "abs", "signum", "fromInteger"],
+        "Real" => &["toRational"],
+        "Integral" => &[
+            "quot",
+            "rem",
+            "div",
+            "mod",
+            "quotRem",
+            "divMod",
+            "toInteger",
+        ],
+        "Fractional" => &["/", "recip", "fromRational"],
+        "Floating" => &[
+            "pi", "exp", "log", "sqrt", "**", "logBase", "sin", "cos", "tan", "asin", "acos",
+            "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        ],
+        "RealFrac" => &["properFraction", "truncate", "round", "ceiling", "floor"],
+        "RealFloat" => &[
+            "floatRadix",
+            "floatDigits",
+            "floatRange",
+            "decodeFloat",
+            "encodeFloat",
+            "exponent",
+            "significand",
+            "scaleFloat",
+            "isNaN",
+            "isInfinite",
+            "isDenormalized",
+            "isNegativeZero",
+            "isIEEE",
+            "atan2",
+        ],
+        "Semigroup" => &["<>", "sconcat", "stimes"],
+        "Monoid" => &["mempty", "mappend", "mconcat"],
+        "Functor" => &["fmap", "<$"],
+        "Applicative" => &["pure", "<*>", "liftA2", "*>", "<*"],
+        "Monad" => &[">>=", ">>", "return"],
+        "MonadFail" => &["fail"],
+        "Foldable" => &[
+            "foldMap", "foldr", "foldl", "foldr1", "foldl1", "elem", "maximum", "minimum", "sum",
+            "product", "null", "length", "foldl'", "foldr'", "toList", "fold",
+        ],
+        "Traversable" => &["traverse", "sequenceA", "mapM", "sequence"],
+        _ => &[],
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3469,80 +3543,5 @@ mod tests {
         // Check builtin functions are defined
         let map_fn = Symbol::intern("map");
         assert!(ctx.lookup_value(map_fn).is_some());
-    }
-}
-
-/// The modules whose `ByteString` is the lazy one.
-pub(crate) fn is_lazy_bytestring_module(module: &str) -> bool {
-    matches!(
-        module,
-        "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
-    )
-}
-
-/// The methods a Prelude class brings with `Class (..)`, for
-/// [`LowerContext::prelude_in_scope`].
-fn prelude_class_methods(class: &str) -> &'static [&'static str] {
-    match class {
-        "Eq" => &["==", "/="],
-        "Ord" => &["compare", "<", "<=", ">", ">=", "max", "min"],
-        "Show" => &["showsPrec", "show", "showList"],
-        "Read" => &["readsPrec", "readList"],
-        "Enum" => &[
-            "succ",
-            "pred",
-            "toEnum",
-            "fromEnum",
-            "enumFrom",
-            "enumFromThen",
-            "enumFromTo",
-            "enumFromThenTo",
-        ],
-        "Bounded" => &["minBound", "maxBound"],
-        "Num" => &["+", "-", "*", "negate", "abs", "signum", "fromInteger"],
-        "Real" => &["toRational"],
-        "Integral" => &[
-            "quot",
-            "rem",
-            "div",
-            "mod",
-            "quotRem",
-            "divMod",
-            "toInteger",
-        ],
-        "Fractional" => &["/", "recip", "fromRational"],
-        "Floating" => &[
-            "pi", "exp", "log", "sqrt", "**", "logBase", "sin", "cos", "tan", "asin", "acos",
-            "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
-        ],
-        "RealFrac" => &["properFraction", "truncate", "round", "ceiling", "floor"],
-        "RealFloat" => &[
-            "floatRadix",
-            "floatDigits",
-            "floatRange",
-            "decodeFloat",
-            "encodeFloat",
-            "exponent",
-            "significand",
-            "scaleFloat",
-            "isNaN",
-            "isInfinite",
-            "isDenormalized",
-            "isNegativeZero",
-            "isIEEE",
-            "atan2",
-        ],
-        "Semigroup" => &["<>", "sconcat", "stimes"],
-        "Monoid" => &["mempty", "mappend", "mconcat"],
-        "Functor" => &["fmap", "<$"],
-        "Applicative" => &["pure", "<*>", "liftA2", "*>", "<*"],
-        "Monad" => &[">>=", ">>", "return"],
-        "MonadFail" => &["fail"],
-        "Foldable" => &[
-            "foldMap", "foldr", "foldl", "foldr1", "foldl1", "elem", "maximum", "minimum", "sum",
-            "product", "null", "length", "foldl'", "foldr'", "toList", "fold",
-        ],
-        "Traversable" => &["traverse", "sequenceA", "mapM", "sequence"],
-        _ => &[],
     }
 }

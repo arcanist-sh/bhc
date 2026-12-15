@@ -273,6 +273,8 @@ impl Evaluator {
             ("||", PrimOp::OrBool),
             ("not", PrimOp::NotBool),
             ("seq", PrimOp::Seq),
+            ("$!", PrimOp::StrictApply),
+            ("fromInteger", PrimOp::FromInteger),
             ("error", PrimOp::Error),
             // UArray operations
             ("fromList", PrimOp::UArrayFromList),
@@ -1771,6 +1773,16 @@ impl Evaluator {
                 // seq forces first argument, returns second
                 let _ = self.force(args[0].clone())?;
                 Ok(args[1].clone())
+            }
+
+            PrimOp::FromInteger => match self.force(args[0].clone())? {
+                Value::Integer(n) => Ok(i64::try_from(n).map_or(Value::Integer(n), Value::Int)),
+                other => Ok(other),
+            },
+
+            PrimOp::StrictApply => {
+                let arg = self.force(args[1].clone())?;
+                self.apply(args[0].clone(), arg)
             }
 
             PrimOp::Error => {

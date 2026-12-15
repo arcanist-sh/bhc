@@ -649,11 +649,7 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
                 })?;
             return Ok(core::Expr::App(
                 Box::new(from_integer),
-                Box::new(core::Expr::Lit(
-                    Literal::Integer(i128::from(*n)),
-                    integer,
-                    span,
-                )),
+                Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
                 span,
             ));
         }
@@ -3563,9 +3559,7 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             // [a]` is the element's `prettyList` (from the `Pretty a`
             // dictionary), at `a`, not at `[a]`; taken at the instance it
             // called itself on the wrong type.
-            let at_context_var = ctx
-                .current_instance_type()
-                .is_some_and(|inst| has_concrete_head(inst))
+            let at_context_var = ctx.current_instance_type().is_some_and(has_concrete_head)
                 && ctx
                     .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
                     .is_some_and(|params| {
@@ -7833,7 +7827,6 @@ fn lower_monadic_lift(
 /// (`sequenceA`/`sequenceA_` with `f` the identity). `None` unless the
 /// container is a list and the instance has all three methods.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn lower_applicative_list_traversal(
     ctx: &mut LowerContext,
     args: &[&hir::Expr],
@@ -8918,6 +8911,7 @@ fn lower_bits_user_instance(
 ///   runtime (`bhc_read_radix`).
 /// - `shift` by the sign of its count, and `rotate`/`rotateL`/`rotateR` over
 ///   the width; `isSigned` and `bitSizeMaybe` by the type.
+///
 /// `readHex`/`readOct`/`readDec` at `Integer`, through the generic reader
 /// (which reads bignums and GHC's `0x`/`0o` literals):
 ///
@@ -16577,41 +16571,6 @@ fn make_pattern_error(span: Span) -> core::Expr {
         span,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_lower_literal() {
-        let lit = Lit::Int(42);
-        let result = lower_lit(&lit, Span::default());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_lower_tuple() {
-        let mut ctx = LowerContext::new();
-        let elems = vec![
-            hir::Expr::Lit(Lit::Int(1), Span::default()),
-            hir::Expr::Lit(Lit::Int(2), Span::default()),
-        ];
-        let result = lower_tuple(&mut ctx, &elems, Span::default());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_lower_list() {
-        let mut ctx = LowerContext::new();
-        let elems = vec![
-            hir::Expr::Lit(Lit::Int(1), Span::default()),
-            hir::Expr::Lit(Lit::Int(2), Span::default()),
-        ];
-        let result = lower_list(&mut ctx, &elems, Span::default());
-        assert!(result.is_ok());
-    }
-}
-
 /// `showsPrec`, `showList`, `shows` or `show` used as a VALUE inside a
 /// hand-written Show instance's targs form (`showsPrec p a =
 /// arrayLiftShowsPrec showsPrec showList p a`, primitive), at a type that
@@ -18226,4 +18185,38 @@ fn ghc_power(
         Box::new(core::Expr::Lam(y0, Box::new(body), span)),
         span,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lower_literal() {
+        let lit = Lit::Int(42);
+        let result = lower_lit(&lit, Span::default());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_lower_tuple() {
+        let mut ctx = LowerContext::new();
+        let elems = vec![
+            hir::Expr::Lit(Lit::Int(1), Span::default()),
+            hir::Expr::Lit(Lit::Int(2), Span::default()),
+        ];
+        let result = lower_tuple(&mut ctx, &elems, Span::default());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_lower_list() {
+        let mut ctx = LowerContext::new();
+        let elems = vec![
+            hir::Expr::Lit(Lit::Int(1), Span::default()),
+            hir::Expr::Lit(Lit::Int(2), Span::default()),
+        ];
+        let result = lower_list(&mut ctx, &elems, Span::default());
+        assert!(result.is_ok());
+    }
 }

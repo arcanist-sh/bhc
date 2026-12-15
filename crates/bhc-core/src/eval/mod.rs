@@ -42,6 +42,9 @@ use thiserror::Error;
 
 use crate::{AltCon, Bind, Expr, Literal, Var, VarId};
 
+/// The largest tuple the evaluator has a constructor for, as in GHC.
+const MAX_TUPLE_ARITY: usize = 15;
+
 /// Errors that can occur during evaluation.
 #[derive(Debug, Error)]
 pub enum EvalError {
@@ -256,12 +259,22 @@ impl Evaluator {
             ("/=", PrimOp::NeqInt),
             ("<", PrimOp::LtInt),
             ("<=", PrimOp::LeInt),
+            // Builtin class dictionaries' methods (spec/BHC-BRIEF-0011).
+            ("$eq_desc", PrimOp::EqDesc),
+            ("$compare_desc", PrimOp::CompareDesc),
+            ("$lt_desc", PrimOp::LtDesc),
+            ("$le_desc", PrimOp::LeDesc),
+            ("$gt_desc", PrimOp::GtDesc),
+            ("$ge_desc", PrimOp::GeDesc),
+            ("$type_desc", PrimOp::TypeDesc),
             (">", PrimOp::GtInt),
             (">=", PrimOp::GeInt),
             ("&&", PrimOp::AndBool),
             ("||", PrimOp::OrBool),
             ("not", PrimOp::NotBool),
             ("seq", PrimOp::Seq),
+            ("$!", PrimOp::StrictApply),
+            ("fromInteger", PrimOp::FromInteger),
             ("error", PrimOp::Error),
             // UArray operations
             ("fromList", PrimOp::UArrayFromList),
@@ -1060,6 +1073,26 @@ impl Evaluator {
             }),
         );
 
+        // Larger tuples, up to GHC's 15. Class dictionaries are tuples too: a
+        // `Num` dictionary has 7 fields and an `Ord` one 9 (BHC-BRIEF-0011),
+        // so a local `factorial n = if n <= 1 then 1 else …` that takes them
+        // built a 9-tuple the evaluator did not know.
+        for arity in 6..=MAX_TUPLE_ARITY {
+            let name = Symbol::intern(&format!("({})", ",".repeat(arity - 1)));
+            prims.insert(
+                name,
+                Value::Data(DataValue {
+                    con: crate::DataCon {
+                        name,
+                        ty_con: bhc_types::TyCon::new(name, bhc_types::Kind::Star),
+                        tag: 0,
+                        arity: u32::try_from(arity).unwrap_or(u32::MAX),
+                    },
+                    args: vec![].into(),
+                }),
+            );
+        }
+
         // Boolean constructors and otherwise
         prims.insert(Symbol::intern("True"), Value::bool(true));
         prims.insert(Symbol::intern("False"), Value::bool(false));
@@ -1619,6 +1652,16 @@ impl Evaluator {
                 }
             }
 
+            // The descriptor (`args[0]`) is for native code: the values
+            // carry their own shape here.
+            PrimOp::EqDesc => Ok(Value::bool(self.values_equal(&args[1], &args[2]))),
+            PrimOp::CompareDesc => Ok(self.make_ordering(self.value_compare(&args[1], &args[2]))),
+            PrimOp::LtDesc => Ok(Value::bool(self.value_compare(&args[1], &args[2]).is_lt())),
+            PrimOp::LeDesc => Ok(Value::bool(self.value_compare(&args[1], &args[2]).is_le())),
+            PrimOp::GtDesc => Ok(Value::bool(self.value_compare(&args[1], &args[2]).is_gt())),
+            PrimOp::GeDesc => Ok(Value::bool(self.value_compare(&args[1], &args[2]).is_ge())),
+            PrimOp::TypeDesc => Ok(Value::unit()),
+
             PrimOp::LeInt => match (&args[0], &args[1]) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::bool(a <= b)),
                 (Value::Double(a), Value::Double(b)) => Ok(Value::bool(a <= b)),
@@ -1730,6 +1773,16 @@ impl Evaluator {
                 // seq forces first argument, returns second
                 let _ = self.force(args[0].clone())?;
                 Ok(args[1].clone())
+            }
+
+            PrimOp::FromInteger => match self.force(args[0].clone())? {
+                Value::Integer(n) => Ok(i64::try_from(n).map_or(Value::Integer(n), Value::Int)),
+                other => Ok(other),
+            },
+
+            PrimOp::StrictApply => {
+                let arg = self.force(args[1].clone())?;
+                self.apply(args[0].clone(), arg)
             }
 
             PrimOp::Error => {

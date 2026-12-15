@@ -212,6 +212,28 @@ pub type ClassFunDep = (Vec<usize>, Vec<usize>);
 /// monad defined as one has its transformer layer in whatever it wraps.
 pub type InterfaceConstructorEntry = (String, u32, u32, Option<String>, bool, Vec<bhc_types::Ty>);
 
+/// A `foreign import capi` lowered to a call of a generated C wrapper, as
+/// GHC compiles it: the wrapper includes the declared headers, so the import
+/// can name a macro or a `static inline` function (hashable's
+/// `hs_XXH3_64bits_withSeed_u64`) or, with `value`, a constant.
+#[derive(Clone, Debug)]
+pub struct CapiStub {
+    /// The wrapper's symbol, which the import calls. It depends only on what
+    /// it wraps, and the driver emits it weak, so two modules importing the
+    /// same thing share it.
+    pub wrapper: String,
+    /// Headers to include (`"HsXXHash.h"`).
+    pub headers: Vec<String>,
+    /// The C entity: a function, a macro, or (`value`) an expression.
+    pub c_name: String,
+    /// `value`: the wrapper returns the entity rather than calling it.
+    pub value: bool,
+    /// `&entity`: the wrapper returns the entity's address.
+    pub address: bool,
+    /// The import's Haskell type.
+    pub ty: bhc_types::Ty,
+}
+
 /// An imported class as threaded from module interfaces: (name, method names,
 /// superclass names, defaulted method names, method arities, parameter count,
 /// superclass parameter indices, method-level schemes). See
@@ -248,6 +270,18 @@ pub type InterfaceInstanceEntry = (
 
 /// The lowering context, holding all state needed during lowering.
 pub struct LowerContext {
+    /// The module's higher-rank constrained arguments, collected as its
+    /// constructors and signatures are lowered (`hir::Module::rank_n_contexts`).
+    pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
+    /// The type synonyms the module being lowered declares.
+    pub local_type_alias_names: FxHashSet<Symbol>,
+    /// The modules each imported type synonym comes from.
+    alias_modules: FxHashMap<Symbol, Vec<Symbol>>,
+    /// The name of the module being lowered.
+    pub current_module_name: Option<Symbol>,
+    /// The qualified type names lowered with their qualifier kept
+    /// (`qualified_type_bypasses_synonym`), for the interface generator.
+    pub bypassed_qualified_types: Vec<(Symbol, Symbol)>,
     /// Next `DefId` to allocate.
     next_def_id: u32,
     /// Next `HirId` to allocate.
@@ -265,6 +299,11 @@ pub struct LowerContext {
     current_scope: ScopeId,
     /// Definition information.
     pub defs: DefMap,
+    /// The placeholder constructors `define_stubs` declares for external
+    /// packages (X11's `Full`, System.Posix's `Default`, …). They are
+    /// defined as constructors, with their arities, but are stubs: a real
+    /// import of the same name replaces them.
+    stub_constructors: FxHashSet<DefId>,
     /// The Prelude's own value bindings, as defined before any module is
     /// lowered. A module may define a `show` or an `==` of its own, which
     /// shadows the unqualified name; `Prelude.show` still means this one.
@@ -287,10 +326,22 @@ pub struct LowerContext {
     /// function with the wrong arity. The interface loader consults this to
     /// give the SECOND claimant a module-qualified Core name.
     pub interface_value_modules: FxHashMap<Symbol, String>,
+    /// The defining module of each value imported from an already-compiled
+    /// module in a whole-program build, so a module that re-exports it can
+    /// say where it comes from (`CompiledModuleInfo::reexport_origins`).
+    pub imported_value_origins: FxHashMap<DefId, String>,
     /// Bare names bound only because a QUALIFIED import of a stub module needed
     /// something for its alias to resolve through. Such a name is not really in
     /// scope, so an import that genuinely exports it may take it back.
     pub qualified_leak_names: FxHashSet<Symbol>,
+    /// The import specs of the module's unqualified `import Prelude`
+    /// declarations; empty when it has none (the whole Prelude is implicitly
+    /// in scope). See [`LowerContext::prelude_in_scope`].
+    pub prelude_imports: Vec<Option<ast::ImportSpec>>,
+    /// Every builtin value by name (DefIds below [`BUILTIN_DEF_LIMIT`]),
+    /// whatever the module later binds over the name: `Data.List.sum` is
+    /// the Prelude's `sum` even in a module that defines a `sum` of its own.
+    pub builtin_values: FxHashMap<Symbol, DefId>,
     /// Constructors loaded from `.bhi` interfaces for codegen metadata:
     /// (name, tag, arity, owning type name, is_newtype).
     pub interface_constructors: Vec<InterfaceConstructorEntry>,
@@ -298,6 +349,9 @@ pub struct LowerContext {
     /// for index. A qualified-only import (`A.Done`) binds no bare name, so the
     /// constructor cannot be found again by name alone.
     pub interface_constructor_ids: Vec<DefId>,
+    /// Each interface constructor's existential context, index for index
+    /// with `interface_constructors` (empty for most).
+    pub interface_constructor_existentials: Vec<Vec<bhc_types::Constraint>>,
     /// Instances loaded from `.bhi` interfaces: (class name, instance types,
     /// the instance's own method names). hir-to-core registers these so
     /// class-method calls on concrete types specialize to
@@ -306,6 +360,9 @@ pub struct LowerContext {
     /// method names let instances of externally-defined classes (Default)
     /// dispatch without the class's own interface.
     pub interface_instances: Vec<InterfaceInstanceEntry>,
+    /// Associated type equations of imported instances, `(family, args,
+    /// rhs)`: `type PrimState (ST s) = s` from primitive's interface.
+    pub interface_assoc_type_eqs: Vec<(Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
     /// Classes loaded from `.bhi` interfaces: (class name, method names,
     /// superclass names). Needed alongside `interface_instances` so hir-to-core
     /// knows which method names belong to an imported class. The superclass
@@ -325,6 +382,20 @@ pub struct LowerContext {
     /// improve constraints on imported classes (`MonadState ?s (StateT Int
     /// IO)` gives `?s := Int`).
     pub interface_class_fundeps: FxHashMap<Symbol, Vec<ClassFunDep>>,
+    /// The own constraints of imported classes' default implementations
+    /// (DefaultSignatures), by (class, method), with the class's parameter
+    /// variables they are written in (BHC-BRIEF-0010).
+    pub interface_default_constraints:
+        FxHashMap<(Symbol, Symbol), (Vec<bhc_types::TyVar>, Vec<bhc_types::Constraint>)>,
+    /// The Core name of an imported class-body default whose method name is
+    /// also a codegen builtin, by (class, method): module-qualified, as an
+    /// imported value of such a name is, so codegen calls the default and
+    /// not the builtin (Data.Bifunctor's `first` default was Either's builtin
+    /// `first`). Absent for every other default, which keeps its bare name.
+    pub interface_default_core_names: FxHashMap<(Symbol, Symbol), Symbol>,
+    /// The C wrappers this module's `capi` foreign imports call (in the
+    /// order declared); the driver writes and compiles them.
+    pub capi_stubs: Vec<CapiStub>,
     /// The declared type of each field of a parameterless record loaded from
     /// an interface, with the record's type name — consulted by the type
     /// checker for record updates only (closure IO model).
@@ -342,6 +413,11 @@ pub struct LowerContext {
     /// `import_aliases`, which holds one module per alias: pandoc imports
     /// `Data.Text.Lazy` and `Data.Text.Lazy.Encoding` both `as TL`.
     lazy_text_qualifiers: rustc_hash::FxHashSet<Symbol>,
+    /// Likewise for the lazy ByteString modules (`L.ByteString`).
+    lazy_bytestring_qualifiers: rustc_hash::FxHashSet<Symbol>,
+    /// Whether this module's bare `ByteString` is the lazy one
+    /// ([`bhc_ast::bare_bytestring_is_lazy`]).
+    pub bare_bytestring_lazy: bool,
     /// Qualified imports: maps "Module.name" to the unqualified name for resolution
     qualified_names: FxHashMap<Symbol, Symbol>,
     /// Type signatures: maps function name to its declared type
@@ -360,12 +436,54 @@ impl Default for LowerContext {
 }
 
 impl LowerContext {
+    /// Whether the module's imports bring the Prelude's `name` into scope
+    /// unqualified: always without an explicit `import Prelude`, otherwise
+    /// when one of them lists it or does not hide it.
+    #[must_use]
+    pub fn prelude_in_scope(&self, name: Symbol) -> bool {
+        if self.prelude_imports.is_empty() {
+            return true;
+        }
+        let names = |items: &[ast::Import]| {
+            items.iter().any(|item| match item {
+                ast::Import::Var(ident, _) | ast::Import::Pattern(ident, _) => ident.name == name,
+                ast::Import::Type(ident, children, _) => {
+                    ident.name == name
+                        || children.as_ref().is_some_and(|cs| {
+                            if cs.is_empty() {
+                                // `T (..)`: T's constructors, or a class's
+                                // methods. `Bool (..)` matched every name,
+                                // so `import Prelude (Bool (..), …)` kept
+                                // the Prelude's `null`/`span` over an
+                                // import's (filepath's OsPath modules).
+                                let text = name.as_str();
+                                text.starts_with(|c: char| c.is_uppercase() || c == ':')
+                                    || prelude_class_methods(ident.name.as_str()).contains(&text)
+                            } else {
+                                cs.iter().any(|c| c.name == name)
+                            }
+                        })
+                }
+            })
+        };
+        self.prelude_imports.iter().any(|spec| match spec {
+            None => true,
+            Some(ast::ImportSpec::Only(items)) => names(items),
+            Some(ast::ImportSpec::Hiding(items)) => !names(items),
+        })
+    }
+
     /// Creates a new lowering context.
     #[must_use]
     pub fn new() -> Self {
         // Create root scope
         let root_scope = Scope::new(ScopeId::new(0), None);
         Self {
+            rank_n_contexts: Vec::new(),
+            local_type_alias_names: FxHashSet::default(),
+            alias_modules: FxHashMap::default(),
+            current_module_name: None,
+            bypassed_qualified_types: Vec::new(),
             next_def_id: 0,
             next_hir_id: 0,
             next_scope_id: 1, // 0 is the root scope
@@ -373,13 +491,22 @@ impl LowerContext {
             scopes: vec![root_scope],
             current_scope: ScopeId::new(0),
             defs: IndexMap::default(),
+            stub_constructors: FxHashSet::default(),
             interface_type_aliases: Vec::new(),
             interface_symbols: Vec::new(),
             interface_value_modules: FxHashMap::default(),
+            imported_value_origins: FxHashMap::default(),
             qualified_leak_names: FxHashSet::default(),
+            prelude_imports: Vec::new(),
+            builtin_values: FxHashMap::default(),
             interface_constructors: Vec::new(),
             interface_constructor_ids: Vec::new(),
+            interface_constructor_existentials: Vec::new(),
             interface_instances: Vec::new(),
+            interface_assoc_type_eqs: Vec::new(),
+            interface_default_constraints: FxHashMap::default(),
+            interface_default_core_names: FxHashMap::default(),
+            capi_stubs: Vec::new(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),
@@ -389,6 +516,8 @@ impl LowerContext {
             prelude_values: FxHashMap::default(),
             import_aliases: FxHashMap::default(),
             lazy_text_qualifiers: rustc_hash::FxHashSet::default(),
+            lazy_bytestring_qualifiers: rustc_hash::FxHashSet::default(),
+            bare_bytestring_lazy: false,
             qualified_names: FxHashMap::default(),
             type_signatures: FxHashMap::default(),
             class_param_counts: FxHashMap::default(),
@@ -1184,6 +1313,7 @@ impl LowerContext {
             "Data.Text.all",
             "Data.Text.takeWhile",
             "Data.Text.uncons",
+            "Data.Text.unsnoc",
             "Data.Text.span",
             "Data.Text.break",
             "Data.Text.unwords",
@@ -1336,6 +1466,36 @@ impl LowerContext {
             "logBase",
             "isNaN",
             "isInfinite",
+            "isIEEE",
+            "isDenormalized",
+            "isNegativeZero",
+            "floatRadix",
+            "floatDigits",
+            "floatRange",
+            "exponent",
+            "significand",
+            "scaleFloat",
+            // `Data.Bits`' `isSigned` and `bitSizeMaybe`, likewise typed by
+            // name and lowered by the operand's type in hir-to-core.
+            "isSigned",
+            "bitSizeMaybe",
+            // `Semigroup`'s `sconcat` and `stimes`, which `Data.Semigroup`
+            // re-exports: unbound, an instance defining `stimes` in terms of
+            // itself (tagged's, primitive's) did not resolve. Lowered by type
+            // in hir-to-core (`lower_sconcat_stimes`).
+            "sconcat",
+            "stimes",
+            // `Data.Typeable`'s `gcast`s, lowered by the types at their
+            // occurrence in hir-to-core (`lower_typeable_cast`).
+            "gcast",
+            "gcast1",
+            "gcast2",
+            // Strict ByteString handle input, typed by name likewise; bound
+            // here so the closure IO model knows them as IO primitives.
+            "Data.ByteString.hGetContents",
+            "Data.ByteString.hGet",
+            // Last, so the DefIds above keep their values.
+            "Data.IntMap.!",
         ];
 
         for name in builtin_funcs {
@@ -1367,7 +1527,7 @@ impl LowerContext {
         // The builtins that desugarings refer to, under names no source can
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
-        for name in ["show", "pure", "trace", "compare"] {
+        for name in ["show", "pure", "trace", "compare", "fmap", "<*>", "-"] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -1727,7 +1887,7 @@ impl LowerContext {
             (11238, "Data.Text.Encoding.encodeUtf8"),
             (11239, "Data.Text.Encoding.decodeUtf8"),
             // Predicate/scan/build primops (codegen + RTS already wired; see the
-            // name list above). Free DefId block 11240-11249.
+            // name list above). DefId block 11240-11249 (full).
             (11240, "Data.Text.any"),
             (11241, "Data.Text.all"),
             (11242, "Data.Text.takeWhile"),
@@ -1737,6 +1897,7 @@ impl LowerContext {
             (11246, "Data.Text.unwords"),
             (11247, "Data.Text.unlines"),
             (11248, "Data.Text.stripSuffix"),
+            (11249, "Data.Text.unsnoc"),
         ];
 
         for &(id, name) in e20_text_builtins {
@@ -1990,6 +2151,44 @@ impl LowerContext {
             self.bind_value(sym, def_id);
         }
 
+        // `Show`'s precedence functions (fixed DefIds 12220-12222,
+        // BHC-BRIEF-0006): Prelude names, so they are builtins. The fixed
+        // range keeps the sequential builtin DefIds, which the builtin
+        // instances refer to by number, where they are.
+        // `Read`'s, likewise (12223-12225).
+        for &(id, name) in &[
+            (12220, "showsPrec"),
+            (12221, "shows"),
+            (12222, "showSpace"),
+            (12223, "readsPrec"),
+            (12224, "readParen"),
+            (12225, "lex"),
+            (12226, "properFraction"),
+            // RealFloat's decodeFloat/encodeFloat (binary's float instances).
+            (12233, "decodeFloat"),
+            (12234, "encodeFloat"),
+        ] {
+            let sym = Symbol::intern(name);
+            let def_id = DefId::new(id);
+            self.define(def_id, sym, DefKind::Value, Span::default());
+            self.bind_value(sym, def_id);
+        }
+
+        // Data.ByteString.Lazy.Internal's constructors of the lazy ByteString
+        // (fixed DefIds 12231-12232, spec/BHC-BRIEF-0007): under their full
+        // names only, bound bare by importing the module, as `Empty` and
+        // `Chunk` are common constructor names.
+        for &(id, name) in &[
+            (12231, "Data.ByteString.Lazy.Internal.Empty"),
+            (12232, "Data.ByteString.Lazy.Internal.Chunk"),
+        ] {
+            let sym = Symbol::intern(name);
+            let def_id = DefId::new(id);
+            self.define(def_id, sym, DefKind::Constructor, Span::default());
+            self.bind_constructor(sym, def_id);
+            self.bind_value(sym, def_id);
+        }
+
         // GHC.Generics representation constructors (fixed DefIds 12410-12415)
         let generics_cons: &[(usize, &str)] = &[
             (12410, "U1"),
@@ -1999,11 +2198,16 @@ impl LowerContext {
             (12414, "R1"),
             (12415, ":*:"),
         ];
+        // Under the closure IO model GHC.Generics is bundled Haskell
+        // (BHC-BRIEF-0010) and these names come from importing it; the
+        // DefIds are still defined, for the derived `from`/`to`.
         for &(id, name) in generics_cons {
             let sym = Symbol::intern(name);
             let def_id = DefId::new(id);
             self.define(def_id, sym, DefKind::Constructor, Span::default());
-            self.bind_constructor(sym, def_id);
+            if !bhc_types::io_closure_mode() {
+                self.bind_constructor(sym, def_id);
+            }
         }
 
         // Data.ByteString.Builder at fixed DefIds 11450-11510
@@ -2112,6 +2316,15 @@ impl LowerContext {
             self.bind_value(sym, def_id);
         }
 
+        // As the `builtin$` aliases above, but taken once every fixed-DefId
+        // builtin is bound: `foldMap` is rebound to its Foldable DefId
+        // (10809) after the aliases above are made.
+        for name in ["foldMap", "Data.Map.toList"] {
+            if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
+                self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
+            }
+        }
+
         // Ensure next_def_id is past the fixed DefId ranges
         if self.next_def_id <= BUILTIN_DEF_LIMIT as u32 {
             self.next_def_id = BUILTIN_DEF_LIMIT as u32;
@@ -2191,6 +2404,7 @@ impl LowerContext {
             let def_id = self.fresh_def_id();
             self.define_constructor(def_id, sym, Span::default(), *arity);
             self.bind_constructor(sym, def_id);
+            self.stub_constructors.insert(def_id);
         }
 
         // Stub functions from external packages
@@ -2508,6 +2722,9 @@ impl LowerContext {
 
     /// Records a definition.
     pub fn define(&mut self, id: DefId, name: Symbol, kind: DefKind, span: Span) {
+        if id.index() < BUILTIN_DEF_LIMIT && kind == DefKind::Value {
+            self.builtin_values.entry(name).or_insert(id);
+        }
         self.defs.insert(
             id,
             DefInfo {
@@ -2605,9 +2822,11 @@ impl LowerContext {
     /// Checks if a definition is a stub (external package placeholder).
     #[must_use]
     pub fn is_stub(&self, def_id: DefId) -> bool {
-        self.defs
-            .get(&def_id)
-            .is_some_and(|info| info.kind.is_stub())
+        self.stub_constructors.contains(&def_id)
+            || self
+                .defs
+                .get(&def_id)
+                .is_some_and(|info| info.kind.is_stub())
     }
 
     /// Gets the `DefKind` for a definition.
@@ -2651,7 +2870,8 @@ impl LowerContext {
     pub fn warn_if_stub(&mut self, def_id: DefId, name: &str, span: Span) -> bool {
         if let Some(info) = self.defs.get(&def_id) {
             // Declared with the stubs of its module, but code generation
-            // implements it by name: the `System.IO.Error` predicates.
+            // implements it by name: the `System.IO.Error` predicates, and
+            // `unsafeCoerce` and `coerce` (the identity: newtypes are erased).
             let implemented = info.kind == DefKind::StubValue
                 && matches!(
                     name.rsplit('.').next().unwrap_or(name),
@@ -2663,8 +2883,56 @@ impl LowerContext {
                         | "isFullError"
                         | "isAlreadyInUseError"
                         | "isIllegalOperation"
+                        | "unsafeCoerce"
+                        | "coerce"
+                        // `Data.Maybe (fromJust)` imports a stub; code
+                        // generation implements it by name.
+                        | "fromJust"
+                        | "oneShot"
+                        | "lazy"
+                        | "inline"
+                )
+                // base's `ErrorCall msg`: code generation builds the RTS
+                // exception, and a pattern on it is a view (`error_call_view`).
+                || (info.kind == DefKind::StubConstructor
+                    && name.rsplit('.').next().unwrap_or(name) == "ErrorCall");
+            // The `Data.List` functions hir-to-core writes over the list
+            // builtins (`bhc_hir_to_core::list_library`).
+            // Tested on the definition's own name: the name as written may
+            // carry an import alias (`L.zip4`).
+            let def_name = info.name.as_str();
+            let list_library = info.kind == DefKind::StubValue
+                && matches!(
+                    def_name.strip_prefix("Data.List.").unwrap_or(def_name),
+                    "insertBy"
+                        | "deleteFirstsBy"
+                        | "dropWhileEnd"
+                        | "findIndices"
+                        | "elemIndices"
+                        | "isSubsequenceOf"
+                        | "uncons"
+                        | "subsequences"
+                        | "zip4"
+                        | "zipWith4"
+                        | "singleton"
+                        | "unsnoc"
+                        | "iterate'"
                 );
-            if info.kind.is_stub() && !implemented {
+            // Likewise the `Data.Map` functions it writes over the map
+            // builtins (`list_library::lower_map_library_fn`). A qualified
+            // import names the definition bare; a same-named stub of another
+            // container module still fails in code generation, by name.
+            let map_library = info.kind == DefKind::StubValue && {
+                use bhc_types::container_library::{INTMAP_VIA_MAP, MAP_LIBRARY, SET_LIBRARY};
+                if let Some(op) = def_name.strip_prefix("Data.Set.") {
+                    SET_LIBRARY.contains(&op)
+                } else if let Some(op) = def_name.strip_prefix("Data.IntMap.") {
+                    MAP_LIBRARY.contains(&op) || INTMAP_VIA_MAP.contains(&op)
+                } else {
+                    MAP_LIBRARY.contains(&def_name.strip_prefix("Data.Map.").unwrap_or(def_name))
+                }
+            };
+            if info.kind.is_stub() && !implemented && !list_library && !map_library {
                 let kind = match info.kind {
                     DefKind::StubValue => "function",
                     DefKind::StubType => "type",
@@ -2829,7 +3097,52 @@ impl LowerContext {
         ) {
             self.lazy_text_qualifiers.insert(alias);
         }
+        if is_lazy_bytestring_module(module.as_str()) {
+            self.lazy_bytestring_qualifiers.insert(alias);
+        }
         self.import_aliases.insert(alias, module);
+    }
+
+    /// Record that the imported type synonym `alias` comes from `module`.
+    pub fn note_alias_module(&mut self, alias: Symbol, module: Symbol) {
+        let modules = self.alias_modules.entry(alias).or_default();
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+
+    /// Whether `Qualifier.name` names a type OTHER than a synonym `name` in
+    /// scope: there is such a synonym (the module's own, or imported), and
+    /// the qualifier's module is not where it comes from. vector writes
+    /// `M.Bundle` for the data type and has `type Bundle = M.Bundle Id`.
+    #[must_use]
+    pub fn qualified_type_bypasses_synonym(&self, qualifier: Symbol, name: Symbol) -> bool {
+        let local = self.local_type_alias_names.contains(&name);
+        // Only a synonym for a type of its own name: any other synonym
+        // re-exported under the qualifier (`B.Attr`, Text.Pandoc.Builder's
+        // re-export of Definition's) is the synonym, and expands.
+        let bare = |s: Symbol| s.as_str().rsplit('.').next().unwrap_or("").to_string();
+        let self_headed_import = self.interface_type_aliases.iter().any(|(n, _, body)| {
+            *n == name && {
+                let mut head = body;
+                while let bhc_types::Ty::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, bhc_types::Ty::Con(c) if bare(c.name) == bare(name))
+            }
+        });
+        let imported = self.alias_modules.get(&name).filter(|_| self_headed_import);
+        if !local && imported.is_none() {
+            return false;
+        }
+        let module = self
+            .import_aliases
+            .get(&qualifier)
+            .copied()
+            .unwrap_or(qualifier);
+        let provides = imported.is_some_and(|ms| ms.contains(&module))
+            || (local && Some(module) == self.current_module_name);
+        !provides
     }
 
     /// Whether a qualifier names the lazy Text module: an alias it was
@@ -2842,6 +3155,14 @@ impl LowerContext {
                 qualifier.as_str(),
                 "Data.Text.Lazy" | "Data.Text.Internal.Lazy"
             )
+    }
+
+    /// Whether a qualifier names a lazy ByteString module, as
+    /// [`Self::qualifier_names_lazy_text`] for Text.
+    #[must_use]
+    pub fn qualifier_names_lazy_bytestring(&self, qualifier: Symbol) -> bool {
+        self.lazy_bytestring_qualifiers.contains(&qualifier)
+            || is_lazy_bytestring_module(qualifier.as_str())
     }
 
     /// Every qualified spelling (`Alias.name`) registered for `unqualified`.
@@ -3057,6 +3378,80 @@ impl LowerContext {
         self.pattern_synonyms
             .iter()
             .map(|(name, (args, pat))| (*name, args.as_slice(), pat))
+    }
+}
+/// The modules whose `ByteString` is the lazy one.
+pub(crate) fn is_lazy_bytestring_module(module: &str) -> bool {
+    matches!(
+        module,
+        "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
+    )
+}
+
+/// The methods a Prelude class brings with `Class (..)`, for
+/// [`LowerContext::prelude_in_scope`].
+fn prelude_class_methods(class: &str) -> &'static [&'static str] {
+    match class {
+        "Eq" => &["==", "/="],
+        "Ord" => &["compare", "<", "<=", ">", ">=", "max", "min"],
+        "Show" => &["showsPrec", "show", "showList"],
+        "Read" => &["readsPrec", "readList"],
+        "Enum" => &[
+            "succ",
+            "pred",
+            "toEnum",
+            "fromEnum",
+            "enumFrom",
+            "enumFromThen",
+            "enumFromTo",
+            "enumFromThenTo",
+        ],
+        "Bounded" => &["minBound", "maxBound"],
+        "Num" => &["+", "-", "*", "negate", "abs", "signum", "fromInteger"],
+        "Real" => &["toRational"],
+        "Integral" => &[
+            "quot",
+            "rem",
+            "div",
+            "mod",
+            "quotRem",
+            "divMod",
+            "toInteger",
+        ],
+        "Fractional" => &["/", "recip", "fromRational"],
+        "Floating" => &[
+            "pi", "exp", "log", "sqrt", "**", "logBase", "sin", "cos", "tan", "asin", "acos",
+            "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        ],
+        "RealFrac" => &["properFraction", "truncate", "round", "ceiling", "floor"],
+        "RealFloat" => &[
+            "floatRadix",
+            "floatDigits",
+            "floatRange",
+            "decodeFloat",
+            "encodeFloat",
+            "exponent",
+            "significand",
+            "scaleFloat",
+            "isNaN",
+            "isInfinite",
+            "isDenormalized",
+            "isNegativeZero",
+            "isIEEE",
+            "atan2",
+        ],
+        "Semigroup" => &["<>", "sconcat", "stimes"],
+        "Monoid" => &["mempty", "mappend", "mconcat"],
+        "Functor" => &["fmap", "<$"],
+        "Applicative" => &["pure", "<*>", "liftA2", "*>", "<*"],
+        "Monad" => &[">>=", ">>", "return"],
+        "MonadFail" => &["fail"],
+        "Foldable" => &[
+            "foldMap", "foldr", "foldl", "foldr1", "foldl1", "elem", "maximum", "minimum", "sum",
+            "product", "null", "length", "foldl'", "foldr'", "toList", "fold",
+        ],
+        "Traversable" => &["traverse", "sequenceA", "mapM", "sequence"],
+        _ => &[],
     }
 }
 

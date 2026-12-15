@@ -1,0 +1,13 @@
+Just [1,2]
+Just (Sum {getSum = 3})
+Just "a"
+Just "b"
+Nothing
+Just [1,3,4]
+Nothing
+Just (Product {getProduct = 12})
+Just (V 33)
+Just "hellobye"
+Nothing
+fromList [(1,Just "xy"),(2,Nothing)]
+Just "pq"

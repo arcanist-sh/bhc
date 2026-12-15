@@ -1,0 +1,9 @@
+((-1) :+: (2 :+: Z))
+(1 :+: Z)!
+(1 :*: E)
+1 :*: E
+(Just ((-1) :+: Z),"2 :*: E")
+[(fromList [],2),(fromList [False,True],5),(fromList [True],3)]
+[((),6)]
+[((),'b')]
+[(fromList "","y"),(fromList "ab","zx")]

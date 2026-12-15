@@ -1,0 +1,13 @@
+Just (1,'x',True)
+[1111,1112]
+Just (1,2,3,4,5)
+Just ('a','b','c')
+(4,[])
+1
+2
+x
+y
+[1,2,3]
+"abcd"
+[(1,'a'),(2,'b')]
+[Just False,Just True,Nothing]

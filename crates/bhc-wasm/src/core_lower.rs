@@ -1310,6 +1310,26 @@ impl<'a> WasmLowering<'a> {
 
             Expr::Let(bind, body, _) => {
                 match bind.as_ref() {
+                    Bind::NonRec(var, rhs) if var.name.as_str().starts_with("$fallthru") => {
+                        // A pattern match's resume point (hir-to-core's
+                        // `$fallthru<i>`) is lazy: it holds the remaining
+                        // alternatives, often a recursive call or the
+                        // match-failure error, and runs only where an
+                        // alternative falls through. Evaluated here, `go 0 acc
+                        // = acc; go n acc = go (n - 1) …` as a local function
+                        // recursed forever. Lowered at each use instead.
+                        let prev = self.subst.insert(var.id, (**rhs).clone());
+                        let result = self.lower_expr(body, instrs, locals, local_count, is_main);
+                        match prev {
+                            Some(e) => {
+                                self.subst.insert(var.id, e);
+                            }
+                            None => {
+                                self.subst.remove(&var.id);
+                            }
+                        }
+                        result?;
+                    }
                     Bind::NonRec(var, rhs) => {
                         if is_bottom_rhs(rhs) {
                             // Lazy bottom binding (`let x = error …`): don't
@@ -1349,11 +1369,39 @@ impl<'a> WasmLowering<'a> {
                             instrs.push(WasmInstr::I32Const(0));
                             instrs.push(WasmInstr::LocalSet(local_idx));
                         }
-                        // Then evaluate and store each binding
+                        // Then evaluate and store each binding. A lambda
+                        // becomes a closure that snapshots its free variables,
+                        // the group's own binders among them, which still
+                        // hold 0: remember what each closure captured.
+                        let mut closures: Vec<(u32, Vec<Var>)> = Vec::new();
                         for (var, rhs) in bindings {
-                            self.lower_expr(rhs, instrs, locals, local_count, false)?;
                             let local_idx = locals[&var.id];
+                            if let Expr::Lam(param, body, _) = rhs.as_ref() {
+                                let captured = self.lower_closure_capturing(
+                                    param,
+                                    body,
+                                    instrs,
+                                    locals,
+                                    local_count,
+                                )?;
+                                closures.push((local_idx, captured));
+                            } else {
+                                self.lower_expr(rhs, instrs, locals, local_count, false)?;
+                            }
                             instrs.push(WasmInstr::LocalSet(local_idx));
+                        }
+                        // Tie the knot: a captured slot naming a binder of the
+                        // group gets the binder's closure (a call through the
+                        // stale 0 was an indirect call of table entry 0).
+                        for (closure_local, captured) in &closures {
+                            for (i, fv) in captured.iter().enumerate() {
+                                if !bindings.iter().any(|(v, _)| v.id == fv.id) {
+                                    continue;
+                                }
+                                instrs.push(WasmInstr::LocalGet(*closure_local));
+                                instrs.push(WasmInstr::LocalGet(locals[&fv.id]));
+                                instrs.push(WasmInstr::I32Store(2, ((i + 1) * 4) as u32));
+                            }
                         }
                         // Evaluate body
                         self.lower_expr(body, instrs, locals, local_count, is_main)?;
@@ -1759,8 +1807,17 @@ impl<'a> WasmLowering<'a> {
         // A String value renders quoted and escaped (`show "a\"b" == "\"a\\\"b\""`),
         // not as a list of characters — so handle it before the list paths.
         if is_string_expr(arg) {
-            self.lower_expr(arg, instrs, locals, local_count, false)?;
+            // A computed String can be a cons `[Char]` (`takeWhile p s`), which
+            // `show_string` would read as a pstr (it showed the first char).
+            self.emit_string_as_pstr(arg, instrs, locals, local_count)?;
             instrs.push(WasmInstr::Call(self.runtime.show_string_idx));
+            return Ok(());
+        }
+        // A Char renders quoted (`show 'x' == "'x'"`); as an Int it printed
+        // its code.
+        if is_char_expr(arg) {
+            self.lower_expr(arg, instrs, locals, local_count, false)?;
+            instrs.push(WasmInstr::Call(self.runtime.show_char_idx));
             return Ok(());
         }
         // Structural show for statically-known compound values: lists, tuples,
@@ -3158,6 +3215,20 @@ impl<'a> WasmLowering<'a> {
         locals: &mut FxHashMap<VarId, u32>,
         local_count: &mut u32,
     ) -> WasmResult<()> {
+        self.lower_closure_capturing(param, body, instrs, locals, local_count)
+            .map(|_| ())
+    }
+
+    /// `lower_closure`, returning the free variables the closure captured, in
+    /// slot order (slot `i` is at offset `(i + 1) * 4`).
+    fn lower_closure_capturing(
+        &mut self,
+        param: &Var,
+        body: &Expr,
+        instrs: &mut Vec<WasmInstr>,
+        locals: &mut FxHashMap<VarId, u32>,
+        local_count: &mut u32,
+    ) -> WasmResult<Vec<Var>> {
         let captured = self.closure_free_vars(param, body, locals);
         let func_idx = self.lift_lambda(param, body, &captured)?;
 
@@ -3181,7 +3252,7 @@ impl<'a> WasmLowering<'a> {
         }
 
         instrs.push(WasmInstr::LocalGet(ptr));
-        Ok(())
+        Ok(captured)
     }
 
     /// Lower a partial application `func a_0 .. a_{k-1}` (where `func` has
@@ -4912,6 +4983,19 @@ impl<'a> WasmLowering<'a> {
                 self.emit_show_to_pstr(value, instrs, locals, local_count)?;
             }
 
+            // A derived infix constructor's operand: this backend shows it as it
+            // is, without the parentheses its precedence may call for.
+            Some("$show_infix_operand") if args.len() == 3 => {
+                self.lower_expr(args[2], instrs, locals, local_count, false)?;
+            }
+            // A derived show's field: the text heuristic it carries.
+            Some("$show_prec_text") if args.len() == 4 => {
+                self.lower_expr(args[0], instrs, locals, local_count, false)?;
+            }
+            Some("$show_arg") if args.len() == 2 => {
+                self.lower_expr(args[0], instrs, locals, local_count, false)?;
+            }
+
             // `fromIntegral`/`realToFrac` used outside a float-consumption site:
             // pass the value through unchanged (Int stays an i32; a Double stays
             // boxed). Float contexts intercept `fromIntegral` earlier and
@@ -5442,14 +5526,14 @@ impl<'a> WasmLowering<'a> {
             // series.
             Some(n)
                 if args.len() == 1
-                    && matches!(strip_qualifier(n), "sqrt" | "c_sqrt" | "GHC.Float.sqrt") =>
+                    && matches!(strip_ffi(n), "sqrt" | "c_sqrt" | "GHC.Float.sqrt") =>
             {
                 self.emit_math_builtin("sqrt", args[0], instrs, locals, local_count)?;
             }
-            Some(n) if args.len() == 1 && matches!(strip_qualifier(n), "sin" | "c_sin") => {
+            Some(n) if args.len() == 1 && matches!(strip_ffi(n), "sin" | "c_sin") => {
                 self.emit_math_builtin("sin", args[0], instrs, locals, local_count)?;
             }
-            Some(n) if args.len() == 1 && matches!(strip_qualifier(n), "cos" | "c_cos") => {
+            Some(n) if args.len() == 1 && matches!(strip_ffi(n), "cos" | "c_cos") => {
                 self.emit_math_builtin("cos", args[0], instrs, locals, local_count)?;
             }
             // showBool b = if b then "True" else "False"
@@ -6360,6 +6444,8 @@ const LIST_PRELUDE_NAMES: &[&str] = &[
     "null",
     "head",
     "tail",
+    "init",
+    "last",
     "product",
     "zipWith",
     "zip",
@@ -8503,6 +8589,52 @@ fn build_list_fn(name: &str, id: &mut usize) -> Option<(Var, Expr)> {
             let body = pcase(
                 pev(&xs),
                 vec![palt(":", 1, 2, vec![y, ys.clone()], pev(&ys))],
+            );
+            plam(xs.clone(), body)
+        }
+        // last (y:ys) = case ys of { [] -> y; _ -> last ys }
+        "last" => {
+            let xs = pv("xs", fresh(id));
+            let y = pv("y", fresh(id));
+            let ys = pv("ys", fresh(id));
+            let z = pv("z", fresh(id));
+            let zs = pv("zs", fresh(id));
+            let rest = pcase(
+                pev(&ys),
+                vec![
+                    palt("[]", 0, 0, vec![], pev(&y)),
+                    palt(":", 1, 2, vec![z, zs], papp(pref("last", id), pev(&ys))),
+                ],
+            );
+            let body = pcase(
+                pev(&xs),
+                vec![palt(":", 1, 2, vec![y.clone(), ys.clone()], rest)],
+            );
+            plam(xs.clone(), body)
+        }
+        // init (y:ys) = case ys of { [] -> []; _ -> y : init ys }
+        "init" => {
+            let xs = pv("xs", fresh(id));
+            let y = pv("y", fresh(id));
+            let ys = pv("ys", fresh(id));
+            let z = pv("z", fresh(id));
+            let zs = pv("zs", fresh(id));
+            let rest = pcase(
+                pev(&ys),
+                vec![
+                    palt("[]", 0, 0, vec![], pref("[]", id)),
+                    palt(
+                        ":",
+                        1,
+                        2,
+                        vec![z, zs],
+                        papp2(pref(":", id), pev(&y), papp(pref("init", id), pev(&ys))),
+                    ),
+                ],
+            );
+            let body = pcase(
+                pev(&xs),
+                vec![palt(":", 1, 2, vec![y.clone(), ys.clone()], rest)],
             );
             plam(xs.clone(), body)
         }
@@ -11218,6 +11350,14 @@ fn strip_counter_suffix(s: &str) -> &str {
 /// Drop a module qualifier from a name (`GHC.Enum.succ` -> `succ`), leaving the
 /// final dotted segment. Operators (which may legitimately contain `.`) are
 /// returned unchanged.
+/// The name without its qualifier or the `$ffi$` prefix of the raw call a
+/// `foreign import` wrapper makes: `c_sin` is compiled as `c_sin x =
+/// $ffi$c_sin x`, and the backend implements the C function itself.
+fn strip_ffi(name: &str) -> &str {
+    let name = strip_qualifier(name);
+    name.strip_prefix("$ffi$").unwrap_or(name)
+}
+
 fn strip_qualifier(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((_, last))
@@ -11264,6 +11404,30 @@ fn is_string_expr(expr: &Expr) -> bool {
         return true;
     }
     matches!(list_element_ty(&e.ty()), Some(Ty::Con(c)) if c.name.as_str() == "Char")
+}
+
+/// Whether `expr` is a `Char`: a character literal, a value typed `Char`, or
+/// a call of a `Char -> Char` builtin.
+fn is_char_expr(expr: &Expr) -> bool {
+    let e = peel_runtime_identity(expr);
+    if matches!(e, Expr::Lit(Literal::Char(_), _, _)) {
+        return true;
+    }
+    let is_char = |t: &Ty| matches!(t, Ty::Con(c) if c.name.as_str() == "Char");
+    if let Expr::Var(v, _) = e {
+        if is_char(&v.ty) || is_char(&v.checked_ty) {
+            return true;
+        }
+    }
+    let (head, args) = collect_app_spine(e);
+    if let (Expr::Var(v, _), [arg]) = (head, args.as_slice()) {
+        match strip_qualifier(v.name.as_str()) {
+            "toUpper" | "toLower" | "chr" | "intToDigit" => return true,
+            "succ" | "pred" if is_char_expr(arg) => return true,
+            _ => {}
+        }
+    }
+    is_char(&e.ty())
 }
 
 fn is_nonstring_list_ty(ty: &Ty) -> bool {

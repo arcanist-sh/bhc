@@ -537,6 +537,36 @@ fn collect_decl_exports(
                             }
                         }
                     }
+                    // GADT constructors (`C :: Int -> T a`): left out, a
+                    // module importing this one from source found none.
+                    for (offset, con) in data_decl.gadt_constrs.iter().enumerate() {
+                        let con_name = con.name.name;
+                        let con_def_id = ctx.fresh_def_id();
+                        let arity = gadt_con_arity(&con.ty);
+                        ctx.define_constructor_with_type(
+                            con_def_id,
+                            con_name,
+                            con.span,
+                            arity,
+                            type_name,
+                            type_param_count,
+                            None,
+                            None,
+                        );
+                        exports.constructors.insert(
+                            con_name,
+                            ConstructorInfo {
+                                def_id: con_def_id,
+                                arity,
+                                type_con_name: type_name,
+                                type_param_count,
+                                tag: (data_decl.constrs.len() + offset) as u32,
+                                field_names: None,
+                                is_newtype: false,
+                                type_scheme: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -872,7 +902,10 @@ pub fn load_module(
     // Parse the module
     // Use a fresh FileId - in a real implementation we'd track these
     let file_id = FileId::new(0);
-    let (module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+    let (mut module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+    if let Some(m) = module.as_mut() {
+        crate::add_companion_imports(m);
+    }
 
     // Only fail if module couldn't be parsed at all (match driver behavior —
     // diagnostics may include non-fatal warnings that don't prevent parsing)
@@ -1136,7 +1169,20 @@ pub fn apply_import_spec(exports: &ModuleExports, spec: &Option<ast::ImportSpec>
                             }
                             // `hiding (T(..))` (the parser's empty list): every
                             // constructor of `T`.
+                            // `hiding (T(..))` hides `T`'s field selectors
+                            // too: `import Data.Monoid hiding (First(..))`
+                            // next to `Data.Semigroup` left Monoid's
+                            // `getFirst` in scope.
                             Some(constructors) if constructors.is_empty() => {
+                                let fields: Vec<Symbol> = filtered
+                                    .constructors
+                                    .values()
+                                    .filter(|info| info.type_con_name == ident.name)
+                                    .flat_map(|info| info.field_names.iter().flatten().copied())
+                                    .collect();
+                                for field in fields {
+                                    filtered.values.remove(&field);
+                                }
                                 filtered
                                     .constructors
                                     .retain(|_, info| info.type_con_name != ident.name);
@@ -1144,6 +1190,8 @@ pub fn apply_import_spec(exports: &ModuleExports, spec: &Option<ast::ImportSpec>
                             Some(constructors) => {
                                 for con in constructors {
                                     filtered.constructors.remove(&con.name);
+                                    // A listed member may be a field.
+                                    filtered.values.remove(&con.name);
                                 }
                             }
                         }
@@ -1214,12 +1262,63 @@ pub fn register_imported_names(
         || module_name.starts_with("Control.Monad.STM.")
         || module_name == "Control.Monad.ST"
         || module_name.starts_with("Control.Monad.ST.")
-        || module_name == "Data.STRef";
+        || module_name == "Data.STRef"
+        // ReadP's `many`, `get`, `optional`, `count` … are its own: the
+        // builtins of those names (Alternative's `many`, MonadState's `get`)
+        // are not Prelude names, and `many (satisfy isDigit)` ran the
+        // builtin `many` on a ReadP.
+        || module_name.starts_with("Text.ParserCombinators.")
+        // The array library's `(!)`, `elems`, `index`, `range` … are its
+        // own; the builtin table's array names were stubs.
+        || matches!(
+            module_name.as_str(),
+            "Data.Ix" | "Data.Array" | "Data.Array.IArray" | "Data.Array.Unboxed"
+        )
+        // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
+        // are its own; the builtin table's were placeholders.
+        || module_name == "GHC.Generics"
+        // Type.Reflection's `TypeRep` is its own type-indexed one; the
+        // builtin `TypeRep` (Data.Typeable's) is another type.
+        || module_name.starts_with("Type.Reflection")
+        // Data.Void's `absurd` was a stub in the builtin table.
+        || module_name == "Data.Void"
+        // liftM3.. and liftA3, stubs in the builtin tables.
+        || module_name == "Control.Monad.Lift"
+        // readPrec, a stub in the GHC.Read and Text.Read tables.
+        || module_name == "GHC.Read.Prec"
+        // Data.Data's representations, Data.Proxy's `Proxy`.
+        || module_name == "Data.Data.Rep"
+        // IsList, a stub class in the GHC.Exts table.
+        || module_name == "GHC.IsList"
+        // The foreign-pointer modules: stubs in the builtin tables.
+        || module_name == "GHC.ForeignPtr"
+        || module_name.starts_with("Foreign.ForeignPtr")
+        || module_name == "Data.Proxy"
+        // The C types are newtypes with numeric instances there.
+        || module_name == "Foreign.C.Types"
+        || module_name == "Data.Tree"
+        || module_name == "Data.Functor.Classes";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 
     // Register values
     for (&name, &def_id) in &exports.values {
+        // Data.Monoid / Data.Semigroup re-export the builtin Semigroup and
+        // Monoid classes' methods. They are the Prelude's: as the module's
+        // own imported names they were not class methods, and parsec's
+        // `Semigroup.sconcat` reached codegen unimplemented (`-c` builds read
+        // these modules from the library package).
+        let def_id = if matches!(
+            module_name.as_str(),
+            "Data.Monoid" | "Data.Semigroup" | "Data.Semigroup.Internal"
+        ) && matches!(
+            name.as_str(),
+            "<>" | "sconcat" | "stimes" | "mempty" | "mappend" | "mconcat"
+        ) {
+            ctx.lookup_value(name).unwrap_or(def_id)
+        } else {
+            def_id
+        };
         // Register qualified name: Module.name -> name
         let qualified = Symbol::intern(&format!("{}.{}", qualifier, name.as_str()));
         ctx.register_qualified_name(qualified, name);
@@ -1239,14 +1338,17 @@ pub fn register_imported_names(
         // loader marks such a definition by giving it a module-qualified Core
         // name. Without this, `import Text.Parsec (try)` left bare `try` as
         // `Control.Exception.try`, and every backtracking parser in pandoc ran
-        // its argument as an IO action. A Prelude name is left alone: using an
-        // imported one bare would be ambiguous in Haskell anyway.
+        // its argument as an IO action. A Prelude name in scope is left alone:
+        // using an imported one bare would be ambiguous in Haskell anyway; one
+        // the module hides from the Prelude (os-string's `import Prelude
+        // hiding (null)` with `null` from its short-string module) is the
+        // import's.
         let shadows_builtin =
             ctx.lookup_value(name).is_some_and(|existing| {
                 bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
             }) && ctx.defs.get(&def_id).is_some_and(|info| {
                 info.name != name && info.name.as_str().ends_with(name.as_str())
-            }) && !crate::lower::is_prelude_export(name.as_str());
+            }) && !(crate::lower::is_prelude_export(name.as_str()) && ctx.prelude_in_scope(name));
         // A name the import lists explicitly is the import's, not a same-named
         // builtin's — unless it is a Prelude name, which would be ambiguous in
         // Haskell. `import Text.Pandoc.Class (PandocMonad, lookupEnv)` re-exports
@@ -1265,11 +1367,15 @@ pub fn register_imported_names(
             && ctx.lookup_value(name).is_some_and(|existing| {
                 bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
             })
-            && !crate::lower::is_prelude_export(name.as_str());
+            && !(crate::lower::is_prelude_export(name.as_str()) && ctx.prelude_in_scope(name));
+        // A stub too (a builtin module's table entry with no implementation,
+        // `import Control.Monad (liftM3)`): the bundled definition is the
+        // real one. Left bound to the stub, `liftM3` type-checked as anything
+        // and `print` of its result showed an address.
         let bundled_over_builtin = from_bundled_library
-            && ctx
-                .lookup_value(name)
-                .is_some_and(|existing| is_builtin_def(existing) && existing != def_id);
+            && ctx.lookup_value(name).is_some_and(|existing| {
+                (is_builtin_def(existing) || ctx.is_stub(existing)) && existing != def_id
+            });
         if !import.qualified
             && (ctx.lookup_value(name).is_none()
                 || imported_methods.contains(&name)
@@ -1291,7 +1397,21 @@ pub fn register_imported_names(
         ctx.register_qualified_name(qualified, name);
         ctx.bind_type(qualified, def_id);
 
-        if !import.qualified && ctx.lookup_type(name).is_none() {
+        // Type.Reflection's type-indexed `TypeRep` is not the builtin
+        // `TypeRep` (Data.Typeable's), so it must win; the other bundled
+        // modules keep the builtin types they have always resolved to.
+        let bundled_over_builtin = module_name.starts_with("Type.Reflection")
+            && ctx
+                .lookup_type(name)
+                .is_some_and(|existing| is_builtin_def(existing) && existing != def_id);
+        // A placeholder for an external package's type (`define_stubs`)
+        // never keeps a real import's name.
+        let over_stub = ctx
+            .lookup_type(name)
+            .is_some_and(|existing| ctx.is_stub(existing));
+        if !import.qualified
+            && (ctx.lookup_type(name).is_none() || bundled_over_builtin || over_stub)
+        {
             ctx.bind_type(name, def_id);
         }
     }
@@ -1306,7 +1426,15 @@ pub fn register_imported_names(
             && ctx
                 .lookup_constructor(name)
                 .is_some_and(|existing| is_builtin_def(existing) && existing != info.def_id);
-        if !import.qualified && (ctx.lookup_constructor(name).is_none() || bundled_over_builtin) {
+        // Nor a placeholder constructor a real one's: X11's stub `Full`
+        // shadowed unordered-containers' `HashMap`'s `Full`, typing its
+        // matches and applications as the stub's.
+        let over_stub = ctx
+            .lookup_constructor(name)
+            .is_some_and(|existing| ctx.is_stub(existing));
+        if !import.qualified
+            && (ctx.lookup_constructor(name).is_none() || bundled_over_builtin || over_stub)
+        {
             ctx.bind_constructor(name, info.def_id);
         }
     }
@@ -1341,6 +1469,10 @@ fn preprocess_cpp(source: &str) -> String {
     let mut defines: FxHashSet<String> = FxHashSet::default();
     // Pre-define some common macros
     defines.insert("__GLASGOW_HASKELL__".to_string());
+    // As the driver's preprocessor defines it (`cpp::default_cpp_config`).
+    if bhc_types::io_closure_mode() {
+        defines.insert("__BHC_IO_CLOSURE__".to_string());
+    }
 
     // Stack of (active, seen_true_branch) for nested #if
     let mut condition_stack: Vec<(bool, bool)> = Vec::new();
@@ -1582,6 +1714,17 @@ fn find_matching_paren(s: &str) -> Option<usize> {
         }
     }
     None
+}
+/// The number of fields of a GADT constructor: the arguments of its
+/// signature, under any `forall` and context.
+fn gadt_con_arity(ty: &ast::Type) -> usize {
+    match ty {
+        ast::Type::Forall(_, inner, _)
+        | ast::Type::Constrained(_, inner, _)
+        | ast::Type::Paren(inner, _) => gadt_con_arity(inner),
+        ast::Type::Fun(_, rest, _) => 1 + gadt_con_arity(rest),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

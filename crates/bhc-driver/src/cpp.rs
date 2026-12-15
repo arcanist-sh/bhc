@@ -58,6 +58,11 @@ impl std::error::Error for CppError {}
 pub struct CppPreprocessor {
     config: CppConfig,
     cond_stack: Vec<CondState>,
+    /// The directory a quoted `#include "file"` is resolved against: the
+    /// including source's.
+    include_dir: Option<std::path::PathBuf>,
+    /// How deeply includes are nested (a cycle stops at a limit).
+    include_depth: usize,
 }
 
 impl CppPreprocessor {
@@ -66,7 +71,44 @@ impl CppPreprocessor {
         Self {
             config,
             cond_stack: Vec::new(),
+            include_dir: None,
+            include_depth: 0,
         }
+    }
+
+    /// Resolve quoted includes against `dir` (os-string's `Posix.hs` is a
+    /// few `#define`s and `#include "Common.hs"`).
+    #[must_use]
+    pub fn with_include_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.include_dir = Some(dir.into());
+        self
+    }
+
+    /// The text of a quoted `#include "file"` directive, preprocessed with
+    /// the current macros, when the file resolves.
+    fn included_source(&mut self, directive: &str) -> Option<Result<String, CppError>> {
+        const MAX_INCLUDE_DEPTH: usize = 16;
+        let rest = directive
+            .trim_start()
+            .strip_prefix('#')?
+            .trim_start()
+            .strip_prefix("include")?;
+        let name = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
+        let path = self.include_dir.as_ref()?.join(name);
+        if !self.is_active() || self.include_depth >= MAX_INCLUDE_DEPTH {
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        self.include_depth += 1;
+        let saved_dir = self.include_dir.clone();
+        self.include_dir = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .or(saved_dir.clone());
+        let out = self.preprocess_lines(&text);
+        self.include_dir = saved_dir;
+        self.include_depth -= 1;
+        Some(out)
     }
 
     /// Check if we're currently in an active (emitting) state.
@@ -79,39 +121,85 @@ impl CppPreprocessor {
     /// Empty lines are emitted for skipped/directive lines to preserve
     /// line numbering.
     pub fn preprocess(&mut self, source: &str) -> Result<String, CppError> {
-        let mut output = String::with_capacity(source.len());
-        let lines: Vec<&str> = source.lines().collect();
-        let had_trailing_newline = source.ends_with('\n');
-
-        for (line_idx, line) in lines.iter().enumerate() {
-            let line_num = line_idx + 1;
-            let trimmed = line.trim_start();
-
-            if trimmed.starts_with('#') {
-                // Parse as CPP directive
-                self.process_directive(trimmed, line_num)?;
-                // Emit empty line to preserve line count
-                output.push('\n');
-            } else if self.is_active() {
-                // Active: expand macros and emit
-                let expanded = self.expand_macros(line);
-                output.push_str(&expanded);
-                output.push('\n');
-            } else {
-                // Inactive: emit empty line
-                output.push('\n');
-            }
-        }
-
+        let output = self.preprocess_lines(source)?;
         // Check for unterminated conditionals
         if !self.cond_stack.is_empty() {
             return Err(CppError {
-                line: lines.len(),
+                line: source.lines().count(),
                 message: format!(
                     "unterminated #if/#ifdef (#endif expected, {} level(s) open)",
                     self.cond_stack.len()
                 ),
             });
+        }
+        Ok(output)
+    }
+
+    /// Preprocess the lines without requiring the conditionals to close
+    /// (an included file is part of its includer's conditional).
+    fn preprocess_lines(&mut self, source: &str) -> Result<String, CppError> {
+        let mut output = String::with_capacity(source.len());
+        let lines: Vec<&str> = source.lines().collect();
+        let had_trailing_newline = source.ends_with('\n');
+
+        let mut line_idx = 0;
+        while line_idx < lines.len() {
+            let line = lines[line_idx];
+            let line_num = line_idx + 1;
+            let trimmed = line.trim_start();
+            line_idx += 1;
+
+            if trimmed.starts_with('#') {
+                // A directive continues onto the next line after a trailing
+                // `\` (a multi-line `#define`, as primitive's `derivePrim`).
+                let mut directive = trimmed.to_string();
+                let mut joined = 0;
+                while directive.trim_end().ends_with('\\') && line_idx < lines.len() {
+                    let cut = directive.trim_end().len() - 1;
+                    directive.truncate(cut);
+                    directive.push(' ');
+                    directive.push_str(lines[line_idx]);
+                    line_idx += 1;
+                    joined += 1;
+                }
+                // A quoted include that resolves is replaced by the file.
+                if let Some(included) = self.included_source(&directive) {
+                    output.push_str(&included?);
+                    for _ in 0..joined {
+                        output.push('\n');
+                    }
+                    continue;
+                }
+                // Parse as CPP directive
+                self.process_directive(&directive, line_num)?;
+                // Emit empty lines to preserve line count
+                for _ in 0..=joined {
+                    output.push('\n');
+                }
+            } else if self.is_active() {
+                // A call of a function-like macro may continue onto the next
+                // lines (primitive's `derivePrim(Word, W#, …,` over three
+                // lines): join them until its parentheses close, so the call
+                // expands whole.
+                let mut text = line.to_string();
+                let mut joined = 0;
+                while joined < 64 && line_idx < lines.len() && self.has_open_macro_call(&text) {
+                    text.push(' ');
+                    text.push_str(lines[line_idx].trim());
+                    line_idx += 1;
+                    joined += 1;
+                }
+                // Active: expand macros and emit
+                let expanded = self.expand_macros(&text);
+                output.push_str(&expanded);
+                output.push('\n');
+                for _ in 0..joined {
+                    output.push('\n');
+                }
+            } else {
+                // Inactive: emit empty line
+                output.push('\n');
+            }
         }
 
         // Remove the trailing newline we added if the source didn't have one
@@ -120,6 +208,45 @@ impl CppPreprocessor {
         }
 
         Ok(output)
+    }
+
+    /// Whether `text` calls a function-like macro whose argument list does
+    /// not close within it.
+    fn has_open_macro_call(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_ident(bytes[i]) && (i == 0 || !is_ident(bytes[i - 1])) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let name = &text[start..i];
+                if i < bytes.len()
+                    && bytes[i] == b'('
+                    && matches!(self.config.defines.get(name), Some(MacroDef::Function(..)))
+                {
+                    let mut depth = 0i32;
+                    for &b in &bytes[i..] {
+                        match b {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if depth > 0 {
+                        return true;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
     }
 
     /// Process a CPP directive line.
@@ -172,11 +299,24 @@ impl CppPreprocessor {
             }
             "include" => {
                 if self.is_active() {
-                    tracing::warn!(
-                        "CPP #include at line {} is not supported, skipping: {}",
-                        line_num,
-                        rest
-                    );
+                    let header = rest.trim().trim_matches(|c| matches!(c, '"' | '<' | '>'));
+                    if header == "MachDeps.h" {
+                        // GHC's machine-dependency constants (primitive's
+                        // `Data.Primitive.MachDeps` reads `SIZEOF_HSCHAR` …),
+                        // for bhc's 64-bit targets.
+                        for (name, value) in MACH_DEPS {
+                            self.config.defines.insert(
+                                (*name).to_string(),
+                                MacroDef::Object((*value).to_string()),
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            "CPP #include at line {} is not supported, skipping: {}",
+                            line_num,
+                            rest
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -318,8 +458,14 @@ impl CppPreprocessor {
             });
         }
 
-        // Check for function-like macro: NAME(args)
-        if let Some(paren_pos) = rest.find('(') {
+        // A function-like macro has `(` immediately after its name
+        // (`NAME(args) body`); with a space it is an object-like macro whose
+        // body starts with `(`, as in `# define HAS_CALL_STACK ()`.
+        let name_end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if rest[name_end..].starts_with('(') {
+            let paren_pos = name_end;
             let name = &rest[..paren_pos];
             // Ensure name is a valid identifier
             if !is_cpp_ident(name) {
@@ -328,7 +474,6 @@ impl CppPreprocessor {
                     message: format!("invalid macro name: {}", name),
                 });
             }
-            // Only treat as function-like if '(' immediately follows name (no space)
             let after_name = &rest[paren_pos..];
             if let Some(close_paren) = after_name.find(')') {
                 let args_str = &after_name[1..close_paren];
@@ -361,13 +506,12 @@ impl CppPreprocessor {
                 });
             }
 
-            if value.is_empty() {
-                self.config.defines.insert(name.to_string(), MacroDef::Flag);
-            } else {
-                self.config
-                    .defines
-                    .insert(name.to_string(), MacroDef::Object(value.to_string()));
-            }
+            // An empty body is still an object macro: in code it expands to
+            // nothing (async's `#define CALLSTACK` before a signature's
+            // context), not to the `1` a command-line flag stands for.
+            self.config
+                .defines
+                .insert(name.to_string(), MacroDef::Object(value.to_string()));
         }
 
         Ok(())
@@ -385,6 +529,14 @@ impl CppPreprocessor {
     /// Performs whole-word replacement only, skipping inside string literals
     /// and Haskell comments.
     fn expand_macros(&self, line: &str) -> String {
+        self.expand_macros_at(line, 0)
+    }
+
+    /// [`Self::expand_macros`], `depth` expansions deep. An expansion is
+    /// rescanned for further macros (`#define PUTSUM(W) GUARD(W) = …` in
+    /// binary uses `GUARD`), up to [`MAX_MACRO_DEPTH`]: CPP does not expand a
+    /// macro inside its own expansion, and the limit stands in for that.
+    fn expand_macros_at(&self, line: &str, depth: usize) -> String {
         if self.config.defines.is_empty() {
             return line.to_string();
         }
@@ -486,14 +638,23 @@ impl CppPreprocessor {
                             result.push('1');
                         }
                         MacroDef::Object(value) => {
-                            result.push_str(value);
+                            if depth < MAX_MACRO_DEPTH {
+                                result.push_str(&self.expand_macros_at(value, depth + 1));
+                            } else {
+                                result.push_str(value);
+                            }
                         }
                         MacroDef::Function(params, body) => {
                             // Check if followed by '('
                             if i < len && chars[i] == '(' {
                                 if let Some((args, end)) = parse_macro_args(&chars, i, len) {
                                     let expanded = expand_function_macro(params, body, &args);
-                                    result.push_str(&expanded);
+                                    if depth < MAX_MACRO_DEPTH {
+                                        result
+                                            .push_str(&self.expand_macros_at(&expanded, depth + 1));
+                                    } else {
+                                        result.push_str(&expanded);
+                                    }
                                     i = end;
                                 } else {
                                     // No matching ')' — emit as-is
@@ -584,6 +745,8 @@ impl CppPreprocessor {
                 if let Some(def) = self.config.defines.get(&word) {
                     match def {
                         MacroDef::Flag => result.push('1'),
+                        // `#if X` of a bodiless `#define X`, as before: true.
+                        MacroDef::Object(val) if val.trim().is_empty() => result.push('1'),
                         MacroDef::Object(val) => result.push_str(val),
                         MacroDef::Function(params, body) => {
                             // Check for args
@@ -1095,6 +1258,9 @@ fn parse_macro_args(chars: &[char], start: usize, len: usize) -> Option<(Vec<Str
 }
 
 /// Expand a function-like macro by substituting parameters.
+/// How deep macro expansions are rescanned (see `expand_macros_at`).
+const MAX_MACRO_DEPTH: usize = 16;
+
 fn expand_function_macro(params: &[String], body: &str, args: &[String]) -> String {
     let mut result = body.to_string();
     for (i, param) in params.iter().enumerate() {
@@ -1142,6 +1308,17 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
         "__GLASGOW_HASKELL__".to_string(),
         MacroDef::Object("910".to_string()),
     );
+
+    // The closure IO model (spec/BHC-BRIEF-0005), for bundled library source
+    // that differs between the models: `Data.Monoid`'s `Alternative f =>`
+    // instances need dictionaries for builtin classes, which only this model
+    // passes (spec/BHC-BRIEF-0011).
+    if bhc_types::io_closure_mode() {
+        defines.insert(
+            "__BHC_IO_CLOSURE__".to_string(),
+            MacroDef::Object("1".to_string()),
+        );
+    }
 
     // Platform detection
     #[cfg(target_os = "macos")]
@@ -1214,7 +1391,32 @@ pub fn default_cpp_config(options: &crate::Options) -> CppConfig {
     }
 
     // Process user-supplied defines from CLI (-D flags)
+    // `-DNAME(args)=body` defines a function-like macro, which is how a
+    // package manager passes `MIN_VERSION_<pkg>(major1,major2,minor)` for a
+    // dependency it builds against (cabal writes the same into
+    // `cabal_macros.h` for GHC).
     for def in &options.cpp_defines {
+        let name_end = def
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(def.len());
+        if def[name_end..].starts_with('(') {
+            if let Some(close) = def[name_end..].find(')') {
+                let params: Vec<String> = def[name_end + 1..name_end + close]
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let body = def[name_end + close + 1..]
+                    .strip_prefix('=')
+                    .unwrap_or("")
+                    .to_string();
+                defines.insert(
+                    def[..name_end].to_string(),
+                    MacroDef::Function(params, body),
+                );
+                continue;
+            }
+        }
         if let Some(eq_pos) = def.find('=') {
             let name = def[..eq_pos].to_string();
             let value = def[eq_pos + 1..].to_string();
@@ -1263,8 +1465,100 @@ fn min_version_macro((a, b, c): (u32, u32, u32)) -> MacroDef {
 // Tests
 // ============================================================================
 
+/// GHC's `MachDeps.h` constants for a 64-bit target (LP64): what
+/// `#include "MachDeps.h"` defines.
+const MACH_DEPS: &[(&str, &str)] = &[
+    ("SIZEOF_HSCHAR", "4"),
+    ("ALIGNMENT_HSCHAR", "4"),
+    ("SIZEOF_HSINT", "8"),
+    ("ALIGNMENT_HSINT", "8"),
+    ("SIZEOF_HSWORD", "8"),
+    ("ALIGNMENT_HSWORD", "8"),
+    ("SIZEOF_HSDOUBLE", "8"),
+    ("ALIGNMENT_HSDOUBLE", "8"),
+    ("SIZEOF_HSFLOAT", "4"),
+    ("ALIGNMENT_HSFLOAT", "4"),
+    ("SIZEOF_HSPTR", "8"),
+    ("ALIGNMENT_HSPTR", "8"),
+    ("SIZEOF_HSFUNPTR", "8"),
+    ("ALIGNMENT_HSFUNPTR", "8"),
+    ("SIZEOF_HSSTABLEPTR", "8"),
+    ("ALIGNMENT_HSSTABLEPTR", "8"),
+    ("SIZEOF_INT8", "1"),
+    ("ALIGNMENT_INT8", "1"),
+    ("SIZEOF_WORD8", "1"),
+    ("ALIGNMENT_WORD8", "1"),
+    ("SIZEOF_INT16", "2"),
+    ("ALIGNMENT_INT16", "2"),
+    ("SIZEOF_WORD16", "2"),
+    ("ALIGNMENT_WORD16", "2"),
+    ("SIZEOF_INT32", "4"),
+    ("ALIGNMENT_INT32", "4"),
+    ("SIZEOF_WORD32", "4"),
+    ("ALIGNMENT_WORD32", "4"),
+    ("SIZEOF_INT64", "8"),
+    ("ALIGNMENT_INT64", "8"),
+    ("SIZEOF_WORD64", "8"),
+    ("ALIGNMENT_WORD64", "8"),
+    ("SIZEOF_VOID_P", "8"),
+    ("SIZEOF_LONG", "8"),
+    ("SIZEOF_LONG_LONG", "8"),
+    ("SIZEOF_INT", "4"),
+    ("SIZEOF_SHORT", "2"),
+    ("SIZEOF_CHAR", "1"),
+    ("SIZEOF_DOUBLE", "8"),
+    ("SIZEOF_FLOAT", "4"),
+    ("WORD_SIZE_IN_BITS", "64"),
+    ("WORD_SIZE_IN_BITS_FLOAT", "64.0"),
+    ("TAG_BITS", "3"),
+    ("TAG_MASK", "7"),
+];
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quoted_include_is_expanded_with_current_macros() {
+        let dir = std::env::temp_dir().join(format!("bhc-cpp-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Common.hs"),
+            "#ifdef WINDOWS\nw = PLATFORM\n#else\np = PLATFORM\n#endif\n",
+        )
+        .unwrap();
+        let config = CppConfig {
+            defines: FxHashMap::default(),
+        };
+        let out = CppPreprocessor::new(config)
+            .with_include_dir(&dir)
+            .preprocess("#define PLATFORM 42\n#include \"Common.hs\"\nmain = 1\n")
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.contains("p = 42"), "{out}");
+        assert!(!out.contains("w = "), "{out}");
+        assert!(out.contains("main = 1"), "{out}");
+    }
+
+    #[test]
+    fn bodiless_define_expands_to_nothing_in_code() {
+        // async's `#define CALLSTACK` (without DEBUG_AUTO_LABEL) before a
+        // signature's context; `#if` of such a macro is still true.
+        let out = preprocess(
+            "#define CALLSTACK
+f ::\n  CALLSTACK\n  Num a => a\n#if CALLSTACK\nyes = 1\n#endif\n",
+        );
+        assert!(!out.contains("CALLSTACK"), "{out}");
+        assert!(out.contains("  Num a => a"), "{out}");
+        assert!(out.contains("yes = 1"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "1"), "{out}");
+    }
+
+    #[test]
+    fn mach_deps_include_defines_sizes() {
+        let out = preprocess("#include \"MachDeps.h\"\nx = SIZEOF_HSCHAR\ny = WORD_SIZE_IN_BITS\n");
+        assert!(out.contains("x = 4"), "{out}");
+        assert!(out.contains("y = 64"), "{out}");
+    }
+
     use super::*;
 
     fn preprocess(source: &str) -> String {
@@ -1289,12 +1583,38 @@ mod tests {
         cpp.preprocess(source).unwrap()
     }
 
+    #[test]
+    fn nested_function_macros_expand() {
+        // binary's Data.Binary.Generic: one macro's body calls another.
+        let source = "#define GUARD(W) (n - 1) <= maxBound @W\n\
+                      #define PUTSUM(W) GUARD(W) = put (0 :: W)\n\
+                      f n | PUTSUM(Word8)\n";
+        let out = preprocess(source);
+        assert!(
+            out.contains("f n | (n - 1) <= maxBound @Word8 = put (0 :: Word8)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn self_referential_macro_terminates() {
+        let out = preprocess("#define LOOP LOOP + 1\nx = LOOP\n");
+        assert!(out.contains("x = LOOP"), "{out}");
+    }
+
     fn preprocess_err(source: &str) -> CppError {
         let config = CppConfig {
             defines: FxHashMap::default(),
         };
         let mut cpp = CppPreprocessor::new(config);
         cpp.preprocess(source).unwrap_err()
+    }
+
+    #[test]
+    fn object_macro_whose_body_starts_with_a_paren() {
+        let source = "#define UNIT ()\nx = UNIT\n";
+        let out = preprocess(source);
+        assert!(out.contains("x = ()"), "{out}");
     }
 
     #[test]

@@ -44,20 +44,33 @@ pub(crate) fn value_monad_dict(
     constraint: &Constraint,
     span: Span,
 ) -> Option<core::Expr> {
+    let mut fresh = |base: &str| ctx.fresh_var(base, Ty::Error, span);
+    value_monad_dict_with(&mut fresh, constraint, span)
+}
+
+/// [`value_monad_dict`] with fresh variables from `fresh`, for building
+/// outside a `LowerContext` (an instance context's dictionary built in
+/// `DictContext`: `Alternative Maybe` for `Semigroup (Alt Maybe a)`).
+pub(crate) fn value_monad_dict_with(
+    fresh: &mut dyn FnMut(&str) -> Var,
+    constraint: &Constraint,
+    span: Span,
+) -> Option<core::Expr> {
     let monad = value_monad_of(constraint.args.first()?)?;
-    let mut b = Builder { ctx, span, monad };
+    let mut b = Builder { fresh, span, monad };
     match constraint.class.as_str() {
         "Functor" => Some(b.functor()),
         "Applicative" => Some(b.applicative()),
         "Monad" => Some(b.monad()),
         "Alternative" => Some(b.alternative()),
         "MonadPlus" => Some(b.monad_plus()),
+        "MonadFail" => Some(b.monad_fail()),
         _ => None,
     }
 }
 
 struct Builder<'a> {
-    ctx: &'a mut LowerContext,
+    fresh: &'a mut dyn FnMut(&str) -> Var,
     span: Span,
     monad: ValueMonad,
 }
@@ -76,7 +89,7 @@ impl Builder<'_> {
     }
 
     fn fresh(&mut self, base: &str) -> Var {
-        self.ctx.fresh_var(base, Ty::Error, self.span)
+        (self.fresh)(base)
     }
 
     fn var(&self, v: &Var) -> core::Expr {
@@ -286,7 +299,8 @@ impl Builder<'_> {
 
     // Layouts follow the class registry: Functor [fmap, <$]; Applicative
     // [Functor | pure, <*>, *>, <*]; Monad [Applicative | >>=, >>];
-    // Alternative [Applicative | <|>, empty]; MonadPlus [Monad | mplus, mzero].
+    // Alternative [Applicative | <|>, empty]; MonadPlus [Monad | mplus, mzero];
+    // MonadFail [Monad | fail].
 
     fn functor(&mut self) -> core::Expr {
         let fields = vec![self.fmap(), self.replace()];
@@ -316,6 +330,14 @@ impl Builder<'_> {
 
     fn monad_plus(&mut self) -> core::Expr {
         let fields = vec![self.monad(), self.plus(), self.zero()];
+        self.tuple(fields)
+    }
+
+    /// MonadFail [Monad | fail]: `fail _ = Nothing` / `[]`.
+    fn monad_fail(&mut self) -> core::Expr {
+        let message = self.fresh("$fail_msg");
+        let fail = self.lam(message, self.zero());
+        let fields = vec![self.monad(), fail];
         self.tuple(fields)
     }
 }

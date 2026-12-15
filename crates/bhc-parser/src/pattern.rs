@@ -22,6 +22,7 @@ impl<'src> Parser<'src> {
                     | TokenKind::CharLit(_)
                     | TokenKind::StringLit(_)
                     | TokenKind::LParen
+                    | TokenKind::LParenHash
                     | TokenKind::LBracket
                     | TokenKind::Underscore
                     | TokenKind::Tilde
@@ -147,6 +148,7 @@ impl<'src> Parser<'src> {
                     | TokenKind::CharLit(_)
                     | TokenKind::StringLit(_)
                     | TokenKind::LParen
+                    | TokenKind::LParenHash   // Unboxed tuple or sum
                     | TokenKind::LBracket
                     | TokenKind::Underscore
                     | TokenKind::Tilde        // Lazy pattern ~x
@@ -292,6 +294,22 @@ impl<'src> Parser<'src> {
             TokenKind::LParenHash => {
                 let start = self.current_span();
                 self.advance();
+                // An unboxed sum alternative, `(# | x #)` or `(# x | #)`.
+                let before = self.eat_sum_pipes();
+                if before > 0 || {
+                    let saved = (self.pos, self.phantom_rbraces);
+                    let is_sum = !self.check(&TokenKind::HashRParen)
+                        && self.parse_pattern().is_ok()
+                        && self.check(&TokenKind::Pipe);
+                    (self.pos, self.phantom_rbraces) = saved;
+                    is_sum
+                } {
+                    let p = self.parse_pattern()?;
+                    let after = self.eat_sum_pipes();
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    let span = start.to(end.span);
+                    return Ok(crate::unboxed_sum::pat(before, before + 1 + after, p, span));
+                }
                 let mut pats = Vec::new();
                 if !self.check(&TokenKind::HashRParen) {
                     pats.push(self.parse_pattern()?);
@@ -413,7 +431,25 @@ impl<'src> Parser<'src> {
     /// `parse_pattern` itself.
     fn parse_pattern_or_view(&mut self) -> ParseResult<Pat> {
         let start = self.current_span();
-        let first = self.parse_pattern()?;
+        let start_pos = self.pos;
+        let first = match self.parse_pattern() {
+            Ok(first) => first,
+            Err(err) => {
+                // A view expression that is no pattern at all, a lambda:
+                // `((\() -> True) -> False)` (th-abstraction). Read it as an
+                // expression up to the view arrow.
+                self.pos = start_pos;
+                if let Ok(view_expr) = self.parse_expr() {
+                    if self.eat(&TokenKind::Arrow) {
+                        let result_pat = self.parse_pattern()?;
+                        let span = start.to(result_pat.span());
+                        return Ok(Pat::View(Box::new(view_expr), Box::new(result_pat), span));
+                    }
+                }
+                self.pos = start_pos;
+                return Err(err);
+            }
+        };
 
         // Simple view pattern: `expr -> pat`
         if self.check(&TokenKind::Arrow) {
@@ -616,7 +652,7 @@ impl<'src> Parser<'src> {
         match pat {
             // Uppercase names parse as (possibly applied) constructor patterns.
             Pat::Con(name, args, span) => {
-                let mut ty = Type::Con(*name, *span);
+                let mut ty = Type::Con(Ident::new(crate::renamed_type(None, name.name)), *span);
                 for arg in args {
                     let arg_ty = Self::pat_to_type(arg)?;
                     let sp = ty.span().to(arg_ty.span());

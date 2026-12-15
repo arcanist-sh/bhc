@@ -59,6 +59,14 @@ pub struct DerivingContext {
     /// `targs` parameter. A field whose type mentions a type parameter is
     /// shown through it (#59).
     show_targs: Option<Var>,
+    /// While generating a parameterized type's `$derived_eqt_<T>` or
+    /// `$derived_comparet_<T>` (BHC-BRIEF-0009): its `targs` parameter and
+    /// the type's parameters. A field whose type mentions them is compared
+    /// through `$eq_field` / `$compare_field`.
+    cmp_targs: Option<(Var, Vec<TyVar>)>,
+    /// The module's fixity declarations, by operator: an infix constructor's
+    /// derived `show` parenthesizes its operands by them.
+    fixities: FxHashMap<Symbol, u8>,
 }
 
 impl DerivingContext {
@@ -72,7 +80,14 @@ impl DerivingContext {
             eq_vars: FxHashMap::default(),
             compare_vars: FxHashMap::default(),
             show_targs: None,
+            cmp_targs: None,
+            fixities: FxHashMap::default(),
         }
+    }
+
+    /// Record the module's operator fixities (`infixr 5 :+:`).
+    pub fn set_fixities(&mut self, fixities: FxHashMap<Symbol, u8>) {
+        self.fixities = fixities;
     }
 
     /// Record which types derive `Eq`/`Ord` in this module. Must be called
@@ -232,6 +247,22 @@ impl DerivingContext {
         class_name: Symbol,
     ) -> Option<DerivedInstance> {
         let class_str = class_name.as_str();
+        // A parameterized newtype compares as the one-constructor data type it
+        // is laid out as, whose derived `==`/`compare` take the type
+        // arguments' descriptors: its field (`(a, Int)`) has no type of its
+        // own, and `WP ('a', 1) == WP ('a', 1)` compared two tuples' addresses.
+        if matches!(class_str, "Eq" | "Ord") && !newtype_def.params.is_empty() {
+            let as_data = DataDef {
+                id: newtype_def.id,
+                name: newtype_def.name,
+                params: newtype_def.params.clone(),
+                cons: vec![newtype_def.con.clone()],
+                is_gadt: false,
+                deriving: newtype_def.deriving.clone(),
+                span: newtype_def.span,
+            };
+            return self.derive_for_data(&as_data, class_name);
+        }
         match class_str {
             "Eq" => self.derive_eq_newtype(newtype_def),
             "Ord" => self.derive_ord_newtype(newtype_def),
@@ -551,8 +582,8 @@ impl DerivingContext {
         if leaves.len() == 1 {
             return leaves[0].clone();
         }
-        // Split at midpoint: left-biased ((n+1)/2)
-        let mid = leaves.len().div_ceil(2);
+        // Split as GHC does: the left half has n / 2 (BHC-BRIEF-0010)
+        let mid = leaves.len() / 2;
         let left = self.build_product_tree(&leaves[..mid], span);
         let right = self.build_product_tree(&leaves[mid..], span);
         self.wrap_product(left, right, span)
@@ -593,7 +624,7 @@ impl DerivingContext {
     /// Uses balanced binary tree encoding:
     /// 1 constructor:  no wrapping
     /// 2 constructors: L1 / R1
-    /// 3 constructors: L1(L1) / L1(R1) / R1 — left-biased split at (n+1)/2
+    /// 3 constructors: L1 / R1(L1) / R1(R1) — the left half has n / 2, as in GHC
     /// N constructors: recursive balanced tree
     fn wrap_in_sum_path(
         &self,
@@ -605,7 +636,7 @@ impl DerivingContext {
         if total <= 1 {
             return inner;
         }
-        let mid = total.div_ceil(2);
+        let mid = total / 2;
         if index < mid {
             // Left branch
             let wrapped = self.wrap_in_sum_path(inner, index, mid, span);
@@ -634,7 +665,7 @@ impl DerivingContext {
             return self.build_to_constructor(data_def, start, scrutinee, span);
         }
 
-        let mid = count.div_ceil(2);
+        let mid = count / 2;
 
         // Left branch: L1 contains constructors [start, start+mid)
         let left_var = self.fresh_var("left", Ty::Error);
@@ -788,7 +819,7 @@ impl DerivingContext {
         }
 
         // Multiple fields: case scrutinee of { :*: left right -> ... }
-        let mid = fields.len().div_ceil(2);
+        let mid = fields.len() / 2;
         let left_var = self.fresh_var("pl", Ty::Error);
         let right_var = self.fresh_var("pr", Ty::Error);
 
@@ -903,7 +934,8 @@ impl DerivingContext {
             instance_constraints: vec![],
         };
 
-        let bindings = vec![Bind::NonRec(eq_method_var, Box::new(eq_body))];
+        let mut bindings = vec![Bind::NonRec(eq_method_var, Box::new(eq_body))];
+        bindings.extend(self.targs_form(data_def, "eq", Self::generate_eq_body));
 
         Some(DerivedInstance { instance, bindings })
     }
@@ -1082,6 +1114,9 @@ impl DerivingContext {
     /// the field type is erased and (on native) nullary constructors are heap
     /// values that a bare comparison would treat as pointers.
     fn make_eq_call(&mut self, x: &Var, y: &Var, field_ty: Option<&Ty>, span: Span) -> core::Expr {
+        if let Some(e) = self.targs_field_call("$eq_field", x, y, field_ty, span) {
+            return e;
+        }
         let eq_var = match field_ty.and_then(|t| self.local_eq_field_type(t)) {
             Some(ty_name) => self.eq_var_for(ty_name),
             None => Var {
@@ -1221,10 +1256,9 @@ impl DerivingContext {
             instance_constraints: vec![],
         };
 
-        Some(DerivedInstance {
-            instance,
-            bindings: vec![Bind::NonRec(compare_method_var, Box::new(compare_body))],
-        })
+        let mut bindings = vec![Bind::NonRec(compare_method_var, Box::new(compare_body))];
+        bindings.extend(self.targs_form(data_def, "compare", Self::generate_compare_body));
+        Some(DerivedInstance { instance, bindings })
     }
 
     /// Generate the body of the compare method.
@@ -1457,6 +1491,9 @@ impl DerivingContext {
         field_ty: Option<&Ty>,
         span: Span,
     ) -> core::Expr {
+        if let Some(e) = self.targs_field_call("$compare_field", x, y, field_ty, span) {
+            return e;
+        }
         let compare_var = match field_ty.and_then(|t| self.local_ord_field_type(t)) {
             Some(ty_name) => self.compare_var_for(ty_name),
             None => Var {
@@ -1477,6 +1514,78 @@ impl DerivingContext {
             span,
         );
         core::Expr::App(Box::new(app1), Box::new(core::Expr::Var(y, span)), span)
+    }
+
+    /// In an `eqt`/`comparet` body (`cmp_targs`): `prim targs x y` for a field
+    /// whose type mentions the data type's parameters, the operands typed
+    /// with them marked `$targ<i>`, so codegen's descriptor template has the
+    /// placeholders the RTS fills from `targs` (BHC-BRIEF-0009).
+    fn targs_field_call(
+        &self,
+        prim: &str,
+        x: &Var,
+        y: &Var,
+        field_ty: Option<&Ty>,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let (targs, params) = self.cmp_targs.as_ref()?;
+        let marked = mark_type_params(field_ty?, params);
+        if !mentions_type_param_marker(&marked) {
+            return None;
+        }
+        let var = |v: &Var| {
+            core::Expr::Var(
+                Var {
+                    ty: marked.clone(),
+                    ..v.clone()
+                },
+                span,
+            )
+        };
+        let prim = core::Expr::Var(
+            Var {
+                name: Symbol::intern(prim),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        Some(app(
+            app(app(prim, core::Expr::Var(targs.clone(), span)), var(x)),
+            var(y),
+        ))
+    }
+
+    /// `\targs -> body` named `$derived_<kind>t_<T>`, `body` generated with
+    /// `cmp_targs` set: the targs form of a parameterized type's derived
+    /// `==` or `compare` (BHC-BRIEF-0009). `None` for a type without
+    /// parameters.
+    fn targs_form(
+        &mut self,
+        data_def: &DataDef,
+        kind: &str,
+        generate: fn(&mut Self, &DataDef, Span) -> core::Expr,
+    ) -> Option<Bind> {
+        if data_def.params.is_empty() {
+            return None;
+        }
+        let span = data_def.span;
+        let targs = self.fresh_var("targs", Ty::Error);
+        let outer = self
+            .cmp_targs
+            .replace((targs.clone(), data_def.params.clone()));
+        let body = generate(self, data_def, span);
+        self.cmp_targs = outer;
+        let var = self.fresh_var(
+            &format!("$derived_{kind}t_{}", data_def.name.as_str()),
+            Ty::Error,
+        );
+        Some(Bind::NonRec(
+            var,
+            Box::new(core::Expr::Lam(targs, Box::new(body), span)),
+        ))
     }
 
     /// A compared field variable carries its field type when that is
@@ -1699,6 +1808,16 @@ impl DerivingContext {
             let show_expr = if field_count == 0 {
                 // Just the constructor name
                 self.make_string(con.name.as_str(), span)
+            } else if con.name.as_str().starts_with(':') && field_count == 2 {
+                // An infix constructor, as base derives it: `l :+: r`, each
+                // operand at the constructor's precedence plus one.
+                let fixities: String = data_def
+                    .cons
+                    .iter()
+                    .filter(|c| c.name.as_str().starts_with(':'))
+                    .map(|c| format!("{} {}\n", c.name.as_str(), self.fixity_of(c.name)))
+                    .collect();
+                self.generate_show_infix(con.name, &fields, &fixities, span)
             } else if let ConFields::Named(named) = &con.fields {
                 // Record syntax, as GHC derives it (#49)
                 let names: Vec<Symbol> = named.iter().map(|f| f.name).collect();
@@ -1740,6 +1859,50 @@ impl DerivingContext {
         }
 
         result
+    }
+
+    /// The precedence of an infix constructor: its fixity declaration's, or 9.
+    fn fixity_of(&self, op: Symbol) -> u8 {
+        self.fixities.get(&op).copied().unwrap_or(9)
+    }
+
+    /// `l :+: r` for an infix constructor of two fields.
+    fn generate_show_infix(
+        &mut self,
+        con_name: Symbol,
+        fields: &[Var],
+        fixities: &str,
+        span: Span,
+    ) -> core::Expr {
+        let prec = i64::from(self.fixity_of(con_name)) + 1;
+        let operand = |this: &mut Self, field: &Var| {
+            let shown = this.make_show_call(field, span);
+            let helper = core::Expr::Var(
+                Var {
+                    name: Symbol::intern("$show_infix_operand"),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            );
+            let app =
+                |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+            app(
+                app(
+                    app(
+                        helper,
+                        core::Expr::Lit(core::Literal::Int(prec), Ty::Error, span),
+                    ),
+                    this.make_string(fixities, span),
+                ),
+                shown,
+            )
+        };
+        let left = operand(self, &fields[0]);
+        let right = operand(self, &fields[1]);
+        let middle = self.make_string(&format!(" {} ", con_name.as_str()), span);
+        self.make_append(left, self.make_append(middle, right, span), span)
     }
 
     /// `Con {f0 = <show a0>, f1 = <show a1>}`: a record shows its fields at
@@ -1808,9 +1971,27 @@ impl DerivingContext {
             span,
         );
         let cond = self.make_if(needs, parened, s_ref(), span);
-        core::Expr::Let(
-            Box::new(Bind::NonRec(s, Box::new(shown))),
+        let fallback = core::Expr::Let(
+            Box::new(Bind::NonRec(s, Box::new(shown.clone()))),
             Box::new(cond),
+            span,
+        );
+        // Native code decides as base's `showsPrec 11` does
+        // (`bhc_show_infix_operand`): by the text's top-level spaces and
+        // operators, so `(-1) :+: Z` is parenthesized though it starts with
+        // a bracket. The heuristic above is for the WASM backend.
+        let arg = core::Expr::Var(
+            Var {
+                name: Symbol::intern("$show_arg"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        core::Expr::App(
+            Box::new(core::Expr::App(Box::new(arg), Box::new(fallback), span)),
+            Box::new(shown),
             span,
         )
     }

@@ -512,6 +512,70 @@ fn format_ffloat(x: f64, decimals: Option<usize>) -> String {
     }
 }
 
+/// `Numeric.showEFloat`: one digit before the point and `decimals` after
+/// it (all of the shortest representation when `None`), then `e` and the
+/// exponent — GHC's `formatRealFloat FFExponent`, with its rounding.
+fn format_efloat(x: f64, decimals: Option<usize>) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if x < 0.0 || (x == 0.0 && x.is_sign_negative()) {
+        return format!("-{}", format_efloat(-x, decimals));
+    }
+    let digit = |d: &u8| char::from(b'0' + d);
+    let (is, e) = float_to_digits(x);
+    let zero = is == [0];
+    match decimals {
+        None => {
+            if zero {
+                return "0.0e0".to_string();
+            }
+            let rest: String = is.iter().skip(1).map(digit).collect();
+            let rest = if rest.is_empty() {
+                "0".to_string()
+            } else {
+                rest
+            };
+            format!("{}.{rest}e{}", digit(&is[0]), e - 1)
+        }
+        Some(0) => {
+            if zero {
+                return "0e0".to_string();
+            }
+            let (ei, rounded) = round_to(1, &is);
+            format!("{}e{}", digit(&rounded[0]), e - 1 + i32::from(ei))
+        }
+        Some(dec) => {
+            if zero {
+                return format!("0.{}e0", "0".repeat(dec));
+            }
+            let (ei, mut rounded) = round_to(dec + 1, &is);
+            if ei > 0 {
+                rounded.pop();
+            }
+            let rest: String = rounded.iter().skip(1).map(digit).collect();
+            format!("{}.{rest}e{}", digit(&rounded[0]), e - 1 + i32::from(ei))
+        }
+    }
+}
+
+/// GHC's `FFGeneric`: the exponent form outside `0.1 <= x < 10^7`, else
+/// the fixed one (`printf`'s `%g`, `showGFloat`).
+fn format_gfloat(x: f64, decimals: Option<usize>) -> String {
+    if !x.is_finite() || x == 0.0 {
+        return format_ffloat(x, decimals);
+    }
+    let (_, e) = float_to_digits(x.abs());
+    if !(0..=7).contains(&e) {
+        format_efloat(x, decimals)
+    } else {
+        format_ffloat(x, decimals)
+    }
+}
+
 /// Prepend `s`'s characters to the BHC list `tail`.
 ///
 /// # Safety
@@ -543,6 +607,64 @@ pub unsafe extern "C" fn bhc_show_ffloat(digits: *mut u8, x: f64, suffix: *mut u
         };
         chars_onto(&format_ffloat(x, decimals), suffix)
     }
+}
+
+/// `Numeric.showEFloat digits x suffix`: `digits` is a `Maybe Int`.
+///
+/// # Safety
+///
+/// `digits` must be a BHC `Maybe Int` (or a thunk evaluating to one) and
+/// `suffix` a BHC character list.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_efloat(digits: *mut u8, x: f64, suffix: *mut u8) -> *mut u8 {
+    unsafe {
+        let m = bhc_force(digits);
+        let decimals = if m.is_null() || object::tag(m) == 0 {
+            None
+        } else {
+            let field = object::int_of(object::field(m, 0));
+            Some(field.max(0) as usize)
+        };
+        chars_onto(&format_efloat(x, decimals), suffix)
+    }
+}
+
+/// `Numeric.showGFloat digits x suffix`: `digits` is a `Maybe Int`.
+///
+/// # Safety
+///
+/// `digits` must be a BHC `Maybe Int` (or a thunk evaluating to one) and
+/// `suffix` a BHC character list.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_gfloat(digits: *mut u8, x: f64, suffix: *mut u8) -> *mut u8 {
+    unsafe {
+        let m = bhc_force(digits);
+        let decimals = if m.is_null() || object::tag(m) == 0 {
+            None
+        } else {
+            let field = object::int_of(object::field(m, 0));
+            Some(field.max(0) as usize)
+        };
+        chars_onto(&format_gfloat(x, decimals), suffix)
+    }
+}
+
+/// `printf`'s `%e` (`generic` 0) and `%g` (`generic` 1), with `digits`
+/// decimals, or the shortest digits when negative (GHC's `printf` formats
+/// through `showEFloat`/`formatRealFloat`, not C's `printf`).
+///
+/// # Safety
+///
+/// Always safe; `unsafe` only for the list allocation.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_printf_exp(digits: i64, x: f64, generic: i64) -> *mut u8 {
+    let decimals = usize::try_from(digits).ok();
+    let text = if generic != 0 {
+        format_gfloat(x, decimals)
+    } else {
+        format_efloat(x, decimals)
+    };
+    unsafe { chars_onto(&text, alloc_nil()) }
 }
 
 /// `printf`'s `%.Nf`: `x` fixed-point with `digits` decimals (GHC's
@@ -1842,10 +1964,82 @@ pub extern "C" fn bhc_rational_compare(a: *mut u8, b: *mut u8) -> i32 {
     }
 }
 
+/// `maximum` (`want_max` 1) or `minimum` (0) of a `[Rational]`, by value.
+#[no_mangle]
+pub extern "C" fn bhc_rational_list_extreme(list: *mut u8, want_max: i64) -> *mut u8 {
+    let mut best: *mut u8 = std::ptr::null_mut();
+    let mut cur = unsafe { bhc_force(list) };
+    while !cur.is_null() && unsafe { object::tag(cur) } == 1 {
+        let head = unsafe { bhc_force(object::field(cur, 0)) };
+        let better = best.is_null() || {
+            let order = bhc_rational_compare(head, best);
+            if want_max != 0 {
+                order >= 0
+            } else {
+                order < 0
+            }
+        };
+        if better {
+            best = head;
+        }
+        cur = unsafe { bhc_force(object::field(cur, 1)) };
+    }
+    if best.is_null() {
+        let which = if want_max != 0 { "maximum" } else { "minimum" };
+        rts_abort(&format!("Prelude.{which}: empty list"));
+    }
+    best
+}
+
 /// Convert Int to Rational: n -> n/1
 #[no_mangle]
 pub extern "C" fn bhc_rational_from_int(n: i64) -> *mut u8 {
     rational_make_normalized(n, 1)
+}
+
+/// Convert a Double to the Rational it denotes exactly (`toRational`):
+/// `0.75` is `3 % 4`, `0.1` is `3602879701896397 % 36028797018963968`.
+/// A value whose exact fraction needs a numerator or denominator beyond
+/// 64 bits (bhc's Rational is a pair of machine words) is rounded to the
+/// nearest such fraction; NaN and the infinities give `0 % 1`.
+#[no_mangle]
+pub extern "C" fn bhc_rational_from_double(x: f64) -> *mut u8 {
+    if !x.is_finite() || x == 0.0 {
+        return rational_make_normalized(0, 1);
+    }
+    let bits = x.to_bits();
+    let negative = bits >> 63 == 1;
+    let exponent = ((bits >> 52) & 0x7ff) as i64;
+    let fraction = bits & ((1u64 << 52) - 1);
+    // x = mantissa * 2^power, mantissa < 2^53.
+    let (mut mantissa, mut power) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent - 1075)
+    };
+    while mantissa % 2 == 0 && power < 0 {
+        mantissa /= 2;
+        power += 1;
+    }
+    let (num, den) = if power >= 0 {
+        // An integer: exact while it fits.
+        if power + 64 - i64::from(mantissa.leading_zeros()) > 63 {
+            (i64::MAX, 1)
+        } else {
+            ((mantissa << power) as i64, 1)
+        }
+    } else if -power <= 62 {
+        (mantissa as i64, 1i64 << -power)
+    } else {
+        // Too fine for a 64-bit denominator: drop low mantissa bits.
+        let shift = -power - 62;
+        if shift >= 64 {
+            (0, 1)
+        } else {
+            ((mantissa >> shift) as i64, 1i64 << 62)
+        }
+    };
+    rational_make_normalized(if negative { -num } else { num }, den)
 }
 
 /// Convert Rational to Double: num / denom as f64
@@ -1853,6 +2047,29 @@ pub extern "C" fn bhc_rational_from_int(n: i64) -> *mut u8 {
 pub extern "C" fn bhc_rational_to_double(r: *mut u8) -> f64 {
     let (n, d) = rational_parts(r);
     n as f64 / d as f64
+}
+
+/// `floor` (mode 0), `ceiling` (1), `round` (2, half to even) or `truncate`
+/// (3) of a Rational, exactly: the modes of `bhc_double_to_integer`.
+#[no_mangle]
+pub extern "C" fn bhc_rational_round(r: *mut u8, mode: i64) -> i64 {
+    let (n, d) = rational_parts(r);
+    let (n, d) = (i128::from(n), i128::from(d));
+    // A normalized Rational's denominator is positive.
+    let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let floor = n.div_euclid(d);
+    let rem = n - floor * d;
+    let q = match mode {
+        0 => floor,
+        1 => floor + i128::from(rem != 0),
+        2 => match (2 * rem).cmp(&d) {
+            std::cmp::Ordering::Less => floor,
+            std::cmp::Ordering::Greater => floor + 1,
+            std::cmp::Ordering::Equal => floor + floor.rem_euclid(2),
+        },
+        _ => n / d,
+    };
+    q as i64
 }
 
 /// Rational reciprocal: (a/b) -> (b/a)
@@ -1932,6 +2149,13 @@ pub unsafe extern "C" fn bhc_write_ioref(ref_ptr: *mut u8, val: *const u8) {
 pub extern "C" fn bhc_show_int(n: i64) -> *mut c_char {
     let s = format!("{}", n);
     let c_string = std::ffi::CString::new(s).unwrap();
+    c_string.into_raw()
+}
+
+/// Show a `Word`/`Word64`: the 64-bit word read unsigned.
+#[no_mangle]
+pub extern "C" fn bhc_show_word64(n: i64) -> *mut c_char {
+    let c_string = std::ffi::CString::new((n as u64).to_string()).unwrap();
     c_string.into_raw()
 }
 
@@ -2414,6 +2638,32 @@ pub extern "C" fn bhc_round_double(a: f64) -> i64 {
     a.round_ties_even() as i64
 }
 
+/// `x ^ n` at `Double` (or, with `single` set, at `Float`, each step
+/// rounded to single precision), by GHC's repeated squaring (`GHC.Real`'s
+/// `(^)`): the same multiplications in the same order, so the result rounds
+/// as GHC's does. Multiplying an accumulator `n` times gave `1.1 ^ 5` as
+/// `1.6105100000000008`, not `…06`. `n <= 0` answers 1.
+#[no_mangle]
+pub extern "C" fn bhc_double_pow_int(x: f64, n: i64, single: i64) -> f64 {
+    let round = |v: f64| if single != 0 { f64::from(v as f32) } else { v };
+    if n <= 0 {
+        return 1.0;
+    }
+    let (mut x, mut y) = (round(x), n);
+    // The product of the squares at the exponent's set bits, lowest first.
+    let mut acc: Option<f64> = None;
+    loop {
+        if y & 1 == 1 {
+            acc = Some(acc.map_or(x, |z| round(x * z)));
+            if y == 1 {
+                return acc.unwrap_or(x);
+            }
+        }
+        x = round(x * x);
+        y >>= 1;
+    }
+}
+
 /// Ceiling of Double
 #[no_mangle]
 pub extern "C" fn bhc_ceiling_double(a: f64) -> i64 {
@@ -2894,6 +3144,8 @@ pub extern "C" fn bhc_show_unit(_unit_ptr: *const u8) -> *mut c_char {
 ///      `child2` a null-terminated array of the type arguments' descriptors.
 ///   20=exception object (`IOException`, `ErrorCall`, `ArithException`, …):
 ///      shown by `bhc_show_exception`, never parenthesized.
+///   23=Adt whose hand-written `Show` instance defines only `show`: as 14,
+///   but never parenthesized, as base's default `showsPrec` gives it
 #[repr(C)]
 pub struct ShowTypeDesc {
     /// Type tag (see table above).
@@ -2903,6 +3155,13 @@ pub struct ShowTypeDesc {
     pub child1: *const ShowTypeDesc,
     /// Second child descriptor (snd for Tuple2, right for Either).
     pub child2: *const ShowTypeDesc,
+    /// For a user type (tags 14 and 19), its equality: `fn(env, a, b) ->
+    /// Bool` for tag 14, `fn(env, targs, a, b) -> Bool` for tag 19 (its
+    /// `$…_eqt_T`, BHC-BRIEF-0009). Null when not known; `eq_any` then
+    /// compares the two words.
+    pub eq_fn: *const (),
+    /// Likewise its ordering, returning an `Ordering`. Null when not known.
+    pub cmp_fn: *const (),
 }
 
 /// A `Float` held in a value word.
@@ -2944,6 +3203,8 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                 // Int: pointer-as-integer
                 format!("{}", object::int_of(ptr))
             }
+            // Word/Word64: the word read unsigned.
+            22 => format!("{}", object::int_of(ptr) as u64),
             1 => {
                 // Double in a value word
                 format_double(object::double_of(ptr))
@@ -3022,7 +3283,7 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                     .collect();
                 format!("({})", parts.join(","))
             }
-            14 => {
+            14 | 23 => {
                 // User-defined ADT: child1 is repurposed to hold the value's
                 // derived `Show` function pointer (not a child descriptor).
                 // Signature: extern "C" fn(env, value) -> [Char]. Call it and
@@ -3083,9 +3344,13 @@ unsafe fn show_any_prec(ptr: *const u8, desc: &ShowTypeDesc, prec: i32) -> Strin
         // For a user ADT (tag 14) the derived show yields the rendered form;
         // a constructor *with arguments* (e.g. "Circle 5") needs parens at high
         // precedence, a nullary one ("Red") does not — detect via a space.
-        let adt_needs_parens =
-            (matches!(desc.tag, 14 | 19) && s.contains(' ') && !s.starts_with('('))
-                || matches!(desc.tag, 16 | 17);
+        // A user type shown as a negative number (a newtype over one, like
+        // `CInt`) is parenthesized too, as GHC's `showsPrec` gives it.
+        // A space at the top level, not just anywhere: an infix constructor's
+        // `(-1) :+: Z` starts with a bracket and still needs them.
+        let adt_needs_parens = (matches!(desc.tag, 14 | 19)
+            && (has_top_level_space(&s) || (s.starts_with('-') && prec > 6)))
+            || matches!(desc.tag, 16 | 17);
         // A negative number is shown in parentheses above precedence 6, as
         // GHC's `showsPrec` does (`Just (-3)`, not `Just -3`).
         if prec > 6 && matches!(desc.tag, 0..=2 | 9) && s.starts_with('-') {
@@ -3255,6 +3520,8 @@ unsafe fn resolve_show_desc(
             tag: d.tag,
             child1,
             child2,
+            eq_fn: d.eq_fn,
+            cmp_fn: d.cmp_fn,
         }))
     }
 }
@@ -3270,6 +3537,393 @@ pub extern "C" fn bhc_show_with_targs(
 ) -> *mut c_char {
     let desc = unsafe { resolve_show_desc(template, targs) };
     bhc_show_with_desc(ptr, desc)
+}
+
+/// A descriptor TEMPLATE (its `$targ<i>` placeholders) filled from a
+/// null-terminated array of descriptors: a builtin-class dictionary at a type
+/// with type variables (`Show (Maybe a)`, BHC-BRIEF-0011) is built from the
+/// variables' dictionaries' descriptors at run time.
+#[no_mangle]
+pub extern "C" fn bhc_desc_resolve(
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> *const ShowTypeDesc {
+    unsafe { resolve_show_desc(template, targs) }
+}
+
+/// `show x` by a descriptor (a builtin `Show` dictionary's method).
+#[no_mangle]
+pub extern "C" fn bhc_show_by_desc(
+    ptr: *const u8,
+    desc: *const ShowTypeDesc,
+    prec: i64,
+) -> *mut c_char {
+    let prec = i32::try_from(prec).unwrap_or(i32::MAX);
+    let result = unsafe { show_any_prec(ptr, &*desc, prec) };
+    CString::new(result).unwrap().into_raw()
+}
+
+/// [`bhc_show_with_targs`] at a precedence: `showsPrec d e` in a
+/// hand-written instance over a parameterized type (BHC-BRIEF-0008), where
+/// `e`'s type mentions the type's parameters.
+#[no_mangle]
+pub extern "C" fn bhc_show_with_targs_prec(
+    ptr: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+    prec: i64,
+) -> *mut c_char {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    let prec = i32::try_from(prec).unwrap_or(i32::MAX);
+    let result = unsafe { show_any_prec(ptr, &*desc, prec) };
+    CString::new(result).unwrap().into_raw()
+}
+
+/// An operand of a derived infix constructor's `show`, shown at precedence
+/// `prec` (the constructor's fixity plus one), as base's derived `showsPrec`
+/// does: parenthesized when it is itself an infix application binding less
+/// tightly than `prec`, or a negative number and `prec` is above 6.
+///
+/// `shown` is the operand's plain `show`. `fixities` lists the infix
+/// constructors of the type being shown as `op prec` pairs, one per line; a
+/// top-level operator not listed is taken to be `infixl 9`.
+///
+/// # Safety
+///
+/// `shown` and `fixities` are NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_show_infix_operand(
+    shown: *const c_char,
+    prec: i64,
+    fixities: *const c_char,
+) -> *mut c_char {
+    // SAFETY: the caller guarantees NUL-terminated strings.
+    let text = unsafe { std::ffi::CStr::from_ptr(shown) }
+        .to_string_lossy()
+        .into_owned();
+    let table = unsafe { std::ffi::CStr::from_ptr(fixities) }
+        .to_string_lossy()
+        .into_owned();
+    let fixity_of = |op: &str| -> i64 {
+        table
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(o, _)| *o == op)
+            .and_then(|(_, p)| p.trim().parse().ok())
+            .unwrap_or(9)
+    };
+    // An application (`Just 1`, `fromList [..]`, a record) at precedence 11.
+    let applied = prec > 10 && has_top_level_space(&text);
+    let needs = (prec > 6 && text.starts_with('-'))
+        || applied
+        || top_level_operator_fixity(&text).is_some_and(|op| fixity_of(&op) < prec);
+    let out = if needs { format!("({text})") } else { text };
+    CString::new(out).unwrap_or_default().into_raw()
+}
+
+/// Whether `text` has a space outside brackets and literals.
+fn has_top_level_space(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '"' | '\'' => {
+                let quote = c;
+                while let Some(d) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == quote {
+                        break;
+                    }
+                }
+            }
+            ' ' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The first operator at the top level of `text` (outside brackets and
+/// literals), between spaces, that starts with `:` or is a backquoted name.
+fn top_level_operator_fixity(text: &str) -> Option<String> {
+    let mut depth = 0i32;
+    let mut chars = text.char_indices().peekable();
+    let mut at_space = false;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '"' | '\'' => {
+                // Skip the literal, with its escapes.
+                let quote = c;
+                while let Some((_, d)) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == quote {
+                        break;
+                    }
+                }
+            }
+            ':' | '`' if depth == 0 && at_space => {
+                let rest = &text[i..];
+                let op: String = if c == '`' {
+                    rest.chars().take_while(|&d| d != ' ').collect()
+                } else {
+                    rest.chars()
+                        .take_while(|d| "!#$%&*+./<=>?@\\^|-~:".contains(*d))
+                        .collect()
+                };
+                if rest[op.len()..].starts_with(' ') {
+                    return Some(op);
+                }
+            }
+            _ => {}
+        }
+        at_space = c == ' ';
+    }
+    None
+}
+
+// ----------------------------------------------------------------------------
+// Eq and Ord by descriptor (BHC-BRIEF-0009)
+// ----------------------------------------------------------------------------
+
+/// `a == b` at the type `desc` describes: a value of a derived or
+/// hand-written instance's head variable, whose type compiled code knows only
+/// through the instance's `targs`. The structure follows [`show_any`].
+///
+/// # Safety
+///
+/// `a` and `b` are values of the type `desc` describes.
+unsafe fn eq_any(a: *const u8, b: *const u8, desc: &ShowTypeDesc) -> bool {
+    unsafe { compare_any_with(a, b, desc, true) == std::cmp::Ordering::Equal }
+}
+
+/// `compare a b` at the type `desc` describes (see [`eq_any`]).
+///
+/// # Safety
+///
+/// As for [`eq_any`].
+unsafe fn compare_any(a: *const u8, b: *const u8, desc: &ShowTypeDesc) -> std::cmp::Ordering {
+    unsafe { compare_any_with(a, b, desc, false) }
+}
+
+/// The shared walk. With `eq_only`, a user type is compared by its equality
+/// (answering `Equal` or `Less` for unequal), so a type with `Eq` and no
+/// `Ord` is still usable for `==`.
+unsafe fn compare_any_with(
+    a: *const u8,
+    b: *const u8,
+    desc: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // Not forced: a value at a type-variable position may be a raw scalar,
+    // which `bhc_force` cannot tell from a pointer (as in `show_any`).
+    unsafe {
+        match desc.tag {
+            0 => object::int_of(a).cmp(&object::int_of(b)),
+            1 => object::double_of(a)
+                .partial_cmp(&object::double_of(b))
+                .unwrap_or(Ordering::Less),
+            2 => float_of(a)
+                .partial_cmp(&float_of(b))
+                .unwrap_or(Ordering::Less),
+            3 => nullary_tag(a, 1).cmp(&nullary_tag(b, 1)),
+            4 => object::char_of(a).cmp(&object::char_of(b)),
+            // A String compares by code point; UTF-8 byte order agrees.
+            5 => read_char_list(a).cmp(&read_char_list(b)),
+            6 => Ordering::Equal,
+            7 => nullary_tag(a, 2).cmp(&nullary_tag(b, 2)),
+            8 => bhc_text_show_str(a).cmp(&bhc_text_show_str(b)),
+            9 => integer(a).cmp(integer(b)),
+            10 => compare_lists(a, b, &*desc.child1, eq_only),
+            11 => {
+                // Nothing (tag 0) < Just.
+                let (ta, tb) = (object::tag(a), object::tag(b));
+                if ta != tb || ta == 0 {
+                    return ta.cmp(&tb);
+                }
+                compare_any_with(
+                    object::field(a, 0),
+                    object::field(b, 0),
+                    &*desc.child1,
+                    eq_only,
+                )
+            }
+            12 => compare_any_with(
+                object::field(a, 0),
+                object::field(b, 0),
+                &*desc.child1,
+                eq_only,
+            )
+            .then_with(|| {
+                compare_any_with(
+                    object::field(a, 1),
+                    object::field(b, 1),
+                    &*desc.child2,
+                    eq_only,
+                )
+            }),
+            13 => {
+                // Left (tag 0) < Right.
+                let (ta, tb) = (object::tag(a), object::tag(b));
+                if ta != tb {
+                    return ta.cmp(&tb);
+                }
+                let side = if ta == 0 { desc.child1 } else { desc.child2 };
+                compare_any_with(object::field(a, 0), object::field(b, 0), &*side, eq_only)
+            }
+            15 => {
+                let count = desc.child2 as usize;
+                let descs = desc.child1 as *const *const ShowTypeDesc;
+                for i in 0..count {
+                    let o = compare_any_with(
+                        object::field(a, i),
+                        object::field(b, i),
+                        &**descs.add(i),
+                        eq_only,
+                    );
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            }
+            14 | 19 | 23 => compare_user(a, b, desc, eq_only),
+            // A map or set: its ascending list, as base orders them. Compared
+            // as words, a `Map (Map Int Int) v` was ordered by address.
+            16 | 17 => {
+                let to_list: extern "C" fn(*const u8) -> *const u8 =
+                    std::mem::transmute(desc.child2 as *const ());
+                compare_lists(to_list(a), to_list(b), &*desc.child1, eq_only)
+            }
+            22 => (object::int_of(a) as u64).cmp(&(object::int_of(b) as u64)),
+            21 => match bhc_rational_compare(a.cast_mut(), b.cast_mut()) {
+                -1 => Ordering::Less,
+                0 => Ordering::Equal,
+                _ => Ordering::Greater,
+            },
+            // Unknown, or a placeholder with no type argument: the words.
+            _ => object::order_key(a).cmp(&object::order_key(b)),
+        }
+    }
+}
+
+/// Two lists, element by element, then by length.
+unsafe fn compare_lists(
+    mut a: *const u8,
+    mut b: *const u8,
+    elem: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    unsafe {
+        loop {
+            let (ta, tb) = (object::tag(a), object::tag(b));
+            match (ta == 0, tb == 0) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                (false, false) => {}
+            }
+            let o = compare_any_with(object::field(a, 0), object::field(b, 0), elem, eq_only);
+            if o != Ordering::Equal {
+                return o;
+            }
+            a = bhc_force(object::field(a, 1)).cast_const();
+            b = bhc_force(object::field(b, 1)).cast_const();
+        }
+    }
+}
+
+/// A user type by its own `==` / `compare` (the descriptor's `eq_fn` and
+/// `cmp_fn`); with neither known, by the words.
+unsafe fn compare_user(
+    a: *const u8,
+    b: *const u8,
+    desc: &ShowTypeDesc,
+    eq_only: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let targs = desc.child2.cast::<*const ShowTypeDesc>();
+    let from_tag = |t: i64| match t {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    };
+    unsafe {
+        if !desc.cmp_fn.is_null() && !eq_only {
+            let r = if desc.tag == 19 {
+                let f: extern "C" fn(
+                    *const u8,
+                    *const *const ShowTypeDesc,
+                    *const u8,
+                    *const u8,
+                ) -> *const u8 = std::mem::transmute(desc.cmp_fn);
+                f(std::ptr::null(), targs, a, b)
+            } else {
+                let f: extern "C" fn(*const u8, *const u8, *const u8) -> *const u8 =
+                    std::mem::transmute(desc.cmp_fn);
+                f(std::ptr::null(), a, b)
+            };
+            return from_tag(nullary_tag(r, 2));
+        }
+        if !desc.eq_fn.is_null() {
+            let r = if desc.tag == 19 {
+                let f: extern "C" fn(
+                    *const u8,
+                    *const *const ShowTypeDesc,
+                    *const u8,
+                    *const u8,
+                ) -> *const u8 = std::mem::transmute(desc.eq_fn);
+                f(std::ptr::null(), targs, a, b)
+            } else {
+                let f: extern "C" fn(*const u8, *const u8, *const u8) -> *const u8 =
+                    std::mem::transmute(desc.eq_fn);
+                f(std::ptr::null(), a, b)
+            };
+            return if nullary_tag(r, 1) != 0 {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            };
+        }
+        object::order_key(a).cmp(&object::order_key(b))
+    }
+}
+
+/// `a == b` by a descriptor TEMPLATE filled from `targs`: a value of a
+/// type parameter inside an `Eq` instance (BHC-BRIEF-0009). 1 or 0.
+#[no_mangle]
+pub extern "C" fn bhc_eq_with_targs(
+    a: *const u8,
+    b: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> i64 {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    i64::from(unsafe { eq_any(a, b, &*desc) })
+}
+
+/// `compare a b` by a descriptor template filled from `targs`, as the
+/// `Ordering` constructor tag: 0 `LT`, 1 `EQ`, 2 `GT`.
+#[no_mangle]
+pub extern "C" fn bhc_compare_with_targs(
+    a: *const u8,
+    b: *const u8,
+    template: *const ShowTypeDesc,
+    targs: *const *const ShowTypeDesc,
+) -> i64 {
+    let desc = unsafe { resolve_show_desc(template, targs) };
+    match unsafe { compare_any(a, b, &*desc) } {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    }
 }
 
 /// Show any value using a recursive type descriptor.
@@ -3913,6 +4567,9 @@ const EXC_TAG_WHOLE_EXCEPTION: i64 = 3;
 const EXC_TAG_ARITH_EXCEPTION: i64 = 4;
 /// `AsyncException` (`ThreadKilled`), with its text as a C-string payload.
 const EXC_TAG_ASYNC_EXCEPTION: i64 = 5;
+/// Tags of exceptions of a program's own types begin here (codegen's
+/// `user_exception_tag`: the base plus a hash of the type's name).
+const EXC_TAG_USER_BASE: i64 = 1 << 32;
 
 /// Throw an `ArithException`. The caller returns a placeholder, which the pending
 /// exception stops from being used, as with every other throw.
@@ -3943,6 +4600,24 @@ fn exception_matches(exc: *mut u8, type_tag: i64) -> bool {
     type_tag == EXC_TAG_SOME_EXCEPTION
         || type_tag == EXC_TAG_WHOLE_EXCEPTION
         || bhc_exc_get_tag(exc) == type_tag
+        // A handler for a program's own exception type also takes one thrown
+        // where its type was not known (tag 0), as every handler used to.
+        || (type_tag >= EXC_TAG_USER_BASE && bhc_exc_get_tag(exc) == EXC_TAG_SOME_EXCEPTION)
+}
+
+/// `fromException` at the type whose handler tag is `type_tag`: the value a
+/// handler for that type would be given, or null when such a handler would
+/// not catch `exc` (the same test as `catch`).
+#[no_mangle]
+pub extern "C" fn bhc_from_exception(exc: *mut u8, type_tag: i64) -> *mut u8 {
+    if exc.is_null() {
+        return std::ptr::null_mut();
+    }
+    if exception_matches(exc, type_tag) {
+        exception_value(exc, type_tag)
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
 /// Allocate a SomeException struct with the given type tag and payload.
@@ -3959,10 +4634,62 @@ fn exception_matches(exc: *mut u8, type_tag: i64) -> bool {
 /// Pointer to the allocated SomeException struct.
 #[no_mangle]
 pub extern "C" fn bhc_make_some_exception(type_tag: i64, payload: *mut u8) -> *mut u8 {
+    make_exception(type_tag, payload, ptr::null())
+}
+
+/// [`bhc_make_some_exception`] for a value of a program's own exception type,
+/// with the show descriptor of its type (null when its `Show` cannot be
+/// called from the RTS). `show` of the `SomeException`, `displayException`
+/// and the message of an uncaught one then show the value, as GHC's do; they
+/// printed `<<exception>>`.
+#[no_mangle]
+pub extern "C" fn bhc_make_user_exception(
+    type_tag: i64,
+    payload: *mut u8,
+    desc: *const ShowTypeDesc,
+) -> *mut u8 {
+    make_exception(type_tag, payload, desc)
+}
+
+/// An exception object, registered in [`exception_objects`] with `desc`.
+fn make_exception(type_tag: i64, payload: *mut u8, desc: *const ShowTypeDesc) -> *mut u8 {
     // An exception is laid out as a one-field constructor whose tag is its
     // type tag.
     // SAFETY: the payload is the caller's to vouch for.
-    unsafe { object::alloc_con(type_tag, &[payload]) }
+    let exc = unsafe { object::alloc_con(type_tag, &[payload]) };
+    exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(exc as usize, desc as usize);
+    exc
+}
+
+/// Every exception object [`bhc_make_some_exception`] built, with the address
+/// of its value's show descriptor (0 when there is none). A heap object is
+/// never freed (the allocator does not collect), so an address in the map
+/// stays an exception object. A thrown value that is not one of these (a
+/// raw value from `throw`) is not in it, so its layout is never guessed at.
+fn exception_objects() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static OBJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    OBJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The exception object to throw for `value` when the thrower's type is not
+/// known (`throwIO e` under `Exception e =>`): `value` itself when it already
+/// is one (an `IOException` from `userError`, an `ErrorCall`, a wrapped user
+/// exception), else `value` wrapped as an untyped exception (#174).
+#[no_mangle]
+pub extern "C" fn bhc_exception_from_value(value: *mut u8) -> *mut u8 {
+    let known = exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(value as usize));
+    if known {
+        value
+    } else {
+        bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
+    }
 }
 
 /// The text of `userError msg`, as GHC shows it: `user error (msg)`.
@@ -4054,7 +4781,21 @@ pub extern "C" fn bhc_show_exception(exc: *mut u8) -> *mut u8 {
                     .to_string()
             }
         }
-        _ => "<<exception>>".to_string(),
+        _ => {
+            let desc = exception_objects()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(exc as usize))
+                .copied()
+                .unwrap_or(0) as *const ShowTypeDesc;
+            if desc.is_null() {
+                "<<exception>>".to_string()
+            } else {
+                // SAFETY: `desc` is the descriptor compiled code built for
+                // the type of the value it wrapped in this object.
+                unsafe { show_any(bhc_force(payload), &*desc) }
+            }
+        }
     };
 
     CString::new(msg)
@@ -6063,6 +6804,40 @@ pub extern "C" fn bhc_integer_from_i64(n: i64) -> *mut u8 {
     new_integer(BigInt::from(n))
 }
 
+/// Create an `Integer` from a `Word`/`Word64`: the word read unsigned.
+#[no_mangle]
+pub extern "C" fn bhc_integer_from_u64(n: i64) -> *mut u8 {
+    new_integer(BigInt::from(n as u64))
+}
+
+/// `getPOSIXTime`: seconds since the Unix epoch, with the fraction, as the
+/// boxed `Double` word (a `POSIXTime` is a `Double` here).
+#[no_mangle]
+pub extern "C" fn bhc_get_posix_time() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// `getCPUTime`: the CPU time this process has used, in picoseconds, as an
+/// `Integer`.
+#[no_mangle]
+pub extern "C" fn bhc_get_cpu_time() -> *mut u8 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for clock_gettime to fill.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0;
+    let picos = if ok {
+        BigInt::from(ts.tv_sec) * 1_000_000_000_000_i64 + BigInt::from(ts.tv_nsec) * 1_000_i64
+    } else {
+        BigInt::from(0)
+    };
+    new_integer(picos)
+}
+
 /// Create an `Integer` from a C string representation.
 #[no_mangle]
 pub extern "C" fn bhc_integer_from_str(s: *const c_char) -> *mut u8 {
@@ -6072,12 +6847,27 @@ pub extern "C" fn bhc_integer_from_str(s: *const c_char) -> *mut u8 {
     new_integer(big)
 }
 
-/// Convert a BigInt to i64 (truncating if necessary).
+/// Convert a BigInt to i64, keeping its low 64 bits two's-complement as
+/// `fromInteger :: Integer -> Int` does (`2^64 + 5` gives 5).
 #[no_mangle]
 pub extern "C" fn bhc_integer_to_i64(ptr: *const u8) -> i64 {
     let big = unsafe { integer(ptr) };
     use num_traits::ToPrimitive;
-    big.to_i64().unwrap_or(0)
+    if let Some(v) = big.to_i64() {
+        return v;
+    }
+    use num_integer::Integer;
+    let low = big.mod_floor(&(BigInt::from(1u8) << 64usize));
+    low.to_u64().unwrap_or(0) as i64
+}
+
+/// Convert a BigInt to the nearest f64 (`fromInteger :: Integer -> Double`).
+/// Beyond the f64 range the result is an infinity, as in GHC.
+#[no_mangle]
+pub extern "C" fn bhc_integer_to_f64(ptr: *const u8) -> f64 {
+    let big = unsafe { integer(ptr) };
+    use num_traits::ToPrimitive;
+    big.to_f64().unwrap_or(f64::NAN)
 }
 
 /// Add two BigInts.
@@ -7180,5 +7970,207 @@ pub unsafe extern "C" fn bhc_enum_tag(word: *const u8) -> i64 {
             }
             tag => tag,
         }
+    }
+}
+
+/// The mantissa and exponent of `decodeFloat`, as in base: `x = m * 2^e`
+/// with `|m|` in `[2^(d-1), 2^d)` for the type's `d` digits (53 for
+/// `Double`, 24 for `Float`, `single != 0`), and `(0, 0)` for zero. A
+/// `Float` arrives widened to `f64`; its value is exact in `f32`.
+fn decode_float_parts(x: f64, single: i64) -> (i64, i64) {
+    if x == 0.0 || !x.is_finite() {
+        // base gives an unspecified pair for NaN and infinity; zero is (0, 0).
+        return (0, 0);
+    }
+    let (bits, mant_bits, exp_bits, bias) = if single != 0 {
+        ((x as f32).to_bits() as u64, 23u32, 8u32, 127i64)
+    } else {
+        (x.to_bits(), 52u32, 11u32, 1023i64)
+    };
+    let negative = bits >> (mant_bits + exp_bits) & 1 == 1;
+    let raw_exp = ((bits >> mant_bits) & ((1u64 << exp_bits) - 1)) as i64;
+    let raw_mant = bits & ((1u64 << mant_bits) - 1);
+    let (mut m, mut e) = if raw_exp == 0 {
+        (raw_mant, 1 - bias - mant_bits as i64)
+    } else {
+        (
+            raw_mant | (1u64 << mant_bits),
+            raw_exp - bias - mant_bits as i64,
+        )
+    };
+    // A subnormal is normalised so the mantissa has the full digits.
+    while m & (1u64 << mant_bits) == 0 {
+        m <<= 1;
+        e -= 1;
+    }
+    let m = m as i64;
+    (if negative { -m } else { m }, e)
+}
+
+/// `decodeFloat`'s mantissa, as an `Integer`.
+#[no_mangle]
+pub extern "C" fn bhc_decode_float_mantissa(x: f64, single: i64) -> *mut u8 {
+    new_integer(BigInt::from(decode_float_parts(x, single).0))
+}
+
+/// `decodeFloat`'s exponent.
+#[no_mangle]
+pub extern "C" fn bhc_decode_float_exponent(x: f64, single: i64) -> i64 {
+    decode_float_parts(x, single).1
+}
+
+/// `encodeFloat m e`: `m * 2^e`, rounded to the type (`single != 0` for
+/// `Float`). The scaling is done in steps so an intermediate power of two
+/// does not overflow or underflow before the mantissa is applied.
+#[no_mangle]
+pub extern "C" fn bhc_encode_float(m: *const u8, e: i64, single: i64) -> f64 {
+    use num_traits::ToPrimitive;
+    let big = unsafe { integer(m) };
+    // Keep the mantissa's top 64 bits; the rest only matters for rounding
+    // a mantissa longer than any float, which base also rounds.
+    let shift = big.bits().saturating_sub(64) as i64;
+    let top = (big >> shift as usize).to_f64().unwrap_or(0.0);
+    let mut r = top;
+    let mut e = e + shift;
+    while e > 0 {
+        let step = e.min(1000);
+        r *= 2f64.powi(step as i32);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(1000);
+        r /= 2f64.powi(step as i32);
+        e += step;
+    }
+    if single != 0 {
+        (r as f32) as f64
+    } else {
+        r
+    }
+}
+
+/// `m * 2^e` for a mantissa that fits a float exactly, scaled in steps so an
+/// intermediate power of two does not overflow or underflow, rounded to the
+/// type (`single != 0` for `Float`).
+fn scale_mantissa(m: i64, mut e: i64, single: i64) -> f64 {
+    let mut r = m as f64;
+    while e > 0 {
+        let step = e.min(1000);
+        r *= 2f64.powi(step as i32);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(1000);
+        r /= 2f64.powi(step as i32);
+        e += step;
+    }
+    if single != 0 {
+        (r as f32) as f64
+    } else {
+        r
+    }
+}
+
+/// The digits of the type: 24 for `Float` (`single != 0`), 53 for `Double`.
+fn float_digits(single: i64) -> i64 {
+    if single != 0 {
+        24
+    } else {
+        53
+    }
+}
+
+/// `exponent x`, as in base: `0` for zero, else `e + floatDigits x` with
+/// `(m, e) = decodeFloat x`.
+#[no_mangle]
+pub extern "C" fn bhc_float_exponent(x: f64, single: i64) -> i64 {
+    let (m, e) = decode_float_parts(x, single);
+    if m == 0 {
+        0
+    } else {
+        e + float_digits(single)
+    }
+}
+
+/// `significand x`, as in base: `encodeFloat m (negate (floatDigits x))`,
+/// the mantissa scaled into `[0.5, 1)`, with its sign.
+#[no_mangle]
+pub extern "C" fn bhc_float_significand(x: f64, single: i64) -> f64 {
+    let (m, _) = decode_float_parts(x, single);
+    scale_mantissa(m, -float_digits(single), single)
+}
+
+/// `scaleFloat k x`, as in base: `x` itself for zero, NaN and infinity,
+/// else `x * 2^k` with `k` clamped to the type's exponent range plus its
+/// digits, so a huge `k` saturates rather than wrapping.
+#[no_mangle]
+pub extern "C" fn bhc_scale_float(k: i64, x: f64, single: i64) -> f64 {
+    if k == 0 || x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let (lo, hi) = if single != 0 {
+        (-125, 128)
+    } else {
+        (-1021, 1024)
+    };
+    let bound = hi - lo + 4 * float_digits(single);
+    let (m, e) = decode_float_parts(x, single);
+    scale_mantissa(m, e + k.clamp(-bound, bound), single)
+}
+
+#[cfg(test)]
+mod decode_float_tests {
+    use super::decode_float_parts;
+
+    #[test]
+    fn decodes_like_base() {
+        // GHC: decodeFloat (1.0 :: Double) == (4503599627370496, -52)
+        assert_eq!(decode_float_parts(1.0, 0), (4503599627370496, -52));
+        assert_eq!(decode_float_parts(-0.75, 0), (-6755399441055744, -53));
+        // GHC: decodeFloat (1.0 :: Float) == (8388608, -23)
+        assert_eq!(decode_float_parts(1.0, 1), (8388608, -23));
+        assert_eq!(decode_float_parts(0.0, 0), (0, 0));
+        // The smallest subnormal Double, 2^-1074.
+        assert_eq!(
+            decode_float_parts(f64::from_bits(1), 0),
+            (4503599627370496, -1126)
+        );
+    }
+
+    #[test]
+    fn real_float_helpers_like_base() {
+        use super::{bhc_float_exponent, bhc_float_significand, bhc_scale_float};
+        // GHC: exponent 8.0 == 4, significand 8.0 == 0.5, exponent 0 == 0.
+        assert_eq!(bhc_float_exponent(8.0, 0), 4);
+        assert_eq!(bhc_float_exponent(0.0, 0), 0);
+        assert_eq!(bhc_float_significand(8.0, 0), 0.5);
+        assert_eq!(bhc_float_significand(-3.0, 1), -0.75);
+        // GHC: scaleFloat 3 1.5 == 12.0; a huge k saturates to infinity.
+        assert_eq!(bhc_scale_float(3, 1.5, 0), 12.0);
+        assert_eq!(bhc_scale_float(i64::MAX, 1.0, 0), f64::INFINITY);
+        assert_eq!(bhc_scale_float(-5, 0.0, 0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod efloat_tests {
+    use super::{format_efloat, format_gfloat};
+
+    #[test]
+    fn efloat_matches_ghc() {
+        assert_eq!(format_efloat(1234.5, None), "1.2345e3");
+        assert_eq!(format_efloat(1234.5, Some(2)), "1.23e3");
+        assert_eq!(format_efloat(0.0001, None), "1.0e-4");
+        assert_eq!(format_efloat(9.99, Some(1)), "1.0e1");
+        assert_eq!(format_efloat(0.0, None), "0.0e0");
+        assert_eq!(format_efloat(-2.5, Some(0)), "-2e0");
+        assert_eq!(format_efloat(5.0, None), "5.0e0");
+    }
+
+    #[test]
+    fn gfloat_switches_at_ghcs_bounds() {
+        assert_eq!(format_gfloat(0.0001, None), "1.0e-4");
+        assert_eq!(format_gfloat(123.5, None), "123.5");
+        assert_eq!(format_gfloat(1.0e8, None), "1.0e8");
     }
 }

@@ -1,0 +1,5 @@
+(GT,LT,EQ,False,True,True)
+(GT,True,[fromList [],fromList [1,3],fromList [2]])
+[fromList [],fromList [("k",[1,5])],fromList [("k",[2])]]
+(GT,fromList [(1,Green)])
+(GT,[(fromList [Red],2),(fromList [Green],1)])

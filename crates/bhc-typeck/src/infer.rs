@@ -12,9 +12,10 @@
 //! 4. **Lambda**: Infer body with parameter bindings, build function type
 //! 5. **Let**: Infer binding, generalize, then infer body
 
+use bhc_hir::DefId;
 use bhc_hir::{Binding, CaseAlt, Expr, Lit};
 use bhc_intern::Symbol;
-use bhc_types::{Scheme, Ty};
+use bhc_types::{Constraint, Scheme, Ty};
 use rustc_hash::FxHashMap;
 
 use crate::context::TyCtxt;
@@ -44,7 +45,11 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             // Look up variable and instantiate its type scheme
             let scheme = ctx.env.lookup_def_id(def_ref.def_id).cloned();
             if let Some(s) = scheme {
-                let result = ctx.instantiate(&s);
+                let result = if ctx.local_num_abstracted.contains(&def_ref.def_id) {
+                    instantiate_emitting_num(ctx, &s, def_ref.span)
+                } else {
+                    ctx.instantiate(&s)
+                };
                 if let Some(class) = ctx.local_class_methods.get(&def_ref.def_id).copied() {
                     record_class_method_use(ctx, class, def_ref, &result);
                 }
@@ -135,8 +140,22 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             // Standard case: infer argument type and unify
             let arg_ty = infer_expr(ctx, arg);
             let result_ty = ctx.fresh_ty();
-            let expected_func_ty = Ty::fun(arg_ty, result_ty.clone());
+            let expected_func_ty = Ty::fun(arg_ty.clone(), result_ty.clone());
             ctx.unify(&func_ty, &expected_func_ty, *span);
+
+            // `try` is typed `a -> b` (it may be Parsec's); applied to an IO
+            // action it is Control.Exception's, and `Right v`'s `v` needs
+            // the action's result type (`print v` printed an address). The
+            // monad may be known only later (`try (return x)`), so the
+            // application is looked at again when its binding is checked.
+            if let Expr::Var(def_ref) = func.as_ref() {
+                if ctx.exception_try_defs.contains(&def_ref.def_id)
+                    && !ctx.refine_exception_try(&arg_ty, &result_ty, *span)
+                {
+                    ctx.pending_try_apps
+                        .push((arg_ty, result_ty.clone(), *span));
+                }
+            }
 
             result_ty
         }
@@ -167,6 +186,11 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
 
         Expr::Let(bindings, body, _span) => {
             use bhc_hir::{DefId, Pat};
+
+            // Where this group's uses of the standard classes' operations
+            // start (`abstract_local_num_constraints`).
+            let class_op_start = ctx.class_op_uses.len();
+            let literal_pattern_start = ctx.literal_pattern_tys.len();
 
             // Enter scope for let bindings
             ctx.env.push_scope();
@@ -265,6 +289,16 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 crate::binding_groups::collect_escaping_references(body, ctx.dollar_def, &mut r);
                 r
             };
+            // Every reference to a local in the block and its body, with
+            // repeats: a local used once gains nothing from generalizing.
+            let all_references: Vec<DefId> = {
+                let mut r = Vec::new();
+                for b in bindings.iter() {
+                    crate::binding_groups::collect_expr_references(&b.rhs, &mut r);
+                }
+                crate::binding_groups::collect_expr_references(body, &mut r);
+                r
+            };
 
             for group in &group_order {
                 // Step 2: Check each binding's RHS and unify with pre-registered type
@@ -346,6 +380,19 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                                 constrained_local_vars(ctx, &mut applied);
                                 value_class_constrained_vars(ctx, &mut applied);
                             }
+                            // A VALUE binding keeps its numeric literal's
+                            // variable, as the restriction says, so it is
+                            // defaulted once: generalized, `let m = M.fromList
+                            // [(1, "a")]` was instantiated afresh at `print
+                            // (M.toList m)`, whose key type was never
+                            // defaulted, and the strings printed as addresses.
+                            // A bare number (`let n = 2`) stays general, as
+                            // before: each use fixes its type.
+                            if !matches!(binding.rhs, Expr::Lam(..))
+                                && !matches!(ctx.apply_subst(&var_ty), Ty::Var(_))
+                            {
+                                numeric_constrained_vars(ctx, &mut applied);
+                            }
                             scheme
                                 .vars
                                 .retain(|v| !applied.iter().any(|a| a.id == v.id));
@@ -386,10 +433,15 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                                     &binding.rhs,
                                     &mut refs,
                                 );
+                                // A local function abstracted over its `Num`
+                                // dictionary counts too (`total = count xs +
+                                // 0`): generalized, `count`'s result type was
+                                // never solved and it got no dictionary.
                                 let dict_constrained = refs.iter().any(|r| {
-                                    ctx.def_schemes.get(r).is_some_and(|s| {
-                                        s.constraints.iter().any(|c| !is_builtin_class(c.class))
-                                    })
+                                    ctx.local_num_abstracted.contains(r)
+                                        || ctx.def_schemes.get(r).is_some_and(|s| {
+                                            s.constraints.iter().any(|c| !is_builtin_class(c.class))
+                                        })
                                 });
                                 if dict_constrained {
                                     scheme.vars.clear();
@@ -409,11 +461,55 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                             let mut scheme = ctx.generalize(&var_ty);
                             let mut fixed = Vec::new();
                             value_class_constrained_vars(ctx, &mut fixed);
+                            // Used only once (binary's `get = getWord8 >>=
+                            // toBool where toBool c = fail …`), it is not run
+                            // at two monads, and generalized, its `fail` had
+                            // no dictionary: keep its monad and any variable
+                            // a dictionary-passed class constrains, as a local
+                            // function that does not escape keeps them.
+                            if all_references.iter().filter(|r| *r == def_id).count() <= 1 {
+                                // Its monad too, as a local function that does
+                                // not escape keeps it (`fail` is typed with no
+                                // constraint, so only the applied head shows it).
+                                applied_head_vars(&var_ty, &mut fixed);
+                                constrained_local_vars(ctx, &mut fixed);
+                            }
                             scheme.vars.retain(|v| !fixed.iter().any(|a| a.id == v.id));
                             scheme
                         } else {
                             ctx.generalize(&var_ty)
                         };
+                        let mut scheme = scheme;
+                        // Only a binding written with arguments (`twice y =
+                        // …`): its lambda spans the whole binding. `f =
+                        // (,10)` or `f = \x -> …` is a simple pattern
+                        // binding, which the monomorphism restriction keeps
+                        // monomorphic in its constrained variables.
+                        let has_arguments = matches!(
+                            &binding.rhs,
+                            Expr::Lam(_, _, lam_span) if *lam_span == binding.span
+                        );
+                        // The monomorphism restriction: a binding with no
+                        // arguments is not generalized over a variable a
+                        // dictionary-passed numeric class constrains. `let v =
+                        // k () ()` (`k x y = 1`) was `forall t. t`, its `Num t`
+                        // was dropped, and `print (v * 2)` passed no
+                        // dictionary and printed an address.
+                        if binding.sig.is_none() && !has_arguments {
+                            let mut fixed = Vec::new();
+                            numeric_constrained_vars(ctx, &mut fixed);
+                            scheme.vars.retain(|v| !fixed.iter().any(|a| a.id == v.id));
+                        }
+                        if binding.sig.is_none() && has_arguments {
+                            abstract_local_num_constraints(
+                                ctx,
+                                &mut scheme,
+                                *def_id,
+                                class_op_start,
+                                literal_pattern_start,
+                                &binding.rhs,
+                            );
+                        }
                         ctx.local_generalized_vars
                             .extend(scheme.vars.iter().cloned());
                         ctx.env.insert_local(*name, scheme.clone());
@@ -746,6 +842,10 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     subst.insert(var.id, Ty::Var(fresh));
                 }
                 for (i, ty_arg) in type_args.iter().enumerate() {
+                    // `@_` leaves this parameter to inference.
+                    if matches!(ty_arg, Ty::Error) {
+                        continue;
+                    }
                     if let Some(fresh_ty) = scheme.vars.get(i).and_then(|v| subst.get(&v.id)) {
                         let fresh_ty = fresh_ty.clone();
                         ctx.unify(&fresh_ty, ty_arg, *_span);
@@ -762,7 +862,18 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     ctx.emit_constraint_multi(constraint.class, substituted_args, constraint.span);
                 }
 
-                substitute(&scheme.ty, &subst)
+                // The base occurrence has this type too: lowering dispatches
+                // a class method by its occurrence's type, and `measure @Box
+                // @Char` (vector's `G.basicLength @MV.MVector @a`) had none,
+                // so the method reached code generation unresolved.
+                let result = substitute(&scheme.ty, &subst);
+                ctx.expr_types.insert(base.span(), result.clone());
+                if let Expr::Var(def_ref) = base {
+                    if let Some(class) = ctx.local_class_methods.get(&def_ref.def_id).copied() {
+                        record_class_method_use(ctx, class, def_ref, &result);
+                    }
+                }
+                result
             } else {
                 // Not a simple var/con — fall back to inferring normally
                 infer_expr(ctx, inner)
@@ -921,6 +1032,30 @@ pub(crate) fn is_builtin_class(class: Symbol) -> bool {
 /// and the use at a user `IsString` type instantiated a fresh copy while the
 /// literals defaulted to `String` (pandoc's footnote `className` was built
 /// with list append and read as an attribute value).
+/// The variables of pending numeric-class constraints (a literal's `Num a`),
+/// along the substitution's chain as [`value_class_constrained_vars`] reads it.
+fn numeric_constrained_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {
+    for c in &ctx.constraints {
+        if !matches!(
+            c.class.as_str(),
+            "Num" | "Integral" | "Fractional" | "Floating" | "Real" | "RealFrac" | "RealFloat"
+        ) {
+            continue;
+        }
+        for arg in &c.args {
+            let mut layer = arg.clone();
+            for _ in 0..100 {
+                out.extend(layer.free_vars());
+                let next = ctx.apply_subst(&layer);
+                if next == layer {
+                    break;
+                }
+                layer = next;
+            }
+        }
+    }
+}
+
 fn value_class_constrained_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {
     for c in &ctx.constraints {
         if c.class.as_str() != "IsString" {
@@ -939,6 +1074,219 @@ fn value_class_constrained_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {
             }
         }
     }
+}
+
+/// A local function generalized over a numeric type variable takes that
+/// variable's dictionaries, as in GHC, once `Num` is dictionary-passed
+/// (spec/BHC-BRIEF-0011, the numeric step): `where twice y = y + y` is
+/// `forall t. Num t => t -> t`.
+///
+/// The pending `Num` constraint on such a variable (and its `Eq`, `Ord` and
+/// `Show`, the other dictionary-passed builtin classes) moves onto the
+/// scheme, so defaulting no longer fixes the variable, and the scheme is
+/// recorded for lowering, which abstracts the local over the dictionaries
+/// and applies them at each use. Without it, `g v = (twice v, twice 3)`
+/// under `Num a` ran `twice 3`'s `Int` arithmetic through `a`'s dictionary.
+///
+/// A variable that also carries any other class (`Integral`, `Fractional`,
+/// …) is left as it was: those are not dictionary-passed, so the local
+/// could not be abstracted over all of its constraints.
+fn abstract_local_num_constraints(
+    ctx: &mut TyCtxt,
+    scheme: &mut Scheme,
+    def_id: DefId,
+    class_op_start: usize,
+    literal_pattern_start: usize,
+    rhs: &Expr,
+) {
+    if !crate::io_closure_mode() || !bhc_types::num_dicts_enabled() || scheme.vars.is_empty() {
+        return;
+    }
+    // A local calling a function with class constraints of its own stays as
+    // it was: those constraints leave nothing pending here, so they cannot be
+    // abstracted with the rest. pandoc's JATS reader has `toWidth c = do { …;
+    // n <- safeRead …; if n > 0 then Just n else Nothing }`, whose `n` also
+    // needs `safeRead`'s `Read`. The local itself and the locals abstracted
+    // here are fine.
+    let mut references = Vec::new();
+    crate::binding_groups::collect_expr_references(rhs, &mut references);
+    let calls_constrained = references.iter().any(|r| {
+        *r != def_id
+            && !ctx.local_num_abstracted.contains(r)
+            && ctx
+                .env
+                .lookup_def_id(*r)
+                .is_some_and(|s| !s.constraints.is_empty())
+    });
+    if calls_constrained {
+        return;
+    }
+    let quantified: Vec<u32> = scheme.vars.iter().map(|v| v.id).collect();
+    // The quantified variable a pending single-argument constraint is on.
+    let on_var = |ctx: &TyCtxt, c: &Constraint| -> Option<u32> {
+        match c.args.as_slice() {
+            [arg] => match ctx.apply_subst(arg) {
+                Ty::Var(v) if quantified.contains(&v.id) => Some(v.id),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut numeric: Vec<u32> = Vec::new();
+    let mut other: Vec<u32> = Vec::new();
+    for c in &ctx.constraints {
+        let Some(id) = on_var(ctx, c) else {
+            // A constraint mentioning a quantified variable some other way
+            // (`Num [t]`, two arguments): leave the variable alone.
+            for arg in &c.args {
+                for v in ctx.apply_subst(arg).free_vars() {
+                    if quantified.contains(&v.id) {
+                        other.push(v.id);
+                    }
+                }
+            }
+            continue;
+        };
+        match c.class.as_str() {
+            "Num" => numeric.push(id),
+            "Eq" | "Ord" | "Show" => {}
+            _ => other.push(id),
+        }
+    }
+    // The builtin operations leave no constraint (`(+) :: a -> a -> a`), so
+    // their uses in this let group (`TyCtxt::class_op_uses`) say which
+    // classes a variable needs: `twice y = y + y` has no pending constraint.
+    let mut used: Vec<(&'static str, u32)> = Vec::new();
+    for (class, operand, _) in ctx.class_op_uses.get(class_op_start..).unwrap_or_default() {
+        let operand = ctx.subst.apply_resolved(operand);
+        for v in operand.free_vars() {
+            if !quantified.contains(&v.id) {
+                continue;
+            }
+            match (*class, &operand) {
+                ("Num", Ty::Var(w)) if w.id == v.id => numeric.push(v.id),
+                ("Eq" | "Ord" | "Show", Ty::Var(w)) if w.id == v.id => {
+                    if !used.contains(&(*class, v.id)) {
+                        used.push((*class, v.id));
+                    }
+                }
+                // `Show [t]`, `Eq (t, u)`: lowering builds those from the
+                // element's dictionaries, which this does not abstract.
+                _ => other.push(v.id),
+            }
+        }
+    }
+    // A local matching one of its variables against an integer literal
+    // (`isZ 0 = True`, `cnt 0 = 0; cnt n = 1 + cnt (n - 1)`) stays as it
+    // was: a literal pattern at a dictionary-passed type is not compiled
+    // through the dictionary. With `Integral` dictionaries it is (the
+    // lowering's `dictionary_literal_test`), and `go acc 0 = acc` under
+    // `sumTo :: Integral a => a -> a` takes `a`'s dictionaries.
+    let literal_pattern = !bhc_types::integral_dicts_enabled()
+        && ctx
+            .literal_pattern_tys
+            .get(literal_pattern_start..)
+            .unwrap_or_default()
+            .iter()
+            .any(|ty| {
+                ctx.subst
+                    .apply_resolved(ty)
+                    .free_vars()
+                    .iter()
+                    .any(|v| quantified.contains(&v.id))
+            });
+    if literal_pattern {
+        return;
+    }
+    // With `Integral` dictionaries a literal pattern is compiled through
+    // `Eq`'s `==`: the variable it is at needs `Eq` (`cnt 0 = 0` is `(Eq
+    // t, Num t, Num u) => t -> u`).
+    if bhc_types::integral_dicts_enabled() {
+        let tys: Vec<Ty> = ctx
+            .literal_pattern_tys
+            .get(literal_pattern_start..)
+            .unwrap_or_default()
+            .to_vec();
+        for ty in tys {
+            if let Ty::Var(v) = ctx.subst.apply_resolved(&ty) {
+                if quantified.contains(&v.id) && !used.contains(&("Eq", v.id)) {
+                    used.push(("Eq", v.id));
+                }
+            }
+        }
+    }
+    numeric.retain(|id| !other.contains(id));
+    if numeric.is_empty() {
+        return;
+    }
+    let mut taken: Vec<Constraint> = Vec::new();
+    let mut kept: Vec<Constraint> = Vec::new();
+    for c in std::mem::take(&mut ctx.constraints) {
+        match on_var(ctx, &c) {
+            Some(id) if numeric.contains(&id) => {
+                let v = scheme.vars.iter().find(|v| v.id == id).cloned();
+                let Some(v) = v else {
+                    kept.push(c);
+                    continue;
+                };
+                let abstracted = Constraint {
+                    class: c.class,
+                    args: vec![Ty::Var(v)],
+                    span: c.span,
+                };
+                if !taken
+                    .iter()
+                    .any(|t| t.class == abstracted.class && t.args == abstracted.args)
+                {
+                    taken.push(abstracted);
+                }
+            }
+            _ => kept.push(c),
+        }
+    }
+    ctx.constraints = kept;
+    for id in &numeric {
+        let Some(v) = scheme.vars.iter().find(|v| v.id == *id).cloned() else {
+            continue;
+        };
+        let classes =
+            std::iter::once("Num").chain(used.iter().filter(|(_, u)| u == id).map(|(c, _)| *c));
+        for class in classes {
+            let c = Constraint {
+                class: Symbol::intern(class),
+                args: vec![Ty::Var(v.clone())],
+                span: bhc_span::Span::default(),
+            };
+            if !taken.iter().any(|t| t.class == c.class && t.args == c.args) {
+                taken.push(c);
+            }
+        }
+    }
+    scheme.constraints.extend(taken);
+    ctx.def_schemes.insert(def_id, scheme.clone());
+    ctx.local_num_abstracted.insert(def_id);
+}
+
+/// Instantiate a local function's scheme from
+/// `abstract_local_num_constraints`, emitting its `Num` constraints at the
+/// instantiated types. `instantiate` emits none for a builtin class, and the
+/// use site then lost the constraint the local's body had put there: `total =
+/// count xs + 0` left `count`'s result type unsolved, and no dictionary was
+/// passed.
+fn instantiate_emitting_num(ctx: &mut TyCtxt, scheme: &Scheme, span: bhc_span::Span) -> Ty {
+    let mut subst: FxHashMap<u32, Ty> = FxHashMap::default();
+    for var in &scheme.vars {
+        let fresh = ctx.fresh_ty_var_with_kind(var.kind.clone());
+        subst.insert(var.id, Ty::Var(fresh));
+    }
+    for c in &scheme.constraints {
+        if c.class.as_str() == "Num" {
+            for arg in &c.args {
+                ctx.emit_constraint(c.class, substitute(arg, &subst), span);
+            }
+        }
+    }
+    substitute(&scheme.ty, &subst)
 }
 
 fn constrained_local_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {

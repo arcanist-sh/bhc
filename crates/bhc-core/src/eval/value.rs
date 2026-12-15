@@ -818,6 +818,21 @@ pub enum PrimOp {
     LtInt,
     /// Integer less-than-or-equal.
     LeInt,
+    /// `$eq_desc desc a b`: a builtin `Eq` dictionary's `==`. The type
+    /// descriptor is for native code; values here carry their own shape.
+    EqDesc,
+    /// `$compare_desc desc a b`, a builtin `Ord` dictionary's `compare`.
+    CompareDesc,
+    /// `$lt_desc desc a b`.
+    LtDesc,
+    /// `$le_desc desc a b`.
+    LeDesc,
+    /// `$gt_desc desc a b`.
+    GtDesc,
+    /// `$ge_desc desc a b`.
+    GeDesc,
+    /// `$type_desc t`, a type's descriptor: unused by the evaluator.
+    TypeDesc,
     /// Integer greater-than.
     GtInt,
     /// Integer greater-than-or-equal.
@@ -853,6 +868,13 @@ pub enum PrimOp {
     // Seq (for strict evaluation)
     /// Evaluate first arg to WHNF, return second.
     Seq,
+    /// Strict application (`$!`): evaluate the argument to WHNF, then apply
+    /// the function. The builtin `Num` dictionaries' methods use it.
+    StrictApply,
+    /// `fromInteger`: an `Integer` that fits a machine word becomes an `Int`
+    /// (the evaluator is untyped; the builtin `Num` dictionaries' literals
+    /// arrive through it).
+    FromInteger,
 
     // Error
     /// Throw an error.
@@ -1873,13 +1895,15 @@ impl PrimOp {
             | Self::Mempty
             | Self::BitZeroBits => 0,
             // Arity 1
-            Self::NegInt
+            Self::TypeDesc
+            | Self::NegInt
             | Self::NegDouble
             | Self::NotBool
             | Self::IntToDouble
             | Self::DoubleToInt
             | Self::CharToInt
             | Self::IntToChar
+            | Self::FromInteger
             | Self::Error
             | Self::UArrayFromList
             | Self::UArrayToList
@@ -2244,7 +2268,13 @@ impl PrimOp {
             | Self::Clamp
             | Self::AsProxyTypeOf => 2,
             // Arity 3
-            Self::UArrayZipWith
+            Self::EqDesc
+            | Self::CompareDesc
+            | Self::LtDesc
+            | Self::LeDesc
+            | Self::GtDesc
+            | Self::GeDesc
+            | Self::UArrayZipWith
             | Self::UArrayFold
             | Self::Foldr
             | Self::Foldl
@@ -2352,6 +2382,8 @@ impl PrimOp {
             "ord" | "ord#" => Some(Self::CharToInt),
             "chr" | "chr#" => Some(Self::IntToChar),
             "seq" => Some(Self::Seq),
+            "$!" => Some(Self::StrictApply),
+            "fromInteger" => Some(Self::FromInteger),
             "error" => Some(Self::Error),
             // UArray operations
             "uarrayFromList" | "fromList" => Some(Self::UArrayFromList),

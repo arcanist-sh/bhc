@@ -74,12 +74,19 @@ impl<'src> Parser<'src> {
         while !self.at_eof() {
             // Skip any virtual tokens, pragmas, and explicit semicolons between declarations
             // Note: We do NOT skip doc comments here, since parse_top_decl collects them
-            self.skip_virtual_tokens();
-            self.skip_standalone_pragmas();
             // A pragma can be the module's last item (blaze-html's
-            // `{-# INLINE wbr #-}`); the layout tokens after it close the
+            // `{-# INLINE wbr #-}`), or several are, one per line with layout
+            // tokens between them (primitive's `{-# INLINE … #-}` then
+            // `{-# NOINLINE … #-}`); the layout tokens after them close the
             // module, they do not start a declaration.
-            self.skip_virtual_tokens();
+            loop {
+                let before = self.pos;
+                self.skip_virtual_tokens();
+                self.skip_standalone_pragmas();
+                if self.pos == before {
+                    break;
+                }
+            }
             while self.eat(&TokenKind::Semi) || self.eat(&TokenKind::VirtualSemi) {
                 self.skip_virtual_tokens();
                 self.skip_standalone_pragmas();
@@ -89,8 +96,30 @@ impl<'src> Parser<'src> {
                 break;
             }
 
+            // A Haskell 2010 `default (T1, T2)` declaration chooses the types
+            // ambiguous numeric literals default to; bhc always defaults to
+            // `Integer` and `Double`. It is skipped with a warning (colour's
+            // `default (Rational)`) rather than failing the module.
+            if self.check(&TokenKind::Default) {
+                let span = self.current().map(|t| t.span).unwrap_or(start);
+                self.emit(
+                    bhc_diagnostics::Diagnostic::warning(
+                        "`default` declaration ignored: bhc defaults numeric literals to \
+                         `Integer` and `Double`",
+                    )
+                    .with_label(
+                        bhc_span::FullSpan::new(self.file_id, span),
+                        "ambiguous literals in this module may default differently than in GHC",
+                    ),
+                );
+                self.recover_to_next_decl();
+                continue;
+            }
             match self.parse_top_decl() {
-                Ok(decl) => decls.push(decl),
+                Ok(decl) => {
+                    decls.push(decl);
+                    decls.append(&mut self.pending_top_decls);
+                }
                 Err(e) => {
                     // Try to recover
                     self.emit(e.to_diagnostic(self.file_id));
@@ -501,6 +530,14 @@ impl<'src> Parser<'src> {
         self.expect(&TokenKind::LParen)?;
 
         if self.eat(&TokenKind::DotDot) {
+            // `(.., P)`: all the constructors, with pattern synonyms bundled
+            // (resourcet's `ReleaseType (.., ReleaseException)`).
+            while self.eat(&TokenKind::Comma) {
+                if self.check(&TokenKind::RParen) {
+                    break;
+                }
+                self.parse_ident_or_con()?;
+            }
             self.expect(&TokenKind::RParen)?;
             return Ok(vec![]); // (..) means all
         }
@@ -586,7 +623,7 @@ impl<'src> Parser<'src> {
             self.advance();
         }
 
-        let qualified = self.eat(&TokenKind::Qualified);
+        let mut qualified = self.eat(&TokenKind::Qualified);
 
         // PackageImports: `import [qualified] "pkg-name" Module`. BHC resolves
         // modules by name, so skip the package-name string literal.
@@ -595,6 +632,9 @@ impl<'src> Parser<'src> {
         }
 
         let module = self.parse_module_name()?;
+
+        // ImportQualifiedPost: `import Data.List qualified as L`.
+        qualified |= self.eat(&TokenKind::Qualified);
 
         // Check for "as Alias" - 'as' is a context-sensitive keyword
         let alias = if self.eat_ident_str("as") {
@@ -776,6 +816,16 @@ impl<'src> Parser<'src> {
             self.advance();
             self.eat(&TokenKind::VirtualSemi);
         }
+        // Pragmas first and the doc comment after them (binary's
+        // `{-# INLINE [0] readN #-}`, `{-# RULES … #-}`, then `-- | Ensure …`
+        // before `ensureN`): the doc comment belongs to the declaration.
+        let doc = if doc.is_none() && self.current_kind().is_some_and(TokenKind::is_doc_comment) {
+            let doc = self.collect_doc_comments();
+            self.eat(&TokenKind::VirtualSemi);
+            doc
+        } else {
+            doc
+        };
 
         let tok = self.current().ok_or(ParseError::UnexpectedEof {
             expected: "declaration".to_string(),
@@ -783,6 +833,29 @@ impl<'src> Parser<'src> {
 
         match &tok.node.kind {
             TokenKind::Data => self.parse_data_decl_with_doc(doc),
+            // `type role T nominal …` (RoleAnnotations): roles are not
+            // tracked, so the declaration is skipped.
+            TokenKind::Type
+                if self.peek_nth(1).is_some_and(
+                    |t| matches!(&t.node.kind, TokenKind::Ident(s) if s.as_str() == "role"),
+                ) =>
+            {
+                let span = self.current_span();
+                self.advance();
+                self.advance();
+                while !self.at_eof()
+                    && !matches!(
+                        self.current_kind(),
+                        Some(TokenKind::VirtualSemi | TokenKind::Semi | TokenKind::VirtualRBrace)
+                    )
+                {
+                    self.advance();
+                }
+                Ok(Decl::PragmaDecl(Pragma {
+                    kind: PragmaKind::Other("role annotation".to_string()),
+                    span,
+                }))
+            }
             TokenKind::Type => self.parse_type_decl_with_doc(doc),
             TokenKind::Newtype => self.parse_newtype_decl_with_doc(doc),
             TokenKind::Class => self.parse_class_decl_with_doc(doc),
@@ -943,17 +1016,24 @@ impl<'src> Parser<'src> {
                         | TokenKind::CharLit(_)
                         | TokenKind::StringLit(_)
                         | TokenKind::LParen
+                        | TokenKind::LParenHash
                         | TokenKind::LBracket
                         | TokenKind::Bang
                         | TokenKind::Tilde
                     );
                 if is_pattern_start {
+                    // `` (r `mkQ` br) a = … `` (syb): an infix definition in
+                    // parentheses, with further arguments.
+                    let saved = self.pos;
+                    if let Some((op_name, pats)) = self.try_paren_infix_lhs() {
+                        return self.finish_paren_infix_def(start, doc.clone(), op_name, pats);
+                    }
+                    self.pos = saved;
                     // Could be a pattern binding `(a, b) = expr` OR an infix
                     // operator definition whose first operand is parenthesized,
                     // e.g. `(W a) <> (W b) = rhs`. Speculatively parse the
                     // parenthesized pattern; if an infix variable operator
                     // follows, it is the latter (otherwise, a pattern binding).
-                    let saved = self.pos;
                     if let Ok(left_pat) = self.parse_pattern() {
                         if self.is_infix_var_op_start() {
                             return self.finish_infix_op_def(start, doc.clone(), left_pat);
@@ -985,8 +1065,46 @@ impl<'src> Parser<'src> {
             self.pos = saved;
         }
 
+        // An infix definition whose left operand is an as-pattern:
+        // `` c0@(RGBA _ a0) `over` (RGBA c1 a1) = … `` (colour).
+        if matches!(self.current_kind(), Some(TokenKind::Ident(_)))
+            && matches!(self.peek_nth(1).map(|t| &t.node.kind), Some(TokenKind::At))
+        {
+            let saved = self.pos;
+            if let Ok(left_pat) = self.parse_pattern() {
+                if self.is_infix_var_op_start() {
+                    return self.finish_infix_op_def(start, doc.clone(), left_pat);
+                }
+            }
+            self.pos = saved;
+        }
+
+        // A list pattern binding, `[x, y, z] = take 3 xs` (colour), or an
+        // infix definition whose left operand is a list pattern.
+        if self.check(&TokenKind::LBracket) {
+            let saved = self.pos;
+            if let Ok(left_pat) = self.parse_pattern() {
+                if self.is_infix_var_op_start() {
+                    return self.finish_infix_op_def(start, doc.clone(), left_pat);
+                }
+            }
+            self.pos = saved;
+            return self.parse_pattern_binding(start);
+        }
+
         // Also handle bang patterns and lazy patterns at top level: !pat = ... or ~pat = ...
         if self.check(&TokenKind::Bang) || self.check(&TokenKind::Tilde) {
+            return self.parse_pattern_binding(start);
+        }
+
+        // A wildcard binding, `_ = e` (in a `let`, a `do` block's `let`, or a
+        // `where`): evaluated for nothing, but a declaration all the same.
+        if self.check(&TokenKind::Underscore)
+            && matches!(
+                self.peek_nth(1).map(|t| &t.node.kind),
+                Some(TokenKind::Eq | TokenKind::Pipe)
+            )
+        {
             return self.parse_pattern_binding(start);
         }
 
@@ -1240,6 +1358,60 @@ impl<'src> Parser<'src> {
     /// that both `W a <> W b = ...` and `(W a) <> (W b) = ...` are handled
     /// identically (previously the parenthesized form was misparsed as a
     /// pattern binding, which broke `where`/`let` scoping in the body).
+    /// The left-hand side of an infix definition in parentheses with at
+    /// least one further argument, `` (x `op` y) z … ``: the operator and all
+    /// the patterns. `None` (the position left wherever) when it is not one.
+    fn try_paren_infix_lhs(&mut self) -> Option<(Ident, Vec<Pat>)> {
+        if !self.eat(&TokenKind::LParen) {
+            return None;
+        }
+        let left = self.parse_pattern().ok()?;
+        if !self.is_infix_var_op_start() {
+            return None;
+        }
+        let op_name = self.parse_infix_op().ok()?;
+        let right = self.parse_pattern().ok()?;
+        if !self.eat(&TokenKind::RParen) || !self.is_apat_start() {
+            return None;
+        }
+        let mut pats = vec![left, right];
+        while self.is_apat_start() {
+            pats.push(self.parse_atom_pattern().ok()?);
+        }
+        // Only a definition has a right-hand side next.
+        matches!(self.current_kind(), Some(TokenKind::Eq | TokenKind::Pipe))
+            .then_some((op_name, pats))
+    }
+
+    /// The rest of a definition whose left-hand side [`Self::try_paren_infix_lhs`]
+    /// read.
+    fn finish_paren_infix_def(
+        &mut self,
+        start: Span,
+        doc: Option<DocComment>,
+        op_name: Ident,
+        pats: Vec<Pat>,
+    ) -> ParseResult<Decl> {
+        let rhs = self.parse_binding_rhs()?;
+        let wheres = if self.eat(&TokenKind::Where) {
+            self.parse_local_decls()?
+        } else {
+            vec![]
+        };
+        let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
+        Ok(Decl::FunBind(FunBind {
+            doc,
+            name: op_name,
+            clauses: vec![Clause {
+                pats,
+                rhs,
+                wheres,
+                span,
+            }],
+            span,
+        }))
+    }
+
     fn finish_infix_op_def(
         &mut self,
         start: Span,
@@ -1345,10 +1517,17 @@ impl<'src> Parser<'src> {
     /// Parse guarded right-hand sides for bindings: `| guard = expr | guard = expr ...`
     fn parse_guarded_binding_rhss(&mut self) -> ParseResult<Vec<GuardedRhs>> {
         let mut guarded_rhss = Vec::new();
-        while self.eat(&TokenKind::Pipe) {
+        loop {
+            // A guard's `let` block closed by the parser leaves the lexer's
+            // `}` before the next `|` (or after the last body).
+            self.skip_phantom_rbraces();
+            if !self.eat(&TokenKind::Pipe) {
+                break;
+            }
             let guard_start = self.current_span();
             let guards = self.parse_guards()?;
             self.expect(&TokenKind::Eq)?;
+            self.skip_phantom_rbraces();
             let body = self.parse_expr()?;
             let span = guard_start.to(body.span());
             guarded_rhss.push(GuardedRhs { guards, body, span });
@@ -1361,11 +1540,88 @@ impl<'src> Parser<'src> {
     /// - A boolean guard: `expr`
     fn parse_guards(&mut self) -> ParseResult<Vec<Guard>> {
         let mut guards = Vec::new();
-        guards.push(self.parse_single_guard()?);
+        self.parse_guard_qualifier(&mut guards)?;
         while self.eat(&TokenKind::Comma) {
-            guards.push(self.parse_single_guard()?);
+            self.parse_guard_qualifier(&mut guards)?;
         }
         Ok(guards)
+    }
+
+    /// One qualifier of a guard: a pattern guard, a boolean guard, or `let`
+    /// bindings. A `let` of plain variable bindings (`, let sb = f x`, as
+    /// primitive writes) is the pattern guards `sb <- f x`, which bind
+    /// the same names for the later qualifiers and the body.
+    pub(crate) fn parse_guard_qualifier(&mut self, guards: &mut Vec<Guard>) -> ParseResult<()> {
+        if !self.check(&TokenKind::Let) {
+            guards.push(self.parse_single_guard()?);
+            return Ok(());
+        }
+        let start = self.current_span();
+        self.advance();
+        // Plain bindings in an implicit block, which a token that cannot
+        // continue it closes (the layout rule's parse-error(t)): in
+        // unordered-containers' `go i | (# x #) <- index# ary0 i, let fx = f
+        // x = …` the equation's `=` ends the `let`.
+        if self.check(&TokenKind::VirtualLBrace) {
+            let saved = self.pos;
+            self.advance();
+            let mut parsed = Vec::new();
+            let closed = loop {
+                let Some(TokenKind::Ident(name)) = self.current_kind().cloned() else {
+                    break None;
+                };
+                let name_span = self.current_span();
+                self.advance();
+                if !self.eat(&TokenKind::Eq) {
+                    break None;
+                }
+                let expr = self.parse_expr()?;
+                let span = name_span.to(expr.span());
+                parsed.push(Guard::Pattern(
+                    Pat::Var(Ident::new(name), name_span),
+                    expr,
+                    span,
+                ));
+                if self.eat(&TokenKind::VirtualSemi) {
+                    continue;
+                }
+                if self.eat(&TokenKind::VirtualRBrace) {
+                    break Some(());
+                }
+                // Closed here by the parser; the lexer's brace comes later.
+                self.phantom_rbraces += 1;
+                break Some(());
+            };
+            if closed.is_some() {
+                guards.extend(parsed);
+                return Ok(());
+            }
+            self.pos = saved;
+        }
+        for decl in self.parse_local_decls()? {
+            match decl {
+                Decl::TypeSig(_) => {}
+                Decl::FunBind(fb)
+                    if fb.clauses.len() == 1
+                        && fb.clauses[0].pats.is_empty()
+                        && fb.clauses[0].wheres.is_empty()
+                        && matches!(fb.clauses[0].rhs, Rhs::Simple(..)) =>
+                {
+                    let Rhs::Simple(expr, span) = fb.clauses[0].rhs.clone() else {
+                        unreachable!("checked above");
+                    };
+                    guards.push(Guard::Pattern(Pat::Var(fb.name, fb.span), expr, span));
+                }
+                _ => {
+                    return Err(ParseError::Unexpected {
+                        found: "a function binding".to_string(),
+                        expected: "plain variable bindings in a guard's `let`".to_string(),
+                        span: start,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Parse a single guard.
@@ -1430,6 +1686,8 @@ impl<'src> Parser<'src> {
                     | TokenKind::Dot
                     | TokenKind::Star
                     | TokenKind::Percent
+                    // `(x :+ y) - (x' :+ y') = …` (a `Num` instance's `-`).
+                    | TokenKind::Minus
             )
         )
     }
@@ -1467,6 +1725,10 @@ impl<'src> Parser<'src> {
                 TokenKind::Percent => {
                     self.advance();
                     Ok(Ident::new(Symbol::intern("%")))
+                }
+                TokenKind::Minus => {
+                    self.advance();
+                    Ok(Ident::new(Symbol::intern("-")))
                 }
                 _ => Err(ParseError::Unexpected {
                     found: tok.node.kind.description().to_string(),
@@ -1526,6 +1788,18 @@ impl<'src> Parser<'src> {
                 // `(!) a b = ...` — a bare `!` lexes as Bang, not Operator.
                 TokenKind::Bang => {
                     let ident = Ident::new(Symbol::intern("!"));
+                    self.advance();
+                    ident
+                }
+                // `(*) = liftA2 (*)` (tagged's `Num` instance) and `(%)`:
+                // their own tokens too, as in `parse_infix_op`.
+                TokenKind::Star => {
+                    let ident = Ident::new(Symbol::intern("*"));
+                    self.advance();
+                    ident
+                }
+                TokenKind::Percent => {
+                    let ident = Ident::new(Symbol::intern("%"));
                     self.advance();
                     ident
                 }
@@ -2047,7 +2321,16 @@ impl<'src> Parser<'src> {
     /// Parse constructor argument types.
     fn parse_constr_types(&mut self) -> ParseResult<Vec<Type>> {
         let mut types = Vec::new();
-        while self.is_atype_start() {
+        loop {
+            // A field's `-- ^` comment sits between it and the next field
+            // (vector's `MVector {-# UNPACK #-} !Int -- ^ offset` over
+            // several lines). Skipped only when another field follows.
+            let save = self.pos;
+            self.skip_doc_comments();
+            if !self.is_atype_start() {
+                self.pos = save;
+                break;
+            }
             types.push(self.parse_atype()?);
         }
         Ok(types)
@@ -2075,7 +2358,7 @@ impl<'src> Parser<'src> {
         self.skip_doc_comments();
 
         if !self.check(&TokenKind::RBrace) {
-            fields.push(self.parse_field_decl()?);
+            fields.extend(self.parse_field_decl()?);
             // Skip trailing doc comments after field (e.g., `-- ^ description`)
             self.skip_doc_comments();
             while self.eat(&TokenKind::Comma) {
@@ -2084,7 +2367,7 @@ impl<'src> Parser<'src> {
                 if self.check(&TokenKind::RBrace) {
                     break;
                 }
-                fields.push(self.parse_field_decl()?);
+                fields.extend(self.parse_field_decl()?);
                 // Skip trailing doc comments after field
                 self.skip_doc_comments();
             }
@@ -2094,19 +2377,29 @@ impl<'src> Parser<'src> {
         Ok(ConFields::Record(fields))
     }
 
-    /// Parse a field declaration.
-    fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
+    /// Parse a field declaration: one or more names sharing a type, `a, b ::
+    /// Int` (old-locale's `dateTimeFmt, dateFmt, timeFmt, time12Fmt ::
+    /// String`), one field each. A comma right after a name continues the
+    /// list: the separator between fields always follows a type.
+    fn parse_field_decl(&mut self) -> ParseResult<Vec<FieldDecl>> {
         let start = self.current_span();
-        let name = self.parse_ident()?;
+        let mut names = vec![self.parse_ident()?];
+        while self.eat(&TokenKind::Comma) {
+            self.skip_doc_comments();
+            names.push(self.parse_ident()?);
+        }
         self.expect(&TokenKind::DoubleColon)?;
         let ty = self.parse_type()?;
         let span = start.to(ty.span());
-        Ok(FieldDecl {
-            doc: None,
-            name,
-            ty,
-            span,
-        })
+        Ok(names
+            .into_iter()
+            .map(|name| FieldDecl {
+                doc: None,
+                name,
+                ty: ty.clone(),
+                span,
+            })
+            .collect())
     }
 
     /// Parse all deriving clauses (there may be multiple in a row).
@@ -2232,7 +2525,17 @@ impl<'src> Parser<'src> {
     fn parse_standalone_deriving(&mut self) -> ParseResult<Decl> {
         let start = self.current_span();
         self.expect(&TokenKind::Deriving)?;
+        // A deriving strategy (`deriving newtype instance …`) is not tracked.
+        if matches!(self.current_kind(), Some(TokenKind::Ident(s)) if matches!(s.as_str(), "stock" | "anyclass"))
+            || self.check(&TokenKind::Newtype)
+        {
+            self.advance();
+        }
         self.expect(&TokenKind::Instance)?;
+
+        // An instance context (`deriving instance Prim a => Prim (Const a
+        // b)`, primitive) is not kept: deriving works it out.
+        let _context = self.parse_optional_context()?;
 
         // Parse class name
         let class = self.parse_conid()?;
@@ -2273,11 +2576,25 @@ impl<'src> Parser<'src> {
             }));
         }
 
-        // Parse zero or more variable arguments
+        // Parse zero or more variable arguments, or a record synonym's
+        // fields: `pattern WS { unWS } <- WindowsString unWS` (os-string).
         let mut args = Vec::new();
-        while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
-            self.advance();
-            args.push(Ident::new(sym));
+        let mut record_fields = false;
+        if self.eat(&TokenKind::LBrace) {
+            record_fields = true;
+            while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
+                self.advance();
+                args.push(Ident::new(sym));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            while let Some(&TokenKind::Ident(sym)) = self.current_kind() {
+                self.advance();
+                args.push(Ident::new(sym));
+            }
         }
 
         // Check direction: `=` (bidirectional) or `<-` (unidirectional)
@@ -2308,6 +2625,35 @@ impl<'src> Parser<'src> {
         }
 
         let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
+
+        // Each field of a record synonym is also a selector:
+        // `unWS (WS unWS) = unWS`.
+        if record_fields {
+            for (i, field) in args.iter().enumerate() {
+                let pats = args
+                    .iter()
+                    .enumerate()
+                    .map(|(j, a)| {
+                        if i == j {
+                            Pat::Var(*a, span)
+                        } else {
+                            Pat::Wildcard(span)
+                        }
+                    })
+                    .collect();
+                self.pending_top_decls.push(Decl::FunBind(FunBind {
+                    doc: None,
+                    name: *field,
+                    clauses: vec![Clause {
+                        pats: vec![Pat::Con(name, pats, span)],
+                        rhs: Rhs::Simple(Expr::Var(*field, span), span),
+                        wheres: Vec::new(),
+                        span,
+                    }],
+                    span,
+                }));
+            }
+        }
 
         Ok(Decl::PatternSynonym(PatternSynonymDecl {
             name,
@@ -2377,11 +2723,39 @@ impl<'src> Parser<'src> {
         let params = self.parse_ty_var_list()?;
 
         // Optional kind signature: `:: * -> *`
-        let kind = if self.eat(&TokenKind::DoubleColon) {
+        let mut kind = if self.eat(&TokenKind::DoubleColon) {
             Some(self.parse_kind()?)
         } else {
             None
         };
+
+        // TypeFamilyDependencies: a named result, `= r` or `= (r :: k)`,
+        // and its injectivity annotation `| r -> a b` (vector's `type family
+        // Mutable (v :: Type -> Type) = (mv :: Type -> Type -> Type) | mv ->
+        // v`). The result's kind is the family's; injectivity is not used.
+        if self.eat(&TokenKind::Eq) {
+            if self.eat(&TokenKind::LParen) {
+                if matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+                if self.eat(&TokenKind::DoubleColon) {
+                    let result_kind = self.parse_kind()?;
+                    kind.get_or_insert(result_kind);
+                }
+                self.expect(&TokenKind::RParen)?;
+            } else if matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                self.advance();
+            }
+            if self.eat(&TokenKind::Pipe) {
+                while matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+                self.expect(&TokenKind::Arrow)?;
+                while matches!(self.current_kind(), Some(TokenKind::Ident(_))) {
+                    self.advance();
+                }
+            }
+        }
 
         // Check for `where` (closed family) vs end (open family)
         if self.eat(&TokenKind::Where) {
@@ -2579,7 +2953,14 @@ impl<'src> Parser<'src> {
         let start = self.current_span();
         self.expect(&TokenKind::Newtype)?;
 
-        let name = self.parse_conid()?;
+        // `newtype instance F A = C x`: a data family instance with one
+        // constructor, as `data instance` (hashable's `HashArgs One a`).
+        if self.check(&TokenKind::Instance) {
+            return self.parse_data_instance_decl(start, doc);
+        }
+
+        // `newtype (f :.: g) p` is written prefix as `newtype (:.:) f g p`.
+        let name = self.parse_conid_or_op()?;
         let params = self.parse_ty_var_list()?;
 
         self.expect(&TokenKind::Eq)?;
@@ -2628,11 +3009,13 @@ impl<'src> Parser<'src> {
 
         // The `where` clause is optional in Haskell
         // e.g., `class Foo a` with no methods
+        let outer_default_sigs = std::mem::take(&mut self.default_sigs);
         let (methods, assoc_types) = if self.eat(&TokenKind::Where) {
             self.parse_class_body()?
         } else {
             (vec![], vec![])
         };
+        let default_sigs = std::mem::replace(&mut self.default_sigs, outer_default_sigs);
 
         let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
         Ok(Decl::ClassDecl(ClassDecl {
@@ -2643,6 +3026,7 @@ impl<'src> Parser<'src> {
             fundeps,
             methods,
             assoc_types,
+            default_sigs,
             span,
         }))
     }
@@ -2708,13 +3092,20 @@ impl<'src> Parser<'src> {
                 // - ConId Type... (normal constraint like Eq a)
                 // - Type ~ Type (type equality)
                 // - Type (just a type, might be part of equality)
-                let constraint = self.parse_constraint_item(start_span)?;
-                if let Some(c) = constraint {
-                    constraints.push(c);
+                // A quantified constraint is skipped (see
+                // `skip_quantified_constraint`).
+                if !self.skip_quantified_constraint() {
+                    let constraint = self.parse_constraint_item(start_span)?;
+                    if let Some(c) = constraint {
+                        constraints.push(c);
+                    }
                 }
 
                 // Parse more constraints
                 while self.eat(&TokenKind::Comma) {
+                    if self.skip_quantified_constraint() {
+                        continue;
+                    }
                     let c_start = self.current_span();
                     let constraint = self.parse_constraint_item(c_start)?;
                     if let Some(c) = constraint {
@@ -2831,14 +3222,19 @@ impl<'src> Parser<'src> {
         let mut assoc_types = Vec::new();
 
         if self.eat(&TokenKind::LBrace) {
-            // Explicit braces
-            if !self.check(&TokenKind::RBrace) {
+            // Explicit braces. Empty declarations (`where { ; {-# INLINE f #-}
+            // ; … }`, as vector's CPP macros expand) are allowed: any run of
+            // `;` before an item or the `}`. A doc comment there is not an
+            // item either.
+            loop {
+                while self.eat(&TokenKind::Semi) {}
+                self.skip_doc_comments();
+                if self.check(&TokenKind::RBrace) {
+                    break;
+                }
                 self.parse_class_body_item(&mut methods, &mut assoc_types)?;
-                while self.eat(&TokenKind::Semi) {
-                    if self.check(&TokenKind::RBrace) {
-                        break;
-                    }
-                    self.parse_class_body_item(&mut methods, &mut assoc_types)?;
+                if !self.check(&TokenKind::Semi) {
+                    break;
                 }
             }
             self.expect(&TokenKind::RBrace)?;
@@ -2848,6 +3244,10 @@ impl<'src> Parser<'src> {
                 self.parse_class_body_item(&mut methods, &mut assoc_types)?;
                 // Explicit `;` separates items in a layout block too.
                 while self.eat(&TokenKind::VirtualSemi) || self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::VirtualRBrace) {
                         break;
                     }
@@ -2881,9 +3281,11 @@ impl<'src> Parser<'src> {
             // DefaultSignatures: `default methodName :: ConstrainedType`
             // Parse and discard — BHC handles default method bodies via FunBind.
             // The `default` keyword before a type sig is purely informational.
+            // Kept: the default implementation is checked and compiled at
+            // it, taking its constraints' dictionaries (BHC-BRIEF-0010).
             self.advance(); // eat 'default'
-            let _decl = self.parse_value_decl()?;
-            // Discard: it's just a more-constrained type sig for the default
+            let decl = self.parse_value_decl()?;
+            self.default_sigs.push(decl);
         } else {
             let decl = self.parse_value_decl()?;
             methods.push(decl);
@@ -3082,14 +3484,19 @@ impl<'src> Parser<'src> {
         let mut assoc_type_defs = Vec::new();
 
         if self.eat(&TokenKind::LBrace) {
-            // Explicit braces
-            if !self.check(&TokenKind::RBrace) {
+            // Explicit braces. Empty declarations (`where { ; {-# INLINE f #-}
+            // ; … }`, as vector's CPP macros expand) are allowed: any run of
+            // `;` before an item or the `}`. A doc comment there is not an
+            // item either.
+            loop {
+                while self.eat(&TokenKind::Semi) {}
+                self.skip_doc_comments();
+                if self.check(&TokenKind::RBrace) {
+                    break;
+                }
                 self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
-                while self.eat(&TokenKind::Semi) {
-                    if self.check(&TokenKind::RBrace) {
-                        break;
-                    }
-                    self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
+                if !self.check(&TokenKind::Semi) {
+                    break;
                 }
             }
             self.expect(&TokenKind::RBrace)?;
@@ -3099,6 +3506,10 @@ impl<'src> Parser<'src> {
                 self.parse_instance_body_item(&mut methods, &mut assoc_type_defs)?;
                 // Explicit `;` separates items in a layout block too.
                 while self.eat(&TokenKind::VirtualSemi) || self.eat(&TokenKind::Semi) {
+                    // A doc comment at the body's indentation after its last
+                    // item (`  -- | …` before the next top-level
+                    // declaration) is not an item.
+                    self.skip_doc_comments();
                     if self.check(&TokenKind::VirtualRBrace) {
                         break;
                     }
@@ -3140,6 +3551,14 @@ impl<'src> Parser<'src> {
     fn parse_assoc_type_def(&mut self) -> ParseResult<AssocTypeDef> {
         let start = self.current_span();
         self.expect(&TokenKind::Type)?;
+        // `type instance Item T = …` is allowed in an instance body too.
+        self.eat(&TokenKind::Instance);
+        // The head may be parenthesized: `type (Item ShortText) = Char`
+        // (text-short).
+        let mut parens = 0usize;
+        while self.eat(&TokenKind::LParen) {
+            parens += 1;
+        }
 
         let name = self.parse_conid()?;
 
@@ -3156,8 +3575,14 @@ impl<'src> Parser<'src> {
             {
                 break;
             }
+            if parens > 0 && self.check(&TokenKind::RParen) {
+                break;
+            }
             let arg = self.parse_atype()?;
             args.push(arg);
+        }
+        for _ in 0..parens {
+            self.expect(&TokenKind::RParen)?;
         }
 
         self.expect(&TokenKind::Eq)?;

@@ -1,0 +1,8 @@
+(True,False,GT)
+(True,GT)
+(Just 5)
+[Just 1]
+Identity "s"
+Just 7
+(True,LT)
+(Right 'q')

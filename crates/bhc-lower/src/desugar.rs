@@ -412,6 +412,10 @@ fn desugar_let_decls(
         }
     }
 
+    // A do-block `let`'s signatures, as for `let … in` and `where`: without
+    // them `let l :: Int -> Double -> String; l n v = show v` typed `v` from
+    // its uses alone and showed the Double's bits as an Int.
+    crate::lower::attach_local_sigs(ctx, decls, &mut bindings);
     if bindings.is_empty() {
         body
     } else {
@@ -573,12 +577,17 @@ fn desugar_stmts_for_comp(
             // element that did not match crashed — `[c | Option [c] _ (OptArg
             // _ "true|false") _ <- options]` is how pandoc's option
             // preprocessor asks which flags are boolean.
+            // The lambda takes its pattern's span: the comprehension's own is
+            // the outer `concatMap` application's, so the lambda's type,
+            // looked up by span, was the result list's and its parameter went
+            // untyped (`[x | x <- ws, x > 10]` over `[Word64]` compared signed).
+            let lambda_span = p.span();
             let lambda = if pat_is_irrefutable(pat) {
-                hir::Expr::Lam(vec![p], Box::new(body), span)
+                hir::Expr::Lam(vec![p], Box::new(body), lambda_span)
             } else {
                 let scrut_name = Symbol::intern("$lcgen");
                 let scrut_id = ctx.fresh_def_id();
-                ctx.define(scrut_id, scrut_name, crate::context::DefKind::Value, span);
+                ctx.define(scrut_id, scrut_name, crate::context::DefKind::PatVar, span);
                 let scrut_ref = hir::Expr::Var(ctx.def_ref(scrut_id, span));
                 let case = hir::Expr::Case(
                     Box::new(scrut_ref),
@@ -612,11 +621,14 @@ fn desugar_stmts_for_comp(
             hir::Expr::App(Box::new(app1), Box::new(xs), span)
         }
 
-        [ast::Stmt::Qualifier(guard_expr, qual_span), rest @ ..] => {
+        [ast::Stmt::Qualifier(guard_expr, _), rest @ ..] => {
             // p becomes if p then ... else []
             let cond = lower_expr(ctx, guard_expr);
             let then_branch = desugar_stmts_for_comp(ctx, expr, rest, span, lower_expr, lower_pat);
-            let else_branch = hir::Expr::List(vec![], *qual_span);
+            // The `[]` takes the comprehension's span (it has the
+            // comprehension's type): the qualifier's is the guard
+            // expression's own, whose recorded type then became the list's.
+            let else_branch = hir::Expr::List(vec![], span);
 
             hir::Expr::If(
                 Box::new(cond),

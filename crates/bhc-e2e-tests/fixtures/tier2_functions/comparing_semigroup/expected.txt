@@ -1,0 +1,11 @@
+P {name = "cy", age = 25, score = 0.5}
+P {name = "al", age = 30, score = 2.0}
+P {name = "bo", age = 30, score = 1.5}
+P {name = "cy", age = 25, score = 0.5}
+P {name = "bo", age = 30, score = 1.5}
+P {name = "al", age = 30, score = 2.0}
+["al","bo","cy"]
+"bo"
+"cy"
+["bo","al","cy"]
+(LT,GT,LT)

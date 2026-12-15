@@ -1,0 +1,8 @@
+Just [1,2,3]
+Just [[1,2],[3]]
+Just (Pair 1 2)
+Just [Pair 1 2,Pair 3 4]
+Just (Rose 1 [])
+Just (Rose 1 [Rose 2 []])
+Just (Rose 1 [Rose 2 [],Rose 3 []])
+[Rose 1 [Rose 2 [],Rose 3 []]]

@@ -1,0 +1,8 @@
+(True,True,GT,True)
+(True,True,True)
+(True,LT)
+(True,False)
+(True,True,GT)
+(True,True)
+(True,False)
+(True,False,LT)

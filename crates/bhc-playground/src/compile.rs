@@ -124,6 +124,7 @@ fn type_check(
             fundeps: Some(&lower_ctx.interface_class_fundeps),
             instances: &lower_ctx.interface_instances,
             record_field_types: Some(&lower_ctx.interface_record_field_types),
+            assoc_type_eqs: &lower_ctx.interface_assoc_type_eqs,
         },
     )?;
     if let Some(diagnostic) = bhc_typeck::main_action_error(&typed, file_id) {

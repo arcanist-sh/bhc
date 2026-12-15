@@ -2344,6 +2344,67 @@ pub fn generate_read_all(fd_read_idx: u32, alloc_idx: u32, heap_ptr_global: u32)
     func
 }
 
+/// Generate a `show_char` function: render a `Char` (its code, an i32) the
+/// way `show` does, as a length-prefixed string in single quotes with `'`,
+/// `\\`, newline, tab and carriage return escaped (`show '\\''` is
+/// `"'\\\\''"`; a `"` is not escaped, unlike in `show_string`).
+pub fn generate_show_char(alloc_idx: u32) -> WasmFunc {
+    let mut func = WasmFunc::new(WasmFuncType::new(vec![WasmType::I32], vec![WasmType::I32]));
+    func.name = Some("show_char".to_string());
+    func.exported = true;
+
+    // param 0 = the character
+    let out = func.add_local(WasmType::I32);
+    let pos = func.add_local(WasmType::I32);
+    let esc = func.add_local(WasmType::I32);
+
+    // out = alloc(4 header + up to 4 bytes); pos = out + 4
+    func.emit(WasmInstr::I32Const(8));
+    func.emit(WasmInstr::Call(alloc_idx));
+    func.emit(WasmInstr::LocalTee(out));
+    func.emit(WasmInstr::I32Const(4));
+    func.emit(WasmInstr::I32Add);
+    func.emit(WasmInstr::LocalSet(pos));
+    emit_store_byte_advance(&mut func, pos, 39); // '\''
+    func.emit(WasmInstr::I32Const(0));
+    func.emit(WasmInstr::LocalSet(esc));
+    emit_esc_case(&mut func, 0, esc, 39, 39); // '\'' -> \'
+    emit_esc_case(&mut func, 0, esc, 92, 92); // '\\' -> \\
+    emit_esc_case(&mut func, 0, esc, 10, 110); // \n
+    emit_esc_case(&mut func, 0, esc, 9, 116); // \t
+    emit_esc_case(&mut func, 0, esc, 13, 114); // \r
+                                               // if esc != 0 { '\\' ; esc } else { c }
+    func.emit(WasmInstr::LocalGet(esc));
+    func.emit(WasmInstr::If(None));
+    emit_store_byte_advance(&mut func, pos, 92);
+    func.emit(WasmInstr::LocalGet(pos));
+    func.emit(WasmInstr::LocalGet(esc));
+    func.emit(WasmInstr::I32Store8(0, 0));
+    func.emit(WasmInstr::Else);
+    func.emit(WasmInstr::LocalGet(pos));
+    func.emit(WasmInstr::LocalGet(0));
+    func.emit(WasmInstr::I32Store8(0, 0));
+    func.emit(WasmInstr::End);
+    func.emit(WasmInstr::LocalGet(pos));
+    func.emit(WasmInstr::I32Const(1));
+    func.emit(WasmInstr::I32Add);
+    func.emit(WasmInstr::LocalSet(pos));
+    emit_store_byte_advance(&mut func, pos, 39);
+    // [out] = (pos - out - 4) | marker
+    func.emit(WasmInstr::LocalGet(out));
+    func.emit(WasmInstr::LocalGet(pos));
+    func.emit(WasmInstr::LocalGet(out));
+    func.emit(WasmInstr::I32Sub);
+    func.emit(WasmInstr::I32Const(4));
+    func.emit(WasmInstr::I32Sub);
+    func.emit(WasmInstr::I32Const(PSTR_MARKER));
+    func.emit(WasmInstr::I32Or);
+    func.emit(WasmInstr::I32Store(2, 0));
+    func.emit(WasmInstr::LocalGet(out));
+    func.emit(WasmInstr::End);
+    func
+}
+
 /// Generate a `show_string` function: render a length-prefixed `String` the way
 /// `show` does — wrapped in double quotes with `"`, `\`, newline, tab and
 /// carriage-return escaped. Backs `print`/`show` of a `String` (which, unlike

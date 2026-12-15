@@ -128,10 +128,11 @@ fn insert<K: Ord + Clone, V: Clone>(
             };
             (tree, old)
         }
-        // The new key replaces the old one, as `BTreeMap::insert` keeps the
-        // old key but the two are equal; the value is the new one.
+        // The new key replaces the old one, as `Data.Map.insert` and
+        // `Data.Set.insert` do: two keys equal by their `Ord` can still differ
+        // (`Set.fromList [H 1 "a", H 1 "b"]` holds `H 1 "b"`).
         Ordering::Equal => (
-            node(n.left.clone(), n.key.clone(), value, n.right.clone()),
+            node(n.left.clone(), key, value, n.right.clone()),
             Some(n.value.clone()),
         ),
     }

@@ -82,6 +82,20 @@ pub fn lower_module_with_cache(
         module
     };
 
+    // The synonyms this module declares: a qualified use of the same bare
+    // name means an imported type (see `ast::Type::QualCon`).
+    ctx.current_module_name = module.name.as_ref().map(|n| Symbol::intern(&n.to_string()));
+    // Only a synonym for a type of its own name (`type Bundle = M.Bundle
+    // Id`) matters: there a qualified `M.Bundle` means the other type.
+    ctx.local_type_alias_names = module
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            ast::Decl::TypeAlias(a) if ast_type_head_is(&a.ty, a.name.name) => Some(a.name.name),
+            _ => None,
+        })
+        .collect();
+
     // Determine if we should inject an implicit Prelude import.
     // Skip if:
     // 1. The module is the Prelude itself
@@ -290,6 +304,7 @@ pub fn lower_module_with_cache(
         strict_data: has_strict_data,
         overloaded_lists: has_overloaded_lists,
         shadowed_type_names,
+        rank_n_contexts: std::mem::take(&mut ctx.rank_n_contexts),
     })
 }
 
@@ -304,6 +319,12 @@ fn process_imports(
     search_paths: &[Utf8PathBuf],
     cache: &mut ModuleCache,
 ) {
+    ctx.bare_bytestring_lazy = ast::bare_bytestring_is_lazy(imports);
+    ctx.prelude_imports = imports
+        .iter()
+        .filter(|i| !i.qualified && i.module.to_string() == "Prelude")
+        .map(|i| i.spec.clone())
+        .collect();
     for import in imports {
         // Get the full module name
         let module_name = import
@@ -420,7 +441,10 @@ fn process_imports(
 
 /// Modules whose exports are all builtins, so they have no export table in
 /// `register_standard_module_exports` but importing them is not an error.
-const BUILTIN_ONLY_MODULES: &[&str] = &["Data.Kind"];
+// `GHC.Types` exports the builtin types themselves (`Int`, `Char`, `Bool`,
+// `IO`, …) and, through its companion, `SPEC`; importing it was "could not
+// find module" (vector-stream's `import GHC.Types (SPEC (..))`).
+const BUILTIN_ONLY_MODULES: &[&str] = &["Data.Kind", "GHC.Types"];
 
 /// What `Prelude` exports, as far as bhc models it. An unqualified import
 /// never displaces one of these builtins (see `is_prelude_export`).
@@ -648,7 +672,83 @@ pub(crate) fn is_prelude_export(name: &str) -> bool {
 /// (`Numeric.showFFloat`, …): they are values, not stubs, so using one
 /// neither warns nor aborts.
 fn is_implemented_module_export(module_name: &str, export: &str) -> bool {
-    module_name == "Numeric" && matches!(export, "showFFloat" | "showHex" | "showOct")
+    (module_name == "Numeric"
+        && matches!(
+            export,
+            "showFFloat"
+                | "showEFloat"
+                | "showGFloat"
+                | "showHex"
+                | "showOct"
+                | "readHex"
+                | "readOct"
+                | "readDec"
+        ))
+        || (module_name == "Data.Time.Clock.POSIX" && export == "getPOSIXTime")
+        || (module_name == "System.CPUTime" && matches!(export, "getCPUTime" | "cpuTimePrecision"))
+        || (module_name == "GHC.Float"
+            && matches!(
+                export,
+                "castWord64ToDouble"
+                    | "castDoubleToWord64"
+                    | "castWord32ToFloat"
+                    | "castFloatToWord32"
+            ))
+}
+
+/// The builtin a name of a module bhc provides stands for, when it is
+/// another builtin under a different name: `Data.ByteString.Unsafe`'s
+/// unchecked operations are the checked ones, and
+/// `accursedUnutterablePerformIO` is `unsafePerformIO`. Used where the module
+/// is imported and where another module re-exports the name (the driver's
+/// interface loading).
+#[must_use]
+pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> {
+    Some(match (module, export) {
+        ("Data.ByteString.Internal", "accursedUnutterablePerformIO" | "unsafeDupablePerformIO") => {
+            "unsafePerformIO"
+        }
+        // `chr` without its range check; the same for every valid code point
+        // (vector-stream's enumeration of Char).
+        ("GHC.Base" | "GHC.Char", "unsafeChr") => "chr",
+        // Distinct ascending input builds the same container as `fromList`.
+        ("Data.Set" | "Data.Set.Internal", "fromDistinctAscList" | "fromAscList") => {
+            "Data.Set.fromList"
+        }
+        ("Data.Map" | "Data.Map.Strict" | "Data.Map.Lazy", "fromDistinctAscList") => {
+            "Data.Map.fromList"
+        }
+        ("Data.IntMap" | "Data.IntMap.Strict", "fromDistinctAscList" | "fromAscList") => {
+            "Data.IntMap.fromList"
+        }
+        ("Data.IntSet", "fromDistinctAscList" | "fromAscList") => "Data.IntSet.fromList",
+        // An IntSet/IntMap lists in ascending order.
+        ("Data.IntSet", "toAscList") => "Data.IntSet.toList",
+        ("Data.IntMap" | "Data.IntMap.Strict", "toAscList") => "Data.IntMap.toList",
+        // The strict folds give the lazy ones' results (strictness only
+        // forces the accumulator earlier). hashable folds Map, IntMap, Set.
+        ("Data.Map" | "Data.Map.Strict" | "Data.Map.Lazy", "foldlWithKey'") => {
+            "Data.Map.foldlWithKey"
+        }
+        ("Data.IntMap" | "Data.IntMap.Strict", "foldlWithKey'") => "Data.IntMap.foldlWithKey",
+        ("Data.Set" | "Data.Set.Internal", "foldl'") => "Data.Set.foldl",
+        ("Data.ByteString.Lazy", "foldrChunks") => "Data.ByteString.Lazy.Internal.foldrChunks",
+        ("Data.ByteString.Lazy", "foldlChunks") => "Data.ByteString.Lazy.Internal.foldlChunks",
+        ("Data.ByteString.Lazy.Internal", "fromChunks") => "Data.ByteString.Lazy.fromChunks",
+        ("Data.ByteString.Lazy.Internal", "toChunks") => "Data.ByteString.Lazy.toChunks",
+        ("Data.ByteString.Unsafe", "unsafeTake") => "Data.ByteString.take",
+        ("Data.ByteString.Unsafe", "unsafeDrop") => "Data.ByteString.drop",
+        ("Data.ByteString.Unsafe", "unsafeIndex") => "Data.ByteString.index",
+        ("Data.ByteString.Unsafe", "unsafeHead") => "Data.ByteString.head",
+        ("Data.ByteString.Unsafe", "unsafeTail") => "Data.ByteString.tail",
+        // Binary mode only changes newline translation, which bhc's handles
+        // (POSIX) never do.
+        ("System.IO", "openBinaryFile") => "openFile",
+        ("System.IO", "withBinaryFile") => "withFile",
+        ("Data.ByteString.Unsafe", "unsafeLast") => "Data.ByteString.last",
+        ("Data.ByteString.Unsafe", "unsafeInit") => "Data.ByteString.init",
+        _ => return None,
+    })
 }
 
 fn register_standard_module_exports(
@@ -663,6 +763,28 @@ fn register_standard_module_exports(
         | "Data.Map.Lazy"
         | "Data.Map.Strict.Internal"
         | "Data.Map.Internal" => &[
+            "split",
+            "insertWithKey",
+            "insertLookupWithKey",
+            "adjustWithKey",
+            "updateLookupWithKey",
+            "mapKeysWith",
+            "mapAccum",
+            "mapAccumWithKey",
+            "lookupIndex",
+            "findIndex",
+            "take",
+            "drop",
+            "splitAt",
+            "deleteAt",
+            "fromSet",
+            "fromListWithKey",
+            "partitionWithKey",
+            "mapEither",
+            "spanAntitone",
+            "takeWhileAntitone",
+            "dropWhileAntitone",
+            "fromDistinctAscList",
             "Map",
             "fromAscList",
             "foldMapWithKey",
@@ -713,8 +835,50 @@ fn register_standard_module_exports(
             "keysSet",
             "isSubmapOf",
             "!",
+            "foldlWithKey'",
+            // Written over the builtins above by hir-to-core
+            // (`bhc_hir_to_core::list_library::lower_map_library_fn`).
+            "lookupMin",
+            "lookupMax",
+            "findMin",
+            "findMax",
+            "deleteMin",
+            "deleteMax",
+            "partition",
+            "foldr'",
+            "elemAt",
+            "restrictKeys",
+            "withoutKeys",
+            "unionsWith",
+            "lookupLT",
+            "lookupGT",
+            "lookupLE",
+            "lookupGE",
         ],
         "Data.Set" | "Data.Set.Internal" => &[
+            "split",
+            "splitMember",
+            "minView",
+            "maxView",
+            "elemAt",
+            "findIndex",
+            "lookupIndex",
+            "take",
+            "drop",
+            "splitAt",
+            "deleteAt",
+            "lookupLT",
+            "lookupGT",
+            "lookupLE",
+            "lookupGE",
+            "disjoint",
+            "cartesianProduct",
+            "mapMonotonic",
+            "takeWhileAntitone",
+            "dropWhileAntitone",
+            "spanAntitone",
+            "fromDistinctAscList",
+            "fromAscList",
             "Set",
             "empty",
             "singleton",
@@ -746,8 +910,50 @@ fn register_standard_module_exports(
             "lookupMax",
             "deleteMin",
             "deleteMax",
+            "foldl'",
         ],
         "Data.IntMap" | "Data.IntMap.Strict" => &[
+            "fromListWith",
+            "alter",
+            "foldrWithKey",
+            "unions",
+            "notMember",
+            "filterWithKey",
+            "mapMaybe",
+            "mapMaybeWithKey",
+            "toDescList",
+            "intersectionWith",
+            "unionWithKey",
+            "differenceWith",
+            "insertWithKey",
+            "insertLookupWithKey",
+            "adjustWithKey",
+            "updateLookupWithKey",
+            "lookupMin",
+            "lookupMax",
+            "findMin",
+            "findMax",
+            "deleteMin",
+            "deleteMax",
+            "minView",
+            "maxView",
+            "minViewWithKey",
+            "maxViewWithKey",
+            "partition",
+            "lookupLT",
+            "lookupGT",
+            "lookupLE",
+            "lookupGE",
+            "split",
+            "splitLookup",
+            "partitionWithKey",
+            "mapEither",
+            "mapAccum",
+            "mapAccumWithKey",
+            "fromListWithKey",
+            "unionsWith",
+            "fromDistinctAscList",
+            "fromAscList",
             "empty",
             "singleton",
             "insert",
@@ -784,8 +990,12 @@ fn register_standard_module_exports(
             "lookupLT",
             "lookupGE",
             "lookupLE",
+            "foldlWithKey'",
         ],
         "Data.IntSet" => &[
+            "toAscList",
+            "fromDistinctAscList",
+            "fromAscList",
             "empty",
             "singleton",
             "insert",
@@ -892,6 +1102,79 @@ fn register_standard_module_exports(
             "genericTake",
             "genericDrop",
             "\\\\",
+            // The Prelude's list functions, which `Data.List` re-exports:
+            // `Data.List.sum` and `L.product` (colour) resolve to them.
+            "map",
+            "filter",
+            "foldr",
+            "foldl",
+            "foldr1",
+            "foldl1",
+            "sum",
+            "product",
+            "maximum",
+            "minimum",
+            "maximumBy",
+            "minimumBy",
+            "length",
+            "null",
+            "head",
+            "last",
+            "tail",
+            "init",
+            "reverse",
+            "concat",
+            "concatMap",
+            "and",
+            "or",
+            "any",
+            "all",
+            "elem",
+            "notElem",
+            "lookup",
+            "zip",
+            "zip3",
+            "zipWith",
+            "zipWith3",
+            "unzip",
+            "unzip3",
+            "take",
+            "drop",
+            "splitAt",
+            "takeWhile",
+            "dropWhile",
+            "dropWhileEnd",
+            "replicate",
+            "iterate",
+            "repeat",
+            "cycle",
+            "lines",
+            "words",
+            "unlines",
+            "unwords",
+            "scanl",
+            "scanl1",
+            "scanr",
+            "scanr1",
+            "!!",
+            "++",
+            "insert",
+            "insertBy",
+            "elemIndex",
+            "elemIndices",
+            "findIndex",
+            "findIndices",
+            "isSubsequenceOf",
+            "uncons",
+            "genericReplicate",
+            "genericSplitAt",
+            "genericIndex",
+            "zip4",
+            "zipWith4",
+            "singleton",
+            "unsnoc",
+            "iterate'",
+            "foldl1'",
         ],
         "Data.Maybe" => &[
             "maybe",
@@ -958,8 +1241,18 @@ fn register_standard_module_exports(
         "Control.Exception" => &[
             "Exception",
             "SomeException",
+            "SomeAsyncException",
+            "AsyncException",
             "IOException",
             "ErrorCall",
+            // `ArithException`'s constructors, matched by their message
+            // (`arith_exception_view`).
+            "Overflow",
+            "Underflow",
+            "LossOfPrecision",
+            "DivideByZero",
+            "Denormal",
+            "RatioZeroDenominator",
             "catch",
             "try",
             "throw",
@@ -1061,6 +1354,7 @@ fn register_standard_module_exports(
             "traverse_",
             "for_",
             "sequenceA_",
+            "sequence_",
             "mapM_",
             "forM_",
         ],
@@ -1120,6 +1414,12 @@ fn register_standard_module_exports(
             "zeroBits",
             "countLeadingZeros",
             "countTrailingZeros",
+            "finiteBitSize",
+            "bitSize",
+            "unsafeShiftL",
+            "unsafeShiftR",
+            "isSigned",
+            "bitSizeMaybe",
         ],
         "Data.Bool" => &["bool"],
         "Data.Char" => &[
@@ -1208,6 +1508,10 @@ fn register_standard_module_exports(
         ],
         "Data.Function" => &["id", "const", "flip", "($)", "(&)", "on", "fix"],
         "Data.Tuple" => &["fst", "snd", "curry", "uncurry", "swap"],
+        // ghc-bignum's and text's internal modules: their types, and their
+        // constructors through the companion views (`state_view_con`).
+        "GHC.Num.Integer" => &["Integer"],
+        "Data.Text.Internal" => &["Text"],
         "Data.Ord" => &[
             "compare",
             "(<)",
@@ -1381,7 +1685,7 @@ fn register_standard_module_exports(
             "Generic", "Rep", "from", "to", "V1", "U1", "K1", "Rec0", "M1", "D1", "C1", "S1", "L1",
             "R1", ":+:", ":*:",
         ],
-        "Control.DeepSeq" => &["NFData", "rnf", "deepseq", "force"],
+        "Control.DeepSeq" => &["NFData", "rnf", "deepseq", "force", "$!!", "rwhnf"],
         "Data.Text.Lazy" => &[
             "uncons",
             "Text",
@@ -1425,6 +1729,8 @@ fn register_standard_module_exports(
             "hGetContents",
             "getContents",
             "interact",
+            "foldrChunks",
+            "foldlChunks",
         ],
         "Data.ByteString.Lazy.Char8" => &[
             "uncons",
@@ -1624,6 +1930,14 @@ fn register_standard_module_exports(
             "inits",
             "scanl",
             "scanr",
+            "maximum",
+            "minimum",
+            "mapAccumL",
+            "unfoldr",
+            "commonPrefixes",
+            "find",
+            "elem",
+            "partition",
         ],
         "Data.Text.Encoding" => &[
             "encodeUtf8",
@@ -1736,6 +2050,66 @@ fn register_standard_module_exports(
         "Control.Monad.Identity" | "Data.Functor.Identity" => &["Identity", "runIdentity"],
         "Control.Monad.Fail" => &["MonadFail", "fail"],
         // === ByteString ===
+        // The unchecked operations are the builtins of the checked ones
+        // (bound in the alias table below); the CString ones are lowered in
+        // hir-to-core (spec/BHC-BRIEF-0007).
+        // A ShortByteString is a strict ByteString at run time (the Builder
+        // treats them alike); typed by name, lowered to the strict builtins.
+        "Data.ByteString.Short" => &[
+            "ShortByteString",
+            "toShort",
+            "fromShort",
+            // bhc_types::SHORT_BYTESTRING_STRICT_OPS; the rest of the API is
+            // the companion Data.ByteString.Short.View's.
+            "length",
+            "null",
+            "empty",
+            "pack",
+            "unpack",
+            "index",
+            "singleton",
+            "cons",
+            "snoc",
+            "append",
+            "head",
+            "tail",
+            "last",
+            "init",
+            "map",
+            "reverse",
+            "take",
+            "drop",
+            "isPrefixOf",
+            "isSuffixOf",
+            "elem",
+        ],
+        // The lazy ByteString's constructors and chunk functions
+        // (spec/BHC-BRIEF-0007; binary's Get).
+        "Data.ByteString.Lazy.Internal" => &[
+            "ByteString",
+            "Empty",
+            "Chunk",
+            "chunk",
+            "foldrChunks",
+            "foldlChunks",
+            "fromChunks",
+            "toChunks",
+            "defaultChunkSize",
+            "smallChunkSize",
+        ],
+        // `accursedUnutterablePerformIO` is `unsafePerformIO` (aliased below).
+        "Data.ByteString.Internal" => &["accursedUnutterablePerformIO", "unsafeDupablePerformIO"],
+        "Data.ByteString.Unsafe" => &[
+            "unsafeTake",
+            "unsafeDrop",
+            "unsafeIndex",
+            "unsafeHead",
+            "unsafeTail",
+            "unsafeLast",
+            "unsafeInit",
+            "unsafeUseAsCString",
+            "unsafeUseAsCStringLen",
+        ],
         "Data.ByteString" => &[
             "ByteString",
             "empty",
@@ -1748,6 +2122,8 @@ fn register_standard_module_exports(
             "snoc",
             "append",
             "head",
+            "uncons",
+            "unsnoc",
             "tail",
             "last",
             "init",
@@ -1812,6 +2188,7 @@ fn register_standard_module_exports(
             "putStrLn",
             "reverse",
             "uncons",
+            "unsnoc",
             "ByteString",
             "pack",
             "unpack",
@@ -1967,13 +2344,24 @@ fn register_standard_module_exports(
         // === Data modules ===
         "Data.Functor" => &["<$>", "<$!>", "$>", "<&>", "void", "fmap"],
         "Data.Default" | "Data.Default.Class" => &["Default", "def"],
-        "Data.Typeable" => &["Typeable", "typeOf", "typeRep", "cast", "Proxy"],
+        "Data.Typeable" => &[
+            "Typeable", "typeOf", "typeRep", "cast", "Proxy", "gcast", "gcast1", "gcast2",
+        ],
+        // `Data.Data` re-exports `Data.Typeable`, `Proxy (..)` with it.
         "Data.Data" => &[
             "Data",
             "toConstr",
             "showConstr",
             "dataTypeOf",
             "dataTypeName",
+            "Typeable",
+            "typeOf",
+            "typeRep",
+            "cast",
+            "Proxy",
+            "gcast",
+            "gcast1",
+            "gcast2",
         ],
         "Data.Coerce" => &["coerce", "Coercible"],
         "Data.STRef" => &[
@@ -1985,9 +2373,9 @@ fn register_standard_module_exports(
             "modifySTRef'",
         ],
         "Data.List.NonEmpty" => &[
-            "NonEmpty", "head", "tail", "last", "init", "toList", "nonEmpty", "fromList", "(<>)",
-            "sconcat", "stimes", "map", "cons", "uncons", "unfoldr", "sort", "reverse", "length",
-            "take", "drop", "filter", "group", "groupBy", "zip", "zipWith",
+            "NonEmpty", ":|", "head", "tail", "last", "init", "toList", "nonEmpty", "fromList",
+            "(<>)", "sconcat", "stimes", "map", "cons", "uncons", "unfoldr", "sort", "reverse",
+            "length", "take", "drop", "filter", "group", "groupBy", "zip", "zipWith",
         ],
         "Data.Complex" => &[
             "Complex",
@@ -2225,12 +2613,14 @@ fn register_standard_module_exports(
             "writeTChan",
         ],
         // === GHC modules ===
-        "GHC.Stack" => &[
+        "GHC.Stack" | "GHC.Stack.Types" => &[
             "HasCallStack",
             "CallStack",
+            "SrcLoc",
             "callStack",
             "emptyCallStack",
             "prettyCallStack",
+            "prettySrcLoc",
             "getCallStack",
             "withFrozenCallStack",
         ],
@@ -2266,6 +2656,7 @@ fn register_standard_module_exports(
         ],
         "GHC.IO" | "GHC.IO.Handle" => &["IO", "Handle", "hFlush", "hClose"],
         "GHC.Base" => &[
+            "unsafeChr",
             "id",
             "const",
             "flip",
@@ -2337,6 +2728,10 @@ fn register_standard_module_exports(
             "maxBound",
         ],
         "GHC.Float" => &[
+            "castWord64ToDouble",
+            "castDoubleToWord64",
+            "castWord32ToFloat",
+            "castFloatToWord32",
             "Float",
             "Double",
             "Floating",
@@ -2394,6 +2789,7 @@ fn register_standard_module_exports(
             "withForeignPtr",
         ],
         "GHC.Conc" => &[
+            "ThreadId",
             "forkIO",
             "killThread",
             "threadDelay",
@@ -2413,15 +2809,86 @@ fn register_standard_module_exports(
             "writeSTRef",
         ],
         // === Foreign modules ===
-        "Foreign" | "Foreign.Ptr" => &[
+        // `Foreign` re-exports Foreign.Ptr, Foreign.Storable, Foreign.Marshal
+        // and Data.Bits (binary's `Data.Binary.Get` takes `peek` from it).
+        "Foreign" => &[
             "Ptr",
             "nullPtr",
             "castPtr",
             "plusPtr",
             "minusPtr",
+            "alignPtr",
             "FunPtr",
             "nullFunPtr",
             "castFunPtr",
+            "castPtrToFunPtr",
+            "castFunPtrToPtr",
+            "IntPtr",
+            "WordPtr",
+            "ptrToIntPtr",
+            "intPtrToPtr",
+            "ptrToWordPtr",
+            "wordPtrToPtr",
+            "Storable",
+            "sizeOf",
+            "alignment",
+            "peek",
+            "poke",
+            "peekByteOff",
+            "pokeByteOff",
+            "peekElemOff",
+            "pokeElemOff",
+            "malloc",
+            "calloc",
+            "callocBytes",
+            "free",
+            "alloca",
+            "allocaBytes",
+            "mallocBytes",
+            "(.&.)",
+            "(.|.)",
+            "xor",
+            "complement",
+            "shift",
+            "rotate",
+            "bit",
+            "setBit",
+            "clearBit",
+            "complementBit",
+            "testBit",
+            "shiftL",
+            "shiftR",
+            "unsafeShiftL",
+            "unsafeShiftR",
+            "rotateL",
+            "rotateR",
+            "popCount",
+            "zeroBits",
+            "countLeadingZeros",
+            "countTrailingZeros",
+            "finiteBitSize",
+            "bitSize",
+            "isSigned",
+            "bitSizeMaybe",
+        ],
+        "Foreign.Ptr" => &[
+            "Ptr",
+            "nullPtr",
+            "castPtr",
+            "plusPtr",
+            "minusPtr",
+            "alignPtr",
+            "FunPtr",
+            "nullFunPtr",
+            "castFunPtr",
+            "castPtrToFunPtr",
+            "castFunPtrToPtr",
+            "IntPtr",
+            "WordPtr",
+            "ptrToIntPtr",
+            "intPtrToPtr",
+            "ptrToWordPtr",
+            "wordPtrToPtr",
         ],
         "Foreign.C" | "Foreign.C.Types" => &[
             "CInt",
@@ -2654,6 +3121,8 @@ fn register_standard_module_exports(
         ],
         "Foreign.Marshal" | "Foreign.Marshal.Alloc" => &[
             "malloc",
+            "calloc",
+            "callocBytes",
             "free",
             "alloca",
             "allocaBytes",
@@ -6152,6 +6621,22 @@ fn register_standard_module_exports(
             None // No explicit list (import everything) or hiding list
         }
     });
+    // `import Prelude hiding (length)` binds no bare `length`: written after
+    // `import Data.Text (length)`, it rebound the name to the Prelude's.
+    let hidden: rustc_hash::FxHashSet<&str> = match import_decl.and_then(|imp| imp.spec.as_ref()) {
+        Some(ast::ImportSpec::Hiding(items)) => items
+            .iter()
+            .flat_map(|item| match item {
+                ast::Import::Var(ident, _) | ast::Import::Pattern(ident, _) => {
+                    vec![ident.name.as_str()]
+                }
+                ast::Import::Type(ident, ctors, _) => std::iter::once(ident.name.as_str())
+                    .chain(ctors.iter().flatten().map(|c| c.name.as_str()))
+                    .collect(),
+            })
+            .collect(),
+        _ => rustc_hash::FxHashSet::default(),
+    };
 
     for &raw_export in exports {
         // Operator names may appear in the export list wrapped in parens
@@ -6161,6 +6646,12 @@ fn register_standard_module_exports(
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .unwrap_or(raw_export);
+        // A name the module's bundled companion defines (`liftM3` from
+        // Control.Monad.Lift, crate::add_companion_imports) is the
+        // companion's; a stub here would shadow it.
+        if crate::companion_provides(module_name, export) {
+            continue;
+        }
         let unqualified = Symbol::intern(export);
 
         // `fmapDefault`/`foldMapDefault` ARE `fmap`/`foldMap` for every lawful
@@ -6182,12 +6673,80 @@ fn register_standard_module_exports(
                 | "Data.Foldable"
                 | "Data.Semigroup"
                 | "Data.Monoid"
-        ) {
+                | "Data.ByteString.Unsafe"
+                | "Data.ByteString.Internal"
+                | "Data.ByteString.Lazy.Internal"
+                | "Data.Set"
+                | "Data.Set.Internal"
+                | "Data.Map"
+                | "Data.Map.Strict"
+                | "Data.Map.Lazy"
+                | "Data.IntMap"
+                | "Data.IntMap.Strict"
+                | "Data.IntSet"
+                | "System.IO"
+                | "Data.ByteString.Lazy"
+                | "GHC.Base"
+                | "GHC.Char"
+        ) && builtin_export_alias(module_name, export).is_some()
+            || matches!(
+                module_name,
+                "Data.Traversable"
+                    | "Data.Containers.ListUtils"
+                    | "Data.Foldable"
+                    | "Data.Semigroup"
+                    | "Data.Monoid"
+                    | "Data.ByteString.Unsafe"
+                    | "Data.ByteString.Internal"
+                    | "Data.ByteString.Lazy.Internal"
+                    | "Control.Monad.Fail"
+            )
+        {
+            // The lazy ByteString's constructors, at their fixed DefIds.
+            if module_name == "Data.ByteString.Lazy.Internal" && matches!(export, "Empty" | "Chunk")
+            {
+                let full = Symbol::intern(&format!("Data.ByteString.Lazy.Internal.{export}"));
+                if let Some(def) = ctx.lookup_constructor(full) {
+                    let qualified = Symbol::intern(&format!("{qualifier}.{export}"));
+                    ctx.bind_constructor(qualified, def);
+                    ctx.bind_value(qualified, def);
+                    if !is_qualified_import {
+                        ctx.bind_constructor(unqualified, def);
+                        ctx.bind_value(unqualified, def);
+                    }
+                    continue;
+                }
+            }
             let target = match (module_name, export) {
+                (m, e) if builtin_export_alias(m, e).is_some() => builtin_export_alias(m, e),
                 (_, "fmapDefault") => Some("fmap"),
                 (_, "foldMapDefault") => Some("foldMap"),
                 (_, "nubOrd" | "nubInt") => Some("nub"),
-                ("Data.Foldable", "for_" | "traverse_" | "foldl'" | "foldMap") => Some(export),
+                (
+                    "Data.Foldable",
+                    "for_" | "traverse_" | "foldl'" | "foldMap" | "mapM_" | "forM_" | "sequence_"
+                    | "sequenceA_",
+                ) => Some(export),
+                // The Prelude's folds reach a user `Foldable` instance too;
+                // `F.sum` (primitive's SmallArray, under `import qualified
+                // Data.Foldable as F`) was a stub that failed codegen.
+                (
+                    "Data.Foldable",
+                    "sum" | "product" | "maximum" | "minimum" | "elem" | "notElem" | "any" | "all"
+                    | "and" | "or" | "concat" | "concatMap" | "find" | "foldl1" | "foldr1"
+                    | "maximumBy" | "minimumBy",
+                ) => Some(export),
+                // `length` and `null` are the Prelude's builtins:
+                // `Data.Foldable.length` had no implementation, and
+                // primitive's `length ary` (under `import Data.Foldable as
+                // Foldable`) failed to compile. (Not `foldr`: the Prelude's is
+                // typed at lists, pandoc's `F.foldr (>>>) Cat.id` at any
+                // Foldable.)
+                ("Data.Foldable", "null" | "length") => Some(export),
+                // `foldr'` is `foldr` with the accumulator forced as it goes:
+                // the same result whenever either terminates. Like `foldr`,
+                // over lists only (os-string's `Foldable.foldr' k v . unpack`).
+                ("Data.Foldable", "foldr'") => Some("foldr"),
                 // The class methods these modules re-export are Prelude's;
                 // a stub `Semi.<>` had no type, and `(Semi.<>) (Foo 3)
                 // (Foo 4)` printed the newtype's bare `7`.
@@ -6195,11 +6754,22 @@ fn register_standard_module_exports(
                     "Data.Semigroup" | "Data.Monoid",
                     "<>" | "sconcat" | "stimes" | "mempty" | "mappend" | "mconcat",
                 ) => Some(export),
+                // `Fail.fail` (`import qualified Control.Monad.Fail as Fail`)
+                // is the Prelude's `fail`; as a stub it warned "external
+                // package not implemented" although it ran.
+                ("Control.Monad.Fail", "fail") => Some(export),
                 _ => None,
             };
             if let Some(def) = target.and_then(|t| ctx.lookup_value(Symbol::intern(t))) {
                 ctx.bind_value(Symbol::intern(&format!("{qualifier}.{export}")), def);
-                if !is_qualified_import {
+                // Only a name the import brings: `import Data.Set ((\\))`
+                // bound Set's `foldl'` bare too (pandoc's JATS reader).
+                let imported = explicit_imports
+                    .as_ref()
+                    .is_none_or(|names| names.contains(export) || names.contains(raw_export))
+                    && !hidden.contains(export)
+                    && !hidden.contains(raw_export);
+                if !is_qualified_import && imported {
                     ctx.bind_value(unqualified, def);
                 }
                 continue;
@@ -6234,6 +6804,8 @@ fn register_standard_module_exports(
                 | "Data.ByteString.Char8"
                 | "Data.ByteString.Lazy"
                 | "Data.ByteString.Lazy.Char8"
+                | "Data.ByteString.Lazy.Internal"
+                | "Data.ByteString.Short"
                 | "Data.Sequence"
                 | "Data.Foldable"
                 | "Control.Category"
@@ -6445,8 +7017,39 @@ fn register_standard_module_exports(
             // an unqualified stub that panics at runtime.
             let full_qualified = Symbol::intern(&format!("{module_name}.{export}"));
             let prelude_bound = ctx.lookup_value(full_qualified);
+            // The builtin the bare name means at the import: `E.throw` must
+            // stay `Control.Exception.throw` when the module defines a
+            // `throw` of its own (safe-exceptions does), which the indirect
+            // mapping, resolved at the use, found instead.
+            //
+            // When the module defines the bare name itself (colour's
+            // `Data.Colour.Chan.sum`, written as `Data.List.sum` over
+            // channels), the scope already holds that; the builtin is found
+            // by name instead. Only for Prelude modules' re-exports.
+            let builtin_now = ctx
+                .lookup_value(unqualified)
+                .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT)
+                .or_else(|| {
+                    matches!(module_name, "Data.List" | "Prelude")
+                        .then(|| ctx.builtin_values.get(&unqualified).copied())
+                        .flatten()
+                });
             if ctx.lookup_value(aliased_qualified).is_none() {
-                if let Some(def_id) = prelude_bound {
+                if let Some(def_id) = prelude_bound.or(builtin_now) {
+                    ctx.bind_value(aliased_qualified, def_id);
+                } else if ctx.lookup_value(unqualified).is_some() {
+                    // The bare name already means something else here (an
+                    // import, or what the module defines): resolved through
+                    // it at the use, os-string's `List.foldl1'` in a module
+                    // defining its own `foldl1'` was that definition. The
+                    // alias gets the module's export of its own.
+                    let def_id = ctx.fresh_def_id();
+                    let kind = if is_implemented_module_export(module_name, export) {
+                        DefKind::Value
+                    } else {
+                        DefKind::StubValue
+                    };
+                    ctx.define(def_id, unqualified, kind, Span::default());
                     ctx.bind_value(aliased_qualified, def_id);
                 } else {
                     ctx.register_qualified_name(aliased_qualified, unqualified);
@@ -6467,7 +7070,9 @@ fn register_standard_module_exports(
         // Data.Text (Text) would override Prelude's foldr/map/etc. with Data.Text's versions.
         let is_explicitly_imported = explicit_imports
             .as_ref()
-            .is_none_or(|names| names.contains(export));
+            .is_none_or(|names| names.contains(export))
+            && !hidden.contains(export)
+            && !hidden.contains(raw_export);
         // A lowercase name only the wildcard let through must not displace a
         // name that is already bound (a Prelude builtin): it cannot be a
         // constructor of the `T(..)` type, and a class method of the same
@@ -6561,8 +7166,36 @@ fn register_standard_module_exports(
             let existing_def_id = ctx.lookup_value(unqualified).unwrap();
             let existing_kind = ctx.defs.get(&existing_def_id).map(|info| info.kind);
             let def_id = ctx.fresh_def_id();
-            let def_name = if has_typed_sigs {
-                Symbol::intern(&format!("{module_name}.{export}"))
+            // A Prelude name keeps its bare name, under which codegen
+            // implements it, unless the module's own name for it is a real
+            // builtin (`Data.Map.foldr`). `import Data.Foldable as Foldable`
+            // renamed the Prelude's `foldr` to `Data.Foldable.foldr`, which
+            // nothing implements (primitive's SmallArray). Other names keep
+            // the module's name: `Data.Foldable.fold` is lowered by that name.
+            let full = Symbol::intern(&format!("{module_name}.{export}"));
+            let full_is_real = ctx.lookup_value(full).is_some_and(|d| !ctx.is_stub(d));
+            let keeps_builtin = existing_kind.is_some_and(|k| !k.is_stub());
+            // Only for a module whose export IS the Prelude's function: a
+            // container module's own `length` (`Data.ByteString.Short.Internal
+            // (length)`, os-string) is not Foldable's, and keeping its full
+            // name keeps its own type.
+            let reexports_prelude = matches!(
+                module_name,
+                "Prelude"
+                    | "Data.Foldable"
+                    | "Data.List"
+                    | "Data.OldList"
+                    | "GHC.List"
+                    | "GHC.OldList"
+                    | "Data.Traversable"
+                    | "Control.Monad"
+                    | "Data.Functor"
+                    | "GHC.Base"
+            );
+            let bare_builtin =
+                keeps_builtin && !full_is_real && reexports_prelude && is_prelude_export(export);
+            let def_name = if has_typed_sigs && !bare_builtin {
+                full
             } else {
                 unqualified
             };
@@ -6601,6 +7234,27 @@ fn register_standard_module_exports(
                     let full_qual_sym = Symbol::intern(&format!("{module_name}.{export}"));
                     if ctx.lookup_constructor(full_qual_sym).is_none() {
                         ctx.bind_constructor(full_qual_sym, def_id);
+                    }
+                }
+            }
+        } else if is_constructor
+            && ctx.lookup_constructor(unqualified).is_some_and(|d| {
+                bhc_index::Idx::index(d) < crate::context::BUILTIN_DEF_LIMIT && !ctx.is_stub(d)
+            })
+        {
+            // The bare name is the builtin constructor this builtin module
+            // provides (`:|` of Data.List.NonEmpty): the qualified name is
+            // that constructor too (`x NE.:| xs`).
+            if let Some(def_id) = ctx.lookup_constructor(unqualified) {
+                for qualified in [
+                    Symbol::intern(&format!("{qualifier}.{export}")),
+                    Symbol::intern(&format!("{module_name}.{export}")),
+                ] {
+                    if ctx.lookup_constructor(qualified).is_none() {
+                        ctx.bind_constructor(qualified, def_id);
+                    }
+                    if ctx.lookup_value(qualified).is_none() {
+                        ctx.bind_value(qualified, def_id);
                     }
                 }
             }
@@ -7061,10 +7715,11 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
     }
 
     // Look up the type signature if one was declared
-    let sig = ctx
-        .lookup_type_signature(name)
-        .cloned()
-        .map(|ty| lower_type_to_scheme(ctx, &ty));
+    let sig_ast = ctx.lookup_type_signature(name).cloned();
+    if let Some(ty) = &sig_ast {
+        record_rank_n_params(ctx, def_id, ty);
+    }
+    let sig = sig_ast.map(|ty| lower_type_to_scheme(ctx, &ty));
 
     Ok(hir::ValueDef {
         id: def_id,
@@ -7073,6 +7728,26 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
         equations,
         span: fun_bind.span,
     })
+}
+
+/// Record a function's higher-rank constrained parameters from its
+/// signature (`apply :: (forall s. Sink s => s -> String) -> String`): the
+/// argument types along the signature's arrows, under its own `forall` and
+/// context.
+fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Type) {
+    let mut ty = sig;
+    while let ast::Type::Paren(inner, _)
+    | ast::Type::Forall(_, inner, _)
+    | ast::Type::Constrained(_, inner, _) = ty
+    {
+        ty = inner;
+    }
+    let mut i = 0;
+    while let ast::Type::Fun(arg, rest, _) = ty {
+        record_rank_n_context(ctx, owner, i, arg);
+        i += 1;
+        ty = rest;
+    }
 }
 
 /// Lower an instance method binding with a specific `DefId`.
@@ -7149,7 +7824,7 @@ fn lower_clause_in(
         }
 
         // Lower RHS
-        let (rhs, guards) = match &clause.rhs {
+        let (rhs, mut guards) = match &clause.rhs {
             ast::Rhs::Simple(expr, _) => (lower_expr(ctx, expr), Vec::new()),
             ast::Rhs::Guarded(guarded_rhss, _) => {
                 // Desugaring a guarded RHS here can only fall through to an
@@ -7593,6 +8268,18 @@ fn lower_clause_in(
             if bindings.is_empty() {
                 rhs
             } else {
+                // A guard kept in HIR (so a failing one falls through to the
+                // next equation) is tested outside the RHS: it needs the
+                // `where` bindings too. binary's `put n | n >= lo && n <= hi
+                // = … where lo = …` followed by `put n = …` referred to an
+                // unbound `lo`.
+                for guard in &mut guards {
+                    let cond = std::mem::replace(
+                        &mut guard.cond,
+                        hir::Expr::Tuple(Vec::new(), guard.span),
+                    );
+                    guard.cond = hir::Expr::Let(bindings.clone(), Box::new(cond), guard.span);
+                }
                 hir::Expr::Let(bindings, Box::new(rhs), clause.span)
             }
         };
@@ -7820,7 +8507,11 @@ fn lower_body_with_wheres(
 /// signature's `m` — ScopedTypeVariables behaviour, which is what pandoc's
 /// `go :: PandocMonad m => Int -> MarkdownParser m ()` helpers rely on. The
 /// full pandoc sweep type-checks with them attached.
-fn attach_local_sigs(ctx: &mut LowerContext, decls: &[ast::Decl], bindings: &mut [hir::Binding]) {
+pub(crate) fn attach_local_sigs(
+    ctx: &mut LowerContext,
+    decls: &[ast::Decl],
+    bindings: &mut [hir::Binding],
+) {
     for decl in decls {
         let ast::Decl::TypeSig(sig) = decl else {
             continue;
@@ -7969,8 +8660,26 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
     match expr {
         ast::Expr::Var(ident, span) => {
             let name = ident.name;
+            // `?callStack` (the lexer's spelling of the implicit parameter
+            // `HasCallStack` stands for) is `GHC.Stack.callStack`, whether or
+            // not the module imports it: bhc keeps no call stacks, and
+            // `callStack` lowers to the empty one.
+            if name.as_str() == "?callStack" {
+                let def_id = ctx.fresh_def_id();
+                ctx.define(def_id, Symbol::intern("callStack"), DefKind::Value, *span);
+                return hir::Expr::Var(ctx.def_ref(def_id, *span));
+            }
             if let Some(desugared) = desugar_base_helper(ctx, None, name, *span) {
                 return desugared;
+            }
+            // A constructor operator in parentheses (`zipWith (:&:) xs ys`,
+            // `(:*:) <$> a <*> b`) is a constructor, which only some imports
+            // also bind as a value.
+            if name.as_str().starts_with(':')
+                && name.as_str() != ":"
+                && ctx.lookup_constructor(name).is_some()
+            {
+                return lower_expr(ctx, &ast::Expr::Con(*ident, *span));
             }
             if let Some(def_id) = resolve_var(ctx, name, *span) {
                 hir::Expr::Var(ctx.def_ref(def_id, *span))
@@ -8021,6 +8730,14 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
 
         ast::Expr::Con(ident, span) => {
             let name = ident.name;
+            // GHC's `IO`/`ST` constructor over a state transformer: a
+            // conversion (`GHC.PrimState`), bhc's IO being its own.
+            if let Some((from, _)) = state_view_con(ctx, name) {
+                return lower_expr(
+                    ctx,
+                    &ast::Expr::Var(Ident::new(Symbol::intern(from)), *span),
+                );
+            }
             // Check if this is a bidirectional pattern synonym in expression position
             if let Some((syn_args, syn_pat)) = ctx.lookup_pattern_synonym(name).cloned() {
                 if syn_args.is_empty() {
@@ -8055,6 +8772,19 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             // Qualified constructor like M.Just or Data.Maybe.Just
             let qualifier = Symbol::intern(&module_name.to_string());
             let name = ident.name;
+            // `GHCST.ST $ \s -> …`: GHC's `ST` constructor, qualified (a
+            // builtin table's stub constructor of the name does not count).
+            if ctx
+                .resolve_qualified_constructor(qualifier, name)
+                .is_none_or(|def| ctx.is_stub(def))
+            {
+                if let Some((from, _)) = state_view_con(ctx, name) {
+                    return lower_expr(
+                        ctx,
+                        &ast::Expr::Var(Ident::new(Symbol::intern(from)), *span),
+                    );
+                }
+            }
 
             // Use the qualified constructor resolution which handles aliases
             if let Some(def_id) = ctx.resolve_qualified_constructor(qualifier, name) {
@@ -8086,7 +8816,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             // `e` (boxed approximation of unboxed values) — lower the argument
             // directly so the `#` constructor never needs to resolve.
             if let ast::Expr::Con(ident, _) = fun.as_ref() {
-                if is_magic_hash_box_con(ident.name.as_str()) {
+                if is_magic_hash_box_con(ident.name.as_str()) || is_addr_box_con(ctx, ident.name) {
                     return lower_expr(ctx, arg);
                 }
             }
@@ -8762,9 +9492,37 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
 
         ast::Pat::Con(ident, pats, span) => {
             let con_name = ident.name;
+            if let Some(view) = error_call_view(ctx, con_name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
+            if let Some(view) = arith_exception_view(ctx, con_name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
             // MagicHash: a boxing-constructor pattern `I# n` is identity — bind
             // `n` to the (boxed) scrutinee directly.
-            if is_magic_hash_box_con(con_name.as_str()) && pats.len() == 1 {
+            if let Some((_, to)) = state_view_con(ctx, con_name).filter(|_| !pats.is_empty()) {
+                // A view of several fields answers them as a tuple (`BS fp n`).
+                let target = if pats.len() == 1 {
+                    pats[0].clone()
+                } else {
+                    ast::Pat::Tuple(pats.clone(), *span)
+                };
+                // A partial view answers `Just` the fields.
+                let target = if is_partial_view_con(con_name) {
+                    ast::Pat::Con(Ident::new(Symbol::intern("Just")), vec![target], *span)
+                } else {
+                    target
+                };
+                let view = ast::Pat::View(
+                    Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
+                    Box::new(target),
+                    *span,
+                );
+                return lower_pat(ctx, &view);
+            }
+            if (is_magic_hash_box_con(con_name.as_str()) || is_addr_box_con(ctx, con_name))
+                && pats.len() == 1
+            {
                 return lower_pat(ctx, &pats[0]);
             }
             // Check if this is a pattern synonym and expand it
@@ -8893,6 +9651,33 @@ fn lower_pat(ctx: &mut LowerContext, pat: &ast::Pat) -> hir::Pat {
         }
 
         ast::Pat::QualCon(module_name, ident, pats, span) => {
+            if let Some(view) = error_call_view(ctx, ident.name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
+            if let Some(view) = arith_exception_view(ctx, ident.name, pats, *span) {
+                return lower_pat(ctx, &view);
+            }
+            // `GHCST.ST m`: GHC's `ST` constructor, qualified (see
+            // `state_view_con`).
+            if let Some((_, to)) = state_view_con(ctx, ident.name).filter(|_| !pats.is_empty()) {
+                let target = if pats.len() == 1 {
+                    pats[0].clone()
+                } else {
+                    ast::Pat::Tuple(pats.clone(), *span)
+                };
+                // A partial view answers `Just` the fields.
+                let target = if is_partial_view_con(ident.name) {
+                    ast::Pat::Con(Ident::new(Symbol::intern("Just")), vec![target], *span)
+                } else {
+                    target
+                };
+                let view = ast::Pat::View(
+                    Box::new(ast::Expr::Var(Ident::new(Symbol::intern(to)), *span)),
+                    Box::new(target),
+                    *span,
+                );
+                return lower_pat(ctx, &view);
+            }
             // Qualified constructor like W.StackSet x y
             let qualifier = Symbol::intern(&module_name.to_string());
             let con_name = ident.name;
@@ -9038,10 +9823,17 @@ fn operator_is_builtin(ctx: &LowerContext, name: Symbol) -> bool {
 /// - `traceM s`       is `trace s (pure ())`
 /// - `traceShowM a`   is `trace (show a) (pure ())`
 ///
-/// and two `Data.Function`/`Data.Ord` combinators:
+/// two `Data.Function`/`Data.Ord` combinators:
 ///
 /// - `on op f a b`    is `op (f a) (f b)`
 /// - `comparing f a b` is `compare (f a) (f b)`
+///
+/// `liftA2 f a b`, which is `fmap f a <*> b`, `subtract x y`, which is
+/// `y - x`, and (under the eager IO model, whose built-in State typed it but
+/// never generated code for it) `MonadState`'s `state f`, which is
+/// `get >>= \s -> let (a, s') = f s in put s' >> return a`, and the
+/// containers' `foldMapWithKey f m`, which is `foldMap (\(k, v) -> f k v)
+/// (toList m)` (`IntMap` and `HashMap` share `Map`'s representation).
 ///
 /// Desugared here rather than given codegen of their own so `show` and
 /// `compare` resolve through the usual class machinery, user types with
@@ -9057,8 +9849,28 @@ fn desugar_base_helper(
     let helper = name.as_str();
     if !matches!(
         helper,
-        "traceShow" | "traceShowId" | "traceM" | "traceShowM" | "comparing" | "on"
+        "traceShow"
+            | "traceShowId"
+            | "traceM"
+            | "traceShowM"
+            | "comparing"
+            | "on"
+            | "liftA2"
+            | "subtract"
+            | "state"
+            | "foldMapWithKey"
     ) {
+        return None;
+    }
+    // `liftA2` through the class's `fmap`/`<*>` needs their dictionaries at a
+    // type variable, which only the closure IO model passes; the eager
+    // model keeps its own `liftA2`.
+    if helper == "liftA2" && !bhc_types::io_closure_mode() {
+        return None;
+    }
+    // `state` is the eager model's: its built-in State has a scheme for it but
+    // no code. The closure model's transformers library defines its own.
+    if helper == "state" && bhc_types::io_closure_mode() {
         return None;
     }
     let def_id = match qualifier {
@@ -9066,7 +9878,7 @@ fn desugar_base_helper(
         None => ctx.lookup_value(name)?,
     };
     let info = ctx.lookup_def(def_id)?;
-    if matches!(helper, "comparing" | "on") {
+    if matches!(helper, "comparing" | "on" | "liftA2" | "subtract" | "state") {
         // `comparing` is a real builtin, but its codegen compared the keys as
         // machine integers (and its scheme fixed them to `Int`): `sortBy
         // (comparing area)` with a `Double` key was a type error. As in base,
@@ -9084,6 +9896,15 @@ fn desugar_base_helper(
     }
     let ident = |s: &str| bhc_intern::Ident::new(Symbol::intern(s));
     let var = |s: &str| ast::Expr::Var(ident(s), span);
+    // A class method the helper calls gets its own zero-width span inside the
+    // occurrence: every other node shares the occurrence's span, and the
+    // method's type, looked up by span, was then another node's. `comparing
+    // (Down . snd)`'s `compare` went untyped and compared the keys as
+    // machine ints, not through `Down`'s `Ord`.
+    let method = |s: &str, k: u32| {
+        let at = span.lo + k.min(span.hi.0.saturating_sub(span.lo.0));
+        ast::Expr::Var(ident(s), Span::new(at, at))
+    };
     let app = |f: ast::Expr, a: ast::Expr| ast::Expr::App(Box::new(f), Box::new(a), span);
     let lam = |param: &str, body: ast::Expr| {
         ast::Expr::Lam(
@@ -9092,9 +9913,9 @@ fn desugar_base_helper(
             span,
         )
     };
-    let shown = |param: &str| app(var("builtin$show"), var(param));
+    let shown = |param: &str| app(method("builtin$show", 0), var(param));
     let trace = |msg: ast::Expr, value: ast::Expr| app(app(var("builtin$trace"), msg), value);
-    let unit_action = || app(var("builtin$pure"), ast::Expr::Con(ident("()"), span));
+    let unit_action = || app(method("builtin$pure", 1), ast::Expr::Con(ident("()"), span));
     let desugared = match helper {
         "traceShow" => lam(
             "trace$shown",
@@ -9124,6 +9945,40 @@ fn desugar_base_helper(
                 ),
             ),
         ),
+        // `liftA2 f a b = fmap f a <*> b`, Applicative's default: with a
+        // dictionary at a type variable, the class's `fmap` and `<*>`
+        // (bhc's Applicative dictionary has no `liftA2` slot).
+        "liftA2" => lam(
+            "liftA2$f",
+            lam(
+                "liftA2$a",
+                lam(
+                    "liftA2$b",
+                    app(
+                        app(
+                            method("builtin$<*>", 0),
+                            app(
+                                app(method("builtin$fmap", 1), var("liftA2$f")),
+                                var("liftA2$a"),
+                            ),
+                        ),
+                        var("liftA2$b"),
+                    ),
+                ),
+            ),
+        ),
+        // `subtract x y = y - x`, at any `Num` (its builtin was `Int`-only:
+        // `map (subtract 1.5) ds` did not type-check).
+        "subtract" => lam(
+            "subtract$x",
+            lam(
+                "subtract$y",
+                app(
+                    app(method("builtin$-", 0), var("subtract$y")),
+                    var("subtract$x"),
+                ),
+            ),
+        ),
         "comparing" => lam(
             "comparing$key",
             lam(
@@ -9132,11 +9987,56 @@ fn desugar_base_helper(
                     "comparing$b",
                     app(
                         app(
-                            var("builtin$compare"),
+                            method("builtin$compare", 0),
                             app(var("comparing$key"), var("comparing$a")),
                         ),
                         app(var("comparing$key"), var("comparing$b")),
                     ),
+                ),
+            ),
+        ),
+        // `state f = get >>= \s -> (\r -> put (snd r) >> return (fst r)) (f s)`:
+        // the eager model's built-in State has no `state` of its own.
+        "state" => lam(
+            "state$f",
+            app(
+                app(var(">>="), var("get")),
+                lam(
+                    "state$s",
+                    app(
+                        lam(
+                            "state$r",
+                            app(
+                                app(var(">>"), app(var("put"), app(var("snd"), var("state$r")))),
+                                app(var("return"), app(var("fst"), var("state$r"))),
+                            ),
+                        ),
+                        app(var("state$f"), var("state$s")),
+                    ),
+                ),
+            ),
+        ),
+        // `foldMap` gets its own span, so its Monoid comes from its type.
+        "foldMapWithKey" => lam(
+            "fmwk$f",
+            lam(
+                "fmwk$m",
+                app(
+                    app(
+                        method("builtin$foldMap", 0),
+                        ast::Expr::Lam(
+                            vec![ast::Pat::Tuple(
+                                vec![
+                                    ast::Pat::Var(ident("fmwk$k"), span),
+                                    ast::Pat::Var(ident("fmwk$v"), span),
+                                ],
+                                span,
+                            )],
+                            Box::new(app(app(var("fmwk$f"), var("fmwk$k")), var("fmwk$v"))),
+                            span,
+                        ),
+                    ),
+                    app(var("builtin$Data.Map.toList"), var("fmwk$m")),
                 ),
             ),
         ),
@@ -9149,7 +10049,164 @@ fn desugar_base_helper(
 /// `W#`). Under the boxed approximation these are identity wrappers: `I# x` is
 /// `x` and the pattern `I# n` binds `n` to the scrutinee.
 fn is_magic_hash_box_con(name: &str) -> bool {
-    matches!(name, "I#" | "C#" | "D#" | "F#" | "W#")
+    matches!(
+        name,
+        "I#" | "C#"
+            | "D#"
+            | "F#"
+            | "W#"
+            | "I8#"
+            | "I16#"
+            | "I32#"
+            | "I64#"
+            | "W8#"
+            | "W16#"
+            | "W32#"
+            | "W64#"
+    )
+}
+
+/// Whether `name` is GHC's `Ptr` constructor (`Ptr :: Addr# -> Ptr a`), or
+/// `FunPtr`'s or `StablePtr`'s, which bhc does not define: with `Addr#`
+/// approximated by `Ptr ()` (`lower_type`), `Ptr a` is the identity like
+/// `I#` (a `FunPtr` and a `StablePtr` are addresses too). A constructor named
+/// `Ptr` that is in scope is the program's own and is left alone.
+fn is_addr_box_con(ctx: &LowerContext, name: Symbol) -> bool {
+    matches!(name.as_str(), "Ptr" | "FunPtr" | "StablePtr")
+        && ctx.lookup_constructor(name).is_none()
+}
+
+/// GHC's `IO` and `ST` constructors, which wrap a state transformer
+/// (`State# s -> (# State# s, a #)`): the conversions `GHC.PrimState`
+/// defines for them, `(to the action, to the transformer)`. bhc's `IO` and
+/// `ST` are not such wrappers (`ST`'s own constructor is `MkST`), so a
+/// constructor of that name that is in scope is the program's own.
+fn state_view_con(ctx: &LowerContext, name: Symbol) -> Option<(&'static str, &'static str)> {
+    let names = match name.as_str() {
+        "IO" => ("ioFromState#", "ioToState#"),
+        "ST" => ("stFromState#", "stToState#"),
+        // GHC's `SBS :: ByteArray# -> ShortByteString` (Data.ByteString.Short.View).
+        "SBS" => ("sbsFromByteArray#", "sbsToByteArray#"),
+        // bytestring's `BS :: ForeignPtr Word8 -> Int -> ByteString`
+        // (Data.ByteString.Internal.View); its pattern views a pair.
+        "BS" => ("bsFromForeignPtr#", "bsToForeignPtr#"),
+        // Its older `PS :: ForeignPtr Word8 -> Int -> Int -> ByteString`
+        // (pointer, offset, length), still a pattern synonym in bytestring
+        // (random's `System.Random.Array`).
+        "PS" => ("bsFromPS#", "bsToPS#"),
+        // text's `Text :: Array -> Int -> Int -> Text` (Data.Text.Internal.View).
+        "Text" => ("textFromArray#", "textToArray#"),
+        // GHC.Num.Integer's constructors (GHC.Num.Integer.View); each matches
+        // only some integers, so their patterns are partial views
+        // (`is_partial_view_con`).
+        "IS" => ("integerFromIS#", "integerIS#"),
+        "IP" => ("integerFromIP#", "integerIP#"),
+        "IN" => ("integerFromIN#", "integerIN#"),
+        // GHC.Conc's `ThreadId :: ThreadId# -> ThreadId` (GHC.Conc.Fork).
+        "ThreadId" => ("threadIdFromId#", "threadIdToId#"),
+        _ => return None,
+    };
+    // Only when the conversions are in scope, which an import of the module
+    // the constructor belongs to brings (the companion imports): pandoc's
+    // doclayout, doctemplates and XML types have `Text` constructors of
+    // their own. A builtin table's type name is also bound as a stub
+    // constructor (`Data.Text`'s `Text`), which is not the program's own.
+    (ctx.lookup_value(Symbol::intern(names.1)).is_some()
+        && ctx
+            .lookup_constructor(name)
+            .is_none_or(|def| ctx.is_stub(def)))
+    .then_some(names)
+}
+
+/// base's `ErrorCall msg` pattern (a pattern synonym over
+/// `ErrorCallWithLocation` in GHC) as the view `((show :: ErrorCall -> String)
+/// -> msg)`: bhc's `ErrorCall` exception is an RTS object whose `show` is the
+/// message, not a constructor a pattern can match. The annotation also types
+/// a handler `\(ErrorCall m) -> …` at `ErrorCall`, so `catch`/`handle` catch
+/// only that. A program's own `ErrorCall` constructor is left alone.
+fn error_call_view(
+    ctx: &LowerContext,
+    name: Symbol,
+    pats: &[ast::Pat],
+    span: Span,
+) -> Option<ast::Pat> {
+    if name.as_str() != "ErrorCall"
+        || pats.len() != 1
+        || ctx
+            .lookup_constructor(name)
+            .is_some_and(|def| !ctx.is_stub(def))
+    {
+        return None;
+    }
+    let con = |s: &str| ast::Type::Con(Ident::new(Symbol::intern(s)), span);
+    let shown = ast::Expr::Ann(
+        Box::new(ast::Expr::Var(
+            Ident::new(Symbol::intern("builtin$show")),
+            span,
+        )),
+        ast::Type::Fun(Box::new(con("ErrorCall")), Box::new(con("String")), span),
+        span,
+    );
+    Some(ast::Pat::View(
+        Box::new(shown),
+        Box::new(pats[0].clone()),
+        span,
+    ))
+}
+
+/// base's `ArithException` constructors (`DivideByZero`, `Overflow`, …) as
+/// the view `((show :: ArithException -> String) -> "divide by zero")`:
+/// bhc's `ArithException` is an RTS object carrying GHC's message, not a
+/// constructor a pattern can match. The annotation types the scrutinee at
+/// `ArithException`, so a `Left DivideByZero` alternative of a `try` result
+/// fixes the exception type `try` catches. A program's own constructor of
+/// the same name is left alone.
+fn arith_exception_view(
+    ctx: &LowerContext,
+    name: Symbol,
+    pats: &[ast::Pat],
+    span: Span,
+) -> Option<ast::Pat> {
+    let message = match name.as_str() {
+        "Overflow" => "arithmetic overflow",
+        "Underflow" => "arithmetic underflow",
+        "LossOfPrecision" => "loss of precision",
+        "DivideByZero" => "divide by zero",
+        "Denormal" => "denormal",
+        "RatioZeroDenominator" => "Ratio has zero denominator",
+        _ => return None,
+    };
+    if !pats.is_empty()
+        || ctx
+            .lookup_constructor(name)
+            .is_none_or(|def| !ctx.is_stub(def))
+    {
+        return None;
+    }
+    let con = |s: &str| ast::Type::Con(Ident::new(Symbol::intern(s)), span);
+    let shown = ast::Expr::Ann(
+        Box::new(ast::Expr::Var(
+            Ident::new(Symbol::intern("builtin$show")),
+            span,
+        )),
+        ast::Type::Fun(
+            Box::new(con("ArithException")),
+            Box::new(con("String")),
+            span,
+        ),
+        span,
+    );
+    Some(ast::Pat::View(
+        Box::new(shown),
+        Box::new(ast::Pat::Lit(ast::Lit::String(message.to_string()), span)),
+        span,
+    ))
+}
+
+/// Whether a constructor view of `state_view_con` matches only some values:
+/// its pattern's view answers a `Maybe` (`IS n` is `(integerIS# -> Just n)`).
+fn is_partial_view_con(name: Symbol) -> bool {
+    matches!(name.as_str(), "IS" | "IP" | "IN")
 }
 
 /// Lower a literal.
@@ -9193,15 +10250,18 @@ fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Sc
                 })
                 .collect();
 
-            // Collect free type variables for quantification
-            let mut fvs = inner_ty.free_vars();
-            for c in &type_constraints {
-                for arg in &c.args {
-                    for v in arg.free_vars() {
-                        if !fvs.iter().any(|fv| fv.id == v.id) {
-                            fvs.push(v);
-                        }
-                    }
+            // Collect free type variables for quantification, in GHC's order
+            // for an implicit `forall`: first appearance in the context, then
+            // in the type. A type application fills them in that order:
+            // os-string's `trySafe @SomeException` with `trySafe :: Exception
+            // e => IO a -> IO (Either e a)` instantiates `e`.
+            let mut fvs: Vec<bhc_types::TyVar> = Vec::new();
+            let constraint_vars = type_constraints
+                .iter()
+                .flat_map(|c| c.args.iter().flat_map(|arg| arg.free_vars()));
+            for v in constraint_vars.chain(inner_ty.free_vars()) {
+                if !fvs.iter().any(|fv| fv.id == v.id) {
+                    fvs.push(v);
                 }
             }
 
@@ -9241,12 +10301,42 @@ fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Sc
 #[allow(clippy::only_used_in_recursion)]
 pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Ty {
     match ty {
+        // A wildcard (`@_`, which the parser names `_w<offset>`) is a type
+        // left to inference: `Error`, which a type application skips.
+        ast::Type::Var(tyvar, _)
+            if tyvar
+                .name
+                .name
+                .as_str()
+                .strip_prefix("_w")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            bhc_types::Ty::Error
+        }
         ast::Type::Var(tyvar, _) => {
             bhc_types::Ty::Var(bhc_types::TyVar::new_star(tyvar.name.name.as_u32()))
         }
 
         ast::Type::Con(ident, _) => {
-            bhc_types::Ty::Con(bhc_types::TyCon::new(ident.name, bhc_types::Kind::Star))
+            let name = if ident.name.as_str() == "ByteString" && ctx.bare_bytestring_lazy {
+                Symbol::intern("LazyByteString")
+            } else if ident.name.as_str() == "Addr#" {
+                // An address is a `Ptr ()` (see `is_addr_box_con`).
+                return bhc_types::Ty::App(
+                    Box::new(bhc_types::Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Ptr"),
+                        bhc_types::Kind::Star,
+                    ))),
+                    Box::new(bhc_types::Ty::Tuple(Vec::new())),
+                );
+            } else if let Some(boxed) = bhc_types::boxed_approximation_type(ident.name.as_str()) {
+                // `C# c` binds `c` at `Char` (`is_magic_hash_box_con`), so a
+                // field or signature written `Char#` must mean `Char` too.
+                Symbol::intern(boxed)
+            } else {
+                ident.name
+            };
+            bhc_types::Ty::Con(bhc_types::TyCon::new(name, bhc_types::Kind::Star))
         }
 
         ast::Type::App(f, a, _) => {
@@ -9302,9 +10392,28 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
             // writer failed to check (`expected LazyText, found Text`).
             let qualifier = Symbol::intern(&module_name.to_string());
             ctx.qualified_type_names.insert(ident.name);
+            // Lazy `ByteString` likewise: binary's `fromLazyByteString ::
+            // L.ByteString -> Builder` was typed at the strict ByteString.
             let symbol =
                 if ident.name.as_str() == "Text" && ctx.qualifier_names_lazy_text(qualifier) {
                     Symbol::intern("LazyText")
+                } else if ident.name.as_str() == "ByteString"
+                    && ctx.qualifier_names_lazy_bytestring(qualifier)
+                {
+                    Symbol::intern("LazyByteString")
+                } else if ctx.qualified_type_bypasses_synonym(qualifier, ident.name) {
+                    if !ctx
+                        .bypassed_qualified_types
+                        .contains(&(qualifier, ident.name))
+                    {
+                        ctx.bypassed_qualified_types.push((qualifier, ident.name));
+                    }
+                    // A synonym of this module has the same bare name
+                    // (vector's `type Bundle = M.Bundle Id`): the qualified
+                    // name is the imported type, and keeps its qualifier so
+                    // the synonym is not expanded in its place. Type names
+                    // still unify by bare name.
+                    Symbol::intern(&format!("{qualifier}.{}", ident.name.as_str()))
                 } else {
                     ident.name
                 };
@@ -9359,7 +10468,12 @@ fn lower_arith_seq(ctx: &mut LowerContext, seq: &ast::ArithSeq, span: Span) -> h
     };
 
     let func_sym = Symbol::intern(func_name);
-    let func = if let Some(def_id) = ctx.lookup_value(func_sym) {
+    // The Prelude's `Enum` method whatever the module binds over the name,
+    // as in GHC: vector-stream defines a Stream `enumFromTo` of its own and
+    // writes `fromList [x .. y]` beside it.
+    let func = if let Some(&def_id) = ctx.builtin_values.get(&func_sym) {
+        hir::Expr::Var(ctx.def_ref(def_id, span))
+    } else if let Some(def_id) = ctx.lookup_value(func_sym) {
         hir::Expr::Var(ctx.def_ref(def_id, span))
     } else {
         let def_id = ctx.fresh_def_id();
@@ -9465,6 +10579,55 @@ fn lower_export(exp: &ast::Export) -> hir::Export {
             span: *span,
         },
     }
+}
+
+/// The C symbol of a `foreign import ccall` entity string, which GHC writes
+/// `[static] [header.h] [&]name`: `"stdlib.h labs"` is `labs`. `None` for
+/// an entity that names no symbol (`""`, `"dynamic"`, `"wrapper"`), when the
+/// Haskell name is used.
+/// The [`crate::context::CapiStub`] for a `capi` import with this entity
+/// string, or `None` when it names no header and is not a `value` (then the
+/// symbol is called directly, as for `ccall`).
+fn capi_stub(
+    entity: Option<&str>,
+    c_name: Symbol,
+    ty: &bhc_types::Ty,
+) -> Option<crate::context::CapiStub> {
+    use std::hash::{Hash, Hasher};
+    let words: Vec<&str> = entity.unwrap_or("").split_whitespace().collect();
+    let headers: Vec<String> = words
+        .iter()
+        .filter(|w| w.ends_with(".h"))
+        .map(|w| (*w).to_string())
+        .collect();
+    let value = words.contains(&"value");
+    let address = words.iter().any(|w| w.starts_with('&'));
+    if headers.is_empty() && !value {
+        return None;
+    }
+    let c_name = c_name.as_str().to_string();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&headers, &c_name, value, address, format!("{ty:?}")).hash(&mut hasher);
+    let ident: String = c_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Some(crate::context::CapiStub {
+        wrapper: format!("bhc_capi_{ident}_{:016x}", hasher.finish()),
+        headers,
+        c_name,
+        value,
+        address,
+        ty: ty.clone(),
+    })
+}
+
+fn c_entity_name(entity: &str) -> Option<String> {
+    let name = entity
+        .split_whitespace()
+        .rfind(|w| *w != "static" && !w.ends_with(".h"))?
+        .trim_start_matches('&');
+    (!name.is_empty() && name != "dynamic" && name != "wrapper").then(|| name.to_string())
 }
 
 /// Lower a data declaration and generate field accessor functions for records.
@@ -9687,11 +10850,92 @@ fn lower_data_decl(ctx: &mut LowerContext, data: &ast::DataDecl) -> LowerResult<
     })
 }
 
+/// Whether `ty`'s head is a type constructor of bare name `name`, written
+/// qualified or not (`M.Bundle Id` for `Bundle`).
+fn ast_type_head_is(ty: &ast::Type, name: Symbol) -> bool {
+    let mut head = ty;
+    loop {
+        match head {
+            ast::Type::App(f, _, _) | ast::Type::Paren(f, _) => head = f,
+            ast::Type::Con(ident, _) | ast::Type::QualCon(_, ident, _) => {
+                return ident.name == name;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// A higher-rank constrained type, `forall vars. C => t` (under any
+/// parentheses, with nested contexts flattened): its variables, its
+/// constraints and `t`, lowered. `None` for any other type.
+fn rank_n_context(
+    ctx: &mut LowerContext,
+    ty: &ast::Type,
+) -> Option<(
+    Vec<bhc_types::TyVar>,
+    Vec<bhc_types::Constraint>,
+    bhc_types::Ty,
+)> {
+    let mut ty = ty;
+    while let ast::Type::Paren(inner, _) = ty {
+        ty = inner;
+    }
+    let ast::Type::Forall(vars, inner, _) = ty else {
+        return None;
+    };
+    let mut body = inner.as_ref();
+    while let ast::Type::Paren(inner, _) = body {
+        body = inner;
+    }
+    let mut constraints = Vec::new();
+    while let ast::Type::Constrained(cs, deeper, _) = body {
+        for c in cs {
+            let args: Vec<bhc_types::Ty> = c.args.iter().map(|a| lower_type(ctx, a)).collect();
+            constraints.push(bhc_types::Constraint::new_multi(c.class.name, args, c.span));
+        }
+        body = deeper;
+    }
+    if constraints.is_empty() {
+        return None;
+    }
+    let vars = vars
+        .iter()
+        .map(|v| bhc_types::TyVar::new_star(v.name.name.as_u32()))
+        .collect();
+    Some((vars, constraints, lower_type(ctx, body)))
+}
+
+/// Record argument `arg` of `owner` in the module's higher-rank constrained
+/// arguments when its type is one.
+fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, ty: &ast::Type) {
+    if let Some((vars, constraints, ty)) = rank_n_context(ctx, ty) {
+        ctx.rank_n_contexts.push(hir::RankNContext {
+            owner,
+            arg,
+            vars,
+            constraints,
+            ty,
+        });
+    }
+}
+
 /// Lower a constructor definition.
 fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
     let con_def_id = ctx
         .lookup_constructor(con.name.name)
         .expect("constructor should be pre-bound");
+    match &con.fields {
+        ast::ConFields::Positional(tys) => {
+            for (i, t) in tys.iter().enumerate() {
+                record_rank_n_context(ctx, con_def_id, i, t);
+            }
+        }
+        ast::ConFields::Record(fields) => {
+            for (i, f) in fields.iter().enumerate() {
+                record_rank_n_context(ctx, con_def_id, i, &f.ty);
+            }
+        }
+    }
 
     let fields = match &con.fields {
         ast::ConFields::Positional(tys) => {
@@ -10218,13 +11462,28 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         }
     }
 
-    // Extract default implementations
+    // Extract default implementations. A `default m :: ctx => t` signature
+    // (DefaultSignatures) becomes the default's own signature: it is checked
+    // at it and takes its constraints' dictionaries (BHC-BRIEF-0010).
+    let mut default_sigs: FxHashMap<Symbol, bhc_types::Scheme> = FxHashMap::default();
+    for d in &class.default_sigs {
+        if let ast::Decl::TypeSig(sig) = d {
+            let scheme = lower_type_to_scheme(ctx, &sig.ty);
+            for n in &sig.names {
+                default_sigs.insert(n.name, scheme.clone());
+            }
+        }
+    }
     let defaults: Vec<hir::ValueDef> = class
         .methods
         .iter()
         .filter_map(|m| {
             if let ast::Decl::FunBind(fb) = m {
-                lower_fun_bind(ctx, fb).ok()
+                let mut def = lower_fun_bind(ctx, fb).ok()?;
+                if let Some(scheme) = default_sigs.get(&def.name) {
+                    def.sig = Some(scheme.clone());
+                }
+                Some(def)
             } else {
                 None
             }
@@ -10410,13 +11669,25 @@ fn lower_foreign_decl(
         ast::ForeignSafety::Interruptible => hir::ForeignSafety::Interruptible,
     };
 
+    let mut foreign_name = foreign
+        .external_name
+        .as_ref()
+        .and_then(|s| c_entity_name(s))
+        .map_or(foreign.name.name, |s| Symbol::intern(&s));
+    // `capi` with a header (or `value`): the import calls a C wrapper that
+    // includes it, as GHC compiles it, so a macro or `static inline` function
+    // is reachable.
+    if foreign.convention.as_str() == "capi" {
+        if let Some(stub) = capi_stub(foreign.external_name.as_deref(), foreign_name, &ty.ty) {
+            foreign_name = Symbol::intern(&stub.wrapper);
+            ctx.capi_stubs.push(stub);
+        }
+    }
+
     Ok(hir::ForeignDecl {
         id: def_id,
         name: foreign.name.name,
-        foreign_name: foreign
-            .external_name
-            .as_ref()
-            .map_or_else(|| foreign.name.name, |s| Symbol::intern(s)),
+        foreign_name,
         convention,
         safety,
         ty,
@@ -10440,6 +11711,8 @@ fn implemented_bytestring_export(module: &str, export: &str) -> bool {
                 | "length"
                 | "head"
                 | "last"
+                | "uncons"
+                | "unsnoc"
                 | "tail"
                 | "init"
                 | "append"

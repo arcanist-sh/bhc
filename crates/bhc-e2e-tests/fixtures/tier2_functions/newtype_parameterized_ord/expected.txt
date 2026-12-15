@@ -1,0 +1,7 @@
+(True,True,EQ)
+(True,True)
+(True,True)
+(True,True)
+(True,True)
+(WP ('c',1),True)
+(GT,True)

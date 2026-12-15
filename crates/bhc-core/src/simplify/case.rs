@@ -56,6 +56,12 @@ fn select_default_alt(scrutinee: &Expr, alt: &Alt) -> Expr {
 
 /// Match a literal scrutinee against case alternatives.
 fn try_case_of_literal(scrutinee: &Expr, lit: &Literal, alts: &[Alt]) -> Option<Expr> {
+    // A string literal is a list: `case "abc" of (y:ys) -> …; _ -> …` takes
+    // the cons alternative, which the literal comparison below cannot see,
+    // so with constructor alternatives the case stays for the backend.
+    if alts.iter().any(|alt| matches!(alt.con, AltCon::DataCon(_))) {
+        return None;
+    }
     // First try exact literal match
     for alt in alts {
         if let AltCon::Lit(alt_lit) = &alt.con {
@@ -272,6 +278,30 @@ mod tests {
         let result = try_case_of_known(&mk_int(42), &alts);
         assert!(result.is_some());
         assert!(matches!(result.unwrap(), Expr::Lit(Literal::Int(1), _, _)));
+    }
+
+    #[test]
+    fn test_case_of_string_literal_keeps_constructor_alts() {
+        // case "abc" of { (y:ys) -> 1; _ -> 0 }: the literal is a cons cell,
+        // so the default must not be chosen at compile time.
+        let alts = vec![
+            Alt {
+                con: AltCon::DataCon(mk_data_con(":", 1, 2)),
+                binders: vec![],
+                rhs: mk_int(1),
+            },
+            Alt {
+                con: AltCon::Default,
+                binders: vec![],
+                rhs: mk_int(0),
+            },
+        ];
+        let text = Expr::Lit(
+            Literal::String(Symbol::intern("abc")),
+            Ty::Error,
+            Span::default(),
+        );
+        assert!(try_case_of_known(&text, &alts).is_none());
     }
 
     #[test]

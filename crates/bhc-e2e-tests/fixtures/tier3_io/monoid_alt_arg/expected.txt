@@ -1,0 +1,5 @@
+Just 3
+[1,2,3]
+(True,True)
+(EQ,LT,GT,LT)
+([(1,"a"),(2,"b")],True)

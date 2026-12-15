@@ -1,0 +1,9 @@
+app (con Maybe 0) (con Int 0)
+Maybe Int
+(False,True)
+kind Type
+same
+Maybe
+(00000000000000ff0000000000000003,True)
+(BoxedRep Unlifted,[Vec2,Vec4,Vec8,Vec16,Vec32,Vec64],9)
+("base",0,TypeLitNat)

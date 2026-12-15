@@ -103,6 +103,12 @@ pub struct TypedModule {
     /// infers value widths assuming many `expr_types` leaves stay unresolved,
     /// and the fuller resolution here regresses it.
     pub resolved_expr_types: FxHashMap<Span, Ty>,
+    /// For a definition with a signature, its body is checked against a
+    /// fresh copy of the signature: the copy's type variables (as they appear
+    /// in `resolved_expr_types` within the body), by id, to the signature's
+    /// own. Numeric specialization maps a body occurrence's resolved type to
+    /// the signature's variables through it (#187).
+    pub sig_var_origins: FxHashMap<u32, u32>,
     /// Type schemes for each definition (indexed by `DefId`).
     pub def_schemes: FxHashMap<DefId, Scheme>,
     /// The type of every variable a pattern binds (lambda parameters, case
@@ -113,6 +119,10 @@ pub struct TypedModule {
     /// consults to decide how a definition is called: these say only what a
     /// binder holds (#94, #95).
     pub binder_types: FxHashMap<DefId, Ty>,
+    /// The type family equations in scope, `(family, argument patterns,
+    /// right-hand side)` in matching order (see
+    /// `TypeEnv::type_family_equations`).
+    pub type_family_equations: Vec<(Symbol, Vec<Ty>, Ty)>,
     /// Type synonyms in scope at this module's compilation (local + imported),
     /// mapping the synonym name to its `(parameters, right-hand side)`. Exposed
     /// so interface generation can expand synonyms in exported signatures,
@@ -224,7 +234,11 @@ fn newtype_derived_instance(
 /// Register the imported classes that have functional dependencies, with all
 /// their imported instances, so `apply_fundep_improvement` can use them, and
 /// the imported instances of the builtin monad-family classes.
-fn register_imported_fundep_classes(ctx: &mut TyCtxt, imported: &ImportedClasses<'_>) {
+fn register_imported_fundep_classes(
+    ctx: &mut TyCtxt,
+    imported: &ImportedClasses<'_>,
+    alias_names: &rustc_hash::FxHashSet<Symbol>,
+) {
     let Some(fundeps) = imported.fundeps else {
         return;
     };
@@ -267,8 +281,50 @@ fn register_imported_fundep_classes(ctx: &mut TyCtxt, imported: &ImportedClasses
         "Alternative",
         "MonadPlus",
     ];
+    // The numeric classes a newtype derives through its wrapped type
+    // (`newtype CInt = CInt Int32 deriving Num`): the importer must know the
+    // instance exists (Foreign.C.Types, BHC-BRIEF-0010).
+    const NUMERIC: &[&str] = &[
+        "Num",
+        "Real",
+        "Integral",
+        "Fractional",
+        "Floating",
+        "RealFrac",
+        "RealFloat",
+        "Bits",
+        "FiniteBits",
+    ];
+    // Imported associated type equations reduce their families here as in
+    // the defining module (`PrimState (ST s)` is `s`). They are held by an
+    // instance of no class, which `TypeEnv::reduce_type_family` consults
+    // when it cannot see the family's class.
+    if !imported.assoc_type_eqs.is_empty() {
+        ctx.env.register_instance(env::InstanceInfo {
+            class: Symbol::intern("$imported_assoc_types"),
+            types: Vec::new(),
+            context: Vec::new(),
+            methods: rustc_hash::FxHashMap::default(),
+            // Not a family whose name a type synonym in scope also has:
+            // pandoc's roff lexers' `State`/`Token` families would rewrite
+            // mtl's `State s` and skylighting's `Token` everywhere.
+            assoc_type_impls: imported
+                .assoc_type_eqs
+                .iter()
+                .filter(|(name, _, _)| !alias_names.contains(name))
+                .map(|(name, args, rhs)| env::AssocTypeImpl {
+                    name: *name,
+                    args: args.clone(),
+                    rhs: rhs.clone(),
+                })
+                .collect(),
+        });
+    }
     for (class, types, _methods, context) in imported.instances {
-        if !fundeps.contains_key(class) && !MONAD_FAMILY.contains(&class.as_str()) {
+        if !fundeps.contains_key(class)
+            && !MONAD_FAMILY.contains(&class.as_str())
+            && !NUMERIC.contains(&class.as_str())
+        {
             continue;
         }
         let info = expand_instance_aliases(
@@ -390,6 +446,9 @@ pub struct ImportedClasses<'a> {
     /// Declared field types of imported parameterless records, for record
     /// updates (see `LowerContext::interface_record_field_types`).
     pub record_field_types: Option<&'a rustc_hash::FxHashMap<Symbol, (Symbol, Ty)>>,
+    /// Associated type equations of imported instances (see
+    /// `LowerContext::interface_assoc_type_eqs`).
+    pub assoc_type_eqs: &'a [(Symbol, Vec<Ty>, Ty)],
 }
 
 /// Type check a HIR module, additionally knowing imported classes.
@@ -414,7 +473,15 @@ pub fn type_check_module_with_imports(
     ctx.register_builtins();
 
     if io_closure_mode() {
-        register_imported_fundep_classes(&mut ctx, imported_classes);
+        let alias_names: rustc_hash::FxHashSet<Symbol> = imported_aliases
+            .iter()
+            .map(|(n, _, _)| *n)
+            .chain(hir.items.iter().filter_map(|item| match item {
+                bhc_hir::Item::TypeAlias(a) => Some(a.name),
+                _ => None,
+            }))
+            .collect();
+        register_imported_fundep_classes(&mut ctx, imported_classes, &alias_names);
         if let Some(fields) = imported_classes.record_field_types {
             // A record this module declares itself shadows an imported one of
             // the same name (pandoc's Powerpoint writers each have a
@@ -536,6 +603,29 @@ pub fn type_check_module_with_imports(
                 ]),
             ),
         );
+
+        // Foreign.C.String: type CString = Ptr CChar; type CStringLen =
+        // (Ptr CChar, Int). Left opaque, a CStringLen could not be built
+        // or taken apart as the pair it is (GHC.Foreign's withCStringLen).
+        {
+            let cstring = Ty::App(
+                Box::new(Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("Ptr"),
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                ))),
+                Box::new(Ty::Con(bhc_types::TyCon::new(
+                    Symbol::intern("CChar"),
+                    Kind::Star,
+                ))),
+            );
+            let int_ty = Ty::Con(bhc_types::TyCon::new(Symbol::intern("Int"), Kind::Star));
+            ctx.type_aliases
+                .insert(Symbol::intern("CString"), (vec![], cstring.clone()));
+            ctx.type_aliases.insert(
+                Symbol::intern("CStringLen"),
+                (vec![], Ty::Tuple(vec![cstring, int_ty])),
+            );
+        }
 
         // type Target = (Text, Text)
         ctx.type_aliases.insert(
@@ -795,12 +885,24 @@ pub fn type_check_module_with_imports(
                 for clause in &data.deriving {
                     let instance_type =
                         context::TyCtxt::build_applied_type(data.name, &data.params);
+                    // `deriving Generic` gives `Rep` (BHC-BRIEF-0010), under
+                    // the closure IO model, where GHC.Generics is real.
+                    let assoc_type_impls =
+                        if clause.class.as_str() == "Generic" && io_closure_mode() {
+                            vec![env::AssocTypeImpl {
+                                name: bhc_intern::Symbol::intern("Rep"),
+                                args: vec![instance_type.clone()],
+                                rhs: bhc_hir::generic_rep(hir.name, data.name, &data.cons, false),
+                            }]
+                        } else {
+                            vec![]
+                        };
                     let info = env::InstanceInfo {
                         class: clause.class,
                         types: vec![instance_type],
                         context: vec![],
                         methods: rustc_hash::FxHashMap::default(),
-                        assoc_type_impls: vec![],
+                        assoc_type_impls,
                     };
                     ctx.env.register_instance(info);
                 }
@@ -814,12 +916,27 @@ pub fn type_check_module_with_imports(
                     }
                     let instance_type =
                         context::TyCtxt::build_applied_type(newtype.name, &newtype.params);
+                    let assoc_type_impls =
+                        if clause.class.as_str() == "Generic" && io_closure_mode() {
+                            vec![env::AssocTypeImpl {
+                                name: bhc_intern::Symbol::intern("Rep"),
+                                args: vec![instance_type.clone()],
+                                rhs: bhc_hir::generic_rep(
+                                    hir.name,
+                                    newtype.name,
+                                    std::slice::from_ref(&newtype.con),
+                                    true,
+                                ),
+                            }]
+                        } else {
+                            vec![]
+                        };
                     let info = env::InstanceInfo {
                         class: clause.class,
                         types: vec![instance_type],
                         context: vec![],
                         methods: rustc_hash::FxHashMap::default(),
-                        assoc_type_impls: vec![],
+                        assoc_type_impls,
                     };
                     ctx.env.register_instance(info);
                 }
@@ -995,6 +1112,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         let result = type_check_module(&module, FileId::new(0));

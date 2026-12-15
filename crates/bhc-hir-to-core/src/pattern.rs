@@ -149,6 +149,54 @@ pub fn lower_pat_to_alt_with_fallthrough(
                         // Wildcard: use a fresh variable
                         binders.push(binder);
                     }
+                    Pat::Lit(lit, lit_span)
+                        if literal_integer(lit).is_some()
+                            && ctx
+                                .resolved_expr_ty_opt(*lit_span)
+                                .is_some_and(|t| matches!(t, Ty::Var(_))) =>
+                    {
+                        // An integer literal at a dictionary-passed type
+                        // (BHC-BRIEF-0011): tested with its `==`.
+                        let lit_ty = ctx.resolved_expr_ty_opt(*lit_span).unwrap_or(Ty::Error);
+                        let default_rhs = fallthrough
+                            .clone()
+                            .unwrap_or_else(|| make_pattern_error(span));
+                        let test = literal_integer(lit).and_then(|n| {
+                            crate::expr::dictionary_literal_test(
+                                ctx,
+                                core::Expr::Var(binder.clone(), span),
+                                &lit_ty,
+                                n,
+                                span,
+                            )
+                        });
+                        inner_rhs = match test {
+                            Some(test) => make_if(test, inner_rhs, default_rhs, span),
+                            None => {
+                                let sub_alt = lower_pat_to_alt_with_fallthrough(
+                                    ctx,
+                                    sub_pat,
+                                    inner_rhs.clone(),
+                                    span,
+                                    fallthrough.clone(),
+                                )?;
+                                core::Expr::Case(
+                                    Box::new(core::Expr::Var(binder.clone(), span)),
+                                    vec![
+                                        sub_alt,
+                                        Alt {
+                                            con: AltCon::Default,
+                                            binders: vec![],
+                                            rhs: default_rhs,
+                                        },
+                                    ],
+                                    Ty::Error,
+                                    span,
+                                )
+                            }
+                        };
+                        binders.push(binder);
+                    }
                     _ => {
                         // Complex sub-pattern: need nested case
                         let sub_alt = lower_pat_to_alt_with_fallthrough(
@@ -572,6 +620,19 @@ struct ClauseRow {
     binders: Vec<DefId>,
 }
 
+/// Whether a view pattern occurs anywhere in the pattern. The decision tree
+/// treats one as a wildcard, so `f a@(negate -> n) b = …` never bound `n`.
+fn contains_view_pattern(pat: &Pat) -> bool {
+    match pat {
+        Pat::View(..) => true,
+        Pat::As(_, _, inner, _) | Pat::Ann(inner, _, _) => contains_view_pattern(inner),
+        Pat::Con(_, subs, _) => subs.iter().any(contains_view_pattern),
+        Pat::RecordCon(_, fields, _) => fields.iter().any(|f| contains_view_pattern(&f.pat)),
+        Pat::Or(left, right, _) => contains_view_pattern(left) || contains_view_pattern(right),
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::Error(_) => false,
+    }
+}
+
 /// The variables a pattern binds, in order.
 fn pattern_binders(pat: &Pat, out: &mut Vec<DefId>) {
     match pat {
@@ -654,7 +715,7 @@ pub fn compile_match_to_expr(
     let has_view = value_def
         .equations
         .iter()
-        .any(|eq| eq.pats.iter().any(|p| matches!(p, Pat::View(_, _, _))));
+        .any(|eq| eq.pats.iter().any(contains_view_pattern));
     let has_guards = value_def.equations.iter().any(|eq| !eq.guards.is_empty());
 
     if has_view || has_guards {
@@ -727,8 +788,13 @@ pub fn compile_match_to_expr(
     // Build the decision tree
     let tree = build_decision_tree(ctx, matrix, value_def.span);
 
-    // Check exhaustiveness
-    check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str(), value_def.span);
+    // Check exhaustiveness. A record field's selector, which bhc-lower
+    // generates, is partial whenever another constructor lacks the field;
+    // GHC does not warn about it (that is `-Wpartial-fields`, off by
+    // default, and it is reported at the declaration, not as a match).
+    if !is_generated_field_selector(value_def) {
+        check_exhaustiveness_tree(ctx, &tree, value_def.name.as_str(), value_def.span);
+    }
 
     // Check for redundant equations. The tree is built from PATTERNS alone, so
     // an equation reached only when an earlier guard fails looks unreachable
@@ -1092,9 +1158,24 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
                     }
                 }
 
-                // Build sub-matrix: specialize for this constructor
-                let sub_matrix =
-                    specialize_matrix(ctx, &matrix, col, head, &field_vars, group_rows, row_span);
+                // Build sub-matrix: specialize for this constructor. An
+                // existential constructor's first fields are its dictionaries,
+                // which no source pattern names: the sub-patterns are the
+                // fields after them (`Handler f x` matching `Handler $d f x`
+                // bound `f` to the dictionary).
+                let dict_count = ctx
+                    .lookup_constructor_by_name(*con_name)
+                    .map_or(0, |info| info.existential_dict_count as usize)
+                    .min(field_vars.len());
+                let sub_matrix = specialize_matrix(
+                    ctx,
+                    &matrix,
+                    col,
+                    head,
+                    &field_vars[dict_count..],
+                    group_rows,
+                    row_span,
+                );
 
                 let sub_tree = build_decision_tree(ctx, sub_matrix, row_span);
                 branches.push((AltCon::DataCon(con), field_vars, sub_tree));
@@ -1465,6 +1546,16 @@ fn tree_to_core(ctx: &mut LowerContext, tree: DecisionTree) -> LowerResult<core:
                 return Ok(make_pattern_error(span));
             }
 
+            // Integer literals at a type variable whose `Eq` and `Num` come
+            // from dictionaries (BHC-BRIEF-0011): tested with the
+            // dictionary's `==` against its `fromInteger n`, as GHC does. A
+            // machine-literal case compared a user type's value as a word:
+            // `collatz 1 = 0` at a user `Integral` type never matched.
+            if let Some(chain) = crate::expr::dictionary_literal_chain(ctx, &scrutinee, &alts, span)
+            {
+                return Ok(chain);
+            }
+
             Ok(core::Expr::Case(
                 Box::new(scrut_expr),
                 alts,
@@ -1499,6 +1590,19 @@ pub(crate) fn alts_leave_values_uncovered(ctx: &LowerContext, alts: &[Alt]) -> b
         Some(AltCon::Lit(_)) => true,
         _ => false,
     }
+}
+
+/// Whether `def` is a record field selector bhc-lower generated
+/// (`field (Con _ .. _field_val .. _) = _field_val`, one equation per
+/// constructor with the field).
+fn is_generated_field_selector(def: &hir::ValueDef) -> bool {
+    !def.equations.is_empty()
+        && def.equations.iter().all(|eq| {
+            matches!(eq.pats.as_slice(), [hir::Pat::Con(_, fields, _)]
+            if fields.iter().any(|p| {
+                matches!(p, hir::Pat::Var(name, _, _) if name.as_str() == "_field_val")
+            }))
+        })
 }
 
 /// Check the decision tree for non-exhaustive patterns and emit warnings.
@@ -2151,7 +2255,20 @@ fn args_tuple(args: &[Var], span: Span) -> core::Expr {
 }
 
 /// Create an if expression (case on Bool).
-fn make_if(cond: core::Expr, then_br: core::Expr, else_br: core::Expr, span: Span) -> core::Expr {
+/// An integer literal pattern's value.
+fn literal_integer(lit: &hir::Lit) -> Option<i128> {
+    match lit {
+        hir::Lit::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+pub(crate) fn make_if(
+    cond: core::Expr,
+    then_br: core::Expr,
+    else_br: core::Expr,
+    span: Span,
+) -> core::Expr {
     let bool_tycon = TyCon::new(Symbol::intern("Bool"), Kind::Star);
     let true_con = DataCon {
         name: Symbol::intern("True"),
@@ -2237,6 +2354,8 @@ fn get_constructor_tag(name: &str, fallback: u32) -> u32 {
         "GT" => 2,
 
         // GHC.Generics representation constructors
+        "Data.ByteString.Lazy.Internal.Empty" => 0,
+        "Data.ByteString.Lazy.Internal.Chunk" => 1,
         "U1" => 0,
         "K1" => 0,
         "M1" => 0,
@@ -2452,6 +2571,34 @@ fn get_existential_classes_from_pat(ctx: &LowerContext, pat: &hir::Pat) -> Vec<S
     }
 }
 
+thread_local! {
+    /// The module whose Core is being built, named in pattern-match errors.
+    static PATTERN_ERROR_MODULE: std::cell::Cell<Option<Symbol>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the module being lowered, for [`pattern_error_message`].
+pub(crate) fn set_pattern_error_module(module: Symbol) {
+    PATTERN_ERROR_MODULE.with(|m| m.set(Some(module)));
+}
+
+/// The message of a failed pattern match at `span`: the module and the
+/// byte span, as a byte span alone named no file.
+pub(crate) fn pattern_error_message(span: Span) -> String {
+    let module = PATTERN_ERROR_MODULE.with(std::cell::Cell::get);
+    match module {
+        Some(m) => format!(
+            "Non-exhaustive patterns in {} at bytes {}..{}",
+            m.as_str(),
+            span.lo.0,
+            span.hi.0
+        ),
+        None => format!(
+            "Non-exhaustive patterns at bytes {}..{}",
+            span.lo.0, span.hi.0
+        ),
+    }
+}
+
 /// Create a pattern match error expression.
 pub fn make_pattern_error(span: Span) -> core::Expr {
     let error_var = Var {
@@ -2461,10 +2608,7 @@ pub fn make_pattern_error(span: Span) -> core::Expr {
         checked_ty: Ty::Error,
     };
     let msg = core::Expr::Lit(
-        Literal::String(Symbol::intern(&format!(
-            "Non-exhaustive patterns at bytes {}..{}",
-            span.lo.0, span.hi.0
-        ))),
+        Literal::String(Symbol::intern(&pattern_error_message(span))),
         Ty::Error,
         span,
     );
@@ -2672,6 +2816,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2686,6 +2831,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2741,6 +2887,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2755,6 +2902,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2807,6 +2955,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2821,6 +2970,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -2962,6 +3112,7 @@ mod tests {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );

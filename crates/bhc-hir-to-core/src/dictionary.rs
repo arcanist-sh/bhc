@@ -198,6 +198,11 @@ pub fn with_functor_from_traversable(constraints: &[Constraint]) -> Vec<Constrai
 pub struct ClassRegistry {
     /// Class information by name.
     pub classes: FxHashMap<Symbol, ClassInfo>,
+    /// Parameterless newtypes over a builtin number (`CBool` → `Word8`),
+    /// from their constructors. With dictionary-passed `Num`, such a type
+    /// whose instance has no methods (newtype-derived in another module) is
+    /// given the wrapped number's dictionary: the newtype is erased.
+    pub num_newtype_reps: FxHashMap<Symbol, Ty>,
     /// Instances indexed by (class name, instance type hash).
     /// Since we can't use Ty as a key directly, we use a list and linear search.
     pub instances: FxHashMap<Symbol, Vec<InstanceInfo>>,
@@ -211,6 +216,12 @@ pub struct ClassRegistry {
     /// `method_types` are written in. Instantiating a method's declared type
     /// at an instance head needs them.
     pub class_params: FxHashMap<Symbol, Vec<TyVar>>,
+    /// A default implementation's own constraints, from its `default m ::
+    /// ctx => t` signature (DefaultSignatures, BHC-BRIEF-0010), written in
+    /// the class's parameter variables: `(Generic a, GDefault (Rep a))` for
+    /// data-default's `def`. The default takes their dictionaries after the
+    /// class's, and an instance using it supplies them at its type.
+    pub default_constraints: FxHashMap<(Symbol, Symbol), Vec<Constraint>>,
     /// Functional dependencies by class, as (determining, determined)
     /// parameter indices: `MonadError e m | m -> e` is `[([1], [0])]`.
     /// A class absent here has no recorded dependencies.
@@ -313,10 +324,15 @@ pub(crate) const BUILTIN_CLASS_NAMES: &[&str] = &[
     "Default",
 ];
 
-/// Whether `name` is one of [`BUILTIN_CLASS_NAMES`]. Under the closure IO
+/// Whether `name` is one of `BUILTIN_CLASS_NAMES`. Under the closure IO
 /// model the mtl classes (`MonadState`, `MonadIO`, ...) are library classes and
 /// get ordinary dictionary passing (spec/BHC-BRIEF-0005).
-pub(crate) fn is_builtin_class_name(name: &str) -> bool {
+pub fn is_builtin_class_name(name: &str) -> bool {
+    // Under the closure IO model GHC.Generics is bundled Haskell
+    // (BHC-BRIEF-0010): `Generic` is a class like any other.
+    if name == "Generic" && bhc_types::io_closure_mode() {
+        return false;
+    }
     BUILTIN_CLASS_NAMES.contains(&name) && !bhc_types::is_library_transformer_name(name)
 }
 
@@ -369,6 +385,20 @@ impl ClassRegistry {
         Self::default()
     }
 
+    /// The builtin number `ty` is a newtype over (see `num_newtype_reps`),
+    /// when its `Num` instance has no methods of its own.
+    #[must_use]
+    pub fn num_newtype_rep(&self, ty: &Ty) -> Option<Ty> {
+        let Ty::Con(tc) = ty else {
+            return None;
+        };
+        let rep = self.num_newtype_reps.get(&tc.name)?;
+        let own_methods = self
+            .resolve_instance(Symbol::intern("Num"), ty)
+            .is_some_and(|(inst, _)| !inst.methods.is_empty());
+        (!own_methods).then(|| rep.clone())
+    }
+
     /// The parameter positions of `class` that its functional dependencies
     /// determine once the positions in `fixed` are known (the closure, not
     /// including `fixed` itself). `None` when the class has no recorded
@@ -393,6 +423,26 @@ impl ClassRegistry {
             }
         }
         Some(known.into_iter().filter(|k| !fixed.contains(k)).collect())
+    }
+
+    /// [`Self::constraint_needs_dict_param`] for a constraint of an
+    /// instance of `instance_class`'s context. `Show` there takes a
+    /// descriptor-backed dictionary (BHC-BRIEF-0011) except in the instances
+    /// of the classes bhc dispatches by type (`Show`, `Eq`, `Ord`, `Read`),
+    /// whose methods `print` and `==` call with none: those see their type
+    /// arguments through descriptors (BHC-BRIEF-0008, -0009).
+    #[must_use]
+    pub fn instance_context_needs_dict_param(
+        &self,
+        instance_class: Symbol,
+        class_name: Symbol,
+    ) -> bool {
+        if (is_desc_dict_class(class_name.as_str()) || class_name.as_str() == "Read")
+            && builtin_show_dicts_enabled()
+        {
+            return !matches!(instance_class.as_str(), "Show" | "Eq" | "Ord" | "Read");
+        }
+        self.constraint_needs_dict_param(class_name)
     }
 
     /// Whether an instance-declaration constraint of this class becomes a
@@ -424,13 +474,31 @@ impl ClassRegistry {
     #[must_use]
     pub fn constraint_needs_dict_param(&self, class_name: Symbol) -> bool {
         let name = class_name.as_str();
-        if monad_witness_enabled() && matches!(name, "Monad" | "Applicative") {
+        // `MonadFail` too: `readColourName :: MonadFail m => String -> m
+        // (Colour a)` (colour) fails in whatever monad it is used at.
+        if name == "Storable" {
+            return true;
+        }
+        if monad_witness_enabled() && matches!(name, "Monad" | "Applicative" | "MonadFail") {
             return true;
         }
         // Under the closure IO model `Functor` too: the transformers library's
         // `instance Functor m => Functor (StateT s m)` maps through the inner
         // functor's `fmap` (spec/BHC-BRIEF-0005).
         if bhc_types::io_closure_mode() && name == "Functor" {
+            return true;
+        }
+        // And `Alternative` (spec/BHC-BRIEF-0011 step 3): `instance
+        // Alternative f => Semigroup (Alt f a)` chooses with the inner `<|>`.
+        if bhc_types::io_closure_mode() && name == "Alternative" {
+            return true;
+        }
+        // `Typeable`: its dictionary is the type's runtime representation
+        // ([`typeable_rep`]), which `cast` and `gcast1` compare (#185).
+        if name == "Typeable" {
+            return true;
+        }
+        if bhc_types::numeric_class_dict_passed(name) {
             return true;
         }
         matches!(name, "Semigroup" | "Monoid")
@@ -928,6 +996,129 @@ impl<'a> DictContext<'a> {
         if let Some(var) = self.dict_cache.get(&cache_key) {
             return Some(core::Expr::Var(var.clone(), span));
         }
+        if constraint.class.as_str() == "Typeable" {
+            return typeable_rep(&constraint.args[0], &self.scope_dicts, span)
+                .map(|rep| rep.into_expr(span));
+        }
+        if let Some(dict) = self.generic_metadata_dict(constraint, span) {
+            return Some(dict);
+        }
+        // A descriptor-backed Show dictionary at a concrete type
+        // (BHC-BRIEF-0011); one with type variables comes from scope.
+        // A type with variables here has no scope to take them from: the
+        // unknown type's descriptor, never a missing dictionary.
+        let class_in_scope = self
+            .scope_dicts
+            .iter()
+            .any(|(c, _, _)| *c == constraint.class);
+        let concrete = constraint
+            .args
+            .first()
+            .is_some_and(|t| t.free_vars().is_empty());
+        if is_desc_dict_class(constraint.class.as_str())
+            && builtin_show_dicts_enabled()
+            && (concrete || !class_in_scope)
+        {
+            let ty = match constraint.args.first() {
+                Some(t) if concrete => t.clone(),
+                _ => Ty::Error,
+            };
+            let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+            return desc_dict_expr(
+                constraint.class.as_str(),
+                type_desc_of(ty, span),
+                &mut fresh,
+                span,
+            );
+        }
+
+        // A builtin number's `Num` dictionary, with each method typed at the
+        // number (BHC-BRIEF-0011): the instance's untyped builtins compute
+        // as `Int` whatever the type (`instance Num a => Num (Poly a)` at
+        // `Poly Integer`).
+        if constraint.class.as_str() == "Num" && num_dicts_enabled() {
+            let rep = constraint
+                .args
+                .first()
+                .and_then(|t| self.registry.num_newtype_rep(t));
+            if let Some(t) = rep.or_else(|| {
+                constraint
+                    .args
+                    .first()
+                    .filter(|t| builtin_num_type(t))
+                    .cloned()
+            }) {
+                let dict_expr =
+                    builtin_num_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
+                let dict_var = self.fresh_var("$dictNum", Ty::Error, span);
+                self.dict_bindings
+                    .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                self.dict_cache.insert(cache_key, dict_var.clone());
+                return Some(core::Expr::Var(dict_var, span));
+            }
+        }
+        if matches!(constraint.class.as_str(), "Real" | "Integral")
+            && bhc_types::integral_dicts_enabled()
+        {
+            let real = constraint.class.as_str() == "Real";
+            if let Some(t) = constraint
+                .args
+                .first()
+                .filter(|t| {
+                    if real {
+                        builtin_num_type(t)
+                    } else {
+                        builtin_integral_type(t)
+                    }
+                })
+                .cloned()
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                let dict_expr = if real {
+                    builtin_real_dict(&t, &mut fresh, span)
+                } else {
+                    builtin_integral_dict(&t, &mut fresh, span)
+                };
+                if let Some(dict_expr) = dict_expr {
+                    let dict_var = self.fresh_var(
+                        &format!("$dict{}", constraint.class.as_str()),
+                        Ty::Error,
+                        span,
+                    );
+                    self.dict_bindings
+                        .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                    self.dict_cache.insert(cache_key, dict_var.clone());
+                    return Some(core::Expr::Var(dict_var, span));
+                }
+            }
+        }
+        if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .filter(|t| builtin_fractional_type(t))
+                .cloned()
+            {
+                let dict_expr =
+                    builtin_fractional_dict(&t, &mut |n, ty| self.fresh_var(n, ty, span), span);
+                let dict_var = self.fresh_var("$dictFractional", Ty::Error, span);
+                self.dict_bindings
+                    .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+                self.dict_cache.insert(cache_key, dict_var.clone());
+                return Some(core::Expr::Var(dict_var, span));
+            }
+        }
+        if let Some(dict_expr) = self.maybe_monoid_dict(constraint, span) {
+            let dict_var = self.fresh_var(
+                &format!("$dict{}_Maybe", constraint.class.as_str()),
+                Ty::Error,
+                span,
+            );
+            self.dict_bindings
+                .push(Bind::NonRec(dict_var.clone(), Box::new(dict_expr)));
+            self.dict_cache.insert(cache_key, dict_var.clone());
+            return Some(core::Expr::Var(dict_var, span));
+        }
 
         // Try to resolve the instance using all type arguments
         // This returns both the instance and a substitution mapping type variables
@@ -973,6 +1164,195 @@ impl<'a> DictContext<'a> {
 
         self.dict_cache.insert(cache_key, dict_var.clone());
         Some(core::Expr::Var(dict_var, span))
+    }
+
+    /// `Semigroup (Maybe t)` / `Monoid (Maybe t)` at a concrete `t`, written
+    /// out in Core from `t`'s own `Semigroup` dictionary: base's instance,
+    /// `Nothing <> b = b`, `a <> Nothing = a`, `Just x <> Just y = Just (x <>
+    /// y)`, and `mempty = Nothing`. The registered builtin `Semigroup (Maybe
+    /// a)` has no element dictionary (two `Just`s aborted), and there was no
+    /// `Monoid (Maybe a)` at all, so a `Monoid m =>` function at `Maybe`
+    /// read its methods off a null dictionary.
+    fn maybe_monoid_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        let class = constraint.class.as_str();
+        if !matches!(class, "Semigroup" | "Monoid") || constraint.args.len() != 1 {
+            return None;
+        }
+        let maybe_ty = &constraint.args[0];
+        let Ty::App(head, inner) = maybe_ty else {
+            return None;
+        };
+        if !matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe")
+            || !inner.free_vars().is_empty()
+        {
+            return None;
+        }
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        if class == "Monoid" {
+            let sg = self.get_dictionary(
+                &Constraint::new(Symbol::intern("Semigroup"), maybe_ty.clone(), span),
+                span,
+            )?;
+            let append = app(named("$sel_0"), sg.clone());
+            let xs = self.fresh_var("$maybe_mconcat_xs", Ty::Error, span);
+            let mconcat = core::Expr::Lam(
+                xs.clone(),
+                Box::new(app(
+                    app(app(named("foldr"), append.clone()), named("Nothing")),
+                    core::Expr::Var(xs, span),
+                )),
+                span,
+            );
+            return Some(make_dict(vec![sg, named("Nothing"), append, mconcat], span));
+        }
+        let elem = self.get_dictionary(
+            &Constraint::new(Symbol::intern("Semigroup"), inner.as_ref().clone(), span),
+            span,
+        )?;
+        let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::star_to_star());
+        let nothing = core::DataCon {
+            name: Symbol::intern("Nothing"),
+            ty_con: maybe.clone(),
+            tag: 0,
+            arity: 0,
+        };
+        let just = core::DataCon {
+            name: Symbol::intern("Just"),
+            ty_con: maybe,
+            tag: 1,
+            arity: 1,
+        };
+        let a = self.fresh_var("$maybe_sg_a", Ty::Error, span);
+        let b = self.fresh_var("$maybe_sg_b", Ty::Error, span);
+        let x = self.fresh_var("$maybe_sg_x", Ty::Error, span);
+        let y = self.fresh_var("$maybe_sg_y", Ty::Error, span);
+        let both = app(
+            named("Just"),
+            app(
+                app(app(named("$sel_0"), elem), core::Expr::Var(x.clone(), span)),
+                core::Expr::Var(y.clone(), span),
+            ),
+        );
+        let alt = |con: core::DataCon, binders: Vec<Var>, rhs: core::Expr| core::Alt {
+            con: core::AltCon::DataCon(con),
+            binders,
+            rhs,
+        };
+        let on_b = core::Expr::Case(
+            Box::new(core::Expr::Var(b.clone(), span)),
+            vec![
+                alt(nothing.clone(), vec![], core::Expr::Var(a.clone(), span)),
+                alt(just.clone(), vec![y], both),
+            ],
+            maybe_ty.clone(),
+            span,
+        );
+        let body = core::Expr::Case(
+            Box::new(core::Expr::Var(a.clone(), span)),
+            vec![
+                alt(nothing, vec![], core::Expr::Var(b.clone(), span)),
+                alt(just, vec![x], on_b),
+            ],
+            maybe_ty.clone(),
+            span,
+        );
+        let append = core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(body), span)), span);
+        Some(make_dict(vec![append], span))
+    }
+
+    /// `ty`, written in the class's parameter variables, at `instance`'s
+    /// types.
+    fn at_instance_args(&self, class: Symbol, instance: &InstanceInfo, ty: &Ty) -> Ty {
+        let Some(params) = self.registry.class_params.get(&class) else {
+            return ty.clone();
+        };
+        let mut s = Subst::new();
+        for (p, t) in params.iter().zip(&instance.instance_types) {
+            s.insert(p, t.clone());
+        }
+        s.apply(ty)
+    }
+
+    /// The `Datatype` / `Constructor` / `Selector` dictionary of a derived
+    /// `Rep`'s metadata type (BHC-BRIEF-0010). The type's name carries the
+    /// metadata (`$MD|T|Module|newtype`, `$MC|Con|infix|record`,
+    /// `$MS|field`, `bhc_hir::generic_rep`); every method is `\_ -> value`,
+    /// the ones the name does not give at base's defaults. `None` for any
+    /// other constraint.
+    fn generic_metadata_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        let class = constraint.class.as_str();
+        if !matches!(class, "Datatype" | "Constructor" | "Selector") {
+            return None;
+        }
+        let Some(Ty::Con(meta)) = constraint.args.first() else {
+            return None;
+        };
+        let parts: Vec<&str> = meta.name.as_str().split('|').collect();
+        let methods = self
+            .registry
+            .lookup_class(constraint.class)?
+            .methods
+            .clone();
+        let named = |n: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(n),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let string =
+            |s: &str| core::Expr::Lit(core::Literal::String(Symbol::intern(s)), Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let flag = |i: usize| parts.get(i).is_some_and(|p| *p == "1");
+        let bool_of = |b: bool| named(if b { "True" } else { "False" });
+        let value = |method: &str| -> Option<core::Expr> {
+            Some(match (parts.first().copied()?, method) {
+                ("$MD", "datatypeName") => string(parts.get(1)?),
+                ("$MD", "moduleName") => string(parts.get(2)?),
+                ("$MD", "packageName") => string("main"),
+                ("$MD", "isNewtype") => bool_of(flag(3)),
+                ("$MC", "conName") => string(parts.get(1)?),
+                // An operator constructor without a fixity declaration is
+                // `infixl 9`, as GHC reports it.
+                ("$MC", "conFixity") if flag(2) => app(
+                    app(named("Infix"), named("LeftAssociative")),
+                    core::Expr::Lit(core::Literal::Int(9), Ty::Error, span),
+                ),
+                ("$MC", "conFixity") => named("Prefix"),
+                ("$MC", "conIsRecord") => bool_of(flag(3)),
+                ("$MS", "selName") => string(parts.get(1)?),
+                ("$MS", "selSourceUnpackedness") => named("NoSourceUnpackedness"),
+                ("$MS", "selSourceStrictness") => named("NoSourceStrictness"),
+                ("$MS", "selDecidedStrictness") => named("DecidedLazy"),
+                _ => return None,
+            })
+        };
+        let mut fields = Vec::new();
+        for m in &methods {
+            let body = value(m.as_str())?;
+            let proxy = self.fresh_var("$meta_proxy", Ty::Error, span);
+            fields.push(core::Expr::Lam(proxy, Box::new(body), span));
+        }
+        if fields.len() == 1 {
+            return fields.pop();
+        }
+        let tuple = named(&format!("({})", ",".repeat(fields.len() - 1)));
+        Some(fields.into_iter().fold(tuple, app))
     }
 
     /// Construct a dictionary expression for an instance.
@@ -1159,7 +1539,10 @@ impl<'a> DictContext<'a> {
         let constraint_dicts: Vec<core::Expr> = instance
             .instance_constraints
             .iter()
-            .filter(|c| self.registry.constraint_needs_dict_param(c.class))
+            .filter(|c| {
+                self.registry
+                    .instance_context_needs_dict_param(instance.class, c.class)
+            })
             .map(|c| {
                 let concrete = Constraint {
                     class: c.class,
@@ -1212,6 +1595,16 @@ impl<'a> DictContext<'a> {
                     })
                     .or_else(|| self.get_dictionary(&concrete, span))
                     .or_else(|| self.dict_in_scope_by_head(&concrete, span))
+                    // `Maybe` and lists have no instance declarations of the
+                    // monad family: `Alternative Maybe` for `Semigroup (Alt
+                    // Maybe a)` is written out (BHC-BRIEF-0011 step 3).
+                    .or_else(|| {
+                        if !monad_witness_enabled() {
+                            return None;
+                        }
+                        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+                        crate::builtin_dicts::value_monad_dict_with(&mut fresh, &concrete, span)
+                    })
                     .unwrap_or_else(|| {
                         crate::context::null_dict_placeholder(concrete.class, &concrete.args, span)
                     })
@@ -1281,11 +1674,38 @@ impl<'a> DictContext<'a> {
                         *method_name,
                         subst,
                     );
-                    final_fields.push(core::Expr::App(
+                    let mut applied = core::Expr::App(
                         Box::new(default_ref),
                         Box::new(core::Expr::Var(partial_dict_var.clone(), span)),
                         span,
-                    ));
+                    );
+                    // A default signature's own constraints, at this
+                    // instance's type.
+                    let extra = self
+                        .registry
+                        .default_constraints
+                        .get(&(class.name, *method_name))
+                        .cloned()
+                        .unwrap_or_default();
+                    for c in extra {
+                        let args: Vec<Ty> = c
+                            .args
+                            .iter()
+                            .map(|a| {
+                                let at_instance = self.at_instance_args(class.name, instance, a);
+                                reduce_generic_rep(self.registry, &subst.apply(&at_instance))
+                            })
+                            .collect();
+                        // Unresolvable: the default is applied without it,
+                        // as before default signatures were kept.
+                        let Some(dict) =
+                            self.get_dictionary(&Constraint::new_multi(c.class, args, span), span)
+                        else {
+                            continue;
+                        };
+                        applied = core::Expr::App(Box::new(applied), Box::new(dict), span);
+                    }
+                    final_fields.push(applied);
                 } else {
                     let error_msg = format!(
                         "No implementation for method '{}' in instance {} {}",
@@ -1379,6 +1799,24 @@ impl<'a> DictContext<'a> {
             return core::Expr::Var(var, span);
         }
         let Some(scheme) = class.method_types.get(&method) else {
+            // The builtin `Show` records no method types: its `show` in a
+            // dictionary at a ground type is typed there, or codegen's
+            // builtin had nothing to show at (`(,) show 0` for `Show Bool`,
+            // reached through a class default's superclass, printed an
+            // address).
+            if class.name.as_str() == "Show"
+                && method.as_str() == "show"
+                && matches!(var.ty, Ty::Error)
+            {
+                let head = subst.apply(&instance.instance_types[0]);
+                if head.free_vars().is_empty() {
+                    let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+                        Symbol::intern("Char"),
+                        Kind::Star,
+                    ))));
+                    var.ty = Ty::fun(head, string);
+                }
+            }
             return core::Expr::Var(var, span);
         };
         let param = scheme
@@ -1821,6 +2259,214 @@ fn missing_method_field(
             _ => {}
         }
     }
+    // `Fractional`'s class defaults (BHC-BRIEF-0011): `x / y = x * recip y`
+    // and `recip x = fromInteger 1 / x`, with `*` and `fromInteger` from the
+    // `Num` superclass field.
+    if class_name.as_str() == "Fractional" {
+        let num_field = |idx: usize| -> Option<core::Expr> {
+            let num = super_fields.first()?;
+            if matches!(num, core::Expr::Lit(..)) {
+                return None; // unresolved superclass placeholder
+            }
+            let sel = Var {
+                name: Symbol::intern(&format!("$sel_{idx}")),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            Some(core::Expr::App(
+                Box::new(core::Expr::Var(sel, span)),
+                Box::new(num.clone()),
+                span,
+            ))
+        };
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let position = |m: &str| NUM_METHODS.iter().position(|n| *n == m);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        match method_name.as_str() {
+            "/" => {
+                if let (Some(recip), Some(times)) =
+                    (method(ctx, "recip"), position("*").and_then(num_field))
+                {
+                    let x = ctx.fresh_var("$frac_x", Ty::Error, span);
+                    let y = ctx.fresh_var("$frac_y", Ty::Error, span);
+                    let body = app(
+                        app(times, core::Expr::Var(x.clone(), span)),
+                        app(recip, core::Expr::Var(y.clone(), span)),
+                    );
+                    return core::Expr::Lam(
+                        x,
+                        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                        span,
+                    );
+                }
+            }
+            "recip" => {
+                if let (Some(divide), Some(from_integer)) = (
+                    method(ctx, "/"),
+                    position("fromInteger").and_then(num_field),
+                ) {
+                    let integer = Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Integer"),
+                        bhc_types::Kind::Star,
+                    ));
+                    let one = app(
+                        from_integer,
+                        core::Expr::Lit(core::Literal::Integer(1), integer, span),
+                    );
+                    let x = ctx.fresh_var("$frac_x", Ty::Error, span);
+                    let body = app(app(divide, one), core::Expr::Var(x.clone(), span));
+                    return core::Expr::Lam(x, Box::new(body), span);
+                }
+            }
+            _ => {}
+        }
+    }
+    // `Integral`'s class defaults (BHC-BRIEF-0011): `quot`/`rem` are
+    // `quotRem`'s halves and `div`/`mod` `divMod`'s; with neither, the
+    // operation on the values' `toInteger`s, back with `fromInteger` from
+    // the `Num` dictionary inside the `Real` superclass field (the same
+    // result for a lawful instance). `quotRem`/`divMod` pair their halves.
+    if class_name.as_str() == "Integral" {
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let sel = |i: usize, d: core::Expr| app(named_var(&format!("$sel_{i}"), span), d);
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let from_integer = super_fields
+            .first()
+            .filter(|real| !matches!(real, core::Expr::Lit(..)))
+            .and_then(|real| {
+                let at = NUM_METHODS.iter().position(|n| *n == "fromInteger")?;
+                Some(sel(at, sel(0, real.clone())))
+            });
+        let x = ctx.fresh_var("$int_x", Ty::Error, span);
+        let y = ctx.fresh_var("$int_y", Ty::Error, span);
+        let (xe, ye) = (
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        // `op x y` from what the instance defines.
+        let half = |ctx: &mut DictContext, op: &str| -> Option<core::Expr> {
+            if let Some(m) = method(ctx, op) {
+                return Some(app(app(m, xe.clone()), ye.clone()));
+            }
+            let (pair, first) = match op {
+                "quot" => ("quotRem", true),
+                "rem" => ("quotRem", false),
+                "div" => ("divMod", true),
+                _ => ("divMod", false),
+            };
+            if let Some(p) = method(ctx, pair) {
+                let projection = named_var(if first { "fst" } else { "snd" }, span);
+                return Some(app(projection, app(app(p, xe.clone()), ye.clone())));
+            }
+            let to_integer = method(ctx, "toInteger")?;
+            let on = |v: &core::Expr| app(to_integer.clone(), v.clone());
+            Some(app(
+                from_integer.clone()?,
+                app(app(named_var(op, span), on(&xe)), on(&ye)),
+            ))
+        };
+        let body = match method_name.as_str() {
+            op @ ("quot" | "rem" | "div" | "mod") => half(ctx, op),
+            pair @ ("quotRem" | "divMod") => {
+                let (a, b) = if pair == "quotRem" {
+                    ("quot", "rem")
+                } else {
+                    ("div", "mod")
+                };
+                // A missing half defined by its pair would loop back here.
+                let first = if method(ctx, a).is_some() {
+                    half(ctx, a)
+                } else {
+                    None
+                };
+                let second = if method(ctx, b).is_some() {
+                    half(ctx, b)
+                } else {
+                    None
+                };
+                match (first, second) {
+                    (Some(f), Some(s)) => Some(app(app(named_var("(,)", span), f), s)),
+                    _ => {
+                        // Through `Integer`, neither half being defined.
+                        let to_integer = method(ctx, "toInteger");
+                        match (to_integer, from_integer.clone()) {
+                            (Some(t), Some(fi)) => {
+                                let on = |v: &core::Expr| app(t.clone(), v.clone());
+                                let through = |op: &str| {
+                                    app(fi.clone(), app(app(named_var(op, span), on(&xe)), on(&ye)))
+                                };
+                                Some(app(app(named_var("(,)", span), through(a)), through(b)))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            return core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span);
+        }
+    }
+    // `Num`'s class defaults, which the builtin class carries no bodies
+    // for: `x - y = x + negate y`, `negate x = fromInteger 0 - x`. A
+    // dictionary-passed `Num` (BHC-BRIEF-0011) reaches every slot, and an
+    // instance without `-` had an error closure there.
+    if class_name.as_str() == "Num" {
+        let method = |ctx: &mut DictContext, name: &str| {
+            class_methods.get(&Symbol::intern(name)).map(|&id| {
+                let r = ctx.method_reference(id, span);
+                apply_constraint_dicts(r, constraint_dicts, span)
+            })
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        match method_name.as_str() {
+            "-" => {
+                if let (Some(plus), Some(negate)) = (method(ctx, "+"), method(ctx, "negate")) {
+                    let x = ctx.fresh_var("$num_x", Ty::Error, span);
+                    let y = ctx.fresh_var("$num_y", Ty::Error, span);
+                    let body = app(
+                        app(plus, core::Expr::Var(x.clone(), span)),
+                        app(negate, core::Expr::Var(y.clone(), span)),
+                    );
+                    return core::Expr::Lam(
+                        x,
+                        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                        span,
+                    );
+                }
+            }
+            "negate" => {
+                if let (Some(minus), Some(from_integer)) =
+                    (method(ctx, "-"), method(ctx, "fromInteger"))
+                {
+                    let integer = Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern("Integer"),
+                        bhc_types::Kind::Star,
+                    ));
+                    let zero = app(
+                        from_integer,
+                        core::Expr::Lit(core::Literal::Integer(0), integer, span),
+                    );
+                    let x = ctx.fresh_var("$num_x", Ty::Error, span);
+                    let body = app(app(minus, zero), core::Expr::Var(x.clone(), span));
+                    return core::Expr::Lam(x, Box::new(body), span);
+                }
+            }
+            _ => {}
+        }
+    }
     if method_name.as_str() == "<$" {
         if let Some(&fmap_id) = class_methods.get(&Symbol::intern("fmap")) {
             let fmap_ref = ctx.method_reference(fmap_id, span);
@@ -1946,6 +2592,873 @@ fn type_name(ty: &Ty) -> String {
         Ty::List(_) => "List".to_string(),
         _ => "Unknown".to_string(),
     }
+}
+/// `ty` with each `Rep T …` replaced by `T`'s generic representation: its
+/// `Generic` instance's `Rep`, the instance head's variables replaced by
+/// `T`'s arguments (BHC-BRIEF-0010). A dictionary at `GDefault (Rep T)` is
+/// then resolved structurally.
+pub(crate) fn reduce_generic_rep(registry: &ClassRegistry, ty: &Ty) -> Ty {
+    match ty {
+        Ty::App(f, a) => {
+            if let Ty::Con(c) = f.as_ref() {
+                if c.name.as_str() == "Rep" {
+                    if let Some(rep) = generic_rep_of(registry, a) {
+                        return rep;
+                    }
+                }
+            }
+            Ty::App(
+                Box::new(reduce_generic_rep(registry, f)),
+                Box::new(reduce_generic_rep(registry, a)),
+            )
+        }
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(reduce_generic_rep(registry, a)),
+            Box::new(reduce_generic_rep(registry, b)),
+        ),
+        Ty::List(x) => Ty::List(Box::new(reduce_generic_rep(registry, x))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| reduce_generic_rep(registry, x)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The `Rep` of `t` from its `Generic` instance.
+fn generic_rep_of(registry: &ClassRegistry, t: &Ty) -> Option<Ty> {
+    let rep = Symbol::intern("Rep");
+    for inst in registry.instances.get(&Symbol::intern("Generic"))? {
+        let (Some(rhs), Some(head)) =
+            (inst.assoc_type_impls.get(&rep), inst.instance_types.first())
+        else {
+            continue;
+        };
+        let mut binds: FxHashMap<u32, Ty> = FxHashMap::default();
+        if match_head(head, t, &mut binds) {
+            return Some(substitute_vars(rhs, &binds));
+        }
+    }
+    None
+}
+
+/// Whether `pattern` (an instance head, its variables binding) matches `ty`.
+fn match_head(pattern: &Ty, ty: &Ty, binds: &mut FxHashMap<u32, Ty>) -> bool {
+    match (pattern, ty) {
+        (Ty::Var(v), t) => {
+            if let Some(bound) = binds.get(&v.id) {
+                return bound == t;
+            }
+            binds.insert(v.id, t.clone());
+            true
+        }
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+            match_head(f1, f2, binds) && match_head(a1, a2, binds)
+        }
+        (Ty::List(a), Ty::List(b)) => match_head(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| match_head(x, y, binds))
+        }
+        _ => false,
+    }
+}
+
+/// `ty` with variables replaced by their bindings.
+fn substitute_vars(ty: &Ty, binds: &FxHashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Var(v) => binds.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(substitute_vars(f, binds)),
+            Box::new(substitute_vars(a, binds)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(substitute_vars(a, binds)),
+            Box::new(substitute_vars(b, binds)),
+        ),
+        Ty::List(x) => Ty::List(Box::new(substitute_vars(x, binds))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| substitute_vars(x, binds)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Whether `Show` is dictionary-passed at type variables (BHC-BRIEF-0011):
+/// under the closure IO model.
+pub(crate) fn builtin_show_dicts_enabled() -> bool {
+    bhc_types::io_closure_mode()
+}
+
+/// Whether a `Num` constraint on a type variable is dictionary-passed: see
+/// [`bhc_types::num_dicts_enabled`].
+pub(crate) fn num_dicts_enabled() -> bool {
+    bhc_types::num_dicts_enabled()
+}
+
+/// The `Num` class's methods, in the class registry's (and so the
+/// dictionary's) order.
+pub(crate) const NUM_METHODS: &[&str] = &["+", "-", "*", "negate", "abs", "signum", "fromInteger"];
+
+/// The builtin numeric types a `Num` dictionary is written out for: each
+/// method is the type-directed operation at that type, which codegen
+/// chooses from the operator's and the operands' types.
+pub(crate) fn builtin_num_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(
+        c.name.as_str(),
+        "Int" | "Integer" | "Double" | "Float" | "Word"
+            | "Int8" | "Int16" | "Int32" | "Int64"
+            | "Word8" | "Word16" | "Word32" | "Word64"
+    ))
+}
+
+/// The `Num` dictionary of a builtin numeric type `t`: a tuple of the
+/// methods in [`NUM_METHODS`] order, each a lambda over typed binders around
+/// the builtin operator typed at `t` (`\(x :: t) (y :: t) -> x + y`).
+pub(crate) fn builtin_num_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let integer = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Integer"),
+        bhc_types::Kind::Star,
+    ));
+    let op = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    // A method's argument can arrive as a thunk (an argument passed lazily to
+    // the dictionary's method, such as a recursive call's result), and the
+    // builtin operator takes evaluated operands: each is forced first,
+    // `(\\x' -> …) $! x`. (A `case` with only a default alternative binds
+    // without forcing.)
+    // Only an `Integer` is a heap object that can be a thunk; the machine
+    // numbers travel as evaluated immediates, which `$!` cannot force.
+    let heap = matches!(t, Ty::Con(c) if c.name.as_str() == "Integer");
+    let forced = |x: &Var, v: Var, rhs: core::Expr| {
+        if !heap && !matches!(v.ty, Ty::Con(ref c) if c.name.as_str() == "Integer") {
+            return core::Expr::App(
+                Box::new(core::Expr::Lam(v, Box::new(rhs), span)),
+                Box::new(core::Expr::Var(x.clone(), span)),
+                span,
+            );
+        }
+        app(
+            app(
+                named_var("$!", span),
+                core::Expr::Lam(v, Box::new(rhs), span),
+            ),
+            core::Expr::Var(x.clone(), span),
+        )
+    };
+    let mut fields = Vec::new();
+    for m in NUM_METHODS {
+        let field = match *m {
+            "+" | "-" | "*" => {
+                let x = fresh("$num_x", Ty::Error);
+                let y = fresh("$num_y", Ty::Error);
+                let xv = fresh("$num_v", t.clone());
+                let yv = fresh("$num_v", t.clone());
+                let call = app(
+                    app(
+                        op(m, Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()))),
+                        core::Expr::Var(xv.clone(), span),
+                    ),
+                    core::Expr::Var(yv.clone(), span),
+                );
+                let body = forced(&x, xv, forced(&y, yv, call));
+                core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span)
+            }
+            "fromInteger" => {
+                let n = fresh("$num_n", Ty::Error);
+                let nv = fresh("$num_v", integer.clone());
+                let call = app(
+                    op(m, Ty::fun(integer.clone(), t.clone())),
+                    core::Expr::Var(nv.clone(), span),
+                );
+                core::Expr::Lam(n.clone(), Box::new(forced(&n, nv, call)), span)
+            }
+            _ => {
+                let x = fresh("$num_x", Ty::Error);
+                let xv = fresh("$num_v", t.clone());
+                let call = app(
+                    op(m, Ty::fun(t.clone(), t.clone())),
+                    core::Expr::Var(xv.clone(), span),
+                );
+                core::Expr::Lam(x.clone(), Box::new(forced(&x, xv, call)), span)
+            }
+        };
+        fields.push(field);
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    fields.into_iter().fold(tuple, app)
+}
+
+/// The `Fractional` class's own methods, in the dictionary's order (after
+/// its `Num` superclass dictionary).
+pub(crate) const FRACTIONAL_METHODS: &[&str] = &["/", "recip", "fromRational"];
+
+/// The builtin types a `Fractional` dictionary is written out for.
+pub(crate) fn builtin_fractional_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(c.name.as_str(), "Double" | "Float"))
+}
+
+/// The `Fractional` dictionary of a builtin fractional type `t`
+/// (BHC-BRIEF-0011): its `Num` dictionary, then `/`, `recip` and
+/// `fromRational`, each the builtin operation typed at `t`.
+pub(crate) fn builtin_fractional_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let rational = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Rational"),
+        bhc_types::Kind::Star,
+    ));
+    let op = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    // The machine numbers travel evaluated (see `builtin_num_dict`); a
+    // `Rational` is a heap object, forced before the conversion.
+    let bind = |x: &Var, v: Var, rhs: core::Expr| {
+        core::Expr::App(
+            Box::new(core::Expr::Lam(v, Box::new(rhs), span)),
+            Box::new(core::Expr::Var(x.clone(), span)),
+            span,
+        )
+    };
+    let mut fields = vec![builtin_num_dict(t, fresh, span)];
+    for m in FRACTIONAL_METHODS {
+        let field = match *m {
+            "/" => {
+                let x = fresh("$frac_x", Ty::Error);
+                let y = fresh("$frac_y", Ty::Error);
+                let xv = fresh("$frac_v", t.clone());
+                let yv = fresh("$frac_v", t.clone());
+                let call = app(
+                    app(
+                        op("/", Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()))),
+                        core::Expr::Var(xv.clone(), span),
+                    ),
+                    core::Expr::Var(yv.clone(), span),
+                );
+                let body = bind(&x, xv, bind(&y, yv, call));
+                core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(body), span)), span)
+            }
+            "recip" => {
+                let x = fresh("$frac_x", Ty::Error);
+                let xv = fresh("$frac_v", t.clone());
+                let call = app(
+                    op("recip", Ty::fun(t.clone(), t.clone())),
+                    core::Expr::Var(xv.clone(), span),
+                );
+                core::Expr::Lam(x.clone(), Box::new(bind(&x, xv, call)), span)
+            }
+            _ => {
+                let r = fresh("$frac_r", Ty::Error);
+                let rv = fresh("$frac_v", rational.clone());
+                let call = app(
+                    op("fromRational", Ty::fun(rational.clone(), t.clone())),
+                    core::Expr::Var(rv.clone(), span),
+                );
+                let body = app(
+                    app(
+                        named_var("$!", span),
+                        core::Expr::Lam(rv, Box::new(call), span),
+                    ),
+                    core::Expr::Var(r.clone(), span),
+                );
+                core::Expr::Lam(r, Box::new(body), span)
+            }
+        };
+        fields.push(field);
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    fields.into_iter().fold(tuple, app)
+}
+
+/// The `Real` class's own method, after its `Num` and `Ord` superclass
+/// dictionaries.
+pub(crate) const REAL_METHODS: &[&str] = &["toRational"];
+
+/// The `Integral` class's own methods, in the dictionary's order (after its
+/// `Real` superclass dictionary). `Enum`, its other superclass, is not
+/// dictionary-passed and has no field.
+pub(crate) const INTEGRAL_METHODS: &[&str] = &[
+    "quot",
+    "rem",
+    "div",
+    "mod",
+    "quotRem",
+    "divMod",
+    "toInteger",
+];
+
+/// The builtin types an `Integral` dictionary is written out for.
+pub(crate) fn builtin_integral_type(ty: &Ty) -> bool {
+    builtin_num_type(ty) && !builtin_fractional_type(ty)
+}
+
+/// A unary or binary builtin operation `name` of type `ty`, as a lambda over
+/// its `arity` arguments, each bound evaluated first: with `$!` for an
+/// `Integer` (a heap object that can be a thunk), by application for the
+/// machine numbers, which travel evaluated (see `builtin_num_dict`).
+fn builtin_typed_op(
+    name: &str,
+    t: &Ty,
+    ty: Ty,
+    arity: usize,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> core::Expr {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let heap = matches!(t, Ty::Con(c) if c.name.as_str() == "Integer");
+    let params: Vec<(Var, Var)> = (0..arity)
+        .map(|_| (fresh("$int_x", Ty::Error), fresh("$int_v", t.clone())))
+        .collect();
+    let op = core::Expr::Var(
+        Var {
+            name: Symbol::intern(name),
+            id: VarId::new(0),
+            ty,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    let mut body = params
+        .iter()
+        .fold(op, |f, (_, v)| app(f, core::Expr::Var(v.clone(), span)));
+    for (x, v) in params.iter().rev() {
+        let lam = core::Expr::Lam(v.clone(), Box::new(body), span);
+        body = if heap {
+            app(
+                app(named_var("$!", span), lam),
+                core::Expr::Var(x.clone(), span),
+            )
+        } else {
+            app(lam, core::Expr::Var(x.clone(), span))
+        };
+    }
+    params
+        .into_iter()
+        .rev()
+        .fold(body, |b, (x, _)| core::Expr::Lam(x, Box::new(b), span))
+}
+
+/// The `Real` dictionary of a builtin numeric type `t` (BHC-BRIEF-0011): its
+/// `Num` dictionary, its descriptor-backed `Ord` dictionary, and
+/// `toRational` typed at `t`.
+pub(crate) fn builtin_real_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let rational = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Rational"),
+        bhc_types::Kind::Star,
+    ));
+    let num = builtin_num_dict(t, fresh, span);
+    let ord = desc_dict_expr(
+        "Ord",
+        type_desc_of(t.clone(), span),
+        &mut |n| fresh(n, Ty::Error),
+        span,
+    )?;
+    let to_rational = builtin_typed_op(
+        "toRational",
+        t,
+        Ty::fun(t.clone(), rational),
+        1,
+        fresh,
+        span,
+    );
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    Some(
+        [num, ord, to_rational]
+            .into_iter()
+            .fold(named_var("(,,)", span), app),
+    )
+}
+
+/// The `Integral` dictionary of a builtin integral type `t`
+/// (BHC-BRIEF-0011): its `Real` dictionary, then [`INTEGRAL_METHODS`], each
+/// the builtin operation typed at `t`.
+pub(crate) fn builtin_integral_dict(
+    t: &Ty,
+    fresh: &mut dyn FnMut(&str, Ty) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let integer = Ty::Con(bhc_types::TyCon::new(
+        Symbol::intern("Integer"),
+        bhc_types::Kind::Star,
+    ));
+    let mut fields = vec![builtin_real_dict(t, fresh, span)?];
+    let binary = Ty::fun(t.clone(), Ty::fun(t.clone(), t.clone()));
+    let pair = Ty::fun(
+        t.clone(),
+        Ty::fun(t.clone(), Ty::Tuple(vec![t.clone(), t.clone()])),
+    );
+    for m in INTEGRAL_METHODS {
+        fields.push(match *m {
+            "quotRem" | "divMod" => builtin_typed_op(m, t, pair.clone(), 2, fresh, span),
+            "toInteger" => {
+                builtin_typed_op(m, t, Ty::fun(t.clone(), integer.clone()), 1, fresh, span)
+            }
+            _ => builtin_typed_op(m, t, binary.clone(), 2, fresh, span),
+        });
+    }
+    let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    Some(fields.into_iter().fold(tuple, app))
+}
+
+/// The fields of a descriptor-backed `Show` dictionary (BHC-BRIEF-0011), in
+/// order: the class's methods, then the descriptor itself.
+pub(crate) const SHOW_DICT_METHODS: &[&str] = &["showsPrec", "show", "showList", "$desc"];
+
+fn named_var(name: &str, span: Span) -> core::Expr {
+    core::Expr::Var(
+        Var {
+            name: Symbol::intern(name),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        },
+        span,
+    )
+}
+
+/// A value of type `ty` for codegen's descriptor building: unit, cast.
+fn type_carrier(ty: Ty, span: Span) -> core::Expr {
+    core::Expr::Cast(
+        Box::new(named_var("()", span)),
+        core::Coercion {
+            source_ty: Ty::unit(),
+            result_ty: ty,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    )
+}
+
+/// `ty`'s static descriptor as a value (`ty` has no type variables).
+pub(crate) fn type_desc_of(ty: Ty, span: Span) -> core::Expr {
+    core::Expr::App(
+        Box::new(named_var("$type_desc", span)),
+        Box::new(type_carrier(ty, span)),
+        span,
+    )
+}
+
+/// `ty` with each of `vars` replaced by `$targ<position>`.
+pub(crate) fn mark_vars(ty: &Ty, vars: &[TyVar]) -> Ty {
+    match ty {
+        Ty::Var(v) => match vars.iter().position(|w| w.id == v.id) {
+            Some(i) => Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern(&format!("$targ{i}")),
+                bhc_types::Kind::Star,
+            )),
+            None => ty.clone(),
+        },
+        Ty::App(f, a) => Ty::App(Box::new(mark_vars(f, vars)), Box::new(mark_vars(a, vars))),
+        Ty::Fun(a, b) => Ty::Fun(Box::new(mark_vars(a, vars)), Box::new(mark_vars(b, vars))),
+        Ty::List(x) => Ty::List(Box::new(mark_vars(x, vars))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| mark_vars(x, vars)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The descriptor of a template type (its variables marked `$targ<i>`)
+/// filled at run time from `descs` (at most four).
+pub(crate) fn desc_resolve(marked: Ty, descs: Vec<core::Expr>, span: Span) -> core::Expr {
+    let prim = format!("$desc_resolve_{}", descs.len());
+    let mut e = core::Expr::App(
+        Box::new(named_var(&prim, span)),
+        Box::new(type_carrier(marked, span)),
+        span,
+    );
+    for d in descs {
+        e = core::Expr::App(Box::new(e), Box::new(d), span);
+    }
+    e
+}
+
+/// A descriptor-backed `Show` dictionary (BHC-BRIEF-0011) for the type
+/// `desc` describes: `showsPrec`, `show` and `showList` show by the
+/// descriptor through the RTS; `$desc` is the descriptor.
+pub(crate) fn show_dict_expr(
+    desc: core::Expr,
+    fresh: &mut dyn FnMut(&str) -> Var,
+    span: Span,
+) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+    let dv = fresh("$show_desc");
+    let list_desc = desc_resolve(
+        Ty::List(Box::new(Ty::Con(bhc_types::TyCon::new(
+            Symbol::intern("$targ0"),
+            bhc_types::Kind::Star,
+        )))),
+        vec![v(&dv)],
+        span,
+    );
+    // showsPrec d x s = $shows_prec_desc desc d x ++ s
+    let (d, x, s1) = (fresh("$sp_d"), fresh("$sp_x"), fresh("$sp_s"));
+    let shows_prec = core::Expr::Lam(
+        d.clone(),
+        Box::new(core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(
+                s1.clone(),
+                Box::new(app(
+                    app(
+                        named_var("++", span),
+                        app(
+                            app(app(named_var("$shows_prec_desc", span), v(&dv)), v(&d)),
+                            v(&x),
+                        ),
+                    ),
+                    v(&s1),
+                )),
+                span,
+            )),
+            span,
+        )),
+        span,
+    );
+    // show x = $show_desc desc x
+    let y = fresh("$sh_x");
+    let show = core::Expr::Lam(
+        y.clone(),
+        Box::new(app(app(named_var("$show_desc", span), v(&dv)), v(&y))),
+        span,
+    );
+    // showList xs s = $show_desc [desc] xs ++ s
+    let (xs, s2) = (fresh("$sl_xs"), fresh("$sl_s"));
+    let show_list = core::Expr::Lam(
+        xs.clone(),
+        Box::new(core::Expr::Lam(
+            s2.clone(),
+            Box::new(app(
+                app(
+                    named_var("++", span),
+                    app(app(named_var("$show_desc", span), list_desc), v(&xs)),
+                ),
+                v(&s2),
+            )),
+            span,
+        )),
+        span,
+    );
+    let tuple = app(
+        app(
+            app(app(named_var("(,,,)", span), shows_prec), show),
+            show_list,
+        ),
+        v(&dv),
+    );
+    core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(desc))),
+        Box::new(tuple),
+        span,
+    )
+}
+
+/// The fields of a `Read` dictionary (BHC-BRIEF-0011): `readsPrec` at the
+/// dictionary's type, padded to a pair as every one-method dictionary is.
+pub(crate) const READ_DICT_METHODS: &[&str] = &["readsPrec"];
+
+/// A `Read` dictionary whose `readsPrec` is `reads_prec`.
+pub(crate) fn read_dict_expr(reads_prec: core::Expr, span: Span) -> core::Expr {
+    make_dict(vec![reads_prec], span)
+}
+
+/// The classes whose dictionaries are descriptor-backed (BHC-BRIEF-0011).
+pub(crate) fn is_desc_dict_class(class: &str) -> bool {
+    matches!(class, "Show" | "Eq" | "Ord")
+}
+
+/// The fields of a descriptor-backed `Eq` dictionary: its methods, then the
+/// descriptor.
+pub(crate) const EQ_DICT_METHODS: &[&str] = &["==", "/=", "$desc"];
+
+/// The methods of a descriptor-backed `Ord` dictionary (after its `Eq`
+/// superclass dictionary), then the descriptor.
+pub(crate) const ORD_DICT_METHODS: &[&str] =
+    &["compare", "<", "<=", ">", ">=", "min", "max", "$desc"];
+
+/// The descriptor-backed dictionary of `class` (`Show`, `Eq`, `Ord`) for the
+/// type `desc` describes.
+pub(crate) fn desc_dict_expr(
+    class: &str,
+    desc: core::Expr,
+    fresh: &mut dyn FnMut(&str) -> Var,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    match class {
+        "Show" => Some(show_dict_expr(desc, fresh, span)),
+        "Eq" => {
+            let dv = fresh("$eq_desc");
+            let body = eq_dict_fields(&dv, fresh, span);
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(desc))),
+                Box::new(body),
+                span,
+            ))
+        }
+        "Ord" => {
+            let dv = fresh("$ord_desc");
+            let eq = eq_dict_fields(&dv, fresh, span);
+            let v = |x: &Var| core::Expr::Var(x.clone(), span);
+            let binary = |fresh: &mut dyn FnMut(&str) -> Var, prim: &str| {
+                let (a, b) = (fresh("$o_a"), fresh("$o_b"));
+                core::Expr::Lam(
+                    a.clone(),
+                    Box::new(core::Expr::Lam(
+                        b.clone(),
+                        Box::new(app(app(app(named_var(prim, span), v(&dv)), v(&a)), v(&b))),
+                        span,
+                    )),
+                    span,
+                )
+            };
+            // min a b = if a <= b then a else b; max a b = if a <= b then b else a
+            let pick = |fresh: &mut dyn FnMut(&str) -> Var, first_if_le: bool| {
+                let (a, b) = (fresh("$m_a"), fresh("$m_b"));
+                let cond = app(app(app(named_var("$le_desc", span), v(&dv)), v(&a)), v(&b));
+                let (yes, no) = if first_if_le {
+                    (v(&a), v(&b))
+                } else {
+                    (v(&b), v(&a))
+                };
+                let bool_con = |name: &str, tag: u32| {
+                    core::AltCon::DataCon(core::DataCon {
+                        name: Symbol::intern(name),
+                        ty_con: bhc_types::TyCon::new(
+                            Symbol::intern("Bool"),
+                            bhc_types::Kind::Star,
+                        ),
+                        tag,
+                        arity: 0,
+                    })
+                };
+                let case = core::Expr::Case(
+                    Box::new(cond),
+                    vec![
+                        core::Alt {
+                            con: bool_con("True", 1),
+                            binders: vec![],
+                            rhs: yes,
+                        },
+                        core::Alt {
+                            con: bool_con("False", 0),
+                            binders: vec![],
+                            rhs: no,
+                        },
+                    ],
+                    Ty::Error,
+                    span,
+                );
+                core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(case), span)), span)
+            };
+            let fields = vec![
+                eq,
+                binary(fresh, "$compare_desc"),
+                binary(fresh, "$lt_desc"),
+                binary(fresh, "$le_desc"),
+                binary(fresh, "$gt_desc"),
+                binary(fresh, "$ge_desc"),
+                pick(fresh, true),
+                pick(fresh, false),
+                v(&dv),
+            ];
+            let tuple = named_var(&format!("({})", ",".repeat(fields.len() - 1)), span);
+            let body = fields.into_iter().fold(tuple, app);
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(desc))),
+                Box::new(body),
+                span,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `(==, /=, $desc)` over the descriptor bound to `dv`.
+fn eq_dict_fields(dv: &Var, fresh: &mut dyn FnMut(&str) -> Var, span: Span) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+    let (a, b) = (fresh("$e_a"), fresh("$e_b"));
+    let eq = core::Expr::Lam(
+        a.clone(),
+        Box::new(core::Expr::Lam(
+            b.clone(),
+            Box::new(app(
+                app(app(named_var("$eq_desc", span), v(dv)), v(&a)),
+                v(&b),
+            )),
+            span,
+        )),
+        span,
+    );
+    let (c, d) = (fresh("$e_c"), fresh("$e_d"));
+    let ne = core::Expr::Lam(
+        c.clone(),
+        Box::new(core::Expr::Lam(
+            d.clone(),
+            Box::new(app(
+                named_var("not", span),
+                app(app(app(named_var("$eq_desc", span), v(dv)), v(&c)), v(&d)),
+            )),
+            span,
+        )),
+        span,
+    );
+    app(app(app(named_var("(,,)", span), eq), ne), v(dv))
+}
+
+/// A type's runtime representation, a `Typeable` dictionary (#185): an
+/// `Int` hash of its structure, a type constructor's being an FNV-1a hash of
+/// its bare name and an application's a mix of its function's and its
+/// argument's. Known at compile time for a type without variables; a type
+/// variable's comes from its `Typeable` dictionary in scope.
+pub(crate) enum TypeRep {
+    /// Known now.
+    Static(i64),
+    /// Computed at run time.
+    Dynamic(core::Expr),
+}
+
+impl TypeRep {
+    /// The representation as a Core `Int` expression.
+    pub(crate) fn into_expr(self, span: Span) -> core::Expr {
+        match self {
+            Self::Static(n) => int_lit(n, span),
+            Self::Dynamic(e) => e,
+        }
+    }
+}
+
+/// The multiplier mixing a function's representation into an application's.
+pub(crate) const TYPEREP_MIX: i64 = 1_000_003;
+
+fn int_lit(n: i64, span: Span) -> core::Expr {
+    core::Expr::Lit(
+        core::Literal::Int(n),
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        span,
+    )
+}
+
+fn typerep_con(name: &str) -> TypeRep {
+    let name = name.rsplit('.').next().unwrap_or(name);
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    TypeRep::Static(i64::from(hash))
+}
+
+fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
+    match (f, x) {
+        (TypeRep::Static(a), TypeRep::Static(b)) => {
+            TypeRep::Static(a.wrapping_mul(TYPEREP_MIX).wrapping_add(b))
+        }
+        (f, x) => {
+            let var = |n: &str| {
+                core::Expr::Var(
+                    Var {
+                        name: Symbol::intern(n),
+                        id: VarId::new(0),
+                        ty: Ty::Error,
+                        checked_ty: Ty::Error,
+                    },
+                    span,
+                )
+            };
+            let app =
+                |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+            // `f * TYPEREP_MIX + x` on words (`$typerep_app`): the arithmetic
+            // builtins would be retyped by numeric specialization.
+            TypeRep::Dynamic(app(
+                app(var("$typerep_app"), f.into_expr(span)),
+                x.into_expr(span),
+            ))
+        }
+    }
+}
+
+/// The representation of `ty` ([`TypeRep`]), with the `Typeable`
+/// dictionaries in `scope` for its variables. `None` when a variable has
+/// none.
+pub(crate) fn typeable_rep(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Option<TypeRep> {
+    Some(match ty {
+        Ty::Con(c) => match c.name.as_str() {
+            "String" => typerep_app(typerep_con("[]"), typerep_con("Char"), span),
+            name => typerep_con(name),
+        },
+        Ty::App(f, x) => typerep_app(
+            typeable_rep(f, scope, span)?,
+            typeable_rep(x, scope, span)?,
+            span,
+        ),
+        Ty::List(e) => typerep_app(typerep_con("[]"), typeable_rep(e, scope, span)?, span),
+        Ty::Fun(a, b) => {
+            let f = typerep_app(typerep_con("->"), typeable_rep(a, scope, span)?, span);
+            typerep_app(f, typeable_rep(b, scope, span)?, span)
+        }
+        Ty::Tuple(ts) => {
+            let con = if ts.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({})", ",".repeat(ts.len() - 1))
+            };
+            let mut rep = typerep_con(&con);
+            for t in ts {
+                rep = typerep_app(rep, typeable_rep(t, scope, span)?, span);
+            }
+            rep
+        }
+        Ty::Var(v) => {
+            let typeable = Symbol::intern("Typeable");
+            let mut candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
+            let by_var = candidates
+                .clone()
+                .find(|(_, args, _)| matches!(args.first(), Some(Ty::Var(w)) if w.id == v.id));
+            let (_, _, dict) = match by_var {
+                Some(found) => found,
+                // One `Typeable` dictionary recorded without its type: that one.
+                None => {
+                    let only = candidates.next()?;
+                    if candidates.next().is_some() || !only.1.is_empty() {
+                        return None;
+                    }
+                    only
+                }
+            };
+            TypeRep::Dynamic(core::Expr::Var(dict.clone(), span))
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

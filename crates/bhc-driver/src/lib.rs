@@ -46,6 +46,7 @@
 
 mod cpp;
 mod report;
+mod type_identity;
 
 pub use report::ComprehensiveKernelReport;
 
@@ -55,7 +56,7 @@ pub use bhc_codegen::set_allow_stubs;
 use bhc_ast::Module as AstModule;
 use bhc_codegen::{
     llvm::{
-        lower_core_module, lower_core_module_multimodule_with_constructors,
+        ffi_c_signature, lower_core_module, lower_core_module_multimodule_with_constructors,
         shadows_codegen_builtin, CompiledSymbol, ConstructorMeta, LlvmBackend, LlvmModuleExt,
     },
     CodegenConfig, CodegenOutputType,
@@ -127,7 +128,7 @@ pub enum CompileError {
         /// Number of type errors.
         count: usize,
         /// Module info with exports (available because HIR parsed/lowered successfully).
-        info: CompiledModuleInfo,
+        info: Box<CompiledModuleInfo>,
     },
 
     /// HIR to Core lowering failed.
@@ -309,6 +310,10 @@ pub struct CompiledModuleInfo {
     /// fields, so an importer can pack an OverloadedStrings literal in an
     /// imported `Text` field.
     pub con_field_types: FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Ty>>,
+    /// The existential contexts of this module's constructors whose
+    /// classes are passed as dictionaries, by constructor name: an importer
+    /// builds one with those dictionaries first (`Handler`).
+    pub con_existentials: FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Constraint>>,
     /// The module's interface, as `-c` would write it to its `.bhi`: whole-
     /// program builds register its classes and instances for later modules
     /// the way separate compilation reads them from disk.
@@ -318,6 +323,13 @@ pub struct CompiledModuleInfo {
     /// `Control.Monad.State.Class.modify`, because another module defines a
     /// `modify` too. An importer must refer to that same definition.
     pub reexport_core_names: FxHashMap<bhc_intern::Symbol, bhc_intern::Symbol>,
+    /// The module that defines each RE-exported value, where known. A
+    /// re-exporter compiled before a second module defining the same name
+    /// (bhc's `GHC.Read.Prec` re-exports ReadPrec's `prec` and is compiled
+    /// before `GHC.Generics` defines its own) records no qualified Core name;
+    /// an importer that sees the name defined twice qualifies it by this
+    /// module instead of leaving the bare name to the wrong definition.
+    pub reexport_origins: FxHashMap<bhc_intern::Symbol, String>,
 }
 
 /// Accumulates compilation artifacts across modules during multi-module compilation.
@@ -343,6 +355,13 @@ thread_local! {
     /// `FileId(0)`, and spans are byte offsets into that text.
     static PARSED_SOURCE: std::cell::RefCell<Option<(String, String, String)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// The files whose parser warnings were already reported: a module can
+    /// be parsed more than once (dependency discovery, then compilation).
+    static PARSE_WARNED_FILES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 thread_local! {
@@ -411,6 +430,9 @@ fn report_diagnostics(module: &str, diagnostics: &[bhc_diagnostics::Diagnostic],
         }
     }
 }
+
+/// The checker's types saved with imported bodies, by binding name.
+type ImportedTypes = FxHashMap<String, std::sync::Arc<bhc_core::numeric_specialize::ModuleTypes>>;
 
 /// Warnings shown unless a flag turns them off: what bhc printed before
 /// warnings had flags.
@@ -582,6 +604,8 @@ pub struct Compiler {
     /// this compiler, by module name — the in-memory counterpart of the `.bhc`
     /// files, so a whole-program build can monomorphize across its modules.
     core_sidecars: std::sync::Mutex<FxHashMap<String, Vec<u8>>>,
+    /// Renames of same-named types, by source path (see [`type_identity`]).
+    type_renames: std::sync::Mutex<FxHashMap<Utf8PathBuf, type_identity::ModuleRenames>>,
 }
 
 /// A class method's declared scheme restricted to its OWN constraints (the
@@ -659,6 +683,7 @@ fn add_newtype_reps(
                 is_newtype: true,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types,
             },
         );
@@ -681,6 +706,7 @@ impl Compiler {
             session,
             callbacks: Arc::new(NoopCallbacks),
             core_sidecars: std::sync::Mutex::new(FxHashMap::default()),
+            type_renames: std::sync::Mutex::new(FxHashMap::default()),
         })
     }
 
@@ -837,6 +863,13 @@ impl Compiler {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_string(), *v))
                 .collect();
+            bhc_interface::generate::set_bypassed_qualified_types(
+                lower_ctx
+                    .bypassed_qualified_types
+                    .iter()
+                    .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                    .collect(),
+            );
             let iface = bhc_interface::generate::generate_interface(
                 &module_name,
                 &ast,
@@ -901,17 +934,37 @@ impl Compiler {
                 let sym = Symbol::intern(name);
                 let by_name = lower_ctx.lookup_constructor(sym);
                 let recorded = lower_ctx.interface_constructor_ids.get(i).copied();
+                // An existential constructor's dictionary fields, as its own
+                // module lays it out (`Control.Exception`'s `Handler`): the
+                // constraints of classes passed as dictionaries, first.
+                let existential: Vec<bhc_types::Constraint> = lower_ctx
+                    .interface_constructor_existentials
+                    .get(i)
+                    .map(|cs| {
+                        cs.iter()
+                            .filter(|c| {
+                                !bhc_hir_to_core::dictionary::is_builtin_class_name(
+                                    c.class.as_str(),
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                #[allow(clippy::cast_possible_truncation)]
+                let dict_count = existential.len() as u32;
                 let info = |def_id| bhc_hir_to_core::ConstructorInfo {
                     name: sym,
                     type_name: type_name.as_ref().map_or(sym, |t| Symbol::intern(t)),
                     tag: *tag,
-                    arity: *arity,
+                    arity: *arity + dict_count,
                     field_names: lower_ctx
                         .get_constructor_field_names(def_id)
                         .unwrap_or_default(),
                     is_newtype: *is_newtype,
-                    existential_dict_count: 0,
-                    existential_classes: vec![],
+                    existential_dict_count: dict_count,
+                    existential_classes: existential.iter().map(|c| c.class).collect(),
+                    existential_context: existential.clone(),
                     field_types: field_types.clone(),
                 };
                 if let Some(def_id) = recorded {
@@ -954,8 +1007,11 @@ impl Compiler {
             // Instance-method implementations are Core binds named
             // `$instance_{method}_{TypeEnc}` — record them (name + arity)
             // so consumers can declare externs for imported instances.
+            // Derived methods (`$derived_show_T_N`) likewise: codegen finds a
+            // type's by these names, and `==`, `print` or an enumeration of a
+            // type imported under `-c` went by its payload or its address.
             for (name, arity) in &arities {
-                if name.starts_with("$instance_") {
+                if name.starts_with("$instance_") || name.starts_with("$derived_") {
                     iface
                         .instance_methods
                         .push(bhc_interface::InstanceMethodImpl {
@@ -1002,8 +1058,31 @@ impl Compiler {
             .on_phase_start(CompilePhase::Codegen, &unit.module_name);
         let mut seen_symbols = FxHashSet::default();
         let mut imported_symbols: Vec<CompiledSymbol> = Vec::new();
+        // Codegen keys derived methods by the bare type name. Where two modules
+        // have a type of one name (pandoc's two `Cell`s), neither's methods are
+        // declared: one type's would run on the other's values.
+        let derived_type = |name: &str| -> Option<String> {
+            let rest = name.strip_prefix("$derived_")?;
+            let (_, ty) = rest.split_once('_')?;
+            let (ty, counter) = ty.rsplit_once('_')?;
+            counter
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| ty.to_string())
+        };
+        let mut type_owners: FxHashMap<String, FxHashSet<&str>> = FxHashMap::default();
+        for (name, origin, _) in &lower_ctx.interface_symbols {
+            if let Some(ty) = derived_type(name.as_str()) {
+                type_owners.entry(ty).or_default().insert(origin.as_str());
+            }
+        }
+        let ambiguous = |name: &str| {
+            derived_type(name)
+                .and_then(|ty| type_owners.get(&ty))
+                .is_some_and(|owners| owners.len() > 1)
+        };
         for (name, origin, arity) in &lower_ctx.interface_symbols {
-            if seen_symbols.insert(*name) {
+            if !ambiguous(name.as_str()) && seen_symbols.insert(*name) {
                 // A name the loader already qualified (two interfaces export
                 // it) is its own LLVM symbol; qualifying again would produce
                 // `Mod.Mod.name`.
@@ -1095,6 +1174,13 @@ impl Compiler {
         } else {
             Utf8PathBuf::from(object_path.to_str().unwrap_or_default())
         };
+
+        // The C wrappers of its `capi` imports, beside the object: hx links
+        // and archives every object of a build directory.
+        if !lower_ctx.capi_stubs.is_empty() {
+            let capi_object = final_object_path.with_extension("capi.o");
+            compile_capi_stubs(&lower_ctx.capi_stubs, &unit.path, &capi_object)?;
+        }
 
         info!(module = %unit.module_name, object = %final_object_path, "module compilation complete");
 
@@ -1438,7 +1524,17 @@ impl Compiler {
         {
             self.callbacks
                 .on_phase_start(CompilePhase::Link, &unit.module_name);
-            self.link(std::slice::from_ref(&object_path), &output_path)?;
+            let mut objects = vec![object_path.clone()];
+            // The C wrappers of the program's `capi` imports.
+            if !lower_ctx.capi_stubs.is_empty() {
+                let capi_object = Utf8PathBuf::from_path_buf(object_path.with_extension("capi.o"))
+                    .map_err(|p| {
+                        CompileError::CodegenError(format!("non-UTF-8 path {}", p.display()))
+                    })?;
+                compile_capi_stubs(&lower_ctx.capi_stubs, &unit.path, &capi_object)?;
+                objects.push(capi_object.into_std_path_buf());
+            }
+            self.link(&objects, &output_path)?;
             self.callbacks
                 .on_phase_complete(CompilePhase::Link, &unit.module_name);
         } else {
@@ -1480,6 +1576,9 @@ impl Compiler {
             debug!(module = %unit.module_name, "running CPP preprocessor");
             let config = cpp::default_cpp_config(&self.session.options);
             let mut preprocessor = cpp::CppPreprocessor::new(config);
+            if let Some(dir) = unit.path.parent() {
+                preprocessor = preprocessor.with_include_dir(dir.as_std_path());
+            }
             preprocessor
                 .preprocess(&unit.source)
                 .map_err(|e| CompileError::Other(e.to_string()))?
@@ -1487,7 +1586,20 @@ impl Compiler {
             unit.source.clone()
         };
 
-        let (maybe_module, diagnostics) = bhc_parser::parse_module(&source, file_id);
+        let renames = self
+            .type_renames
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&unit.path).cloned())
+            .unwrap_or_default();
+        let references = renames.references.iter().map(|(k, v)| (*k, *v)).collect();
+        let (mut maybe_module, diagnostics) = bhc_parser::with_type_renames(references, || {
+            bhc_parser::parse_module(&source, file_id)
+        });
+        if let Some(m) = maybe_module.as_mut() {
+            type_identity::rename_heads(m, &renames);
+            bhc_lower::add_companion_imports(m);
+        }
         // Named as lowering names the HIR module (`Main` without a header).
         let parsed_name = maybe_module
             .as_ref()
@@ -1530,6 +1642,22 @@ impl Compiler {
         let maybe_module = if strict { None } else { maybe_module };
         match maybe_module {
             Some(module) => {
+                // A parse that succeeds can still warn (an ignored `default`
+                // declaration).
+                let warnings: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|d| !d.is_error())
+                    .cloned()
+                    .collect();
+                let first_time =
+                    PARSE_WARNED_FILES.with(|seen| seen.borrow_mut().insert(unit.path.to_string()));
+                if !warnings.is_empty() && first_time {
+                    report_diagnostics(
+                        &parsed_name,
+                        &warnings,
+                        self.session.options.json_diagnostics,
+                    );
+                }
                 if self.session.options.dump_ir.dump_ast {
                     Self::print_dump("AST", &unit.module_name, &format!("{module:#?}"));
                 }
@@ -1757,9 +1885,14 @@ impl Compiler {
                 .unwrap_or_default()
         });
         let policy = WarningPolicy::from_flags(&self.session.options.warning_flags, &module_flags);
+        // A stub used inside bhc's own bundled library is bhc's business,
+        // not the program's: `import System.IO` under the closure IO model
+        // compiles its bundled sources, and printed 350 stub warnings from
+        // `GHC.PrimState` and `Foreign.*` for a program using none of them.
+        let bundled = is_bundled_library_module(module);
         let shown: Vec<(&'static str, bhc_diagnostics::Diagnostic)> = warnings
             .into_iter()
-            .filter(|(flag, _)| policy.shows(flag))
+            .filter(|(flag, _)| policy.shows(flag) && !(bundled && *flag == "bhc-stubs"))
             .collect();
         if shown.is_empty() {
             return Ok(());
@@ -1804,6 +1937,7 @@ impl Compiler {
                 fundeps: Some(&lower_ctx.interface_class_fundeps),
                 instances: &lower_ctx.interface_instances,
                 record_field_types: Some(&lower_ctx.interface_record_field_types),
+                assoc_type_eqs: &lower_ctx.interface_assoc_type_eqs,
             },
         ) {
             Ok(typed) => {
@@ -1945,6 +2079,14 @@ impl Compiler {
                 .map(|(class, deps)| (*class, deps.clone()))
                 .collect(),
         );
+        bhc_hir_to_core::set_sig_var_origins(typed.sig_var_origins.clone());
+        bhc_hir_to_core::set_type_family_equations(typed.type_family_equations.clone());
+        bhc_hir_to_core::set_imported_default_constraints(
+            lower_ctx.interface_default_constraints.clone(),
+        );
+        bhc_hir_to_core::set_imported_default_core_names(
+            lower_ctx.interface_default_core_names.clone(),
+        );
         let mut core = bhc_hir_to_core::lower_module_with_imports(
             hir,
             Some(&def_map),
@@ -2009,6 +2151,11 @@ impl Compiler {
                 &newtypes,
                 &imports,
                 &core.constructors,
+                &bhc_core::numeric_specialize::numeric_types(
+                    &core.bindings,
+                    &typed.resolved_expr_types,
+                    &typed.sig_var_origins,
+                ),
             );
         }
         // Monomorphization can only fire if some occurrence has a GROUND result
@@ -2030,11 +2177,12 @@ impl Compiler {
             .resolved_expr_types
             .values()
             .any(Self::mentions_numeric_ty);
+        let mut loaded_types = ImportedTypes::default();
         let mut loaded_bodies: Option<FxHashMap<String, (bhc_core::Var, Expr)>> = None;
         let mono = if maybe_concrete_monad && std::env::var_os("BHC_NO_MONO").is_none() {
             // Load the transported bodies and type expansions of imported modules,
             // so the pass can specialize an imported writer at an imported newtype.
-            let (imported_bodies, imported_newtypes, imported_cons) =
+            let (imported_bodies, imported_newtypes, imported_cons, imported_types) =
                 self.load_imported_core_bodies(hir);
             for (name, def) in imported_newtypes {
                 newtypes.entry(name).or_insert(def);
@@ -2056,6 +2204,7 @@ impl Compiler {
                 &newtypes,
             );
             loaded_bodies = Some(imported_bodies);
+            loaded_types = imported_types;
             n
         } else {
             0
@@ -2074,7 +2223,7 @@ impl Compiler {
         if loaded_bodies.is_none()
             && (mentions_numeric || Self::calls_imported_show_poly(&core, lower_ctx))
         {
-            let (bodies, _, imported_cons) = self.load_imported_core_bodies(hir);
+            let (bodies, _, imported_cons, imported_types) = self.load_imported_core_bodies(hir);
             // A copy may build the source module's private constructors.
             for con in imported_cons {
                 if !core.constructors.iter().any(|c| c.name == con.name) {
@@ -2082,11 +2231,14 @@ impl Compiler {
                 }
             }
             loaded_bodies = Some(bodies);
+            loaded_types = imported_types;
         }
         let numspec = bhc_core::numeric_specialize::specialize_numeric(
             &mut core,
             &typed.resolved_expr_types,
+            &typed.sig_var_origins,
             &loaded_bodies.unwrap_or_default(),
+            &loaded_types,
         );
         if numspec > 0 {
             debug!(specialized = numspec, "numeric specialization complete");
@@ -2142,6 +2294,7 @@ impl Compiler {
     /// so importing modules can specialize its polymorphic-monad bodies at a
     /// concrete monad (cross-module monomorphization). Best-effort: a failure
     /// just means cross-module specialization will not fire for this module.
+    #[allow(clippy::too_many_arguments)]
     fn write_core_sidecar(
         &self,
         hidir: Option<&Utf8Path>,
@@ -2150,14 +2303,20 @@ impl Compiler {
         newtypes: &FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)>,
         imports: &[String],
         constructors: &[bhc_core::CoreConstructor],
+        types: &bhc_core::numeric_specialize::ModuleTypes,
     ) {
         let expansions: Vec<(bhc_intern::Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)> = newtypes
             .iter()
             .map(|(name, (params, ty))| (*name, params.clone(), ty.clone()))
             .collect();
-        let Ok(bytes) = bincode::serialize(&(bindings, &expansions, imports, constructors)) else {
+        let Ok(mut bytes) = bincode::serialize(&(bindings, &expansions, imports, constructors))
+        else {
             return;
         };
+        // Appended: a reader without it, and a file without it, still work.
+        if let Ok(types) = bincode::serialize(types) {
+            bytes.extend(types);
+        }
         if let Some(hidir) = hidir {
             let path = Self::core_sidecar_path(hidir, module_name);
             if let Some(parent) = path.parent() {
@@ -2377,6 +2536,7 @@ impl Compiler {
         FxHashMap<String, (bhc_core::Var, Expr)>,
         FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)>,
         Vec<bhc_core::CoreConstructor>,
+        ImportedTypes,
     ) {
         type Sidecar = (
             Vec<Bind>,
@@ -2388,6 +2548,7 @@ impl Compiler {
         let mut expansions: FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, bhc_types::Ty)> =
             FxHashMap::default();
         let mut constructors: Vec<bhc_core::CoreConstructor> = Vec::new();
+        let mut types = ImportedTypes::default();
         let mut dirs: Vec<&Utf8PathBuf> = Vec::new();
         if let Some(ref hidir) = self.session.options.output_interface_dir {
             dirs.push(hidir);
@@ -2419,10 +2580,14 @@ impl Compiler {
                 }
             }
             let Some(bytes) = found else { continue };
-            let Ok((mut binds, nts, imports, cons)) = bincode::deserialize::<Sidecar>(&bytes)
+            let mut rest: &[u8] = &bytes;
+            let Ok((mut binds, nts, imports, cons)) =
+                bincode::deserialize_from::<_, Sidecar>(&mut rest)
             else {
                 continue;
             };
+            let module_types: std::sync::Arc<bhc_core::numeric_specialize::ModuleTypes> =
+                std::sync::Arc::new(bincode::deserialize_from(&mut rest).unwrap_or_default());
             constructors.extend(cons);
             for imp in imports {
                 if !visited.contains(&imp) {
@@ -2437,20 +2602,28 @@ impl Compiler {
             // codegen (which keys functions by VarId) never confuses an imported
             // body's internal var with a local one.
             bhc_core::monomorphize::refresh_var_ids(&mut binds);
+            let mut add = |v: bhc_core::Var, e: Expr| {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    out.entry(v.name.to_string())
+                {
+                    if !module_types.resolved.is_empty() {
+                        types.insert(v.name.to_string(), std::sync::Arc::clone(&module_types));
+                    }
+                    slot.insert((v, e));
+                }
+            };
             for b in binds {
                 match b {
-                    Bind::NonRec(v, e) => {
-                        out.entry(v.name.to_string()).or_insert((v, *e));
-                    }
+                    Bind::NonRec(v, e) => add(v, *e),
                     Bind::Rec(bs) => {
                         for (v, e) in bs {
-                            out.entry(v.name.to_string()).or_insert((v, *e));
+                            add(v, *e);
                         }
                     }
                 }
             }
         }
-        (out, expansions, constructors)
+        (out, expansions, constructors, types)
     }
 
     fn check_escape_analysis(&self, core: &CoreModule) -> CompileResult<()> {
@@ -2701,6 +2874,15 @@ impl Compiler {
             &imported_symbols,
             &imported_constructors,
         )?;
+        // Its `capi` wrappers beside it (`Module.capi.o`), which the caller
+        // links with it.
+        if !lower_ctx.capi_stubs.is_empty() {
+            let capi_object = Utf8PathBuf::from_path_buf(object_path.with_extension("capi.o"))
+                .map_err(|p| {
+                    CompileError::CodegenError(format!("non-UTF-8 path {}", p.display()))
+                })?;
+            compile_capi_stubs(&lower_ctx.capi_stubs, &unit.path, &capi_object)?;
+        }
 
         // Collect symbols exported by this module for later modules.
         // All functions are mangled as Module.name (including Main.main).
@@ -2784,10 +2966,36 @@ impl Compiler {
             .iter()
             .filter_map(|(&name, def_id)| {
                 let info = lower_ctx.defs.get(def_id)?;
-                (info.kind == bhc_lower::DefKind::ImportedValue && info.name != name)
+                // Or a builtin module's operation known by its full name
+                // (`Data.ByteString.Short.empty`, os-string re-exporting it).
+                let full_name_builtin = info
+                    .name
+                    .as_str()
+                    .rsplit_once('.')
+                    .is_some_and(|(m, _)| bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(&m));
+                ((info.kind == bhc_lower::DefKind::ImportedValue || full_name_builtin)
+                    && info.name != name)
                     .then_some((name, info.name))
             })
             .collect();
+        let reexport_origins = exports
+            .values
+            .iter()
+            .filter_map(|(&name, def_id)| {
+                let info = lower_ctx.defs.get(def_id)?;
+                (info.kind == bhc_lower::DefKind::ImportedValue)
+                    .then(|| lower_ctx.imported_value_origins.get(def_id).cloned())
+                    .flatten()
+                    .map(|origin| (name, origin))
+            })
+            .collect();
+        bhc_interface::generate::set_bypassed_qualified_types(
+            lower_ctx
+                .bypassed_qualified_types
+                .iter()
+                .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                .collect(),
+        );
         let compiled_info = CompiledModuleInfo {
             module_name: module_name.to_string(),
             symbols: compiled_symbols,
@@ -2795,6 +3003,7 @@ impl Compiler {
             type_aliases,
             value_schemes,
             con_field_types: hir_con_field_types(&hir),
+            con_existentials: hir_con_existentials(&hir),
             interface: Some(Box::new(bhc_interface::generate::generate_interface(
                 module_name,
                 &ast,
@@ -2807,6 +3016,7 @@ impl Compiler {
                 &lower_ctx.interface_class_method_names(),
             ))),
             reexport_core_names,
+            reexport_origins,
         };
 
         Ok((object_path, compiled_info))
@@ -2825,6 +3035,18 @@ impl Compiler {
         registry: Option<&ModuleRegistry>,
     ) -> ModuleExports {
         let mut exports = ModuleExports::new(Symbol::intern(module_name));
+        // This module's parameterless type synonyms, expanded in its
+        // constructors' field types: an importer may not know them.
+        let hir_aliases: Vec<(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)> = hir
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                bhc_hir::Item::TypeAlias(a) if a.params.is_empty() => {
+                    Some((a.name, Vec::new(), a.ty.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
         // Build a mapping from constructor DefId to (type_con_name, type_param_count, tag)
         // using HIR data definitions, since the lowering context's DefInfo may not have
@@ -2902,6 +3124,22 @@ impl Compiler {
                                     }
                                 }
                             }
+                            // A data family's `(..)` exports the
+                            // constructors of its instances here
+                            // (hashable's `HashArgs (..)`).
+                            if let bhc_hir::Item::DataFamilyInst(inst) = item {
+                                if inst.family_name == export.name {
+                                    found_locally = true;
+                                    for con in &inst.cons {
+                                        con_names.insert(con.name);
+                                    }
+                                }
+                            }
+                            if let bhc_hir::Item::DataFamily(fam) = item {
+                                if fam.name == export.name {
+                                    found_locally = true;
+                                }
+                            }
                         }
                         // If not found locally, this could be:
                         // 1. A re-exported type — search for its constructors
@@ -2921,6 +3159,41 @@ impl Compiler {
                                     }
                                     for &name in compiled.exports.constructors.keys() {
                                         con_names.insert(name);
+                                    }
+                                }
+                                // `module P` naming an import ALIAS
+                                // (`import Data.Functor.Classes as P`, as
+                                // base-orphans' prelude does): what each
+                                // unqualified import under it brings.
+                                for import in &hir.imports {
+                                    if import.qualified || import.alias != Some(export.name) {
+                                        continue;
+                                    }
+                                    let Some(compiled) = reg.modules.get(import.module.as_str())
+                                    else {
+                                        continue;
+                                    };
+                                    is_module_reexport = true;
+                                    let listed = |name: Symbol| match &import.items {
+                                        None => true,
+                                        Some(items) => {
+                                            items.iter().any(|i| i.name == name) != import.hiding
+                                        }
+                                    };
+                                    for &name in compiled.exports.values.keys() {
+                                        if listed(name) {
+                                            names.insert(name);
+                                        }
+                                    }
+                                    for &name in compiled.exports.types.keys() {
+                                        if listed(name) {
+                                            names.insert(name);
+                                        }
+                                    }
+                                    for (&name, info) in &compiled.exports.constructors {
+                                        if listed(name) || listed(info.type_con_name) {
+                                            con_names.insert(name);
+                                        }
                                     }
                                 }
                             }
@@ -3160,6 +3433,14 @@ impl Compiler {
                         _ => None,
                     });
                     let is_newtype = newtype_def.is_some();
+                    let data_scheme = hir.items.iter().find_map(|item| match item {
+                        bhc_hir::Item::Data(d) => d
+                            .cons
+                            .iter()
+                            .find(|c| c.id == def_info.id)
+                            .and_then(|c| data_con_scheme(d, c)),
+                        _ => None,
+                    });
                     let con_info = bhc_lower::loader::ConstructorInfo {
                         def_id: def_info.id,
                         arity,
@@ -3168,7 +3449,10 @@ impl Compiler {
                         tag,
                         field_names,
                         is_newtype,
-                        type_scheme: newtype_def.and_then(newtype_con_scheme),
+                        type_scheme: newtype_def
+                            .and_then(newtype_con_scheme)
+                            .or(data_scheme)
+                            .or_else(|| parameterless_con_scheme(hir, def_info.id, &hir_aliases)),
                     };
                     exports.constructors.insert(export_con_name, con_info);
                     // Also export constructor as a value (constructors are
@@ -3657,16 +3941,18 @@ impl Compiler {
         if let Some(count) = type_errors {
             return Err(CompileError::TypeErrorWithInfo {
                 count,
-                info: CompiledModuleInfo {
+                info: Box::new(CompiledModuleInfo {
                     module_name: module_name.to_string(),
                     symbols: Vec::new(),
                     exports,
                     type_aliases,
                     value_schemes: FxHashMap::default(),
                     con_field_types,
+                    con_existentials: hir_con_existentials(&hir),
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
-                },
+                    reexport_origins: FxHashMap::default(),
+                }),
             });
         }
 
@@ -3677,8 +3963,10 @@ impl Compiler {
             type_aliases,
             value_schemes,
             con_field_types,
+            con_existentials: hir_con_existentials(&hir),
             interface: None,
             reexport_core_names: FxHashMap::default(),
+            reexport_origins: FxHashMap::default(),
         })
     }
 
@@ -3761,6 +4049,11 @@ impl Compiler {
                         }
                     }
                 }
+                let existential = info
+                    .con_existentials
+                    .get(&con_name)
+                    .cloned()
+                    .unwrap_or_default();
                 for def_id in ids {
                     result.insert(
                         def_id,
@@ -3768,11 +4061,12 @@ impl Compiler {
                             name: con_name,
                             type_name: con_info.type_con_name,
                             tag: con_info.tag,
-                            arity: con_info.arity as u32,
+                            arity: con_info.arity as u32 + existential.len() as u32,
                             field_names: con_info.field_names.as_ref().cloned().unwrap_or_default(),
                             is_newtype: con_info.is_newtype,
-                            existential_dict_count: 0,
-                            existential_classes: vec![],
+                            existential_dict_count: existential.len() as u32,
+                            existential_classes: existential.iter().map(|c| c.class).collect(),
+                            existential_context: existential.clone(),
                             field_types: field_types_by_name
                                 .get(con_name.as_str())
                                 .map(|tys| (*tys).clone())
@@ -3888,14 +4182,56 @@ impl Compiler {
                     && defined_in
                         .get(name.as_str())
                         .is_some_and(|own| own.contains(&val_name));
-                let core_name = if ambiguous {
-                    Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
+                let defines = defined_in
+                    .get(name.as_str())
+                    .is_some_and(|own| own.contains(&val_name));
+                let origin = if defines {
+                    Some(name.clone())
                 } else {
-                    info.reexport_core_names
-                        .get(&val_name)
-                        .copied()
-                        .unwrap_or(val_name)
+                    info.reexport_origins.get(&val_name).cloned()
                 };
+                // A definition named like a codegen builtin is referred to by
+                // its module-qualified symbol, as the interface loader does:
+                // named bare, the call was compiled as the builtin (a library
+                // `filter` ran the list `filter` on its argument).
+                let core_name = if ambiguous
+                    || (defines && shadows_codegen_builtin(val_name.as_str()))
+                {
+                    Symbol::intern(&format!("{}.{}", name, val_name.as_str()))
+                } else if let Some(core) = info.reexport_core_names.get(&val_name) {
+                    *core
+                } else if let Some(origin) = origin.as_ref().filter(|_| !defines).and_then(|o| {
+                    // Through re-exports of re-exports (os-string's
+                    // Short.Word16 re-exporting its Short's `empty`).
+                    let mut module = o.clone();
+                    for _ in 0..8 {
+                        if bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(&module.as_str()) {
+                            return Some(module);
+                        }
+                        module = registry
+                            .modules
+                            .get(&module)?
+                            .reexport_origins
+                            .get(&val_name)?
+                            .clone();
+                    }
+                    None
+                }) {
+                    // A re-export of a builtin module's operation that bhc
+                    // knows by its full name (os-string re-exporting
+                    // `Data.ByteString.Short.empty`).
+                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
+                } else if let Some(origin) = origin
+                    .as_ref()
+                    .filter(|_| !defines && def_counts.get(&val_name).copied().unwrap_or(0) > 1)
+                {
+                    Symbol::intern(&format!("{origin}.{}", val_name.as_str()))
+                } else {
+                    val_name
+                };
+                if let Some(origin) = origin {
+                    ctx.imported_value_origins.insert(fresh_id, origin);
+                }
                 // The exporter's inferred scheme, as an interface file would
                 // carry it in separate compilation. Without it typeck typed
                 // the import fresh, and Core lowering could not tell a class
@@ -4018,6 +4354,9 @@ impl Compiler {
             if let Some(info) = registry.modules.get(&name) {
                 ctx.interface_type_aliases
                     .extend(info.type_aliases.iter().cloned());
+                for (alias, _, _) in &info.type_aliases {
+                    ctx.note_alias_module(*alias, Symbol::intern(&name));
+                }
             }
         }
 
@@ -4081,10 +4420,17 @@ impl Compiler {
     /// its names left every call unimplemented (#179). `None` outside `-c`,
     /// while that directory is itself being built, or if it cannot be.
     fn library_package(&self) -> Option<Utf8PathBuf> {
-        if !self.session.options.compile_only
-            || !bhc_types::io_closure_mode()
-            || std::env::var_os(LIBRARY_PACKAGE_BUILDING).is_some()
-        {
+        if !self.session.options.compile_only {
+            return None;
+        }
+        Self::bundled_library_package()
+    }
+
+    /// The compiled bundled library package (closure IO model), built on
+    /// first use; also what an object-file link links against
+    /// ([`Self::link_objects`]).
+    fn bundled_library_package() -> Option<Utf8PathBuf> {
+        if !bhc_types::io_closure_mode() || std::env::var_os(LIBRARY_PACKAGE_BUILDING).is_some() {
             return None;
         }
         static PACKAGE: std::sync::OnceLock<Option<Utf8PathBuf>> = std::sync::OnceLock::new();
@@ -4263,8 +4609,8 @@ impl Compiler {
         current_module: &str,
         ctx: &mut LowerContext,
     ) {
-        // Collect candidate .bhi paths: recursive walk of the flat dirs plus
-        // each package's exposed modules resolved through the normal search.
+        // Collect candidate .bhi paths: recursive walks of the flat dirs and
+        // of each visible package's interface directories.
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
         fn walk_bhi(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -4282,11 +4628,11 @@ impl Compiler {
         for dir in flat_dirs {
             walk_bhi(dir.as_std_path(), &mut paths);
         }
+        // Every interface of each visible package, exposed or not: instances
+        // are global, and hashable's live in its hidden `Data.Hashable.Class`.
         for pkg in packages {
-            for module in &pkg.exposed_modules {
-                if let Some(p) = resolve_interface_in(module, &[], std::slice::from_ref(pkg)) {
-                    paths.push(p.as_std_path().to_path_buf());
-                }
+            for dir in &pkg.import_dirs {
+                walk_bhi(dir.as_std_path(), &mut paths);
             }
         }
         paths.sort();
@@ -4375,6 +4721,7 @@ impl Compiler {
                     defaulted_names.push(name);
                 }
             }
+            record_default_constraints(ctx, class, &mut converter);
             let superclass_names: Vec<Symbol> = class
                 .superclasses
                 .iter()
@@ -4391,6 +4738,7 @@ impl Compiler {
                 ctx.interface_class_fundeps
                     .insert(class_name, class.fundeps.clone());
             }
+            record_default_core_names(ctx, class_name, &defaulted_names, &module_name);
             ctx.interface_classes.push((
                 class_name,
                 method_names,
@@ -4412,7 +4760,7 @@ impl Compiler {
                 .push((name, module_name.clone(), im.arity));
         }
         for cd in &iface.class_defaults {
-            let name = Symbol::intern(&cd.name);
+            let name = default_core_name(&cd.name, &module_name);
             if known_symbols.contains(&(name, module_name.clone())) {
                 continue;
             }
@@ -4442,6 +4790,12 @@ impl Compiler {
                 .collect();
             ctx.interface_instances
                 .push((class_sym, types, methods, constraints));
+            for eq in &inst.assoc_types {
+                let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+                let rhs = converter.convert_type(&eq.rhs);
+                ctx.interface_assoc_type_eqs
+                    .push((Symbol::intern(&eq.name), args, rhs));
+            }
         }
     }
 
@@ -4472,10 +4826,19 @@ impl Compiler {
         if let Some(done) = memo.get(module_name) {
             return Some(done.clone());
         }
+        // Only the import itself is held to `exposed-modules`: what an exposed
+        // module re-exports may live in one of its package's hidden modules
+        // (`Data.Hashable` re-exports `Hashable (..)` from the unexposed
+        // `Data.Hashable.Class`, whose methods were otherwise never found).
+        let reexported = !visited.is_empty();
         if !visited.insert(module_name.to_string()) {
             return None;
         }
-        let iface_path = resolve_interface_in(module_name, flat_dirs, packages)?;
+        let iface_path = resolve_interface_in(module_name, flat_dirs, packages).or_else(|| {
+            reexported
+                .then(|| resolve_hidden_interface_in(module_name, packages))
+                .flatten()
+        })?;
         let iface = match bhc_interface::ModuleInterface::read_from_file(&iface_path) {
             Ok(iface) => iface,
             Err(e) => {
@@ -4500,7 +4863,7 @@ impl Compiler {
         let mut reexports: Vec<(&String, &String)> = iface.reexports.iter().collect();
         // Types first: a re-exported `ExceptT (..)` brings its record fields
         // (`runExceptT`), which a later name-level entry then finds present.
-        reexports.sort_by_key(|(key, _)| (!key.starts_with("type:"), (*key).clone()));
+        reexports.sort_by_key(|(key, _)| (!key.starts_with("type"), (*key).clone()));
 
         // Whole-module re-exports: merge the origin module's full surface.
         for &(origin, kind) in &reexports {
@@ -4536,9 +4899,13 @@ impl Compiler {
             if origin == "*" {
                 continue;
             }
-            let (is_type, name) = match key.strip_prefix("type:") {
-                Some(n) => (true, n),
-                None => (false, key.as_str()),
+            // `type0:` is a type re-exported without its children.
+            let (is_type, abstract_type, name) = match key.strip_prefix("type:") {
+                Some(n) => (true, false, n),
+                None => match key.strip_prefix("type0:") {
+                    Some(n) => (true, true, n),
+                    None => (false, false, key.as_str()),
+                },
             };
             let sym = Symbol::intern(name);
             let present = if is_type {
@@ -4579,6 +4946,7 @@ impl Compiler {
                     };
                     let Some(hit) = hit else { continue };
                     let has_children = !is_type
+                        || abstract_type
                         || sub.class_methods.contains_key(&sym)
                         || sub.constructors.values().any(|c| c.type_con_name == sym);
                     if has_children {
@@ -4607,7 +4975,7 @@ impl Compiler {
             // origin here — otherwise `Text.Pandoc.Parsing` re-exporting
             // `HasMacros (..)` delivers the class but not `extractMacros`,
             // and `QuoteContext (..)` delivers the type but not `NoQuote`.
-            if is_type && resolved.is_some() {
+            if is_type && !abstract_type && resolved.is_some() {
                 if let Some(sub) = sub_exports {
                     if let Some(methods) = sub.class_methods.get(&sym) {
                         for method in methods {
@@ -4663,6 +5031,30 @@ impl Compiler {
                         .and_then(|sub| sub.values.get(&sym).copied())
                 })
             });
+            // A builtin re-exported from a module bhc provides (binary's
+            // `Data.Binary.Builder` re-exporting `toLazyByteString` from
+            // `Data.ByteString.Builder`): that module has no interface, but the
+            // builtin is defined under its full name, which typeck types and
+            // codegen dispatches on. The bare placeholder below was an
+            // unimplemented name.
+            let resolved = resolved.or_else(|| {
+                if is_type {
+                    return None;
+                }
+                origin
+                    .split(';')
+                    .filter(|c| !c.is_empty() && *c != "*")
+                    .find_map(|candidate| {
+                        ctx.lookup_value(Symbol::intern(&format!("{candidate}.{name}")))
+                            // A name that is another builtin under a
+                            // different name (binary's `Data.Binary.Internal`
+                            // re-exporting `accursedUnutterablePerformIO`).
+                            .or_else(|| {
+                                bhc_lower::builtin_export_alias(candidate, name)
+                                    .and_then(|target| ctx.lookup_value(Symbol::intern(target)))
+                            })
+                    })
+            });
             let def_id = resolved.unwrap_or_else(|| {
                 let fresh = ctx.fresh_def_id();
                 let def_kind = if is_type {
@@ -4670,7 +5062,24 @@ impl Compiler {
                 } else {
                     bhc_lower::DefKind::Value
                 };
-                ctx.define(fresh, sym, def_kind, bhc_span::Span::default());
+                // A value re-exported from a builtin module whose operations
+                // bhc knows by full name is that module's operation: named
+                // bare, it was typed as the Prelude's (os-string re-exporting
+                // `null` from `Data.ByteString.Short` got Foldable's `null`)
+                // or was no implementation at all (`toShort`). Only those
+                // modules: pandoc's re-exported `def` (Data.Default) is the
+                // class method by its bare name.
+                let builtin_origin = (!is_type)
+                    .then(|| {
+                        origin.split(';').find(|c| {
+                            bhc_lower::FULL_NAME_BUILTIN_MODULES.contains(c)
+                                && chased.get(c).is_some_and(Option::is_none)
+                        })
+                    })
+                    .flatten();
+                let def_name = builtin_origin
+                    .map_or(sym, |module| Symbol::intern(&format!("{module}.{name}")));
+                ctx.define(fresh, def_name, def_kind, bhc_span::Span::default());
                 fresh
             });
             if is_type {
@@ -4843,6 +5252,7 @@ impl Compiler {
                         let body_ty = converter.convert_type(body);
                         ctx.interface_type_aliases
                             .push((type_name, param_vars, body_ty));
+                        ctx.note_alias_module(type_name, Symbol::intern(module_name));
                         continue; // No constructors
                     }
                 };
@@ -4933,8 +5343,37 @@ impl Compiler {
                     {
                         let mut quantified = con_param_vars.clone();
                         let mut field_tys = Vec::with_capacity(con.fields.len());
-                        for (i, f) in con.fields.iter().enumerate() {
-                            let converted = converter.convert_type(f);
+                        // A field variable that is not a parameter is the
+                        // constructor's existential (`data Stream m a = forall
+                        // s. Stream (s -> m (Step s a)) s`): quantified with
+                        // the parameters, so each use has its own, and kept in
+                        // every field that mentions it. Left free it was one
+                        // variable for the whole importing module, and two
+                        // streams over different states could not both be
+                        // built (vector's `concatVectors`); the bare `s`
+                        // field, given a fresh variable of its own, was not
+                        // even the stepper's `s`.
+                        let converted_fields: Vec<bhc_types::Ty> = con
+                            .fields
+                            .iter()
+                            .map(|f| converter.convert_type(f))
+                            .collect();
+                        let mut existentials: Vec<bhc_types::TyVar> = Vec::new();
+                        for f in &converted_fields {
+                            for v in f.free_vars() {
+                                if !con_param_vars.contains(&v) && !existentials.contains(&v) {
+                                    existentials.push(v);
+                                }
+                            }
+                        }
+                        quantified.extend(existentials.iter().cloned());
+                        for (i, converted) in converted_fields.into_iter().enumerate() {
+                            if !ty_mentions_any(&converted, &con_param_vars)
+                                && ty_mentions_any(&converted, &existentials)
+                            {
+                                field_tys.push(converted);
+                                continue;
+                            }
                             if ty_mentions_any(&converted, &con_param_vars) {
                                 accessor_schemes[i] = Some(bhc_types::Scheme::poly(
                                     con_param_vars.clone(),
@@ -5045,6 +5484,18 @@ impl Compiler {
                     // cross-module constructor applications and matches).
                     #[allow(clippy::cast_possible_truncation)]
                     ctx.interface_constructor_ids.push(fresh_con_id);
+                    ctx.interface_constructor_existentials.push(
+                        con.existential_context
+                            .iter()
+                            .map(|c| {
+                                bhc_types::Constraint::new_multi(
+                                    Symbol::intern(&c.class),
+                                    c.args.iter().map(|a| converter.convert_type(a)).collect(),
+                                    bhc_span::Span::default(),
+                                )
+                            })
+                            .collect(),
+                    );
                     ctx.interface_constructors.push((
                         con.name.clone(),
                         tag as u32,
@@ -5170,6 +5621,8 @@ impl Compiler {
                 .filter(|m| m.has_default)
                 .map(|m| Symbol::intern(&m.name))
                 .collect();
+            record_default_constraints(ctx, class, &mut converter);
+            record_default_core_names(ctx, class_name, &defaulted_names, module_name);
             // See the flat-dir loader: instance heads split by this count.
             ctx.register_class_param_count(class_name, class.params.len().max(1));
             if !class.fundeps.is_empty() {
@@ -5206,7 +5659,7 @@ impl Compiler {
         // omit the method.
         for cd in &iface.class_defaults {
             ctx.interface_symbols.push((
-                Symbol::intern(&cd.name),
+                default_core_name(&cd.name, module_name),
                 module_name.to_string(),
                 cd.arity,
             ));
@@ -5230,6 +5683,12 @@ impl Compiler {
                 methods,
                 constraints,
             ));
+            for eq in &inst.assoc_types {
+                let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+                let rhs = converter.convert_type(&eq.rhs);
+                ctx.interface_assoc_type_eqs
+                    .push((Symbol::intern(&eq.name), args, rhs));
+            }
         }
 
         // Pattern synonyms travel with their right-hand side, so a use here
@@ -5402,6 +5861,79 @@ impl Compiler {
 
     /// Link object files into an executable.
     fn link(&self, objects: &[std::path::PathBuf], output: &Utf8Path) -> CompileResult<()> {
+        self.link_with(objects, &[], output)
+    }
+
+    /// Link object files that `-c` compiled into an executable: hx's link
+    /// step (`bhc A.o B.o Main.o -o prog --package-db … --package-id …`).
+    ///
+    /// Besides the objects and the runtime, the program needs what they were
+    /// compiled against: the bundled library package's objects (the closure
+    /// IO model's `Data.Bifunctor`, transformers, …) and the archive of each
+    /// visible registered package (`library-dirs:`/`hs-libraries:` of its
+    /// `.conf`, scoped by `--package-id` like interface lookup).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an object is missing or the link fails.
+    pub fn link_objects(&self, objects: &[Utf8PathBuf]) -> CompileResult<CompileOutput> {
+        let output = self
+            .session
+            .options
+            .output_path
+            .clone()
+            .unwrap_or_else(|| Utf8PathBuf::from("a.out"));
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        for object in objects {
+            if !object.as_std_path().is_file() {
+                return Err(CompileError::LinkError(format!(
+                    "no such object file: {object}"
+                )));
+            }
+            paths.push(object.as_std_path().to_path_buf());
+        }
+        // The bundled library's modules, unless an object given is the same
+        // module (an object ends in `<Module path>.o` either way).
+        if let Some(dir) = Self::bundled_library_package() {
+            let mut bundled = Vec::new();
+            collect_files_with_extension(dir.as_std_path(), "o", &mut bundled);
+            bundled.sort();
+            for object in bundled {
+                let rel = object.strip_prefix(dir.as_std_path()).unwrap_or(&object);
+                if !objects.iter().any(|o| o.as_std_path().ends_with(rel)) {
+                    paths.push(object);
+                }
+            }
+        }
+        let (_, packages) = self.collect_package_interfaces();
+        let mut archives = Vec::new();
+        for pkg in &packages {
+            for lib in &pkg.hs_libraries {
+                let file = format!("lib{lib}.a");
+                if let Some(path) = pkg
+                    .library_dirs
+                    .iter()
+                    .map(|dir| dir.join(&file))
+                    .find(|path| path.as_std_path().is_file())
+                {
+                    archives.push(LinkLibrary::with_path(lib.clone(), path));
+                }
+            }
+        }
+        self.link_with(&paths, &archives, &output)?;
+        Ok(CompileOutput {
+            path: output,
+            output_type: bhc_session::OutputType::Executable,
+        })
+    }
+
+    /// [`Self::link`], with these archives linked before the runtime's.
+    fn link_with(
+        &self,
+        objects: &[std::path::PathBuf],
+        archives: &[LinkLibrary],
+        output: &Utf8Path,
+    ) -> CompileResult<()> {
         debug!("linking to: {}", output);
 
         let target = self.get_target_spec();
@@ -5450,6 +5982,10 @@ impl Compiler {
         if release_path.exists() {
             config = config
                 .with_library_path(Utf8PathBuf::from_path_buf(release_path).unwrap_or_default());
+        }
+
+        for archive in archives {
+            config = config.with_library(archive.clone());
         }
 
         // The BHC runtime and standard library archives. Each is linked by
@@ -5940,7 +6476,14 @@ impl Compiler {
         if self.session.options.compile_only {
             return Ok(found);
         }
-        let lib_dirs = source_library_dirs();
+        let mut lib_dirs = source_library_dirs();
+        // The bundled modules (Data.Monoid, …) too: a multi-file program
+        // importing one left it a builtin, whose `getAlt` was a stub.
+        if self.bundled_library_active() {
+            if let Ok(dir) = bundled_library_dir() {
+                lib_dirs.push(dir);
+            }
+        }
         if lib_dirs.is_empty() {
             return Ok(found);
         }
@@ -5955,6 +6498,46 @@ impl Compiler {
             }
         }
         Ok(found)
+    }
+
+    /// Record the renames of types that two of `paths` declare under one name
+    /// (spec/BHC-BRIEF-0012), which [`Self::parse`] then applies.
+    fn rename_same_named_types(&self, paths: &[Utf8PathBuf]) -> CompileResult<()> {
+        // The names as written: parsing applies what is recorded.
+        if let Ok(mut by_path) = self.type_renames.lock() {
+            by_path.clear();
+        }
+        if paths.len() < 2 {
+            return Ok(());
+        }
+        let mut modules = Vec::with_capacity(paths.len());
+        for path in paths {
+            let unit = CompilationUnit::from_path(path.clone())?;
+            // A file that does not parse is reported when it is compiled.
+            let Ok(ast) = self.parse(&unit, FileId::new(0)) else {
+                return Ok(());
+            };
+            let name = ast.name.as_ref().map_or_else(
+                || "Main".to_string(),
+                |n| {
+                    n.parts
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                },
+            );
+            modules.push((name, ast));
+        }
+        let mut renames = type_identity::renames(&modules);
+        if let Ok(mut by_path) = self.type_renames.lock() {
+            for (path, (name, _)) in paths.iter().zip(&modules) {
+                if let Some(r) = renames.remove(name) {
+                    by_path.insert(path.clone(), r);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compile multiple source files in dependency order.
@@ -5977,6 +6560,12 @@ impl Compiler {
             .into_iter()
             .map(|p| p.as_ref().to_path_buf())
             .collect();
+
+        // Same-named types of the given modules get names of their own, unless
+        // each is compiled to be imported by others later (`-c`).
+        if !self.session.options.compile_only {
+            self.rename_same_named_types(&paths)?;
+        }
 
         // The transformers library (closure IO model) is source the user did
         // not list: add the library modules the given files import.
@@ -6054,8 +6643,10 @@ impl Compiler {
                         type_aliases: Vec::new(),
                         value_schemes: FxHashMap::default(),
                         con_field_types: FxHashMap::default(),
+                        con_existentials: FxHashMap::default(),
                         interface: None,
                         reexport_core_names: FxHashMap::default(),
+                        reexport_origins: FxHashMap::default(),
                     },
                 );
             }
@@ -6112,6 +6703,13 @@ impl Compiler {
                             .iter()
                             .map(|(k, v)| (k.as_str().to_string(), *v))
                             .collect();
+                        bhc_interface::generate::set_bypassed_qualified_types(
+                            lower_ctx
+                                .bypassed_qualified_types
+                                .iter()
+                                .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
+                                .collect(),
+                        );
                         let iface = bhc_interface::generate::generate_interface(
                             mod_name,
                             &ast,
@@ -6133,7 +6731,11 @@ impl Compiler {
                 });
             }
 
+            let capi_object = obj_path.with_extension("capi.o");
             object_paths.push(obj_path);
+            if capi_object.is_file() {
+                object_paths.push(capi_object);
+            }
         }
 
         // In compile-only mode, return per-module outputs
@@ -6254,8 +6856,10 @@ impl Compiler {
                     type_aliases: Vec::new(),
                     value_schemes: FxHashMap::default(),
                     con_field_types: FxHashMap::default(),
+                    con_existentials: FxHashMap::default(),
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
+                    reexport_origins: FxHashMap::default(),
                 },
             );
 
@@ -6597,7 +7201,11 @@ impl Compiler {
     /// provides as source, when it is on.
     fn effective_builtin_modules(&self) -> rustc_hash::FxHashSet<&'static str> {
         let mut set = Self::builtin_module_set();
-        if self.bundled_library_active() {
+        // Under `-c` with the closure IO model they are in the library
+        // package (`build_library_package`), and while it is built they are
+        // its sources.
+        let in_library_package = self.session.options.compile_only && bhc_types::io_closure_mode();
+        if self.bundled_library_active() || in_library_package {
             for (module, _, _) in BUNDLED_LIBRARY {
                 set.remove(module);
             }
@@ -6750,6 +7358,7 @@ impl Compiler {
             "GHC.Err",
             "GHC.List",
             "GHC.Stack",
+            "GHC.Stack.Types",
             "GHC.Exts",
             "GHC.TypeLits",
             "GHC.TypeNats",
@@ -6900,9 +7509,7 @@ impl Compiler {
             "Text.XML.Light",
             // Emoji
             "Text.Emoji",
-            // Data.Array
-            "Data.Array",
-            "Data.Array.IArray",
+            // Data.Array's mutable arrays (the immutable ones are bundled)
             "Data.Array.MArray",
             "Data.Array.ST",
             "Data.Array.IO",
@@ -7036,6 +7643,7 @@ impl Compiler {
         &self,
         paths: &[Utf8PathBuf],
     ) -> CompileResult<Vec<(String, Result<(), CompileError>)>> {
+        self.rename_same_named_types(paths)?;
         self.check_files_ordered_reporting(paths, None)
     }
 
@@ -7205,8 +7813,10 @@ impl Compiler {
                                     type_aliases: Vec::new(),
                                     value_schemes: FxHashMap::default(),
                                     con_field_types: FxHashMap::default(),
+                                    con_existentials: FxHashMap::default(),
                                     interface: None,
                                     reexport_core_names: FxHashMap::default(),
+                                    reexport_origins: FxHashMap::default(),
                                 },
                             );
                         }
@@ -7272,7 +7882,7 @@ impl Compiler {
                     // Type checking failed, but parsing and lowering succeeded.
                     // Register the module's exports so downstream modules can
                     // still be checked (they won't be skipped due to dependency failure).
-                    registry.modules.insert(mod_name.clone(), info);
+                    registry.modules.insert(mod_name.clone(), *info);
                     // Still mark as failed for reporting purposes, but do NOT
                     // add to failed_modules so downstream modules aren't skipped.
                     if report {
@@ -7420,6 +8030,11 @@ struct ConfPackage {
     import_dirs: Vec<Utf8PathBuf>,
     /// Package ids this package depends on (`depends:` field).
     depends: Vec<String>,
+    /// Directories holding the package's archives (`library-dirs:`).
+    library_dirs: Vec<Utf8PathBuf>,
+    /// The package's archives by library name (`hs-libraries:`;
+    /// `HSfoo-1.0` is `libHSfoo-1.0.a`).
+    hs_libraries: Vec<String>,
 }
 
 /// Parse a GHC/BHC package `.conf` file into a [`ConfPackage`].
@@ -7446,6 +8061,10 @@ fn parse_conf_package(content: &str) -> ConfPackage {
             pkg.exposed_modules = split(rest).into_iter().collect();
         } else if let Some(rest) = trimmed.strip_prefix("depends:") {
             pkg.depends = split(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("library-dirs:") {
+            pkg.library_dirs = split(rest).into_iter().map(Utf8PathBuf::from).collect();
+        } else if let Some(rest) = trimmed.strip_prefix("hs-libraries:") {
+            pkg.hs_libraries = split(rest);
         }
     }
     pkg
@@ -7481,6 +8100,200 @@ fn resolve_interface_in(
         }
     }
     None
+}
+
+/// The C source of a module's `capi` wrappers (see
+/// [`bhc_lower::CapiStub`]): the headers, then one weak function per import
+/// with the prototype bhc calls it with ([`ffi_c_signature`]).
+fn capi_stub_source(stubs: &[bhc_lower::CapiStub]) -> String {
+    let mut out = String::from("/* Generated by bhc: wrappers for `foreign import capi`. */\n");
+    out.push_str("#include <stdint.h>\n");
+    let mut headers: Vec<&String> = stubs.iter().flat_map(|s| &s.headers).collect();
+    headers.dedup();
+    let mut seen = FxHashSet::default();
+    for header in headers {
+        if seen.insert(header.clone()) {
+            out.push_str(&format!("#include \"{header}\"\n"));
+        }
+    }
+    let mut emitted = FxHashSet::default();
+    for stub in stubs {
+        if !emitted.insert(stub.wrapper.clone()) {
+            continue;
+        }
+        let (params, result) = ffi_c_signature(&stub.ty);
+        let ret = result.unwrap_or("void");
+        let args: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{t} a{i}"))
+            .collect();
+        let arg_list = if args.is_empty() {
+            "void".to_string()
+        } else {
+            args.join(", ")
+        };
+        let call_args: Vec<String> = (0..params.len()).map(|i| format!("a{i}")).collect();
+        let entity = &stub.c_name;
+        let expr = if stub.address {
+            format!("&{entity}")
+        } else if stub.value {
+            entity.clone()
+        } else {
+            format!("{entity}({})", call_args.join(", "))
+        };
+        // A unit result (`IO ()`) is a word bhc ignores: the entity is
+        // called for its effect (it may be a `void` function or macro).
+        let body = match result {
+            None => format!("{expr};"),
+            Some(t) if capi_result_is_unit(&stub.ty) => format!("{expr}; return ({t})0;"),
+            Some(t) => format!("return ({t})({expr});"),
+        };
+        out.push_str(&format!(
+            "__attribute__((weak)) {ret} {}({arg_list}) {{ {body} }}\n",
+            stub.wrapper
+        ));
+    }
+    out
+}
+
+/// Whether a foreign import's result (inside `IO`) is `()`.
+fn capi_result_is_unit(ty: &bhc_types::Ty) -> bool {
+    use bhc_types::Ty;
+    let mut current = ty;
+    while let Ty::Forall(_, body) | Ty::Fun(_, body) = current {
+        current = body;
+    }
+    if let Ty::App(f, arg) = current {
+        if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "IO") {
+            current = arg;
+        }
+    }
+    match current {
+        Ty::Tuple(items) => items.is_empty(),
+        Ty::Con(c) => c.name.as_str() == "()",
+        _ => false,
+    }
+}
+
+/// The include directories for a module's `capi` headers: those of the
+/// package it belongs to (the nearest directory above it with a `.cabal`
+/// file), as its `include-dirs` would list them: the package directory and
+/// every directory below it holding a header.
+fn capi_include_dirs(source: &Utf8Path) -> Vec<std::path::PathBuf> {
+    let start = source.parent().map(|p| p.as_std_path().to_path_buf());
+    let root = std::iter::successors(start, |d| d.parent().map(std::path::Path::to_path_buf))
+        .take(8)
+        .find(|d| {
+            std::fs::read_dir(d).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("cabal"))
+            })
+        });
+    let Some(root) = root.or_else(|| source.parent().map(|p| p.as_std_path().to_path_buf())) else {
+        return Vec::new();
+    };
+    let mut headers = Vec::new();
+    collect_files_with_extension(&root, "h", &mut headers);
+    let mut dirs: Vec<std::path::PathBuf> = vec![root];
+    for header in headers {
+        if let Some(dir) = header.parent() {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
+/// Write and compile a module's `capi` wrappers into `object`.
+fn compile_capi_stubs(
+    stubs: &[bhc_lower::CapiStub],
+    source: &Utf8Path,
+    object: &Utf8Path,
+) -> CompileResult<()> {
+    let c_file = object.with_extension("c");
+    std::fs::write(c_file.as_std_path(), capi_stub_source(stubs))
+        .map_err(|e| CompileError::CodegenError(format!("failed to write {c_file}: {e}")))?;
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let mut command = std::process::Command::new(&cc);
+    command.arg("-c").arg("-O2").arg(c_file.as_std_path());
+    for dir in capi_include_dirs(source) {
+        command.arg("-I").arg(dir);
+    }
+    command.arg("-o").arg(object.as_std_path());
+    let output = command
+        .output()
+        .map_err(|e| CompileError::CodegenError(format!("failed to run {cc}: {e}")))?;
+    if !output.status.success() {
+        return Err(CompileError::CodegenError(format!(
+            "compiling the capi wrappers of {source} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// Every file under `dir` (recursively) with the given extension.
+fn collect_files_with_extension(
+    dir: &std::path::Path,
+    ext: &str,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_with_extension(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+/// The Core name of an imported class-body default: module-qualified when
+/// its method name is also a codegen builtin (as for an imported value), else
+/// the bare name. Its extern (`interface_symbols`) and the variable
+/// hir-to-core gives it must agree.
+fn default_core_name(method: &str, module: &str) -> Symbol {
+    if shadows_codegen_builtin(method) {
+        Symbol::intern(&format!("{module}.{method}"))
+    } else {
+        Symbol::intern(method)
+    }
+}
+
+/// Record [`default_core_name`] for each of a class's defaulted methods
+/// whose name it qualifies.
+fn record_default_core_names(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    defaulted: &[Symbol],
+    module: &str,
+) {
+    for method in defaulted {
+        let core = default_core_name(method.as_str(), module);
+        if core != *method {
+            ctx.interface_default_core_names
+                .insert((class, *method), core);
+        }
+    }
+}
+
+/// Resolve `module`'s interface from a registered package's `import-dirs`
+/// whether or not the package exposes it: the origin of a re-export from one
+/// of the package's exposed modules.
+fn resolve_hidden_interface_in(module: &str, packages: &[ConfPackage]) -> Option<Utf8PathBuf> {
+    packages
+        .iter()
+        .flat_map(|pkg| &pkg.import_dirs)
+        .find_map(|dir| {
+            let path = bhc_interface::interface_path(dir, module);
+            path.as_std_path().exists().then_some(path)
+        })
 }
 
 /// Count the number of leading lambda parameters in an expression (free function).
@@ -7774,8 +8587,172 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
     ))
 }
 
+/// The type of a constructor of a parameterless `data`/`newtype` defined in
+/// `hir`, as the interface path builds it for separate compilation (closure IO
+/// model): each field whose type has no variable keeps it, after expanding
+/// the module's parameterless synonyms; any other field is a fresh variable.
+/// Without it a sibling module in the same build typed `PosixString mempty`
+/// with a free field type, and `mempty` had no instance to pick.
+fn parameterless_con_scheme(
+    hir: &HirModule,
+    con_id: bhc_hir::DefId,
+    aliases: &[(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)],
+) -> Option<bhc_types::Scheme> {
+    if !bhc_types::io_closure_mode() {
+        return None;
+    }
+    let (type_name, fields): (Symbol, Vec<bhc_types::Ty>) =
+        hir.items.iter().find_map(|item| match item {
+            bhc_hir::Item::Newtype(nt) if nt.con.id == con_id && nt.params.is_empty() => {
+                let fields = match &nt.con.fields {
+                    bhc_hir::ConFields::Positional(tys) => tys.clone(),
+                    bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+                };
+                Some((nt.name, fields))
+            }
+            bhc_hir::Item::Data(d) if d.params.is_empty() && !d.is_gadt => {
+                let con = d.cons.iter().find(|c| c.id == con_id)?;
+                if con.gadt_return_ty.is_some()
+                    || !con.existential_vars.is_empty()
+                    || !con.existential_context.is_empty()
+                {
+                    return None;
+                }
+                let fields = match &con.fields {
+                    bhc_hir::ConFields::Positional(tys) => tys.clone(),
+                    bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+                };
+                Some((d.name, fields))
+            }
+            _ => None,
+        })?;
+    let converted: Vec<bhc_types::Ty> = fields
+        .iter()
+        .map(|f| expand_interface_alias(f, aliases))
+        .collect();
+    if !converted.iter().any(pinnable_field) {
+        return None;
+    }
+    let mut quantified = Vec::new();
+    let mut field_tys = Vec::with_capacity(converted.len());
+    for (i, f) in converted.into_iter().enumerate() {
+        if pinnable_field(&f) {
+            field_tys.push(f);
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = bhc_types::TyVar::new_star(0xFFFD_0000 + i as u32);
+            quantified.push(v.clone());
+            field_tys.push(bhc_types::Ty::Var(v));
+        }
+    }
+    let head = bhc_types::Ty::Con(bhc_types::TyCon::new(type_name, bhc_types::Kind::Star));
+    let ty = field_tys
+        .into_iter()
+        .rev()
+        .fold(head, |acc, f| bhc_types::Ty::fun(f, acc));
+    Some(bhc_types::Scheme::poly(quantified, ty))
+}
+
+/// Record an imported class's default-signature constraints (BHC-BRIEF-0010)
+/// for hir-to-core, with the class's parameters converted by the same
+/// converter so the constraints are written in them.
+fn record_default_constraints(
+    ctx: &mut LowerContext,
+    class: &bhc_interface::ExportedClass,
+    converter: &mut bhc_interface::convert::TypeConverter,
+) {
+    let class_name = Symbol::intern(&class.name);
+    for method in &class.methods {
+        if method.default_constraints.is_empty() {
+            continue;
+        }
+        let params: Vec<bhc_types::TyVar> = class
+            .params
+            .iter()
+            .filter_map(
+                |p| match converter.convert_type(&bhc_interface::Type::Var(p.clone())) {
+                    bhc_types::Ty::Var(v) => Some(v),
+                    _ => None,
+                },
+            )
+            .collect();
+        let constraints = method
+            .default_constraints
+            .iter()
+            .map(|c| converter.convert_constraint(c))
+            .collect();
+        ctx.interface_default_constraints.insert(
+            (class_name, Symbol::intern(&method.name)),
+            (params, constraints),
+        );
+    }
+}
+
+/// An ordinary data constructor's type, `forall params. fields -> T params`,
+/// for its export to modules compiled in the same build. Without it the
+/// importer synthesized one variable per field, unrelated to the result's:
+/// `Mk (1 :: Double) 2` stored the `2` as an `Int`, and an imported
+/// `Complex Double` showed its parts as bits. `None` for a GADT or
+/// existential constructor, or one whose fields mention no parameter (the
+/// synthesized type is then exact).
+fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc_types::Scheme> {
+    if data.is_gadt
+        || con.gadt_return_ty.is_some()
+        || !con.existential_vars.is_empty()
+        || !con.existential_context.is_empty()
+        || data.params.is_empty()
+    {
+        return None;
+    }
+    let fields: Vec<bhc_types::Ty> = match &con.fields {
+        bhc_hir::ConFields::Positional(tys) => tys.clone(),
+        bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
+    };
+    if !fields.iter().any(|f| ty_mentions_any(f, &data.params)) {
+        return None;
+    }
+    let kind = data.params.iter().fold(bhc_types::Kind::Star, |k, p| {
+        bhc_types::Kind::Arrow(Box::new(p.kind.clone()), Box::new(k))
+    });
+    let head = data.params.iter().fold(
+        bhc_types::Ty::Con(bhc_types::TyCon::new(data.name, kind)),
+        |acc, p| bhc_types::Ty::App(Box::new(acc), Box::new(bhc_types::Ty::Var(p.clone()))),
+    );
+    let ty = fields
+        .into_iter()
+        .rev()
+        .fold(head, |acc, f| bhc_types::Ty::fun(f, acc));
+    Some(bhc_types::Scheme::poly(data.params.clone(), ty))
+}
+
 /// Each constructor's declared field types, by constructor name, from a
 /// module's data and newtype declarations.
+/// The existential contexts, of classes passed as dictionaries, of a
+/// module's constructors, by name ([`CompiledModuleInfo::con_existentials`]).
+fn hir_con_existentials(
+    hir: &HirModule,
+) -> FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Constraint>> {
+    let mut out = FxHashMap::default();
+    for item in &hir.items {
+        if let bhc_hir::Item::Data(d) = item {
+            for c in &d.cons {
+                let cs: Vec<bhc_types::Constraint> = c
+                    .existential_context
+                    .iter()
+                    .filter(|c| {
+                        !bhc_hir_to_core::dictionary::is_builtin_class_name(c.class.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !cs.is_empty() {
+                    out.insert(c.name, cs);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn hir_con_field_types(hir: &HirModule) -> FxHashMap<bhc_intern::Symbol, Vec<bhc_types::Ty>> {
     fn field_tys(fields: &bhc_hir::ConFields) -> Vec<bhc_types::Ty> {
         match fields {
@@ -7876,6 +8853,7 @@ fn ty_mentions_any(ty: &bhc_types::Ty, vars: &[bhc_types::TyVar]) -> bool {
 /// instead of being treated as builtins (spec/BHC-BRIEF-0005, Phase 2).
 const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Identity",
+    "Data.Functor.Constant",
     "Control.Monad.Identity",
     "Control.Monad.Trans",
     "Control.Monad.Trans.Class",
@@ -7906,6 +8884,10 @@ const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.Trans.State.Lazy",
     "Control.Monad.Trans.RWS.Lazy",
     "Control.Monad.Trans.Writer.Lazy",
+    "Control.Monad.Trans.RWS",
+    "Control.Monad.Trans.Writer.CPS",
+    "Control.Monad.Trans.RWS.CPS",
+    "Control.Monad.Trans.Select",
 ];
 
 /// Library modules bundled into the compiler as Haskell source:
@@ -8071,6 +9053,10 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Identity.hs"),
     ),
     (
+        "Data/Functor/Constant.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Constant.hs"),
+    ),
+    (
         "Control/Monad/Trans/Cont.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Cont.hs"),
     ),
@@ -8091,6 +9077,22 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS/Lazy.hs"),
     ),
     (
+        "Control/Monad/Trans/RWS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Writer/CPS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Writer/CPS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/RWS/CPS.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/RWS/CPS.hs"),
+    ),
+    (
+        "Control/Monad/Trans/Select.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Select.hs"),
+    ),
+    (
         "Control/Monad/Trans/Writer/Lazy.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Writer/Lazy.hs"),
     ),
@@ -8100,6 +9102,14 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
 /// the stm package's API (`stdlib/bhc-concurrent/hs`) and the `ST` monad
 /// (`stdlib/bhc-base/hs`). Under the closure IO model they are compiled like
 /// a user library instead of being treated as builtins.
+/// Whether `module` is one of the library modules bhc bundles as source
+/// (the source library, the transformers library, the bundled library).
+fn is_bundled_library_module(module: &str) -> bool {
+    SOURCE_LIBRARY_MODULES.contains(&module)
+        || TRANSFORMER_LIBRARY_MODULES.contains(&module)
+        || BUNDLED_LIBRARY.iter().any(|(name, _, _)| *name == module)
+}
+
 const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.STM.Internal",
     "Control.Monad.STM",
@@ -8110,12 +9120,95 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TQueue",
     "Control.Concurrent.STM.TBQueue",
     "Control.Concurrent.STM.TSem",
+    "Data.ByteString.Builder.Prim",
+    "Data.ByteString.Builder.Extra",
+    "Data.ByteString.Short.View",
+    "Data.ByteString.Internal.View",
+    "Data.Functor.Const",
+    "Data.Complex",
+    "Data.Fixed",
+    "Text.ParserCombinators.ReadP",
+    "Text.ParserCombinators.ReadPrec",
+    "Text.Read.Lex",
+    "GHC.Read.Prec",
+    "GHC.Show.Prec",
+    "GHC.PrimOps",
+    "GHC.IsList",
+    "Data.Data.Rep",
+    "Data.Proxy",
+    "Foreign.StablePtr",
+    "GHC.PrimState",
+    "GHC.ST",
+    "GHC.IO",
+    "GHC.ForeignPtr",
+    "Foreign.ForeignPtr",
+    "Foreign.ForeignPtr.Unsafe",
+    "Data.Array.Byte",
+    "Foreign.Marshal.Utils",
+    "Foreign.Marshal.Array",
+    "GHC.IO.Buffer",
+    "GHC.IO.Encoding.Types",
+    "GHC.IO.Encoding.Failure",
+    "GHC.IO.Encoding.UTF8",
+    "GHC.IO.Encoding.UTF16",
+    "GHC.IO.Encoding",
+    "GHC.Foreign",
+    "Data.Type.Coercion",
+    "Data.Tuple.Solo",
+    "Data.IntSet.Folds",
+    "GHC.Num.BigNat",
+    "GHC.Num.Integer.View",
+    "GHC.Num.Natural",
+    "Numeric.Natural",
+    "Data.Text.Array",
+    "Data.Text.Internal.View",
+    "System.Mem.StableName",
+    "GHC.Conc.Sync",
+    "Data.Text.Lazy.Chunks",
+    "Data.Functor.Compose",
+    "Data.Functor.Sum",
+    "Data.Functor.Product",
+    "GHC.Fingerprint.Type",
+    "Control.Exception.Assert",
+    "Control.Exception.Async",
+    "GHC.Conc.Fork",
+    "GHC.IO.Unmask",
+    "System.IO.Fix",
+    "Control.Concurrent.Yield",
+    "GHC.Types.Spec",
+    "Control.Applicative.ZipList",
+    "Control.Exception.Catches",
+    "GHC.Stack.SrcLoc",
+    "Data.Ord.Down",
+    "Data.Word.ByteSwap",
+    "Control.Applicative.Wrapped",
+    "Control.Exception.Masking",
+    "Control.DeepSeq.Lifted",
+    "Data.Semigroup.Idempotent",
+    "GHC.Generics",
+    "Foreign.C.Types",
+    "Data.Tree",
+    "Data.Functor.Classes",
+    "Data.Bifoldable",
+    "Data.Bifunctor",
+    "Data.Ix",
+    "Data.Array",
+    "Data.Array.IArray",
+    "Data.Array.Unboxed",
+    "Foreign.C.ConstPtr",
     "Control.Monad.Fix",
     "Control.Monad.ST.Internal",
     "Control.Monad.ST",
     "Control.Monad.ST.Strict",
+    "Control.Monad.ST.Lazy",
     "Control.Monad.ST.Unsafe",
     "Data.STRef",
+    "GHC.RuntimeRep",
+    "GHC.Fingerprint",
+    "Type.Reflection.Unsafe",
+    "Type.Reflection",
+    "Data.Void",
+    "Control.Monad.Lift",
 ];
 
 /// The stm and ST libraries, bundled into the compiler as Haskell source:
@@ -8158,6 +9251,334 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-concurrent/hs/Control/Concurrent/STM/TSem.hs"),
     ),
     (
+        "Data/ByteString/Builder/Prim.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Prim.hs"),
+    ),
+    (
+        "Data/ByteString/Builder/Extra.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Builder/Extra.hs"),
+    ),
+    (
+        "Data/ByteString/Internal/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/View.hs"),
+    ),
+    (
+        "Data/ByteString/Short/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Short/View.hs"),
+    ),
+    (
+        "GHC/IO/Buffer.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Buffer.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/Types.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/Types.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/Failure.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/Failure.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/UTF8.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/UTF8.hs"),
+    ),
+    (
+        "GHC/IO/Encoding/UTF16.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding/UTF16.hs"),
+    ),
+    (
+        "GHC/IO/Encoding.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Encoding.hs"),
+    ),
+    (
+        "GHC/Foreign.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Foreign.hs"),
+    ),
+    (
+        "Data/Functor/Compose.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Compose.hs"),
+    ),
+    (
+        "Data/Functor/Sum.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Sum.hs"),
+    ),
+    (
+        "Data/Functor/Product.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Product.hs"),
+    ),
+    (
+        "GHC/Fingerprint/Type.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Fingerprint/Type.hs"),
+    ),
+    (
+        "GHC/Num/BigNat.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/BigNat.hs"),
+    ),
+    (
+        "GHC/Num/Integer/View.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/Integer/View.hs"),
+    ),
+    (
+        "GHC/Num/Natural.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Num/Natural.hs"),
+    ),
+    (
+        "Numeric/Natural.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Numeric/Natural.hs"),
+    ),
+    (
+        "Data/Text/Array.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Array.hs"),
+    ),
+    (
+        "Data/Text/Internal/View.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Internal/View.hs"),
+    ),
+    (
+        "System/Mem/StableName.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/Mem/StableName.hs"),
+    ),
+    (
+        "GHC/Conc/Sync.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Conc/Sync.hs"),
+    ),
+    (
+        "Data/IntSet/Folds.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntSet/Folds.hs"),
+    ),
+    (
+        "Data/Text/Lazy/Chunks.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Lazy/Chunks.hs"),
+    ),
+    (
+        "Data/Tuple/Solo.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Tuple/Solo.hs"),
+    ),
+    (
+        "Data/Type/Coercion.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Type/Coercion.hs"),
+    ),
+    (
+        "Foreign/Marshal/Array.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/Marshal/Array.hs"),
+    ),
+    (
+        "Control/Exception/Assert.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Assert.hs"),
+    ),
+    (
+        "Control/Exception/Async.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Async.hs"),
+    ),
+    (
+        "GHC/Conc/Fork.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Conc/Fork.hs"),
+    ),
+    (
+        "GHC/IO/Unmask.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO/Unmask.hs"),
+    ),
+    (
+        "System/IO/Fix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/IO/Fix.hs"),
+    ),
+    (
+        "Control/Concurrent/Yield.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Concurrent/Yield.hs"),
+    ),
+    (
+        "GHC/Types/Spec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Types/Spec.hs"),
+    ),
+    (
+        "Control/Applicative/ZipList.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Applicative/ZipList.hs"),
+    ),
+    (
+        "Control/Exception/Catches.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Catches.hs"),
+    ),
+    (
+        "GHC/Stack/SrcLoc.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Stack/SrcLoc.hs"),
+    ),
+    (
+        "Data/Ord/Down.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Ord/Down.hs"),
+    ),
+    (
+        "Data/Word/ByteSwap.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Word/ByteSwap.hs"),
+    ),
+    (
+        "Control/Applicative/Wrapped.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Applicative/Wrapped.hs"),
+    ),
+    (
+        "Control/Exception/Masking.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Exception/Masking.hs"),
+    ),
+    (
+        "Control/DeepSeq/Lifted.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/DeepSeq/Lifted.hs"),
+    ),
+    (
+        "Data/Bifunctor.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bifunctor.hs"),
+    ),
+    (
+        "Data/Bifoldable.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bifoldable.hs"),
+    ),
+    (
+        "Data/Semigroup/Idempotent.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Semigroup/Idempotent.hs"),
+    ),
+    (
+        "Data/Functor/Const.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Const.hs"),
+    ),
+    (
+        "Data/Complex.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Complex.hs"),
+    ),
+    (
+        "Data/Fixed.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Fixed.hs"),
+    ),
+    (
+        "Text/ParserCombinators/ReadP.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadP.hs"),
+    ),
+    (
+        "Text/ParserCombinators/ReadPrec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Text/ParserCombinators/ReadPrec.hs"),
+    ),
+    (
+        "Data/Functor/Classes.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Functor/Classes.hs"),
+    ),
+    (
+        "GHC/RuntimeRep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/RuntimeRep.hs"),
+    ),
+    (
+        "GHC/Fingerprint.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Fingerprint.hs"),
+    ),
+    (
+        "Type/Reflection/Unsafe.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Type/Reflection/Unsafe.hs"),
+    ),
+    (
+        "Type/Reflection.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Type/Reflection.hs"),
+    ),
+    (
+        "Data/Void.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Void.hs"),
+    ),
+    (
+        "Control/Monad/Lift.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Lift.hs"),
+    ),
+    (
+        "Text/Read/Lex.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Text/Read/Lex.hs"),
+    ),
+    (
+        "GHC/Read/Prec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Read/Prec.hs"),
+    ),
+    (
+        "GHC/Show/Prec.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Show/Prec.hs"),
+    ),
+    (
+        "GHC/PrimOps.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/PrimOps.hs"),
+    ),
+    (
+        "GHC/IsList.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IsList.hs"),
+    ),
+    (
+        "Data/Data/Rep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Data/Rep.hs"),
+    ),
+    (
+        "Data/Proxy.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Proxy.hs"),
+    ),
+    (
+        "Foreign/StablePtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/StablePtr.hs"),
+    ),
+    (
+        "GHC/PrimState.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/PrimState.hs"),
+    ),
+    (
+        "GHC/ST.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/ST.hs"),
+    ),
+    (
+        "GHC/IO.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IO.hs"),
+    ),
+    (
+        "GHC/ForeignPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/ForeignPtr.hs"),
+    ),
+    (
+        "Foreign/ForeignPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/ForeignPtr.hs"),
+    ),
+    (
+        "Foreign/ForeignPtr/Unsafe.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/ForeignPtr/Unsafe.hs"),
+    ),
+    (
+        "Foreign/Marshal/Utils.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/Marshal/Utils.hs"),
+    ),
+    (
+        "Data/Array/Byte.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Byte.hs"),
+    ),
+    (
+        "Data/Tree.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Tree.hs"),
+    ),
+    (
+        "Foreign/C/Types.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/C/Types.hs"),
+    ),
+    (
+        "GHC/Generics.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Generics.hs"),
+    ),
+    (
+        "Data/Ix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Ix.hs"),
+    ),
+    (
+        "Data/Array.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array.hs"),
+    ),
+    (
+        "Data/Array/IArray.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/IArray.hs"),
+    ),
+    (
+        "Data/Array/Unboxed.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Unboxed.hs"),
+    ),
+    (
+        "Foreign/C/ConstPtr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Foreign/C/ConstPtr.hs"),
+    ),
+    (
         "Control/Monad/Fix.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Fix.hs"),
     ),
@@ -8172,6 +9593,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Monad/ST/Strict.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Strict.hs"),
+    ),
+    (
+        "Control/Monad/ST/Lazy.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Monad/ST/Lazy.hs"),
     ),
     (
         "Control/Monad/ST/Unsafe.hs",
@@ -8264,7 +9689,7 @@ fn source_library_dir() -> Option<Utf8PathBuf> {
 const LIBRARY_PACKAGE_BUILDING: &str = "BHC_BUILDING_LIBRARY_PACKAGE";
 
 /// Compile the bundled libraries with `-c` into a directory keyed by their
-/// sources and the compiler's version (`<temp>/bhc-libpkg-<hash>`), and
+/// sources and the compiler build (`<temp>/bhc-libpkg-<hash>`), and
 /// return it. The compiler runs itself on the sources, in a fresh process,
 /// into a private directory that is renamed into place when complete, so
 /// concurrent builds (hx compiles modules in parallel) each finish with a
@@ -8276,6 +9701,17 @@ fn build_library_package() -> Result<Utf8PathBuf, String> {
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     TRANSFORMER_LIBRARY.hash(&mut hasher);
     SOURCE_LIBRARY.hash(&mut hasher);
+    BUNDLED_LIBRARY.hash(&mut hasher);
+    // The compiler build too: a rebuilt compiler of the same version can
+    // compile the same sources differently, and must not reuse a package an
+    // older build made.
+    if let Some(modified) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::metadata(exe).ok())
+        .and_then(|meta| meta.modified().ok())
+    {
+        modified.hash(&mut hasher);
+    }
     let temp = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .map_err(|p| format!("non-UTF-8 temp dir {}", p.display()))?;
     let dir = temp.join(format!("bhc-libpkg-{:016x}", hasher.finish()));
@@ -8285,6 +9721,12 @@ fn build_library_package() -> Result<Utf8PathBuf, String> {
 
     let mut sources: Vec<Utf8PathBuf> = Vec::new();
     for lib in source_library_dirs() {
+        collect_haskell_sources(&lib, &lib, &mut sources);
+    }
+    // Data.Monoid / Data.Semigroup too: outside the package a `-c` build
+    // treated them as builtins, whose `mempty :: Any` had nothing behind it
+    // (data-default).
+    if let Ok(lib) = bundled_library_dir() {
         collect_haskell_sources(&lib, &lib, &mut sources);
     }
     if sources.is_empty() {
@@ -8538,10 +9980,61 @@ exposed-modules: Data.Text Data.Text.Internal
             exposed_modules: ["Data.Public".to_string()].into_iter().collect(),
             import_dirs: vec![Utf8PathBuf::from("/nonexistent")],
             depends: Vec::new(),
+            library_dirs: Vec::new(),
+            hs_libraries: Vec::new(),
         };
         assert!(resolve_interface_in("Data.Hidden", &[], std::slice::from_ref(&pkg)).is_none());
         // Exposed but the file is absent → still None (no panic).
         assert!(resolve_interface_in("Data.Public", &[], &[pkg]).is_none());
+    }
+
+    #[test]
+    fn imported_default_named_like_a_builtin_is_qualified() {
+        // Data.Bifunctor's `first` default: bare, codegen called Either's
+        // builtin `first` instead (pandoc's `Bifunctor.first` in readWithM).
+        assert_eq!(
+            default_core_name("first", "Data.Bifunctor").as_str(),
+            "Data.Bifunctor.first"
+        );
+        assert_eq!(
+            default_core_name("bimap", "Data.Bifunctor").as_str(),
+            "bimap"
+        );
+    }
+
+    #[test]
+    fn builtin_def_limit_agrees_across_crates() {
+        assert_eq!(
+            bhc_hir_to_core::BUILTIN_DEF_LIMIT,
+            bhc_lower::BUILTIN_DEF_LIMIT
+        );
+    }
+
+    #[test]
+    fn test_resolve_hidden_interface_for_reexport_origin() {
+        // An exposed module's re-export may come from a hidden module of the
+        // same package (hashable's `Data.Hashable.Class`): that interface
+        // resolves for the chase, though not for a direct import.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let hidden = bhc_interface::interface_path(&root, "Data.Hidden");
+        std::fs::create_dir_all(hidden.parent().unwrap()).unwrap();
+        std::fs::write(&hidden, b"").unwrap();
+        let pkg = ConfPackage {
+            id: "p-1.0-x".to_string(),
+            exposed_modules: ["Data.Public".to_string()].into_iter().collect(),
+            import_dirs: vec![root],
+            depends: Vec::new(),
+            library_dirs: Vec::new(),
+            hs_libraries: Vec::new(),
+        };
+        let packages = std::slice::from_ref(&pkg);
+        assert!(resolve_interface_in("Data.Hidden", &[], packages).is_none());
+        assert_eq!(
+            resolve_hidden_interface_in("Data.Hidden", packages),
+            Some(hidden)
+        );
+        assert!(resolve_hidden_interface_in("Data.Absent", packages).is_none());
     }
 
     #[test]
@@ -9226,16 +10719,19 @@ exposed-modules: Data.Text Data.Text.Internal
                     name: "Red".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
                 DataConstructor {
                     name: "Green".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
                 DataConstructor {
                     name: "Blue".to_string(),
                     fields: vec![],
                     field_names: None,
+                    existential_context: Vec::new(),
                 },
             ])),
         });

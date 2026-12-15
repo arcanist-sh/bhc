@@ -878,6 +878,30 @@ pub struct Module {
     /// Type constructors are identified by bare name, so for these names the
     /// local declaration's kind does not describe every use.
     pub shadowed_type_names: Vec<Symbol>,
+    /// The higher-rank constrained arguments of the module's constructors
+    /// and functions (`Chunk Int (forall m. PrimMonad m => … -> m ())`).
+    /// The type `Ty` has no place for a constraint under a `forall`, so the
+    /// constraints are recorded here: a value built for such an argument
+    /// takes their dictionaries, and a use of one passes them.
+    #[serde(default)]
+    pub rank_n_contexts: Vec<RankNContext>,
+}
+
+/// One higher-rank constrained argument: argument `arg` of `owner` (a
+/// constructor's field, or a function's parameter) has the type `forall
+/// vars. constraints => ty`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RankNContext {
+    /// The constructor or function.
+    pub owner: DefId,
+    /// The argument's position (a field's, counting from 0).
+    pub arg: usize,
+    /// The `forall`'s variables.
+    pub vars: Vec<bhc_types::TyVar>,
+    /// Its constraints, in order: the order of the dictionaries.
+    pub constraints: Vec<bhc_types::Constraint>,
+    /// The type under the constraints.
+    pub ty: Ty,
 }
 
 /// An export specification.
@@ -928,6 +952,89 @@ pub struct ImportItem {
     pub children: ExportChildren,
     /// Source span.
     pub span: Span,
+}
+/// `Rep T` for `deriving Generic` (BHC-BRIEF-0010), as GHC builds it:
+/// `M1 D md` over a sum of the constructors, each `M1 C mc` over a product
+/// of its fields, each `M1 S ms (K1 R field)`; no constructors is `V1`, no
+/// fields `U1`. Sums and products are balanced with the left half `n / 2`,
+/// as GHC splits them. The metadata `md`/`mc`/`ms` are types whose names
+/// carry it (`$MD|T|Module|newtype`, `$MC|Con|infix|record`, `$MS|field`):
+/// `Datatype`/`Constructor`/`Selector` answer for them from the name.
+/// Must agree with hir-to-core's derived `from`/`to`.
+#[must_use]
+pub fn generic_rep(
+    module: Symbol,
+    type_name: Symbol,
+    constructors: &[ConDef],
+    is_newtype: bool,
+) -> bhc_types::Ty {
+    use bhc_types::{Kind, Ty, TyCon};
+    let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+    let app = |f: Ty, a: Ty| Ty::App(Box::new(f), Box::new(a));
+    let m1 =
+        |tag: &str, meta: String, inner: Ty| app(app(app(con("M1"), con(tag)), con(&meta)), inner);
+    fn balanced(items: Vec<Ty>, op: &str, empty: &str) -> Ty {
+        let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+        match items.len() {
+            0 => con(empty),
+            1 => items.into_iter().next().unwrap_or_else(|| con(empty)),
+            n => {
+                let mut left = items;
+                let right = left.split_off(n / 2);
+                let l = balanced(left, op, empty);
+                let r = balanced(right, op, empty);
+                Ty::App(
+                    Box::new(Ty::App(Box::new(con(op)), Box::new(l))),
+                    Box::new(r),
+                )
+            }
+        }
+    }
+    let cons: Vec<Ty> = constructors
+        .iter()
+        .map(|c| {
+            let (fields, names): (Vec<Ty>, Vec<String>) = match &c.fields {
+                ConFields::Positional(tys) => (tys.clone(), vec![String::new(); tys.len()]),
+                ConFields::Named(fs) => (
+                    fs.iter().map(|f| f.ty.clone()).collect(),
+                    fs.iter().map(|f| f.name.as_str().to_string()).collect(),
+                ),
+            };
+            let record = matches!(c.fields, ConFields::Named(_));
+            let infix = c.name.as_str().starts_with(':');
+            let leaves: Vec<Ty> = fields
+                .into_iter()
+                .zip(names)
+                .map(|(ty, name)| {
+                    m1(
+                        "S",
+                        format!("$MS|{name}"),
+                        app(app(con("K1"), con("R")), ty),
+                    )
+                })
+                .collect();
+            m1(
+                "C",
+                format!(
+                    "$MC|{}|{}|{}",
+                    c.name.as_str(),
+                    u8::from(infix),
+                    u8::from(record)
+                ),
+                balanced(leaves, ":*:", "U1"),
+            )
+        })
+        .collect();
+    m1(
+        "D",
+        format!(
+            "$MD|{}|{}|{}",
+            type_name.as_str(),
+            module.as_str(),
+            u8::from(is_newtype)
+        ),
+        balanced(cons, ":+:", "V1"),
+    )
 }
 
 #[cfg(test)]

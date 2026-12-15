@@ -1,0 +1,4 @@
+Green42P 1 "x"T'c'
+(True,False,True,False)
+(LT,GT,GT,LT)
+[Blue][7][P 2 "y"][False]['q']

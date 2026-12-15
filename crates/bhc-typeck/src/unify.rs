@@ -75,15 +75,47 @@ fn try_expand_type_alias(ctx: &TyCtxt, ty: &Ty) -> Option<Ty> {
 
     // Look up in user-defined type aliases
     // Try both the full name and the unqualified name (strip module qualifier)
+    let mut by_bare_name = false;
     let (params, rhs) = ctx.type_aliases.get(&head_sym).or_else(|| {
         let name_str = head_sym.as_str();
         if let Some(pos) = name_str.rfind('.') {
             let unqualified = &name_str[pos + 1..];
+            by_bare_name = true;
             ctx.type_aliases.get(&Symbol::intern(unqualified))
         } else {
             None
         }
     })?;
+
+    // A synonym for an imported type of its own name, `type Bundle =
+    // M.Bundle Id` (vector's Data.Vector.Fusion.Bundle). Type constructors
+    // are identified by bare name, so its expansion `Bundle Id …` is an
+    // application of the same name: an application that already begins with
+    // the synonym's own arguments is the expanded form, the imported type,
+    // and expanding it again grew `Bundle Id Id Id …` until the stack ran
+    // out. A bare `Bundle`, with no arguments, is likewise the imported
+    // type's head, split off an application of it.
+    let (rhs_head, rhs_args) = collect_type_app(rhs);
+    let bare = |s: Symbol| {
+        let s = s.as_str();
+        s.rsplit('.').next().unwrap_or(s).to_string()
+    };
+    // So is a head that carries the imported type's kind (`Bundle m v a`
+    // from its interface, `* -> * -> * -> *`): the synonym's own uses are
+    // lowered unkinded.
+    if let Ty::Con(c) = &rhs_head {
+        let imported_head =
+            matches!(&head_name, Ty::Con(h) if matches!(h.kind, bhc_types::Kind::Arrow(..)));
+        if bare(c.name) == bare(head_sym)
+            && (args.is_empty()
+                || by_bare_name
+                || imported_head
+                || (args.len() >= rhs_args.len()
+                    && args.iter().zip(&rhs_args).all(|(a, r)| a == r)))
+        {
+            return None;
+        }
+    }
 
     // We can expand if we have at least as many args as params.
     // Extra args are applied to the result (partial application is fine).
@@ -306,6 +338,13 @@ pub(crate) fn try_reduce_type_family(ctx: &TyCtxt, ty: &Ty) -> Ty {
         Some((name, args)) => (name, args),
         None => return ty.clone(),
     };
+    // A type synonym of the same name is what the type means: pandoc's roff
+    // lexers' `State`/`Token` families (whose equations imported
+    // interfaces now carry) must not rewrite mtl's `State s` or
+    // skylighting's `Token`.
+    if try_expand_type_alias(ctx, ty).is_some() {
+        return ty.clone();
+    }
 
     // Try to reduce using the type environment
     match ctx.env.reduce_type_family(family_name, &args) {
@@ -369,6 +408,44 @@ fn check_unreduced_type_family(ctx: &TyCtxt, ty: &Ty) -> Option<(Symbol, Vec<Ty>
     None
 }
 
+/// `t`'s family and arguments when it is an application of an associated
+/// type family and not of a type synonym of the same name: pandoc's roff
+/// lexers declare families named `State` and `Token`, which mtl's `State s`
+/// and skylighting's `Token` synonyms must not be taken for.
+fn assoc_family_app(ctx: &TyCtxt, t: &Ty) -> Option<(Symbol, Vec<Ty>)> {
+    let (name, args) = extract_type_family_app(t)?;
+    (ctx.env.is_assoc_type_name(name) && try_expand_type_alias(ctx, t).is_none())
+        .then_some((name, args))
+}
+
+/// The pointer types, all an address at run time.
+fn is_address_type(name: &str) -> bool {
+    matches!(name, "Ptr" | "FunPtr" | "StablePtr")
+}
+
+/// Record `t1 ~ t2` for later when one side is a type family application
+/// whose arguments still hold unsolved variables and a binding is being
+/// inferred (`TyCtxt::deferred_family_eqs`): the variables may be solved by
+/// the binding's signature, after which the family reduces.
+fn defer_family_equality(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) -> bool {
+    let waiting = |t: &Ty| {
+        assoc_family_app(ctx, t).is_some_and(|(_, args)| {
+            args.iter()
+                .any(|a| !ctx.apply_subst(a).free_vars().is_empty())
+        })
+    };
+    if !(waiting(t1) || waiting(t2)) {
+        return false;
+    }
+    match &mut ctx.deferred_family_eqs {
+        Some(list) => {
+            list.push((t1.clone(), t2.clone(), span));
+            true
+        }
+        None => false,
+    }
+}
+
 /// If `family_side` is an unreduced application of an associated type family
 /// and `concrete` is a type exactly one of that family's equations produces,
 /// unify the family's arguments with that equation's and report success.
@@ -411,6 +488,69 @@ fn try_invert_type_family(ctx: &mut TyCtxt, family_side: &Ty, concrete: &Ty, spa
         unify(ctx, arg, &fresh.apply(eq_arg), span);
     }
     true
+}
+
+/// `fam_side` an application of an associated type family, possibly to more
+/// arguments than the family takes (`Rep a x`: `Rep` takes `a` and returns a
+/// type of kind `* -> *`), unified with `other`. It is never decomposed
+/// structurally: `Rep a x ~ M1 D md f x` decomposed bound `a` to the inner
+/// sum (BHC-BRIEF-0010). Reduced if it can be; otherwise the extra
+/// arguments are matched against `other`'s, and the family against what is
+/// left by inversion (injectivity), or left alone while its arguments are
+/// still open (GHC would defer it). `false` when `fam_side` is no such
+/// application, or the mismatch is a real one.
+fn unify_family_application(ctx: &mut TyCtxt, fam_side: &Ty, other: &Ty, span: Span) -> bool {
+    let Some((name, args)) = extract_type_family_app(fam_side) else {
+        return false;
+    };
+    let Some(arity) = ctx.env.assoc_type_arity(name) else {
+        return false;
+    };
+    if args.len() < arity || matches!(other, Ty::Var(_) | Ty::Error) {
+        return false;
+    }
+    let (fam_args, extra) = args.split_at(arity);
+    let rebuild = |head: Ty, rest: &[Ty]| {
+        rest.iter()
+            .fold(head, |acc, a| Ty::App(Box::new(acc), Box::new(a.clone())))
+    };
+    let con = |n: Symbol| Ty::Con(TyCon::new(n, Kind::Star));
+    if let Some(reduced) = ctx.env.reduce_type_family(name, fam_args) {
+        let reduced = rebuild(reduced, extra);
+        unify_inner(ctx, &reduced, other, span);
+        return true;
+    }
+    // Peel the extra arguments off the other side.
+    let mut other_head = other.clone();
+    let mut other_extra = Vec::new();
+    for _ in 0..extra.len() {
+        match other_head {
+            Ty::App(f, a) => {
+                other_extra.push(*a);
+                other_head = *f;
+            }
+            _ => return false,
+        }
+    }
+    other_extra.reverse();
+    for (e, o) in extra.iter().zip(&other_extra) {
+        unify_inner(ctx, e, o, span);
+    }
+    let family = rebuild(con(name), fam_args);
+    if let Ty::Var(v) = &other_head {
+        bind_var(ctx, v, &family, span);
+        return true;
+    }
+    if extract_type_family_app(&other_head).is_some_and(|(n, _)| ctx.env.is_assoc_type_name(n)) {
+        return false;
+    }
+    if try_invert_type_family(ctx, &family, &other_head, span) {
+        return true;
+    }
+    // Stuck on open arguments: no structural decomposition.
+    fam_args
+        .iter()
+        .any(|a| !ctx.apply_subst(a).free_vars().is_empty())
 }
 
 /// Extract the type constructor name and arguments from a potential type family application.
@@ -484,10 +624,42 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
     // This handles cases where a type family application appears as a
     // sub-component (e.g., in `Fun(Int, Size Int)` where `Size Int` should
     // reduce to `Int`).
-    let t1_reduced = try_reduce_type_family(ctx, t1);
-    let t2_reduced = try_reduce_type_family(ctx, t2);
+    //
+    // A family application's arguments may have been solved since the
+    // whole type was substituted (`m a -> State# (PrimState m)` meeting
+    // `IO a -> State# RealWorld` binds `m` in its first half), so apply the
+    // substitution to it first: `PrimState m` reduces as `PrimState IO`.
+    let reduce = |ctx: &TyCtxt, t: &Ty| {
+        if extract_type_family_app(t).is_some() {
+            try_reduce_type_family(ctx, &ctx.apply_subst(t))
+        } else {
+            try_reduce_type_family(ctx, t)
+        }
+    };
+    let t1_reduced = reduce(ctx, t1);
+    let t2_reduced = reduce(ctx, t2);
+
     let t1 = if t1_reduced != *t1 { &t1_reduced } else { t1 };
     let t2 = if t2_reduced != *t2 { &t2_reduced } else { t2 };
+
+    // Two applications of one associated family that neither reduces:
+    // families are not injective, so `PrimState m1 ~ PrimState m2` does not
+    // make `m1` and `m2` one type (it made primitive's `primToPrim` "less
+    // polymorphic than its signature"). Wait for the arguments when a
+    // binding is being inferred; otherwise accept the equality, as the
+    // signature's own `PrimState m1 ~ PrimState m2` would let GHC.
+    if let (Some((n1, a1)), Some((n2, a2))) = (assoc_family_app(ctx, t1), assoc_family_app(ctx, t2))
+    {
+        if n1 == n2
+            && a1.iter().map(|t| ctx.apply_subst(t)).collect::<Vec<_>>()
+                != a2.iter().map(|t| ctx.apply_subst(t)).collect::<Vec<_>>()
+        {
+            if !defer_family_equality(ctx, t1, t2, span) {
+                // Nothing to wait for: the equality is taken as given.
+            }
+            return;
+        }
+    }
 
     // Try expanding user-defined type aliases before structural matching.
     // E.g., `type Fallible a = Either Failure a` allows `Fallible Int` to
@@ -498,6 +670,10 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
         let t1_exp = t1_alias.as_ref().unwrap_or(t1);
         let t2_exp = t2_alias.as_ref().unwrap_or(t2);
         unify_inner(ctx, t1_exp, t2_exp, span);
+        return;
+    }
+
+    if unify_family_application(ctx, t1, t2, span) || unify_family_application(ctx, t2, t1, span) {
         return;
     }
 
@@ -521,6 +697,10 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
                 // Same type after normalizing qualified names (e.g., T.Text = Text)
             } else if are_compatible_type_aliases(c1.name.as_str(), c2.name.as_str()) {
                 // Type aliases that should be equivalent
+            } else if is_address_type(c1.name.as_str()) && is_address_type(c2.name.as_str()) {
+                // GHC's `FunPtr addr#` and `StablePtr addr#` constructors
+                // wrap an `Addr#`, which bhc approximates by `Ptr ()`
+                // (bhc-lower's `is_addr_box_con`): all three are addresses.
             } else {
                 diagnostics::emit_type_mismatch(ctx, t1, t2, span);
             }
@@ -532,6 +712,15 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
                 diagnostics::emit_type_mismatch(ctx, t1, t2, span);
             }
         }
+
+        // An `Addr#` (bhc's `Ptr ()`) is untyped: it meets a pointer to
+        // anything, as GHC's `Ptr addr#` constructor and pattern convert
+        // between them (primitive's `copyByteArrayToPtr (Ptr dst#) …`).
+        (Ty::App(f1, a1), Ty::App(f2, a2))
+            if matches!((f1.as_ref(), f2.as_ref()), (Ty::Con(c1), Ty::Con(c2))
+                if is_address_type(c1.name.as_str()) && is_address_type(c2.name.as_str()))
+                && (matches!(ctx.apply_subst(a1), Ty::Tuple(ref v) if v.is_empty())
+                    || matches!(ctx.apply_subst(a2), Ty::Tuple(ref v) if v.is_empty())) => {}
 
         // Type applications: unify both components
         (Ty::App(f1, a1), Ty::App(f2, a2)) => {
@@ -837,6 +1026,9 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
             }
             // Check if either type is an unreduced type family application.
             // If so, provide a more specific error message.
+            if defer_family_equality(ctx, t1, t2, span) {
+                return;
+            }
             if let Some((name, args, class_name)) = check_unreduced_type_family(ctx, t1) {
                 diagnostics::emit_type_family_reduction_failed(ctx, name, &args, class_name, span);
             } else if let Some((name, args, class_name)) = check_unreduced_type_family(ctx, t2) {
@@ -1092,14 +1284,115 @@ fn bind_var(ctx: &mut TyCtxt, var: &TyVar, ty: &Ty, span: Span) {
         }
     }
 
-    // Occurs check: ensure var doesn't appear in ty
-    if occurs_check(var, ty) {
-        diagnostics::emit_occurs_check_error(ctx, var, ty, span);
+    // A family application that cannot reduce yet (`Item l` with `l`
+    // unknown) is not yet a type to bind a variable to: binding `a := Item
+    // l` from `fromList xs` made the signature's `a` that application, and
+    // the signature "less polymorphic". Inside a binding, wait for it.
+    if defer_family_equality(ctx, &Ty::Var(var.clone()), ty, span) {
         return;
     }
 
+    // Occurs check: ensure var doesn't appear in ty. An occurrence under a
+    // type family application may reduce away: `a ~ PrimState (ST a)` is
+    // `a ~ a`.
+    let reduced;
+    let ty = if occurs_check(var, ty) {
+        reduced = reduce_families_everywhere(ctx, ty);
+        if let Ty::Var(v) = &reduced {
+            if v.id == var.id {
+                return;
+            }
+        }
+        if occurs_check(var, &reduced) {
+            // `m ~ ST (PrimState m)`: the occurrence is inside a family
+            // application that `m`'s solution reduces. Stand a fresh variable
+            // for the application and defer `PrimState m ~ fresh`, as GHC
+            // flattens: `m := ST β`, and later `PrimState (ST β)` is `β`.
+            let mut pending = Vec::new();
+            let flat = flatten_families_mentioning(ctx, var, &reduced, &mut pending);
+            if !occurs_check(var, &flat) {
+                ctx.subst.insert(var, flat);
+                match &mut ctx.deferred_family_eqs {
+                    Some(list) => {
+                        for (fam, fresh) in pending {
+                            list.push((fam, fresh, span));
+                        }
+                    }
+                    // Outside a binding, now that `var` is solved the
+                    // family usually reduces: settle the equations at once.
+                    None => {
+                        for (fam, fresh) in pending {
+                            unify(ctx, &fam, &fresh, span);
+                        }
+                    }
+                }
+                return;
+            }
+            diagnostics::emit_occurs_check_error(ctx, var, ty, span);
+            return;
+        }
+        &reduced
+    } else {
+        ty
+    };
+
     // Add binding to substitution
     ctx.subst.insert(var, ty.clone());
+}
+
+/// `ty` with each type family application that mentions `var` replaced by a
+/// fresh variable, the pairs `(application, variable)` pushed to `pending`.
+fn flatten_families_mentioning(
+    ctx: &mut TyCtxt,
+    var: &TyVar,
+    ty: &Ty,
+    pending: &mut Vec<(Ty, Ty)>,
+) -> Ty {
+    if assoc_family_app(ctx, ty).is_some() && occurs_check(var, ty) {
+        let fresh = ctx.fresh_ty();
+        pending.push((ty.clone(), fresh.clone()));
+        return fresh;
+    }
+    match ty {
+        Ty::App(f, a) => Ty::App(
+            Box::new(flatten_families_mentioning(ctx, var, f, pending)),
+            Box::new(flatten_families_mentioning(ctx, var, a, pending)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(flatten_families_mentioning(ctx, var, a, pending)),
+            Box::new(flatten_families_mentioning(ctx, var, b, pending)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(flatten_families_mentioning(ctx, var, e, pending))),
+        Ty::Tuple(es) => Ty::Tuple(
+            es.iter()
+                .map(|e| flatten_families_mentioning(ctx, var, e, pending))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `ty` with every reducible type family application in it reduced.
+fn reduce_families_everywhere(ctx: &TyCtxt, ty: &Ty) -> Ty {
+    let ty = ctx.apply_subst(ty);
+    let inner = match &ty {
+        Ty::App(f, a) => Ty::App(
+            Box::new(reduce_families_everywhere(ctx, f)),
+            Box::new(reduce_families_everywhere(ctx, a)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(reduce_families_everywhere(ctx, a)),
+            Box::new(reduce_families_everywhere(ctx, b)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(reduce_families_everywhere(ctx, e))),
+        Ty::Tuple(es) => Ty::Tuple(
+            es.iter()
+                .map(|e| reduce_families_everywhere(ctx, e))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    try_reduce_type_family(ctx, &inner)
 }
 
 /// Whether a type mentions any type variable.

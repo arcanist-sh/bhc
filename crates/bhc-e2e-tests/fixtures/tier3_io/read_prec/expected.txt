@@ -1,0 +1,16 @@
+[42]
+[True]
+[2.5]
+[Just 'c']
+[(Pair (-3) False," rest")]
+[([Pair 1 True,Pair 2 False],"")]
+[Char 'a']
+[Punc "->"]
+[('x',"")]
+[(Just 7,"")]
+Nothing
+[Age 1,Age 2].
+"abc"
+[3]
+(True,False)
+(True,True)

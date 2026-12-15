@@ -4,4 +4,4 @@ main = do
     putStrLn (showInt (0 - 7))
     putStrLn (showBool True)
     putStrLn (showBool False)
-    putStrLn (showChar 'x')
+    putStrLn (show 'x')

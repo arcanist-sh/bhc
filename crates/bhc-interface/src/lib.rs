@@ -225,6 +225,11 @@ pub struct DataConstructor {
     pub fields: Vec<Type>,
     /// Field names (if record).
     pub field_names: Option<Vec<String>>,
+    /// The constraints of an existential constructor's context (`Exception
+    /// e` for `forall e. Exception e => Handler (e -> IO a)`): an importer
+    /// passes their dictionaries when it builds one.
+    #[serde(default)]
+    pub existential_context: Vec<Constraint>,
 }
 
 /// An exported type class.
@@ -254,6 +259,12 @@ pub struct ClassMethod {
     pub signature: TypeSignature,
     /// Whether a default implementation exists.
     pub has_default: bool,
+    /// The default's own constraints from a `default m :: ctx => t`
+    /// signature (DefaultSignatures), in the class's parameter names: an
+    /// instance in another module that uses the default supplies their
+    /// dictionaries (BHC-BRIEF-0010).
+    #[serde(default)]
+    pub default_constraints: Vec<Constraint>,
 }
 
 /// An exported instance.
@@ -271,6 +282,22 @@ pub struct ExportedInstance {
     /// package, but `$instance_def_WriterOptions` is compiled right here).
     #[serde(default)]
     pub methods: Vec<String>,
+    /// The instance's associated type equations (`type PrimState IO =
+    /// RealWorld`), so an importer reduces the family as the defining module
+    /// does.
+    #[serde(default)]
+    pub assoc_types: Vec<AssocTypeEquation>,
+}
+
+/// An associated type equation of an instance: `name args = rhs`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssocTypeEquation {
+    /// The family's name.
+    pub name: String,
+    /// Its arguments (the instance head's types).
+    pub args: Vec<Type>,
+    /// The right-hand side.
+    pub rhs: Type,
 }
 
 /// A compiled instance-method implementation: the Core binding name

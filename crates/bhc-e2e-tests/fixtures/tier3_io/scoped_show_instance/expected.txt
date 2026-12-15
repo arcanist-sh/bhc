@@ -1,0 +1,6 @@
+Wrap 3
+Wrap "s"
+Just (Wrap (Just (-1)))
+[Wrap (Left 'c')]
+Pair (Wrap 2.5) [True,False]
+Pair (Just 'q') (Pair "x" (-4))

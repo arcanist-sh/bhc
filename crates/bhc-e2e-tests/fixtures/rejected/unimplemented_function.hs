@@ -4,4 +4,4 @@
 import qualified Data.Text as T
 
 main :: IO ()
-main = print (T.chunksOf 2 (T.pack "abcd"))
+main = print (T.scanr max 'a' (T.pack "abcd"))

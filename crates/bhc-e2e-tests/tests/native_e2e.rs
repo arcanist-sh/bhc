@@ -155,7 +155,7 @@ fn test_rejected_method_without_instance() {
 fn test_rejected_unimplemented_function() {
     expect_build_rejected(
         "unimplemented_function.hs",
-        "`Data.Text.chunksOf` is not implemented by bhc; the program cannot be compiled",
+        "`Data.Text.scanr` is not implemented by bhc; the program cannot be compiled",
     );
 }
 
@@ -362,6 +362,15 @@ fn build_warnings_fixture(file: &str, flags: &[&str]) -> (bool, String) {
         output.status.success(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// A generated record-field selector draws no non-exhaustive warning, as in
+/// GHC: `width` of `Circle d | Rect { width, height }` warned W0040.
+#[test]
+fn test_record_selectors_no_warning() {
+    let (ok, text) = build_warnings_fixture("record_selectors.hs", &[]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("W0040"), "{text}");
 }
 
 /// The `-W` flags, read as GHC reads them: `-Wno-<name>` turns a warning
@@ -806,6 +815,11 @@ fn test_tier2_numeric_literals_native() {
 // =============================================================================
 // Tier 2: Multi-Module Tests
 // =============================================================================
+
+#[test]
+fn test_tier2_imported_show_instance_native() {
+    run_native_test("tier2_functions/imported_show_instance", Profile::Default);
+}
 
 #[test]
 fn test_tier2_multimodule_basic_native() {
@@ -1491,6 +1505,373 @@ fn test_tier3_show_types_native() {
     run_native_test("tier3_io/show_types", Profile::Default);
 }
 
+#[test]
+fn test_tier2_unsigned_numeric_generalization_native() {
+    run_native_test(
+        "tier2_functions/unsigned_numeric_generalization",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_nested_numeric_polymorphism_native() {
+    run_native_test(
+        "tier2_functions/nested_numeric_polymorphism",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_multi_var_numeric_native() {
+    run_native_test("tier2_functions/multi_var_numeric", Profile::Default);
+}
+
+#[test]
+fn test_tier2_user_integral_instance_native() {
+    run_native_test("tier2_functions/user_integral_instance", Profile::Default);
+}
+
+/// `Fractional` dictionaries (spec/BHC-BRIEF-0011). Closure IO model only: the
+/// eager model passes no numeric dictionaries.
+#[test]
+fn test_tier2_fractional_dictionaries_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/fractional_dictionaries", Profile::Default);
+}
+
+/// `Real` and `Integral` dictionaries (spec/BHC-BRIEF-0011). Closure IO model only: the
+/// eager model passes no numeric dictionaries.
+#[test]
+fn test_tier2_integral_dictionaries_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/integral_dictionaries", Profile::Default);
+}
+
+#[test]
+fn test_tier2_quantified_constraints_view_lambdas_native() {
+    run_native_test(
+        "tier2_functions/quantified_constraints_view_lambdas",
+        Profile::Default,
+    );
+}
+
+#[test]
+fn test_tier2_polymorphic_power_native() {
+    run_native_test("tier2_functions/polymorphic_power", Profile::Default);
+}
+
+/// Closure IO model only: Data.Fixed is bundled Haskell source.
+#[test]
+fn test_tier3_numeric_read_show_extras_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/numeric_read_show_extras", Profile::Default);
+}
+
+#[test]
+fn test_tier3_monad_fail_generic_native() {
+    run_native_test("tier3_io/monad_fail_generic", Profile::Default);
+}
+
+/// Closure IO model only: ReadP and ReadPrec are bundled Haskell source.
+#[test]
+fn test_tier3_readp_readprec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/readp_readprec", Profile::Default);
+}
+
+#[test]
+fn test_tier3_lazy_bytestring_internal_native() {
+    run_native_test("tier3_io/lazy_bytestring_internal", Profile::Default);
+}
+
+/// Closure IO model only: GHC.Generics is bundled Haskell.
+#[test]
+fn test_tier2_generic_default_imported_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/generic_default_imported", Profile::Default);
+}
+
+/// Closure IO model only: Show dictionaries are closure-model.
+#[test]
+fn test_tier2_show_dict_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/show_dict", Profile::Default);
+}
+
+/// Closure IO model only: Eq and Ord dictionaries are closure-model.
+#[test]
+fn test_tier2_eq_ord_dict_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/eq_ord_dict", Profile::Default);
+}
+
+/// Numeric specialization at Double/Float/Integer and enumerations.
+#[test]
+fn test_tier2_numeric_class_tyvars_native() {
+    run_native_test("tier2_functions/numeric_class_tyvars", Profile::Default);
+}
+
+/// Derived Eq/Ord/Enum/Bounded of an imported type.
+#[test]
+fn test_tier2_imported_derived_eq_native() {
+    run_native_test("tier2_functions/imported_derived_eq", Profile::Default);
+}
+
+/// A falling-through guard using its clause's where bindings.
+#[test]
+fn test_tier2_where_guard_fallthrough_native() {
+    run_native_test("tier2_functions/where_guard_fallthrough", Profile::Default);
+}
+
+/// Two context dictionaries of one class told apart by annotations.
+#[test]
+fn test_tier2_two_context_dicts_native() {
+    run_native_test("tier2_functions/two_context_dicts", Profile::Default);
+}
+
+/// Strict ByteString hGet/hGetContents and binary-mode file opening.
+#[test]
+fn test_tier3_bytestring_hget_native() {
+    run_native_test("tier3_io/bytestring_hget", Profile::Default);
+}
+
+/// Closure IO model only: Default signatures at instances that define the method (GHC.Generics is bundled).
+#[test]
+fn test_tier3_default_sig_instances_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/default_sig_instances", Profile::Default);
+}
+
+/// Closure IO model only: Type.Reflection, GHC.Fingerprint, RuntimeRep (bundled modules).
+#[test]
+fn test_tier3_type_reflection_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/type_reflection", Profile::Default);
+}
+
+/// Closure IO model only: GHC's state-token primops (GHC.PrimState), the
+/// IO/ST constructors, byte and boxed arrays, ForeignPtr, IsList.
+#[test]
+fn test_tier3_ghc_primops_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ghc_primops", Profile::Default);
+}
+
+/// Closure IO model only: Integer/Natural/Text representation views,
+/// data-family instance constructors, Set.foldl', StableName, isIEEE.
+#[test]
+fn test_tier3_bignum_text_views_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bignum_text_views", Profile::Default);
+}
+
+/// Closure IO model only: Word#/Int# primops, bytestring's BS view, a
+/// newtype instance.
+#[test]
+fn test_tier3_word_primops_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/word_primops", Profile::Default);
+}
+
+/// Closure IO model only: GHC.Foreign over the UTF-8/UTF-16 codecs, a
+/// record pattern synonym, type application order, Data.Type.Coercion.
+#[test]
+fn test_tier3_text_codecs_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/text_codecs", Profile::Default);
+}
+
+/// Closure IO model only: ShortByteString through GHC's `SBS` constructor,
+/// its full API, Eq/Show/Monoid, `assert`, Foreign.Marshal.Array.
+#[test]
+fn test_tier3_short_bytestring_view_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/short_bytestring_view", Profile::Default);
+}
+
+/// Closure IO model only: the ReadPrec stack, Read dictionaries at type
+/// variables, showList as a ShowS, coerce and the comparison primops.
+#[test]
+fn test_tier3_read_prec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/read_prec", Profile::Default);
+}
+
+/// Closure IO model only: liftM3.., Data.Void and other bundled base functions.
+#[test]
+fn test_tier3_base_gaps_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_gaps", Profile::Default);
+}
+
+/// Closure IO model only: Alternative in instance contexts is closure-model.
+#[test]
+fn test_tier3_alternative_dict_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/alternative_dict", Profile::Default);
+}
+
+/// Closure IO model only: Data.Functor.Classes is bundled Haskell.
+#[test]
+fn test_tier3_data_functor_classes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_functor_classes", Profile::Default);
+}
+
+/// Closure IO model only: Alt and Arg come from the bundled modules.
+#[test]
+fn test_tier3_monoid_alt_arg_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monoid_alt_arg", Profile::Default);
+}
+
+/// Closure IO model only: Data.Tree is bundled Haskell.
+#[test]
+fn test_tier3_data_tree_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_tree", Profile::Default);
+}
+
+/// Closure IO model only: GHC.Generics is bundled Haskell.
+#[test]
+fn test_tier3_generics_rep_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/generics_rep", Profile::Default);
+}
+
+/// Closure IO model only: Foreign.C.Types is bundled Haskell.
+#[test]
+fn test_tier3_foreign_c_types_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foreign_c_types", Profile::Default);
+}
+
+#[test]
+fn test_tier3_eq_ord_local_native() {
+    run_native_test("tier3_io/eq_ord_local", Profile::Default);
+}
+
+/// Closure IO model only: it uses the bundled Data.Complex and Data.Array.
+#[test]
+fn test_tier3_eq_ord_targs_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/eq_ord_targs", Profile::Default);
+}
+
+#[test]
+fn test_tier3_show_instance_local_native() {
+    run_native_test("tier3_io/show_instance_local", Profile::Default);
+}
+
+/// Closure IO model only: it uses the bundled Data.Complex and Data.Array.
+#[test]
+fn test_tier3_show_instance_targs_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/show_instance_targs", Profile::Default);
+}
+
+#[test]
+fn test_tier3_decode_encode_float_native() {
+    run_native_test("tier3_io/decode_encode_float", Profile::Default);
+}
+
+/// Closure IO model only: Data.Array is bundled Haskell source.
+#[test]
+fn test_tier3_data_array_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_array", Profile::Default);
+}
+
+#[test]
+fn test_tier3_storable_dictionary_native() {
+    run_native_test("tier3_io/storable_dictionary", Profile::Default);
+}
+
+#[test]
+fn test_tier3_short_bytestring_containers_native() {
+    run_native_test("tier3_io/short_bytestring_containers", Profile::Default);
+}
+
+#[test]
+fn test_tier3_bytestring_internals_native() {
+    run_native_test("tier3_io/bytestring_internals", Profile::Default);
+}
+
+#[test]
+fn test_tier3_foreign_ptr_storable_native() {
+    run_native_test("tier3_io/foreign_ptr_storable", Profile::Default);
+}
+
+#[test]
+fn test_tier3_read_precedence_native() {
+    run_native_test("tier3_io/read_precedence", Profile::Default);
+}
+
+#[test]
+fn test_tier2_data_bits_native() {
+    run_native_test("tier2_functions/data_bits", Profile::Default);
+}
+
+#[test]
+fn test_tier2_base_numeric_extras_native() {
+    run_native_test("tier2_functions/base_numeric_extras", Profile::Default);
+}
+
+#[test]
+fn test_tier3_show_precedence_native() {
+    run_native_test("tier3_io/show_precedence", Profile::Default);
+}
+
 // Data.Text.IO - native Text file I/O
 #[test]
 fn test_tier3_text_io_native() {
@@ -1834,6 +2215,240 @@ fn test_tier2_flipped_bind_user_monad() {
 #[test]
 fn test_tier2_gnd_newtype_extra_param() {
     run_native_test("tier2_functions/gnd_newtype_extra_param", Profile::Default);
+}
+
+/// Two constraints of one class in an instance context are told apart by
+/// their types.
+#[test]
+fn test_tier2_same_class_dicts() {
+    run_native_test("tier2_functions/same_class_dicts", Profile::Default);
+}
+
+/// `let` qualifiers in guards, closed by the guard's `=`, `->` or `,`.
+#[test]
+fn test_tier2_guard_let() {
+    run_native_test("tier2_functions/guard_let", Profile::Default);
+}
+
+/// An instance head's variables scope over its methods, and a
+/// multi-parameter class's call picks the dictionary for its own variable.
+#[test]
+fn test_tier2_scoped_instance_head() {
+    run_native_test("tier2_functions/scoped_instance_head", Profile::Default);
+}
+
+/// Unboxed sums `(# a | b #)` in expressions, patterns and types.
+#[test]
+fn test_tier2_unboxed_sums() {
+    run_native_test("tier2_functions/unboxed_sums", Profile::Default);
+}
+
+/// A local function's later parameters typed by their own position.
+#[test]
+fn test_tier2_local_param_types() {
+    run_native_test("tier2_functions/local_param_types", Profile::Default);
+}
+
+/// An exception thrown through `Exception e =>` keeps its type (#174).
+#[test]
+fn test_tier3_polymorphic_throw_native() {
+    run_native_test("tier3_io/polymorphic_throw", Profile::Default);
+}
+
+/// `==` on a Bool from a constructor field and a Bool argument (#160).
+#[test]
+fn test_tier2_bool_field_eq_native() {
+    run_native_test("tier2_functions/bool_field_eq", Profile::Default);
+}
+
+/// Rational min/max/maximum and comparisons by value (#163).
+#[test]
+fn test_tier2_rational_ordering_native() {
+    run_native_test("tier2_functions/rational_ordering", Profile::Default);
+}
+
+/// A local recursive binding that builds cyclic data (#182).
+#[test]
+fn test_tier2_cyclic_local_let_native() {
+    run_native_test("tier2_functions/cyclic_local_let", Profile::Default);
+}
+
+/// A refutable list comprehension bound through `return` (#180).
+#[test]
+fn test_tier2_list_comp_bind_native() {
+    run_native_test("tier2_functions/list_comp_bind", Profile::Default);
+}
+
+/// `import Prelude (Bool (..), …)` leaves out the Prelude's `null`/`span`.
+#[test]
+fn test_tier2_prelude_import_list_native() {
+    run_native_test("tier2_functions/prelude_import_list", Profile::Default);
+}
+
+/// traverse/sequenceA at an Applicative with no Monad instance.
+#[test]
+fn test_tier2_applicative_traverse() {
+    run_native_test("tier2_functions/applicative_traverse", Profile::Default);
+}
+
+/// Data.Foldable's `fold` at user and list Monoids.
+#[test]
+fn test_tier2_foldable_fold() {
+    run_native_test("tier2_functions/foldable_fold", Profile::Default);
+}
+
+/// Closure IO model only: an imported constructor of a parameterless type
+/// keeps its declared field types in a whole-program build.
+#[test]
+fn test_tier2_imported_monomorphic_fields_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/imported_monomorphic_fields",
+        Profile::Default,
+    );
+}
+
+/// Closure IO model only (bundled transformers): Data.Functor.Constant;
+/// GHC.Base's unsafeChr.
+#[test]
+fn test_tier3_constant_functor_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/constant_functor", Profile::Default);
+}
+
+/// Closure IO model only (bundled companions): ZipList and SPEC.
+#[test]
+fn test_tier3_ziplist_spec_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ziplist_spec", Profile::Default);
+}
+
+/// A constraint on a type family application finds its instance at the
+/// reduced type.
+#[test]
+fn test_tier2_family_constraint_dict_native() {
+    run_native_test("tier2_functions/family_constraint_dict", Profile::Default);
+}
+
+/// A default method is checked at its declared type (#189).
+#[test]
+fn test_tier2_default_method_typed_native() {
+    run_native_test("tier2_functions/default_method_typed", Profile::Default);
+}
+
+/// `_ = e` bindings in let, do-let and where.
+#[test]
+fn test_tier2_wildcard_binding_native() {
+    run_native_test("tier2_functions/wildcard_binding", Profile::Default);
+}
+
+/// Injective type families: `= (r :: k) | r -> a`.
+#[test]
+fn test_tier2_injective_type_family_native() {
+    run_native_test("tier2_functions/injective_type_family", Profile::Default);
+}
+
+/// An arithmetic sequence uses the Prelude's Enum methods.
+#[test]
+fn test_tier2_arith_seq_shadowed_enum_native() {
+    run_native_test("tier2_functions/arith_seq_shadowed_enum", Profile::Default);
+}
+
+/// `import Data.Foldable as Foldable` keeps the Prelude's folds.
+#[test]
+fn test_tier2_foldable_alias_import_native() {
+    run_native_test("tier2_functions/foldable_alias_import", Profile::Default);
+}
+
+/// `a, b :: T` record fields; a doc comment after an instance body.
+#[test]
+fn test_tier2_record_field_lists_native() {
+    run_native_test("tier2_functions/record_field_lists", Profile::Default);
+}
+
+/// `F.sum`/`F.product`/… from a qualified `Data.Foldable` import.
+#[test]
+fn test_tier2_qualified_foldable_folds_native() {
+    run_native_test("tier2_functions/qualified_foldable_folds", Profile::Default);
+}
+
+/// `Fail.fail` from a qualified `Control.Monad.Fail` import.
+#[test]
+fn test_tier2_qualified_monad_fail_native() {
+    run_native_test("tier2_functions/qualified_monad_fail", Profile::Default);
+}
+
+/// An imported constructor replaces a same-named external-package stub.
+#[test]
+fn test_tier2_imported_over_stub_native() {
+    run_native_test("tier2_functions/imported_over_stub", Profile::Default);
+}
+
+/// `foreign import capi` through generated C wrappers.
+#[test]
+fn test_tier3_capi_import_native() {
+    run_native_test("tier3_io/capi_import", Profile::Default);
+}
+
+/// Closure IO model only (bundled STM): `return` under `<|>` deep in a
+/// `do` block runs in STM (#175).
+#[test]
+fn test_tier3_stm_alternative_deep_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stm_alternative_deep", Profile::Default);
+}
+
+/// Closure IO model only: a handler catches exceptions of its own type.
+#[test]
+fn test_tier3_typed_user_exceptions_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/typed_user_exceptions", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Bifunctor): the Bifunctor class.
+#[test]
+fn test_tier3_bifunctor_class_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bifunctor_class", Profile::Default);
+}
+
+/// Closure IO model only (companion imports): async's rawForkIO through
+/// fork#, its async exception conversions, BlockedIndefinitelyOnMVar/STM.
+#[test]
+fn test_tier3_fork_primop_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/fork_primop", Profile::Default);
+}
+
+/// Closure IO model only (companion imports): deepseq's NFData1/NFData2,
+/// Show2's liftShowList2.
+#[test]
+fn test_tier3_lifted_classes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lifted_classes", Profile::Default);
+}
+
+/// View patterns under as-patterns, a multi-way if in a guard, and
+/// `import Prelude hiding` after a module's same-named import.
+#[test]
+fn test_tier2_view_pattern_scoping() {
+    run_native_test("tier2_functions/view_pattern_scoping", Profile::Default);
 }
 
 /// Dispatch inside instance bodies: `mappend = (<>)` under a `Semigroup a`
@@ -2234,6 +2849,14 @@ fn test_tier2_show_tuples_chars() {
 #[test]
 fn test_tier2_show_as_value() {
     run_native_test("tier2_functions/show_as_value", Profile::Default);
+}
+
+#[test]
+fn test_tier2_data_list_prelude_reexports_native() {
+    run_native_test(
+        "tier2_functions/data_list_prelude_reexports",
+        Profile::Default,
+    );
 }
 
 #[test]
@@ -3619,13 +4242,9 @@ fn test_tier3_call_stack_native() {
     run_native_test("tier3_io/call_stack", Profile::Default);
 }
 
-/// Closure IO model only: a hand-written `foldMap` takes its `Monoid`
-/// dictionary there (#183).
+/// A hand-written `foldMap` takes its `Monoid` dictionary (#183).
 #[test]
 fn test_tier3_foldable_fold_map_native() {
-    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
-        return;
-    }
     run_native_test("tier3_io/foldable_fold_map", Profile::Default);
 }
 
@@ -3636,4 +4255,947 @@ fn test_tier3_monad_trans_mptc_native() {
         return;
     }
     run_native_test("tier3_io/monad_trans_mptc", Profile::Default);
+}
+
+/// Closure IO model only: uses the stm library.
+#[test]
+fn test_tier3_base_compat_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_compat", Profile::Default);
+}
+
+/// Closure IO model only: Builder.Prim and Builder.Extra are bundled
+/// Haskell source there.
+#[test]
+fn test_tier3_bytestring_builder_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_builder", Profile::Default);
+}
+
+#[test]
+fn test_tier3_sized_ints_and_casts_native() {
+    run_native_test("tier3_io/sized_ints_and_casts", Profile::Default);
+}
+
+/// Closure IO model only: Data.Functor.Const is bundled Haskell source.
+#[test]
+fn test_tier3_base_extras_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_extras", Profile::Default);
+}
+
+/// The rest of `RealFloat`: floatRadix, floatDigits, floatRange, exponent,
+/// significand and scaleFloat.
+#[test]
+fn test_tier2_real_float_methods_native() {
+    run_native_test("tier2_functions/real_float_methods", Profile::Default);
+}
+
+/// `shift`, the rotations, `isSigned`, `bitSizeMaybe`, and `Bits` methods
+/// at a type with its own instance.
+#[test]
+fn test_tier2_bits_shift_rotate_native() {
+    run_native_test("tier2_functions/bits_shift_rotate", Profile::Default);
+}
+
+/// `stimes` (an instance's own, with its context's dictionary, and base's
+/// default) and `sconcat` over a `NonEmpty`.
+#[test]
+fn test_tier2_semigroup_stimes_native() {
+    run_native_test("tier2_functions/semigroup_stimes", Profile::Default);
+}
+
+/// An `SCC` pragma before an expression, and a parenthesised infix definition
+/// with further arguments.
+#[test]
+fn test_tier2_parse_scc_paren_infix_native() {
+    run_native_test("tier2_functions/parse_scc_paren_infix", Profile::Default);
+}
+
+/// `import M qualified as X`, and a `(.., P)` export subspecification.
+#[test]
+fn test_tier2_import_qualified_post_native() {
+    run_native_test("tier2_functions/import_qualified_post", Profile::Default);
+}
+
+/// `sconcat` at a type variable with a `Semigroup` dictionary in scope.
+#[test]
+fn test_tier2_sconcat_at_variable_native() {
+    run_native_test("tier2_functions/sconcat_at_variable", Profile::Default);
+}
+
+/// `Data.List`'s `generic*` functions at known integral types.
+#[test]
+fn test_tier2_data_list_generic_native() {
+    run_native_test("tier2_functions/data_list_generic", Profile::Default);
+}
+
+/// The Prelude's folds through a qualified `Data.Foldable`.
+#[test]
+fn test_tier2_data_foldable_qualified_native() {
+    run_native_test("tier2_functions/data_foldable_qualified", Profile::Default);
+}
+
+/// `fromIntegral`, `toInteger` and `realToFrac` at a type variable, in copies
+/// specialized at `Integer` and at `Int`.
+#[test]
+fn test_tier2_polymorphic_conversions_native() {
+    run_native_test("tier2_functions/polymorphic_conversions", Profile::Default);
+}
+
+/// A local helper polymorphic in several types, used at two in one function.
+#[test]
+fn test_tier2_local_helper_several_types_native() {
+    run_native_test(
+        "tier2_functions/local_helper_several_types",
+        Profile::Default,
+    );
+}
+
+/// A self-recursive local helper used at several numeric types.
+#[test]
+fn test_tier2_local_recursive_helper_types_native() {
+    run_native_test(
+        "tier2_functions/local_recursive_helper_types",
+        Profile::Default,
+    );
+}
+
+/// Types of one name from two modules (BHC-BRIEF-0012).
+#[test]
+fn test_tier2_same_named_types_native() {
+    run_native_test("tier2_functions/same_named_types", Profile::Default);
+}
+
+/// `==` at lists, tuples, `Maybe` and `Either` of types with an `Eq`
+/// instance. Closure IO model only: the eager one leaves some untyped.
+#[test]
+fn test_tier2_eq_in_containers_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/eq_in_containers", Profile::Default);
+}
+
+/// Derived instances of types with fields written as type synonyms.
+#[test]
+fn test_tier2_derived_synonym_fields_native() {
+    run_native_test("tier2_functions/derived_synonym_fields", Profile::Default);
+}
+
+/// `==` reaching maps, sets, `Ordering` and `Bool` inside other types, and
+/// `nub`/`elem`/`lookup` over structured elements (output from GHC).
+#[test]
+fn test_tier2_eq_maps_nested_native() {
+    run_native_test("tier2_functions/eq_maps_nested", Profile::Default);
+}
+
+/// Ordering of parameterized user types at known arguments (output from GHC).
+#[test]
+fn test_tier2_ord_parameterized_native() {
+    run_native_test("tier2_functions/ord_parameterized", Profile::Default);
+}
+
+/// Ordering of maps and sets (output from GHC).
+#[test]
+fn test_tier2_ord_maps_sets_native() {
+    run_native_test("tier2_functions/ord_maps_sets", Profile::Default);
+}
+
+/// Derived Eq and Ord of parameterized newtypes (output from GHC).
+#[test]
+fn test_tier2_newtype_parameterized_ord_native() {
+    run_native_test(
+        "tier2_functions/newtype_parameterized_ord",
+        Profile::Default,
+    );
+}
+
+/// Derived Show of infix constructors, and lookup at Bool and Integer keys
+/// (output from GHC).
+#[test]
+fn test_tier2_show_infix_constructors_native() {
+    run_native_test("tier2_functions/show_infix_constructors", Profile::Default);
+}
+
+/// Map keys and set elements ordered by their type's Ord (output from GHC).
+#[test]
+fn test_tier2_container_keys_by_ord_native() {
+    run_native_test("tier2_functions/container_keys_by_ord", Profile::Default);
+}
+
+/// isPrefixOf and its family over structured elements (output from GHC).
+/// Closure IO model only: the eager one leaves list literals untyped.
+#[test]
+fn test_tier2_list_prefix_structured_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/list_prefix_structured", Profile::Default);
+}
+
+/// maximumBy/minimumBy imported by name from Data.List, printed directly;
+/// sortOn by a tuple key and isPrefixOf with an unannotated first list
+/// (output from GHC). Closure IO model only: the eager one leaves list
+/// literals untyped.
+#[test]
+fn test_tier2_maximum_by_imported_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/maximum_by_imported", Profile::Default);
+}
+
+/// Sized integers wrap at their width; a bignum `Integer` converts to
+/// `Double` whole; one annotated list element types the list.
+#[test]
+fn test_tier2_sized_int_wrap_native() {
+    run_native_test("tier2_functions/sized_int_wrap", Profile::Default);
+}
+
+/// `showsPrec` of a derived infix constructor by fixity; `Set` and `()`
+/// Map keys through `fromList` and `fromListWith`.
+#[test]
+fn test_tier2_shows_prec_set_keys_native() {
+    run_native_test("tier2_functions/shows_prec_set_keys", Profile::Default);
+}
+
+/// `compare`/`min`/`max`/`gcd`/`divMod` of lambda-bound `Integer`s, and
+/// `min`/`max` passed as values at `Integer`.
+#[test]
+fn test_tier2_integer_compare_bound_native() {
+    run_native_test("tier2_functions/integer_compare_bound", Profile::Default);
+}
+
+/// Foldable functions over `Maybe` and `Either`.
+#[test]
+fn test_tier2_foldable_maybe_either_native() {
+    run_native_test("tier2_functions/foldable_maybe_either", Profile::Default);
+}
+
+/// `Data.List` functions written over the list builtins: `insertBy`,
+/// `deleteFirstsBy`, `dropWhileEnd`, `findIndices`, `elemIndices`,
+/// `isSubsequenceOf`, `uncons`, `subsequences`, `zip4`, `zipWith4`, `unsnoc`,
+/// `singleton`, `iterate'`, `permutations`.
+#[test]
+fn test_tier2_list_library_functions_native() {
+    run_native_test("tier2_functions/list_library_functions", Profile::Default);
+}
+
+/// Recursive local functions (self- and mutually recursive, multi-clause,
+/// called from a closure); `init` and `last`.
+#[test]
+fn test_tier2_local_recursion_native() {
+    run_native_test("tier2_functions/local_recursion", Profile::Default);
+}
+
+/// `uncons`/`unsnoc` of the strict `ByteString` (`Word8` and `Char8`) and of
+/// `Text`.
+#[test]
+fn test_tier2_bytestring_text_uncons_native() {
+    run_native_test("tier2_functions/bytestring_text_uncons", Profile::Default);
+}
+
+/// `toEnum` at the type it is used at: `Char`, `Int`, or one of two derived
+/// enums, applied or passed to `map` (it called the module's one derived
+/// `toEnum`, or failed with "bad argument").
+#[test]
+fn test_tier2_to_enum_result_type_native() {
+    run_native_test("tier2_functions/to_enum_result_type", Profile::Default);
+}
+
+/// `Foldable` consumers and `fmap` over a `Data.Map`/`Data.Set` fold over
+/// their values (they walked the tree as a list and crashed).
+#[test]
+fn test_tier2_foldable_map_set_native() {
+    run_native_test("tier2_functions/foldable_map_set", Profile::Default);
+}
+
+/// `Data.Map`'s min/max, views, `partition`, `elemAt`, `restrictKeys`,
+/// `withoutKeys`, `unionsWith`, `lookupLT`/…, and `toDescList` descending.
+#[test]
+fn test_tier2_data_map_extras_native() {
+    run_native_test("tier2_functions/data_map_extras", Profile::Default);
+}
+
+/// `Num`/`Fractional` instances on a data type are used: methods, literals
+/// at the type, the `-`/`recip` defaults, `sum`/`product`.
+#[test]
+fn test_tier2_user_num_data_instance_native() {
+    run_native_test("tier2_functions/user_num_data_instance", Profile::Default);
+}
+
+/// `>>`/`*>` and `guard` statements at the list monad.
+#[test]
+fn test_tier2_list_monad_then_native() {
+    run_native_test("tier2_functions/list_monad_then", Profile::Default);
+}
+
+/// A local recursive group of one value and functions referring to it.
+#[test]
+fn test_tier2_local_rec_value_group_native() {
+    run_native_test("tier2_functions/local_rec_value_group", Profile::Default);
+}
+
+/// `comparing f <> comparing g`: `Semigroup` at functions returning
+/// `Ordering`, and at `Ordering` itself, in both IO models.
+#[test]
+fn test_tier2_comparing_semigroup_native() {
+    run_native_test("tier2_functions/comparing_semigroup", Profile::Default);
+}
+
+/// `Foldable` consumers as values at user containers (`fmap toList m`,
+/// `map sum trees`, `map (any even) trees`) and a `foldMap`-only instance
+/// whose `foldMap` calls `foldMap (foldMap f)`.
+#[test]
+fn test_tier2_foldable_consumer_values_native() {
+    run_native_test("tier2_functions/foldable_consumer_values", Profile::Default);
+}
+
+/// Point-free traversals at a hand-written `Traversable` (`number = traverse
+/// f`, `seqT = sequenceA`) in a user monad and in `Maybe`. Closure IO model
+/// only, where user traversals are dictionary-passed.
+#[test]
+fn test_tier2_traversable_point_free_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/traversable_point_free", Profile::Default);
+}
+
+/// A class default using its `Show` superclass (`class Show a => C a where
+/// r = show`).
+#[test]
+fn test_tier2_superclass_default_show_native() {
+    run_native_test("tier2_functions/superclass_default_show", Profile::Default);
+}
+
+/// Class defaults using `Show`/`Eq`/`Ord` superclasses. The eager IO model's
+/// builtin `Eq`/`Ord` dictionaries are not evidence yet.
+#[test]
+fn test_tier2_superclass_defaults_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/superclass_defaults", Profile::Default);
+}
+
+/// `maximum`/`minimum`/`sort` at an `Ord a =>` element, and in a class
+/// default under an `Ord` superclass. Eager mode's derived `Ord` dictionaries
+/// have no `max`/`min`.
+#[test]
+fn test_tier2_ord_dict_list_folds_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/ord_dict_list_folds", Profile::Default);
+}
+
+/// `nub`/`elem`/`elemIndex`/`group`/set operations at an `Eq a =>` element,
+/// and `readMaybe` at `Float`. Eager mode keeps the word-comparing builtins.
+#[test]
+fn test_tier2_eq_dict_list_functions_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/eq_dict_list_functions", Profile::Default);
+}
+
+/// `printf "%s"` of a `String`-typed or `Text` argument; `readHex`/`readOct`/
+/// `readDec` at `Int` and `Integer`.
+#[test]
+fn test_tier2_printf_strings_numeric_reads_native() {
+    run_native_test(
+        "tier2_functions/printf_strings_numeric_reads",
+        Profile::Default,
+    );
+}
+
+/// `instance Pretty a => Pretty [a] where pretty = prettyList`: the alias is
+/// the element's `prettyList`, from the context's dictionary.
+#[test]
+fn test_tier2_instance_alias_context_method_native() {
+    run_native_test(
+        "tier2_functions/instance_alias_context_method",
+        Profile::Default,
+    );
+}
+
+/// The function instances of Functor/Applicative/Monad: `zip <*> tail`,
+/// `(+) <$> (*2) <*> (+10)`, `>>=`, `*>`/`<*` and a `do` block over `(->) r`.
+#[test]
+fn test_tier2_function_monad_native() {
+    run_native_test("tier2_functions/function_monad", Profile::Default);
+}
+
+/// Floating ranges, `subtract` at `Double`/`Integer`, tuple `minBound`/
+/// `maxBound`, and which equal extremum `maximumBy`/`minimumBy` return.
+#[test]
+fn test_tier2_float_ranges_bounds_native() {
+    run_native_test("tier2_functions/float_ranges_bounds", Profile::Default);
+}
+
+/// `fromInteger` in a `Num`-polymorphic body used at `Int` (the copy that
+/// serves the machine-int types), `Double` and `Integer`.
+#[test]
+fn test_tier2_poly_from_integer_native() {
+    run_native_test("tier2_functions/poly_from_integer", Profile::Default);
+}
+
+/// User `Num` instances with a numeric context (`Num a => Num (V a)`), and
+/// `Data.Complex`. Closure IO model only: the eager model has neither the
+/// numeric specialization such methods need nor the bundled `Data.Complex`.
+#[test]
+fn test_tier3_constrained_num_instance_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/constrained_num_instance", Profile::Default);
+}
+
+/// `MonadState`'s `state` (the eager model's built-in State had none).
+#[test]
+fn test_tier3_state_function_native() {
+    run_native_test("tier3_io/state_function", Profile::Default);
+}
+
+/// A `State` computation whose initial state is an unannotated `[]`: the
+/// `MonadState` fundep fixes the list's element type from the instance head.
+/// Closure IO model only: the eager model's built-in State runs `mapM_`/`forM`
+/// wrongly (a separate, known issue).
+#[test]
+fn test_tier3_state_untyped_initial_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/state_untyped_initial", Profile::Default);
+}
+
+/// `Data.Text`'s end-anchored functions (`dropWhileEnd`, `takeWhileEnd`,
+/// `dropAround`) on OverloadedStrings literals.
+#[test]
+fn test_tier3_text_end_functions_native() {
+    run_native_test("tier3_io/text_end_functions", Profile::Default);
+}
+
+/// A `Show` instance defining only `show` is not parenthesized inside another
+/// value (`Just C 4`), one defining `showsPrec` keeps its own parentheses.
+#[test]
+fn test_tier3_show_only_instance_native() {
+    run_native_test("tier3_io/show_only_instance", Profile::Default);
+}
+
+/// `Data.Map.foldMapWithKey`, and `print` of a list from a lambda applied in
+/// place, whose result type is a variable in Core.
+#[test]
+fn test_tier3_map_fold_map_with_key_native() {
+    run_native_test("tier3_io/map_fold_map_with_key", Profile::Default);
+}
+
+/// A local `Map` keyed by unannotated literals keeps its key type (the
+/// monomorphism restriction), so its values print as strings.
+#[test]
+fn test_tier3_let_map_literal_keys_native() {
+    run_native_test("tier3_io/let_map_literal_keys", Profile::Default);
+}
+
+/// `m ! k` on `Data.Map` (its arguments reached the lookup in the wrong
+/// places, and every use crashed) and `Data.IntMap` (it was unbound).
+#[test]
+fn test_tier3_map_index_operator_native() {
+    run_native_test("tier3_io/map_index_operator", Profile::Default);
+}
+
+/// `isLeft`, `isRight`, `isOctDigit`, `scanl`, `scanr`, `scanl1`, `scanr1`
+/// and `unfoldr` at their GHC types (they had none, so a `Bool` printed as
+/// a number and a `String` element as an address).
+#[test]
+fn test_tier3_builtin_schemes_scan_either_native() {
+    run_native_test("tier3_io/builtin_schemes_scan_either", Profile::Default);
+}
+
+/// A throwing function's result read by a builtin (`fst`, `maybe`, `length`,
+/// `show`) inside `try (evaluate ..)`: caught, where it segfaulted.
+#[test]
+fn test_tier3_try_evaluate_builtin_arg_native() {
+    run_native_test("tier3_io/try_evaluate_builtin_arg", Profile::Default);
+}
+
+/// `void` at `Maybe`, lists and `Either` inside `main` (it was built at IO and
+/// printed an address), and at IO.
+#[test]
+fn test_tier3_void_any_functor_native() {
+    run_native_test("tier3_io/void_any_functor", Profile::Default);
+}
+
+/// `floor`, `ceiling`, `round`, `truncate` and `properFraction` of a
+/// `Rational`, exactly (they read the ratio as a Double and answered 0).
+#[test]
+fn test_tier3_rational_rounding_native() {
+    run_native_test("tier3_io/rational_rounding", Profile::Default);
+}
+
+/// `(==)`, `(/=)`, `(<)`, … passed as functions at non-scalar types (the
+/// wrapper closure compared addresses: `groupBy (==)` grouped no strings).
+#[test]
+fn test_tier3_bare_comparison_operators_native() {
+    run_native_test("tier3_io/bare_comparison_operators", Profile::Default);
+}
+
+/// `ArithException`'s constructors (`DivideByZero`, `Overflow`) as patterns
+/// on a caught exception (they were not in scope).
+#[test]
+fn test_tier3_arith_exception_patterns_native() {
+    run_native_test("tier3_io/arith_exception_patterns", Profile::Default);
+}
+
+/// `forever` at `Maybe`, `Either` or a list stops at `Nothing`, `Left` or
+/// `[]` (it was looped or built as an IO action).
+#[test]
+fn test_tier3_forever_value_monads_native() {
+    run_native_test("tier3_io/forever_value_monads", Profile::Default);
+}
+
+/// The value in `Right v` of a `try` whose exception type only a pattern
+/// fixes has the action's result type (`print v` printed an address).
+#[test]
+fn test_tier3_try_result_types_native() {
+    run_native_test("tier3_io/try_result_types", Profile::Default);
+}
+
+/// `realToFrac` from a `Float` rounds to single precision (it gave the
+/// double the `Float` literal was held as).
+#[test]
+fn test_tier3_float_to_double_native() {
+    run_native_test("tier3_io/float_to_double", Profile::Default);
+}
+
+/// `concat`, `and` and `or` at a derived `Foldable`, `Maybe` and
+/// `Either`, with the other `Foldable` consumers.
+#[test]
+fn test_tier3_foldable_any_container_native() {
+    run_native_test("tier3_io/foldable_any_container", Profile::Default);
+}
+
+/// A local function matching a numeric literal, at `Integer`, `Int` and
+/// `Double`, recursive, with two arguments and with a defaulted result.
+#[test]
+fn test_tier3_local_literal_patterns_native() {
+    run_native_test("tier3_io/local_literal_patterns", Profile::Default);
+}
+
+/// `(^)` at types the program gives its own `Num` instance (repeated
+/// squaring over the instance's `*`), `Num`'s class default for `(-)`,
+/// `fromInteger` at each builtin number, and `(^)` at `Double`/`Float`
+/// rounding as GHC's does. Closure IO model only: under the eager model the
+/// operator's recorded type is the application's, which does not say the
+/// exponent's type.
+#[test]
+fn test_tier3_user_num_power_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_num_power", Profile::Default);
+}
+
+/// A local helper with its own constraint (`where sh :: Show b => b ->
+/// String`) takes its own dictionary instead of the enclosing function's.
+#[test]
+fn test_tier3_local_constrained_helper_native() {
+    run_native_test("tier3_io/local_constrained_helper", Profile::Default);
+}
+
+/// Local functions without signatures, generalized over a number type
+/// (`where twice y = y + y`, `sumP = go 0`): each use passes its own type's
+/// arithmetic, also with `Num` dictionaries on (spec/BHC-BRIEF-0011).
+#[test]
+fn test_tier3_local_numeric_helper_native() {
+    run_native_test("tier3_io/local_numeric_helper", Profile::Default);
+}
+
+/// A user `Traversable` whose `traverse` recurses through a list, at `Maybe`
+/// and at lists. Closure IO model only: under the eager model `Applicative`
+/// is not dictionary-passed, so `traverse` gets no dictionary.
+#[test]
+fn test_tier3_user_traversable_rose_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_traversable_rose", Profile::Default);
+}
+
+/// `join` at lists, `Maybe`, `Either` and IO, with `Control.Monad` imported.
+#[test]
+fn test_tier2_join_any_monad_native() {
+    run_native_test("tier2_functions/join_any_monad", Profile::Default);
+}
+
+/// Hand-written `showsPrec` of constrained Show instances under
+/// `ScopedTypeVariables`, at element types other than `Int`.
+#[test]
+fn test_tier3_scoped_show_instance_native() {
+    run_native_test("tier3_io/scoped_show_instance", Profile::Default);
+}
+
+/// `numerator`/`denominator` at `Integer`, beside a `fromRational` in a tuple.
+#[test]
+fn test_tier2_rational_integer_parts_native() {
+    run_native_test("tier2_functions/rational_integer_parts", Profile::Default);
+}
+
+/// base's `ErrorCall msg` pattern, and `handle`/`catch` with a handler at
+/// `ErrorCall` passing other exceptions on. Closure IO model only, like the
+/// other typed handlers (eager `catch` does not see a pattern handler's type).
+#[test]
+fn test_tier3_error_call_pattern_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/error_call_pattern", Profile::Default);
+}
+
+/// `showEFloat`/`showGFloat`, `printf`'s `%e`/`%g`, `Double` printing.
+#[test]
+fn test_tier2_float_formats_native() {
+    run_native_test("tier2_functions/float_formats", Profile::Default);
+}
+
+/// `readMaybe`/`reads` at `Double`, `fromRight`, `realToFrac` of a `Rational`.
+#[test]
+fn test_tier2_read_conversions_native() {
+    run_native_test("tier2_functions/read_conversions", Profile::Default);
+}
+
+/// `max`/`min`/`compare`/`maximum` over comparison results (`Bool`).
+#[test]
+fn test_tier2_bool_ordering_native() {
+    run_native_test("tier2_functions/bool_ordering", Profile::Default);
+}
+
+/// A hand-written parser's `many`/`some`/`optional` (base's defaults).
+#[test]
+fn test_tier2_alternative_defaults_native() {
+    run_native_test("tier2_functions/alternative_defaults", Profile::Default);
+}
+
+/// Local values that refer to each other (`xs = 1 : ys; ys = 2 : xs`).
+#[test]
+fn test_tier2_local_rec_value_groups_native() {
+    run_native_test("tier2_functions/local_rec_value_groups", Profile::Default);
+}
+
+/// `Data.Set`'s API (`split`, `lookupLT`, `elemAt`, …); `notMember` negates.
+#[test]
+fn test_tier2_set_library_native() {
+    run_native_test("tier2_functions/set_library", Profile::Default);
+}
+
+/// The rest of `Data.Map`'s API (`split`, `insertWithKey`, `mapAccum`, …).
+#[test]
+fn test_tier2_map_library_native() {
+    run_native_test("tier2_functions/map_library", Profile::Default);
+}
+
+/// `Data.IntMap` functions as their `Data.Map` namesakes at `Int` keys.
+#[test]
+fn test_tier2_intmap_library_native() {
+    run_native_test("tier2_functions/intmap_library", Profile::Default);
+}
+
+/// `Semigroup`/`Monoid (Maybe t)` dictionaries for `Monoid m =>` functions.
+#[test]
+fn test_tier2_maybe_monoid_dict_native() {
+    run_native_test("tier2_functions/maybe_monoid_dict", Profile::Default);
+}
+
+/// `import M hiding (T(..))` hides `T`'s field selectors too.
+#[test]
+fn test_tier2_import_hiding_fields_native() {
+    run_native_test("tier2_functions/import_hiding_fields", Profile::Default);
+}
+
+/// `Data.Text` functions written as Core (`chunksOf`, `breakOn`, `zip`, …).
+#[test]
+fn test_tier2_text_library_native() {
+    run_native_test("tier2_functions/text_library", Profile::Default);
+}
+
+/// `traverse_`/`for_` keep the element type and every element.
+#[test]
+fn test_tier2_traverse_elements_native() {
+    run_native_test("tier2_functions/traverse_elements", Profile::Default);
+}
+
+/// `foldr f z` without its container at a user `Foldable`.
+#[test]
+fn test_tier2_foldr_partial_foldable_native() {
+    run_native_test("tier2_functions/foldr_partial_foldable", Profile::Default);
+}
+
+/// `<>`/`mconcat`/`mempty` at `Maybe t` use the element's `<>`.
+#[test]
+fn test_tier2_maybe_semigroup_native() {
+    run_native_test("tier2_functions/maybe_semigroup", Profile::Default);
+}
+
+/// A hand-written `showsPrec` receives the precedence (`showParen`).
+#[test]
+fn test_tier2_shows_prec_hand_written_native() {
+    run_native_test("tier2_functions/shows_prec_hand_written", Profile::Default);
+}
+
+/// Local bindings named like builtins are the local definitions.
+#[test]
+fn test_tier2_local_shadows_builtin_native() {
+    run_native_test("tier2_functions/local_shadows_builtin", Profile::Default);
+}
+
+/// `||`/`&&` short-circuit; `and`/`or` over comparison results.
+#[test]
+fn test_tier2_short_circuit_bool_native() {
+    run_native_test("tier2_functions/short_circuit_bool", Profile::Default);
+}
+
+/// Backtick operators take base's and the module's fixities.
+#[test]
+fn test_tier2_backtick_fixity_native() {
+    run_native_test("tier2_functions/backtick_fixity", Profile::Default);
+}
+
+/// `<*` in Maybe and Either.
+#[test]
+fn test_tier2_applicative_left_maybe_native() {
+    run_native_test("tier2_functions/applicative_left_maybe", Profile::Default);
+}
+
+/// `Control.Monad.State`'s `state`, imported under a module-qualified name.
+/// Closure IO model only: eager mode keeps its builtin transformers, which
+/// have no `state`.
+#[test]
+fn test_tier2_monad_state_state_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/monad_state_state", Profile::Default);
+}
+
+/// A multi-parameter class's default method returning through its `Monad`
+/// superclass. Closure IO model only: it uses the library `StateT`.
+#[test]
+fn test_tier2_class_default_return_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/class_default_return", Profile::Default);
+}
+
+/// `filterM`/`foldM`/`zipWithM`/`replicateM_` in Maybe, Either and lists.
+#[test]
+fn test_tier2_monadic_helpers_any_monad_native() {
+    run_native_test(
+        "tier2_functions/monadic_helpers_any_monad",
+        Profile::Default,
+    );
+}
+
+/// `comparing` with a composed or lambda key returning `Down`. Closure IO
+/// model only: `Down` is a companion module, which eager mode does not load.
+#[test]
+fn test_tier2_comparing_down_key_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/comparing_down_key", Profile::Default);
+}
+
+/// `showParen`/`showString`/`showChar` results typed `String` when printed.
+#[test]
+fn test_tier2_shows_combinators_typed_native() {
+    run_native_test("tier2_functions/shows_combinators_typed", Profile::Default);
+}
+
+/// A self-referential list bound by `let`/`where` (`fibs`).
+#[test]
+fn test_tier2_local_cyclic_list_native() {
+    run_native_test("tier2_functions/local_cyclic_list", Profile::Default);
+}
+
+/// `toRational` of `Int`/`Integer`/`Double`, `fromRational` to `Double`.
+#[test]
+fn test_tier2_rational_conversions_native() {
+    run_native_test("tier2_functions/rational_conversions", Profile::Default);
+}
+
+/// `Word`/`Word64` unsigned: bounds, ordering, division, show, conversions,
+/// containers, sections and a polymorphic `Integral` function.
+#[test]
+fn test_tier2_word64_unsigned_native() {
+    run_native_test("tier2_functions/word64_unsigned", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Proxy): `Proxy` through `Data.Data`.
+#[test]
+fn test_tier3_data_data_proxy_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/data_data_proxy", Profile::Default);
+}
+
+/// A module's own `toList`/`mapM_` are not taken for Foldable's.
+#[test]
+fn test_tier2_user_to_list_native() {
+    run_native_test("tier2_functions/user_to_list", Profile::Default);
+}
+
+/// Higher-rank constrained arguments take their dictionaries.
+#[test]
+fn test_tier2_rank_n_constraints_native() {
+    run_native_test("tier2_functions/rank_n_constraints", Profile::Default);
+}
+
+/// `-- ^` doc comments between positional constructor fields.
+#[test]
+fn test_tier2_positional_field_docs_native() {
+    run_native_test("tier2_functions/positional_field_docs", Profile::Default);
+}
+
+/// A left section of a whole infix expression.
+#[test]
+fn test_tier2_left_section_expr_native() {
+    run_native_test("tier2_functions/left_section_expr", Profile::Default);
+}
+
+/// A class method selected by visible type applications.
+#[test]
+fn test_tier2_type_app_method_native() {
+    run_native_test("tier2_functions/type_app_method", Profile::Default);
+}
+
+/// An existential constructor whose variable sits inside a field's type,
+/// built and matched in a function's arguments.
+#[test]
+fn test_tier2_existential_field_dict_native() {
+    run_native_test("tier2_functions/existential_field_dict", Profile::Default);
+}
+
+/// `fromException` is `Just` only at the type a handler for it would catch.
+#[test]
+fn test_tier3_from_exception_types_native() {
+    run_native_test("tier3_io/from_exception_types", Profile::Default);
+}
+
+/// Closure IO model only (bundled Control.Exception.Catches): `catches`.
+#[test]
+fn test_tier3_exception_catches_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/exception_catches", Profile::Default);
+}
+
+/// Closure IO model only (bundled GHC.Stack.SrcLoc): `SrcLoc`'s fields.
+#[test]
+fn test_tier3_srcloc_fields_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/srcloc_fields", Profile::Default);
+}
+
+/// `cast`, `gcast` and `gcast1` through `Typeable` dictionaries (#185).
+#[test]
+fn test_tier3_typeable_cast_native() {
+    run_native_test("tier3_io/typeable_cast", Profile::Default);
+}
+
+/// Empty declarations in an explicit-brace class or instance body.
+#[test]
+fn test_tier2_brace_empty_decls_native() {
+    run_native_test("tier2_functions/brace_empty_decls", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Ord.Down): `Down` and `getDown`.
+#[test]
+fn test_tier3_ord_down_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ord_down", Profile::Default);
+}
+
+/// A container module's own `length`, imported with the Prelude's hidden,
+/// keeps its own type.
+#[test]
+fn test_tier3_container_length_import_native() {
+    run_native_test("tier3_io/container_length_import", Profile::Default);
+}
+
+/// Closure IO model only (GHC.Exts' bundled IsList): an associated type
+/// instance with a parenthesized head, and with `type instance`.
+#[test]
+fn test_tier2_assoc_type_paren_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/assoc_type_paren", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.Word.ByteSwap): byteSwap16/32/64.
+#[test]
+fn test_tier3_word_byteswap_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/word_byteswap", Profile::Default);
+}
+
+/// Closure IO model only (bundled companions): WrappedMonad, stimesMonoid.
+#[test]
+fn test_tier3_wrapped_monad_stimes_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/wrapped_monad_stimes", Profile::Default);
+}
+
+/// Data.ByteString's folds.
+#[test]
+fn test_tier3_bytestring_folds_native() {
+    run_native_test("tier3_io/bytestring_folds", Profile::Default);
+}
+
+/// Control.Monad's ap, qualified and at the list monad.
+#[test]
+fn test_tier2_qualified_ap_native() {
+    run_native_test("tier2_functions/qualified_ap", Profile::Default);
+}
+
+/// mconcat at a type variable takes the Monoid dictionary in scope.
+#[test]
+fn test_tier2_mconcat_dict_native() {
+    run_native_test("tier2_functions/mconcat_dict", Profile::Default);
+}
+
+/// A class method with variables of its own is checked at the class's type
+/// in an instance.
+#[test]
+fn test_tier2_instance_method_own_vars_native() {
+    run_native_test("tier2_functions/instance_method_own_vars", Profile::Default);
+}
+
+/// Closure IO model only (bundled Data.ByteString.Internal.View): the `PS`
+/// constructor and pattern.
+#[test]
+fn test_tier3_bytestring_ps_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_ps", Profile::Default);
 }

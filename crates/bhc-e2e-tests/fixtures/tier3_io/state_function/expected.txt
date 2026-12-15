@@ -1,0 +1,3 @@
+(10,6)
+Just 7
+(Nothing,Stack [])

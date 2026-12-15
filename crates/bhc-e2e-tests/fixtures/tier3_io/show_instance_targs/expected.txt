@@ -1,0 +1,10 @@
+(C 1.5,C 'z',C (1,"s"))
+[C Just True]
+Node Leaf 2.5 (Node Leaf 3.5 Leaf)
+Node Leaf "hi" Leaf
+Two<'q',[1.25]>
+(1.0 :+ 2.0,(-1.5) :+ (-2.0))
+array ((0,0),(1,1)) [((0,0),'a'),((0,1),'b'),((1,0),'c'),((1,1),'d')]
+array ('a','b') [('a',"x"),('b',"y")]
+Box 0.5 [1.0,2.0]
+Just (Box 'c' "de")

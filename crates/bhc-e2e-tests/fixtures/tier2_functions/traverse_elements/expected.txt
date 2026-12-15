@@ -1,0 +1,22 @@
+"a"
+"b"
+'a'
+'b'
+'c'
+True
+'x'
+'y'
+(Just (),Nothing)
+1a
+2b
+a=1
+s!
+1
+4
+9
+p
+q
+'a'
+'b'
+'c'
+'d'

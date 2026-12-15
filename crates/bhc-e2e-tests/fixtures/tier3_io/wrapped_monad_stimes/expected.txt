@@ -1,0 +1,3 @@
+3
+("ababab",0)
+Max {getMax = 7}

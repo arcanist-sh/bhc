@@ -107,6 +107,53 @@ pub fn io_closure_mode() -> bool {
     *IO_CLOSURE_MODE.get_or_init(|| io_model_from_env().unwrap_or(true))
 }
 
+/// Whether a `Num` constraint on a type variable is dictionary-passed
+/// (spec/BHC-BRIEF-0011, the numeric step): under the closure IO model,
+/// unless `BHC_NUM_DICTS=0` turns it off. The type checker and the lowering
+/// both read this one switch.
+#[must_use]
+pub fn num_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        io_closure_mode() && !matches!(std::env::var("BHC_NUM_DICTS").as_deref(), Ok("0"))
+    })
+}
+
+/// Whether a `Fractional` constraint on a type variable is
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, unless
+/// `BHC_FRAC_DICTS=0` turns it off.
+#[must_use]
+pub fn fractional_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        num_dicts_enabled() && !matches!(std::env::var("BHC_FRAC_DICTS").as_deref(), Ok("0"))
+    })
+}
+
+/// Whether `Real` and `Integral` constraints on a type variable are
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, unless
+/// `BHC_INT_DICTS=0` turns them off.
+#[must_use]
+pub fn integral_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        num_dicts_enabled() && !matches!(std::env::var("BHC_INT_DICTS").as_deref(), Ok("0"))
+    })
+}
+
+/// Whether the numeric class `class` is dictionary-passed at a type
+/// variable: `Num`, `Fractional` when [`fractional_dicts_enabled`], and
+/// `Real`/`Integral` when [`integral_dicts_enabled`].
+#[must_use]
+pub fn numeric_class_dict_passed(class: &str) -> bool {
+    match class {
+        "Num" => num_dicts_enabled(),
+        "Fractional" => fractional_dicts_enabled(),
+        "Real" | "Integral" => integral_dicts_enabled(),
+        _ => false,
+    }
+}
+
 /// Fix the IO model for a compilation to `target_triple` before any stage
 /// asks for it. `BHC_IO_MODEL` wins; otherwise WebAssembly targets use the
 /// eager model, whose monad rewrite the WASM backend is built on, and every
@@ -1379,4 +1426,216 @@ mod tests {
         assert!(types_match_multi(&[], &[]).is_some());
         assert!(types_match_multi(std::slice::from_ref(&int_ty), &[]).is_none());
     }
+}
+
+/// The boxed type a MagicHash unboxed type stands for: bhc approximates an
+/// unboxed value by its boxed type (and its boxing constructor `I#` by the
+/// identity), so `Int#` is `Int`, and so on.
+#[must_use]
+pub fn boxed_approximation_type(name: &str) -> Option<&'static str> {
+    match name {
+        "Int#" => Some("Int"),
+        "Char#" => Some("Char"),
+        "Double#" => Some("Double"),
+        "Float#" => Some("Float"),
+        "Word#" => Some("Word"),
+        "Int8#" => Some("Int8"),
+        "Int16#" => Some("Int16"),
+        "Int32#" => Some("Int32"),
+        "Int64#" => Some("Int64"),
+        "Word8#" => Some("Word8"),
+        "Word16#" => Some("Word16"),
+        "Word32#" => Some("Word32"),
+        "Word64#" => Some("Word64"),
+        "StablePtr#" => Some("StablePtr"),
+        _ => None,
+    }
+}
+
+/// The `Data.ByteString.Short` operations bhc implements as the strict
+/// `Data.ByteString` operation of the same name: a `ShortByteString` is a
+/// strict `ByteString` at run time. Typed from the strict operation (with
+/// `ByteString` read as `ShortByteString`) and lowered to it. The rest of
+/// the short-string API is `Data.ByteString.Short.View`'s.
+pub const SHORT_BYTESTRING_STRICT_OPS: &[&str] = &[
+    "length",
+    "null",
+    "empty",
+    "pack",
+    "unpack",
+    "index",
+    "singleton",
+    "cons",
+    "snoc",
+    "append",
+    "head",
+    "tail",
+    "last",
+    "init",
+    "map",
+    "reverse",
+    "take",
+    "drop",
+    "isPrefixOf",
+    "isSuffixOf",
+    "elem",
+];
+
+/// The runtime exception tag for handling, or matching, exceptions of type
+/// `ty`: the runtime's own tags for the exception types it throws itself (1
+/// `IOException`, 2 `ErrorCall`, 3 `SomeException`, 4 `ArithException`, 5
+/// `AsyncException`), `1 << 32` plus an FNV-1a hash of the type
+/// constructor's name for a program's own exception type, and 0 (anything)
+/// for a type that names neither, such as a variable. Codegen's
+/// `exception_tag_of_ty` and `user_exception_tag` together give the same.
+#[must_use]
+pub fn exception_type_tag(ty: &Ty) -> u64 {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f.as_ref();
+    }
+    let Ty::Con(con) = head else {
+        return 0;
+    };
+    let name = con.name.as_str();
+    let name = name.rsplit('.').next().unwrap_or(name);
+    match name {
+        "IOException" | "IOError" => return 1,
+        "ErrorCall" => return 2,
+        "SomeException" => return 3,
+        "ArithException" => return 4,
+        "AsyncException" => return 5,
+        "SomeAsyncException" | "ExitCode" | "ArrayException" | "AssertionFailed"
+        | "PatternMatchFail" | "NonTermination" | "NestedAtomically" | "Deadlock" | "String"
+        | "[]" | "Int" | "Char" | "Bool" | "()" => return 0,
+        _ => {}
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (1u64 << 32) | u64::from(hash)
+}
+
+/// Container functions bhc writes in terms of others, shared by the passes
+/// that must agree on them.
+pub mod container_library {
+    /// The `Data.Map` (and `Data.IntMap`) functions hir-to-core writes as Core
+    /// over the map builtins (`list_library::lower_map_library_fn`). bhc-lower
+    /// does not warn that their stubs are unimplemented.
+    pub const MAP_LIBRARY: &[&str] = &[
+        "foldr'",
+        "partition",
+        "elemAt",
+        "restrictKeys",
+        "withoutKeys",
+        "unionsWith",
+        "lookupLT",
+        "lookupGT",
+        "lookupLE",
+        "lookupGE",
+        "lookupMin",
+        "lookupMax",
+        "findMin",
+        "findMax",
+        "deleteMin",
+        "deleteMax",
+        "minView",
+        "maxView",
+        "minViewWithKey",
+        "maxViewWithKey",
+        "insertWithKey",
+        "insertLookupWithKey",
+        "adjustWithKey",
+        "mapKeysWith",
+        "mapAccum",
+        "mapAccumWithKey",
+        "updateLookupWithKey",
+        "split",
+        "splitLookup",
+        "lookupIndex",
+        "findIndex",
+        "take",
+        "drop",
+        "splitAt",
+        "fromSet",
+        "partitionWithKey",
+        "mapEither",
+        "spanAntitone",
+        "takeWhileAntitone",
+        "dropWhileAntitone",
+        "deleteAt",
+        "fromListWithKey",
+    ];
+
+    /// Likewise the `Data.Set` functions (`list_library::lower_set_library_fn`).
+    pub const SET_LIBRARY: &[&str] = &[
+        "minView",
+        "maxView",
+        "split",
+        "splitMember",
+        "elemAt",
+        "findIndex",
+        "lookupIndex",
+        "take",
+        "drop",
+        "splitAt",
+        "deleteAt",
+        "lookupLT",
+        "lookupGT",
+        "lookupLE",
+        "lookupGE",
+        "disjoint",
+        "cartesianProduct",
+        "mapMonotonic",
+        "takeWhileAntitone",
+        "dropWhileAntitone",
+        "spanAntitone",
+    ];
+
+    /// The `Data.IntMap` functions that are their `Data.Map` namesakes at
+    /// `Int` keys (one runtime representation): typeck types them as the map
+    /// functions and the backends run those.
+    pub const INTMAP_VIA_MAP: &[&str] = &[
+        "fromListWith",
+        "alter",
+        "foldrWithKey",
+        "unions",
+        "notMember",
+        "filterWithKey",
+        "mapMaybe",
+        "mapMaybeWithKey",
+        "toDescList",
+        "intersectionWith",
+        "unionWithKey",
+        "differenceWith",
+        "insertWithKey",
+        "insertLookupWithKey",
+        "adjustWithKey",
+        "updateLookupWithKey",
+        "lookupMin",
+        "lookupMax",
+        "findMin",
+        "findMax",
+        "deleteMin",
+        "deleteMax",
+        "minView",
+        "maxView",
+        "minViewWithKey",
+        "maxViewWithKey",
+        "partition",
+        "lookupLT",
+        "lookupGT",
+        "lookupLE",
+        "lookupGE",
+        "split",
+        "splitLookup",
+        "partitionWithKey",
+        "mapEither",
+        "mapAccum",
+        "mapAccumWithKey",
+        "fromListWithKey",
+        "unionsWith",
+    ];
 }

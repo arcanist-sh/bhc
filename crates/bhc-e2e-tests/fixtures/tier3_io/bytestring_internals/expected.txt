@@ -1,0 +1,7 @@
+(5,"abc")
+via LC.unpack
+("hello","world",101,104)
+104
+(119,100,5)
+(("abc","def"),("ab",""))
+("abcd",0)

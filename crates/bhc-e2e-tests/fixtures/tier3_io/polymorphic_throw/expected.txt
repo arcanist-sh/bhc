@@ -1,0 +1,4 @@
+io caught
+error call caught
+boom caught
+handler: user error (handled)

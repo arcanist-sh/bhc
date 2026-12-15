@@ -580,6 +580,22 @@ impl Builtins {
         let _num_constraint = |ty: Ty| Constraint::new(num_class, ty, Span::default());
 
         // Helper to create common type schemes
+        // a -> Int -> a and a -> Int, for `Data.Bits`.
+        let bits_shift = || {
+            Scheme::poly(
+                vec![a.clone()],
+                Ty::fun(
+                    Ty::Var(a.clone()),
+                    Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                ),
+            )
+        };
+        let bits_count = || {
+            Scheme::poly(
+                vec![a.clone()],
+                Ty::fun(Ty::Var(a.clone()), self.int_ty.clone()),
+            )
+        };
         let num_binop = || {
             // a -> a -> a (polymorphic, allows Int, Integer, Float, Double)
             Scheme::poly(
@@ -889,6 +905,22 @@ impl Builtins {
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 Scheme::poly(vec![a.clone()], Ty::fun(list_a, Ty::Var(a.clone())))
             }),
+            ("sconcat", {
+                // sconcat :: Semigroup a => NonEmpty a -> a (a NonEmpty is
+                // typed as its list here)
+                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                Scheme::poly(vec![a.clone()], Ty::fun(list_a, Ty::Var(a.clone())))
+            }),
+            ("stimes", {
+                // stimes :: (Semigroup a, Integral b) => b -> a -> a
+                Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::Var(b.clone()),
+                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                    ),
+                )
+            }),
             // Monadic operations
             // return and pure are polymorphic - work with any monad/applicative
             ("return", {
@@ -906,10 +938,14 @@ impl Builtins {
                 Scheme::poly(vec![f, a.clone()], Ty::fun(Ty::Var(a.clone()), fa))
             }),
             ("join", {
-                // join :: [[a]] -> [a] (same as concat for lists)
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let list_list_a = Ty::List(Box::new(list_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_list_a, list_a))
+                // join :: Monad m => m (m a) -> m a. hir-to-core rewrites an
+                // applied `join m` to `m >>= id`, which dispatches on `m`;
+                // the list-only scheme rejected `join (Just (Just x))`.
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let ma = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+                let mma = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(ma.clone()));
+                Scheme::poly(vec![m, a.clone()], Ty::fun(mma, ma))
             }),
             ("liftM", {
                 // liftM :: Monad m => (a -> b) -> m a -> m b
@@ -945,13 +981,18 @@ impl Builtins {
                 )
             }),
             ("ap", {
-                // ap :: [a -> b] -> [a] -> [b] (same as <*>)
-                let list_fn = Ty::List(Box::new(Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone()))));
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
+                // ap :: Monad m => m (a -> b) -> m a -> m b. It was the
+                // list's, so `(<*>) = Monad.ap` in an instance (dlist's) did
+                // not check.
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let m_of = |t: Ty| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(list_fn, Ty::fun(list_a, list_b)),
+                    vec![m.clone(), a.clone(), b.clone()],
+                    Ty::fun(
+                        m_of(Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone()))),
+                        Ty::fun(m_of(Ty::Var(a.clone())), m_of(Ty::Var(b.clone()))),
+                    ),
                 )
             }),
             ("mapM", {
@@ -1140,51 +1181,55 @@ impl Builtins {
                 )
             }),
             ("replicateM_", {
-                // replicateM_ :: Int -> IO a -> IO ()
-                let io_a = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
+                // replicateM_ :: Monad m => Int -> m a -> m ()
+                // In any monad, as `replicateM`: at a list it was typed IO.
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(io_a, io_unit)),
+                    vec![m, a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a, m_unit)),
                 )
             }),
             ("zipWithM", {
-                // zipWithM :: (a -> b -> IO c) -> [a] -> [b] -> IO [c]
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let io_c = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(c.clone())),
+                // zipWithM :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m [c]
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
+                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+                let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
                 let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                let io_list_c = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(list_c));
+                let m_list_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(list_c));
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a, Ty::fun(list_b, io_list_c)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a, Ty::fun(list_b, m_list_c)),
                     ),
                 )
             }),
             ("zipWithM_", {
-                // zipWithM_ :: (a -> b -> IO c) -> [a] -> [b] -> IO ()
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let io_c = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(c.clone())),
+                // zipWithM_ :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m ()
+                let m = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
+                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+                let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
                 let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                 let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a, Ty::fun(list_b, io_unit)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a, Ty::fun(list_b, m_unit)),
                     ),
                 )
             }),
@@ -2407,17 +2452,21 @@ impl Builtins {
                 )
             }),
             ("find", {
-                // find :: (a -> Bool) -> [a] -> Maybe a
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                // find :: Foldable t => (a -> Bool) -> t a -> Maybe a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
                 let maybe_a = Ty::App(
                     Box::new(Ty::Con(self.maybe_con.clone())),
                     Box::new(Ty::Var(a.clone())),
                 );
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![t, a.clone()],
                     Ty::fun(
                         Ty::fun(Ty::Var(a.clone()), self.bool_ty.clone()),
-                        Ty::fun(list_a, maybe_a),
+                        Ty::fun(t_a, maybe_a),
                     ),
                 )
             }),
@@ -2997,6 +3046,41 @@ impl Builtins {
                 // realToFrac :: Double -> Double (simplified, could be polymorphic)
                 Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone()))
             }),
+            // The clocks (`Data.Time.Clock.POSIX`, `System.CPUTime`). Being
+            // here also makes the two actions IO primitives of the closure IO
+            // model (`io_primitive_names`): run, not returned.
+            (
+                "getPOSIXTime",
+                Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.io_con.clone())),
+                    Box::new(self.double_ty.clone()),
+                )),
+            ),
+            (
+                "getCPUTime",
+                Scheme::mono(Ty::App(
+                    Box::new(Ty::Con(self.io_con.clone())),
+                    Box::new(self.integer_ty.clone()),
+                )),
+            ),
+            ("cpuTimePrecision", Scheme::mono(self.integer_ty.clone())),
+            // GHC.Float's bit casts.
+            (
+                "castWord64ToDouble",
+                Scheme::mono(Ty::fun(self.word64_ty.clone(), self.double_ty.clone())),
+            ),
+            (
+                "castDoubleToWord64",
+                Scheme::mono(Ty::fun(self.double_ty.clone(), self.word64_ty.clone())),
+            ),
+            (
+                "castWord32ToFloat",
+                Scheme::mono(Ty::fun(self.word32_ty.clone(), self.float_ty.clone())),
+            ),
+            (
+                "castFloatToWord32",
+                Scheme::mono(Ty::fun(self.float_ty.clone(), self.word32_ty.clone())),
+            ),
             ("truncate", {
                 // truncate :: (RealFrac a, Integral b) => a -> b
                 Scheme::poly(
@@ -3054,9 +3138,14 @@ impl Builtins {
                 ))
             }),
             ("recip", {
-                // recip :: Fractional a => a -> a
-                // Using Double for now (no type class constraints)
-                Scheme::mono(Ty::fun(self.double_ty.clone(), self.double_ty.clone()))
+                // recip :: Fractional a => a -> a (the constraint is attached by
+                // name, as for `/`). Typed `Double -> Double`, a `Fractional a =>`
+                // function using it was "less polymorphic than its signature"
+                // (colour's `colourChannel`).
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                )
             }),
             // Data.Function
             ("on", {
@@ -3222,27 +3311,50 @@ impl Builtins {
             }),
             // Control.Applicative (list-specialized)
             ("optional", {
-                // optional :: [a] -> [Maybe a] (list-specialized)
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
+                // optional :: Alternative f => f a -> f (Maybe a). It was
+                // list-specialised, so `optional p` at a parser did not check.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
-                let list_maybe = Ty::List(Box::new(maybe_a));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_a, list_maybe))
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
+                // `f b`, not `f (Maybe a)`: Text.Parsec's `optional` (`f ()`)
+                // shares the name.
+                Scheme::poly(
+                    vec![f.clone(), a.clone(), b.clone()],
+                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                )
             }),
             ("some", {
-                // some :: Alternative f => f a -> f [a] (polymorphic: a -> b)
+                // some :: Alternative f => f a -> f [a]. With `a -> b` the
+                // result's element type was unknown and printed as numbers.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(
+                        f_of(Ty::Var(a.clone())),
+                        f_of(Ty::List(Box::new(Ty::Var(a.clone())))),
+                    ),
                 )
             }),
             ("many", {
-                // many :: Alternative f => f a -> f [a] (polymorphic: a -> b)
+                // many :: Alternative f => f a -> f [a]. With `a -> b` the
+                // result's element type was unknown and printed as numbers.
+                let f = TyVar::new(
+                    BUILTIN_TYVAR_M,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
-                    Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(
+                        f_of(Ty::Var(a.clone())),
+                        f_of(Ty::List(Box::new(Ty::Var(a.clone())))),
+                    ),
                 )
             }),
             // Data.Foldable (list-specialized versions)
@@ -3457,64 +3569,45 @@ impl Builtins {
             (".|.", num_binop()),
             (".&.", num_binop()),
             ("xor", num_binop()),
+            // At any bit type, as `Data.Bits`' class methods: the value's
+            // type flows through, so `shiftR` at `Word64` is known to be
+            // unsigned (hir-to-core's `lower_bits_builtin`).
             ("complement", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                )
             }),
-            ("shiftL", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("shiftR", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("rotateL", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("rotateR", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
+            ("shiftL", bits_shift()),
+            ("shiftR", bits_shift()),
+            ("unsafeShiftL", bits_shift()),
+            ("unsafeShiftR", bits_shift()),
+            ("rotateL", bits_shift()),
+            ("rotateR", bits_shift()),
             ("bit", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                )
             }),
-            ("setBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("clearBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
-            ("complementBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
-                ))
-            }),
+            ("setBit", bits_shift()),
+            ("clearBit", bits_shift()),
+            ("complementBit", bits_shift()),
             ("testBit", {
-                Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.bool_ty.clone()),
-                ))
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::fun(self.int_ty.clone(), self.bool_ty.clone()),
+                    ),
+                )
             }),
-            ("popCount", {
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.int_ty.clone()))
+            ("popCount", bits_count()),
+            ("finiteBitSize", bits_count()),
+            ("bitSize", bits_count()),
+            ("zeroBits", {
+                Scheme::poly(vec![a.clone()], Ty::Var(a.clone()))
             }),
-            ("zeroBits", { Scheme::mono(self.int_ty.clone()) }),
             // Data.Typeable
             ("cast", {
                 Scheme::poly(
@@ -3676,11 +3769,11 @@ impl Builtins {
             // Data.Ratio accessors
             (
                 "numerator",
-                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.integer_ty.clone())),
             ),
             (
                 "denominator",
-                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.rational_ty.clone(), self.integer_ty.clone())),
             ),
             // Data.Function (additional)
             ("$!", {
@@ -4835,6 +4928,16 @@ impl Builtins {
                 ),
             ),
             (
+                "Data.IntMap.!",
+                Scheme::poly(
+                    vec![a.clone(), b.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::fun(self.int_ty.clone(), Ty::Var(b.clone())),
+                    ),
+                ),
+            ),
+            (
                 "Data.IntMap.findWithDefault",
                 Scheme::poly(
                     vec![a.clone()],
@@ -5901,18 +6004,69 @@ impl Builtins {
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
             // ---- Phase 4: Control.* PrimOps (genuinely new) ----
-            (
-                "liftM3",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "liftM4",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "liftM5",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("liftM3", {
+                // liftM3 :: Monad m => (a1 -> … -> a3 -> r) -> m a1 -> … -> m a3 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..3)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
+            ("liftM4", {
+                // liftM4 :: Monad m => (a1 -> … -> a4 -> r) -> m a1 -> … -> m a4 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..4)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
+            ("liftM5", {
+                // liftM5 :: Monad m => (a1 -> … -> a5 -> r) -> m a1 -> … -> m a5 -> m r
+                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
+                let args: Vec<TyVar> = (0..5)
+                    .map(|i| TyVar::new_star(BUILTIN_TYVAR_B + 10 + i))
+                    .collect();
+                let r = TyVar::new_star(BUILTIN_TYVAR_B + 20);
+                let in_m =
+                    |t: &TyVar| Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(t.clone())));
+                let f = args.iter().rev().fold(Ty::Var(r.clone()), |acc, t| {
+                    Ty::fun(Ty::Var(t.clone()), acc)
+                });
+                let rest = args
+                    .iter()
+                    .rev()
+                    .fold(in_m(&r), |acc, t| Ty::fun(in_m(t), acc));
+                let mut vars = vec![m.clone(), r.clone()];
+                vars.extend(args.iter().cloned());
+                Scheme::poly(vars, Ty::fun(f, rest))
+            }),
             (
                 "mzero",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
@@ -6012,42 +6166,86 @@ impl Builtins {
                 "foldr'",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
-            (
-                "foldl1",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "foldr1",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "maximumBy",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "minimumBy",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("foldl1", {
+                // foldl1 :: Foldable t => (a -> a -> a) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("foldr1", {
+                // foldr1 :: Foldable t => (a -> a -> a) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
+                        ),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("maximumBy", {
+                // maximumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone()),
+                        ),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
+            ("minimumBy", {
+                // minimumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
+                let t = TyVar::new(
+                    BUILTIN_TYVAR_TRAV,
+                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                );
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(
+                    vec![t, a.clone()],
+                    Ty::fun(
+                        Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(a.clone()), self.ordering_ty.clone()),
+                        ),
+                        Ty::fun(t_a, Ty::Var(a.clone())),
+                    ),
+                )
+            }),
             (
                 "fromString",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
             ),
-            (
-                "shift",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "rotate",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "countLeadingZeros",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "countTrailingZeros",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("shift", bits_shift()),
+            ("rotate", bits_shift()),
+            ("countLeadingZeros", bits_count()),
+            ("countTrailingZeros", bits_count()),
             (
                 "asProxyTypeOf",
                 Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
@@ -6114,12 +6312,16 @@ impl Builtins {
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
+            // `showList :: [a] -> ShowS`, as in base.
             env.register_value(
                 DefId::new(10106),
                 Symbol::intern("showList"),
                 Scheme::poly(
                     vec![a.clone()],
-                    Ty::fun(Ty::list(Ty::Var(a.clone())), self.string_ty.clone()),
+                    Ty::fun(
+                        Ty::list(Ty::Var(a.clone())),
+                        Ty::fun(self.string_ty.clone(), self.string_ty.clone()),
+                    ),
                 ),
             );
             env.register_value(
@@ -6429,13 +6631,18 @@ impl Builtins {
             );
         }
 
-        // `pi` at fixed DefId 10351 (kept in sync with bhc-lower). `Double`,
-        // like `sqrt` and the other `Floating` builtins here.
-        env.register_value(
-            DefId::new(10351),
-            Symbol::intern("pi"),
-            Scheme::mono(self.double_ty.clone()),
-        );
+        // `pi` at fixed DefId 10351 (kept in sync with bhc-lower), at any
+        // `Floating` type: codegen's constant is an f64, which is also how a
+        // `Float` is stored. Typed `Double`, a `Floating a =>` function using
+        // it was "less polymorphic than its signature" (colour's `okLCh`).
+        {
+            let a = TyVar::new_star(0xFFFF_0000);
+            env.register_value(
+                DefId::new(10351),
+                Symbol::intern("pi"),
+                Scheme::poly(vec![a.clone()], Ty::Var(a)),
+            );
+        }
 
         // IORef operations at fixed DefIds 10400-10406, at their real types.
         // They used to take the reference as its own contents
@@ -6932,33 +7139,63 @@ impl Builtins {
                     Ty::fun(list_a.clone(), Ty::List(Box::new(list_a.clone()))),
                 ),
             );
-            // maximumBy :: (a -> a -> Ordering) -> [a] -> a
+            // maximumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
             env.register_value(
                 DefId::new(10807),
                 Symbol::intern("maximumBy"),
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![
+                        TyVar::new(
+                            BUILTIN_TYVAR_TRAV,
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ),
+                        a.clone(),
+                    ],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(a.clone()),
                             Ty::fun(Ty::Var(a.clone()), ordering_ty.clone()),
                         ),
-                        Ty::fun(list_a.clone(), Ty::Var(a.clone())),
+                        Ty::fun(
+                            Ty::App(
+                                Box::new(Ty::Var(TyVar::new(
+                                    BUILTIN_TYVAR_TRAV,
+                                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                                ))),
+                                Box::new(Ty::Var(a.clone())),
+                            ),
+                            Ty::Var(a.clone()),
+                        ),
                     ),
                 ),
             );
-            // minimumBy :: (a -> a -> Ordering) -> [a] -> a
+            // minimumBy :: Foldable t => (a -> a -> Ordering) -> t a -> a
             env.register_value(
                 DefId::new(10808),
                 Symbol::intern("minimumBy"),
                 Scheme::poly(
-                    vec![a.clone()],
+                    vec![
+                        TyVar::new(
+                            BUILTIN_TYVAR_TRAV,
+                            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                        ),
+                        a.clone(),
+                    ],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(a.clone()),
                             Ty::fun(Ty::Var(a.clone()), ordering_ty.clone()),
                         ),
-                        Ty::fun(list_a.clone(), Ty::Var(a.clone())),
+                        Ty::fun(
+                            Ty::App(
+                                Box::new(Ty::Var(TyVar::new(
+                                    BUILTIN_TYVAR_TRAV,
+                                    Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                                ))),
+                                Box::new(Ty::Var(a.clone())),
+                            ),
+                            Ty::Var(a.clone()),
+                        ),
                     ),
                 ),
             );
@@ -7083,11 +7320,7 @@ impl Builtins {
                 ),
             );
 
-            // replicateM :: Int -> IO a -> IO [a]
-            let io_a = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(a.clone())),
-            );
+            // replicateM :: Monad m => Int -> m a -> m [a]
             let io_list_a2 = Ty::App(
                 Box::new(Ty::Con(self.io_con.clone())),
                 Box::new(list_a.clone()),
@@ -7103,53 +7336,48 @@ impl Builtins {
                 DefId::new(11003),
                 Symbol::intern("replicateM"),
                 Scheme::poly(
-                    vec![m, a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a, m_list_a)),
+                    vec![m.clone(), a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a.clone(), m_list_a)),
                 ),
             );
 
-            // replicateM_ :: Int -> IO a -> IO ()
+            // replicateM_ :: Monad m => Int -> m a -> m () (any monad).
+            let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
             env.register_value(
                 DefId::new(11004),
                 Symbol::intern("replicateM_"),
                 Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(self.int_ty.clone(), Ty::fun(io_a, io_unit.clone())),
+                    vec![m.clone(), a.clone()],
+                    Ty::fun(self.int_ty.clone(), Ty::fun(m_a.clone(), m_unit.clone())),
                 ),
             );
 
-            // zipWithM :: (a -> b -> IO c) -> [a] -> [b] -> IO [c]
-            let io_c = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(c.clone())),
-            );
+            // zipWithM :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m [c]
+            let m_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(c.clone())));
             let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
             let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-            let io_list_c = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(list_c));
+            let m_list_c = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(list_c));
             env.register_value(
                 DefId::new(11005),
                 Symbol::intern("zipWithM"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m.clone(), a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(
-                            Ty::Var(a.clone()),
-                            Ty::fun(Ty::Var(b.clone()), io_c.clone()),
-                        ),
-                        Ty::fun(list_a, Ty::fun(list_b.clone(), io_list_c)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c.clone())),
+                        Ty::fun(list_a, Ty::fun(list_b.clone(), m_list_c)),
                     ),
                 ),
             );
 
-            // zipWithM_ :: (a -> b -> IO c) -> [a] -> [b] -> IO ()
+            // zipWithM_ :: Monad m => (a -> b -> m c) -> [a] -> [b] -> m ()
             env.register_value(
                 DefId::new(11006),
                 Symbol::intern("zipWithM_"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
+                    vec![m, a.clone(), b.clone(), c.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), io_c)),
-                        Ty::fun(list_a2, Ty::fun(list_b, io_unit)),
+                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(b.clone()), m_c)),
+                        Ty::fun(list_a2, Ty::fun(list_b, m_unit)),
                     ),
                 ),
             );
@@ -7943,18 +8171,22 @@ impl Builtins {
                     ),
                 ),
             );
-            // traverse_ :: (a -> IO b) -> c -> IO ()
+            // traverse_ :: (Foldable t, Applicative f) => (a -> f b) -> t a -> f ()
+            // The container's element is the function's argument: with an
+            // unrelated `c`, `traverse_ print "ab"` printed numbers (the
+            // element had no type to show at).
             env.register_value(
                 DefId::new(12001),
                 Symbol::intern("traverse_"),
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone(), c.clone()],
+                    vec![f.clone(), t.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(Ty::Var(a.clone()), io_b.clone()),
-                        Ty::fun(Ty::Var(c.clone()), io_unit.clone()),
+                        Ty::fun(t_a.clone(), io_unit.clone()),
                     ),
                 ),
             );
+            let for_t_a = t_a.clone();
             // for :: Applicative f => t a -> (a -> f b) -> f (t b)
             env.register_value(
                 DefId::new(12002),
@@ -7967,14 +8199,14 @@ impl Builtins {
                     ),
                 ),
             );
-            // for_ :: c -> (a -> IO b) -> IO ()
+            // for_ :: (Foldable t, Applicative f) => t a -> (a -> f b) -> f ()
             env.register_value(
                 DefId::new(12003),
                 Symbol::intern("for_"),
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone(), c.clone()],
+                    vec![f.clone(), t.clone(), a.clone(), b.clone()],
                     Ty::fun(
-                        Ty::Var(c.clone()),
+                        for_t_a,
                         Ty::fun(Ty::fun(Ty::Var(a.clone()), io_b), io_unit.clone()),
                     ),
                 ),
@@ -8065,6 +8297,147 @@ impl Builtins {
                     Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                 ),
             );
+            // showsPrec :: Show a => Int -> a -> ShowS, shows :: Show a => a
+            // -> ShowS, showSpace :: ShowS (BHC-BRIEF-0006). The `Show`
+            // constraint is checked where hir-to-core resolves the call.
+            let shows_ty = Ty::fun(self.string_ty.clone(), self.string_ty.clone());
+            env.register_value(
+                DefId::new(12220),
+                Symbol::intern("showsPrec"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.int_ty.clone(),
+                        Ty::fun(Ty::Var(a.clone()), shows_ty.clone()),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12221),
+                Symbol::intern("shows"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(Ty::Var(a.clone()), shows_ty.clone()),
+                ),
+            );
+            env.register_value(
+                DefId::new(12222),
+                Symbol::intern("showSpace"),
+                Scheme::mono(shows_ty),
+            );
+            // readsPrec :: Read a => Int -> ReadS a, readParen :: Bool ->
+            // ReadS a -> ReadS a, lex :: ReadS String, where ReadS a =
+            // String -> [(a, String)].
+            let reads_of = |t: Ty| {
+                Ty::fun(
+                    self.string_ty.clone(),
+                    Ty::List(Box::new(Ty::Tuple(vec![t, self.string_ty.clone()]))),
+                )
+            };
+            env.register_value(
+                DefId::new(12223),
+                Symbol::intern("readsPrec"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(self.int_ty.clone(), reads_of(Ty::Var(a.clone()))),
+                ),
+            );
+            env.register_value(
+                DefId::new(12224),
+                Symbol::intern("readParen"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.bool_ty.clone(),
+                        Ty::fun(reads_of(Ty::Var(a.clone())), reads_of(Ty::Var(a.clone()))),
+                    ),
+                ),
+            );
+            // The foreign-memory primitives hir-to-core lowers `Foreign.*` to
+            // (spec/BHC-BRIEF-0007), with `IO` results so they are IO
+            // primitives. Never in source, so not bound by bhc-lower.
+            {
+                let io = |t: Ty| Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(t));
+                let int = || self.int_ty.clone();
+                let any = || Ty::Var(a.clone());
+                let prims = [
+                    (12227, "$mem_alloc", Ty::fun(int(), io(any()))),
+                    (12228, "$mem_free", Ty::fun(any(), io(Ty::unit()))),
+                    (
+                        12235,
+                        "$mem_realloc",
+                        Ty::fun(any(), Ty::fun(int(), io(Ty::Var(b.clone())))),
+                    ),
+                    (
+                        12229,
+                        "$mem_peek",
+                        Ty::fun(
+                            int(),
+                            Ty::fun(any(), Ty::fun(int(), io(Ty::Var(b.clone())))),
+                        ),
+                    ),
+                    (
+                        12230,
+                        "$mem_poke",
+                        Ty::fun(
+                            int(),
+                            Ty::fun(
+                                any(),
+                                Ty::fun(int(), Ty::fun(Ty::Var(b.clone()), io(Ty::unit()))),
+                            ),
+                        ),
+                    ),
+                ];
+                for (id, name, ty) in prims {
+                    env.register_value(
+                        DefId::new(id),
+                        Symbol::intern(name),
+                        Scheme::poly(vec![a.clone(), b.clone()], ty),
+                    );
+                }
+            }
+            // properFraction :: a -> (Int, a), the integral part an `Int`
+            // (base's is any `Integral`; an `Integer` part is not supported).
+            env.register_value(
+                DefId::new(12226),
+                Symbol::intern("properFraction"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![self.int_ty.clone(), Ty::Var(a.clone())]),
+                    ),
+                ),
+            );
+            // decodeFloat :: a -> (Integer, Int); encodeFloat :: Integer ->
+            // Int -> a (RealFloat; Double or Float).
+            env.register_value(
+                DefId::new(12233),
+                Symbol::intern("decodeFloat"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        Ty::Var(a.clone()),
+                        Ty::Tuple(vec![self.integer_ty.clone(), self.int_ty.clone()]),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12234),
+                Symbol::intern("encodeFloat"),
+                Scheme::poly(
+                    vec![a.clone()],
+                    Ty::fun(
+                        self.integer_ty.clone(),
+                        Ty::fun(self.int_ty.clone(), Ty::Var(a.clone())),
+                    ),
+                ),
+            );
+            env.register_value(
+                DefId::new(12225),
+                Symbol::intern("lex"),
+                Scheme::mono(reads_of(self.string_ty.clone())),
+            );
             // rnf :: a -> ()
             env.register_value(
                 DefId::new(12210),
@@ -8091,8 +8464,28 @@ impl Builtins {
             );
         }
 
-        // GHC.Generics representation types at fixed DefIds 12400-12430
+        // The lazy ByteString's constructors (fixed DefIds 12231-12232,
+        // Data.ByteString.Lazy.Internal): `Empty` and `Chunk strict lazy`.
         {
+            let empty = Scheme::mono(self.lazy_bs_ty.clone());
+            let chunk = Scheme::mono(Ty::fun(
+                self.bytestring_ty.clone(),
+                Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
+            ));
+            for (id, name, scheme) in [
+                (12231, "Data.ByteString.Lazy.Internal.Empty", empty),
+                (12232, "Data.ByteString.Lazy.Internal.Chunk", chunk),
+            ] {
+                env.register_data_con(DefId::new(id), Symbol::intern(name), scheme.clone());
+                env.register_value(DefId::new(id), Symbol::intern(name), scheme);
+            }
+        }
+
+        // GHC.Generics representation types at fixed DefIds 12400-12430:
+        // placeholders for the eager IO model only. Under the closure model
+        // GHC.Generics is bundled Haskell with the real types
+        // (BHC-BRIEF-0010).
+        if !crate::io_closure_mode() {
             let a = TyVar::new(BUILTIN_TYVAR_A, Kind::Star);
 
             // Type constructors for representation types
@@ -8189,67 +8582,71 @@ impl Builtins {
         {
             let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
 
-            // Int -> Builder (singleton, word8, charUtf8, char7, char8, intDec, all *Dec, all BE/LE/Host, hex)
-            let int_to_builder =
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.builder_ty.clone()));
-            for (id, name) in [
-                (11450, "Data.ByteString.Builder.singleton"),
-                (11451, "Data.ByteString.Builder.word8"),
-                (11452, "Data.ByteString.Builder.charUtf8"),
-                (11453, "Data.ByteString.Builder.intDec"),
-                (11454, "Data.ByteString.Builder.int8Dec"),
-                (11455, "Data.ByteString.Builder.int16Dec"),
-                (11456, "Data.ByteString.Builder.int32Dec"),
-                (11457, "Data.ByteString.Builder.int64Dec"),
-                (11458, "Data.ByteString.Builder.integerDec"),
-                (11459, "Data.ByteString.Builder.wordDec"),
-                (11460, "Data.ByteString.Builder.word8Dec"),
-                (11461, "Data.ByteString.Builder.word16Dec"),
-                (11462, "Data.ByteString.Builder.word32Dec"),
-                (11463, "Data.ByteString.Builder.word64Dec"),
-                (11464, "Data.ByteString.Builder.char7"),
-                (11465, "Data.ByteString.Builder.char8"),
-                (11466, "Data.ByteString.Builder.word16BE"),
-                (11467, "Data.ByteString.Builder.word32BE"),
-                (11468, "Data.ByteString.Builder.word64BE"),
-                (11469, "Data.ByteString.Builder.int16BE"),
-                (11470, "Data.ByteString.Builder.int32BE"),
-                (11471, "Data.ByteString.Builder.int64BE"),
-                (11472, "Data.ByteString.Builder.word16LE"),
-                (11473, "Data.ByteString.Builder.word32LE"),
-                (11474, "Data.ByteString.Builder.word64LE"),
-                (11475, "Data.ByteString.Builder.int16LE"),
-                (11476, "Data.ByteString.Builder.int32LE"),
-                (11477, "Data.ByteString.Builder.int64LE"),
-                (11478, "Data.ByteString.Builder.word16Host"),
-                (11479, "Data.ByteString.Builder.word32Host"),
-                (11480, "Data.ByteString.Builder.word64Host"),
-                (11481, "Data.ByteString.Builder.int16Host"),
-                (11482, "Data.ByteString.Builder.int32Host"),
-                (11483, "Data.ByteString.Builder.int64Host"),
-                (11484, "Data.ByteString.Builder.wordHex"),
-                (11485, "Data.ByteString.Builder.word8Hex"),
-                (11486, "Data.ByteString.Builder.word16Hex"),
-                (11487, "Data.ByteString.Builder.word32Hex"),
-                (11488, "Data.ByteString.Builder.word64Hex"),
-                (11489, "Data.ByteString.Builder.word8HexFixed"),
-                (11490, "Data.ByteString.Builder.word16HexFixed"),
-                (11491, "Data.ByteString.Builder.word32HexFixed"),
-                (11492, "Data.ByteString.Builder.word64HexFixed"),
-                (11493, "Data.ByteString.Builder.floatBE"),
-                (11494, "Data.ByteString.Builder.doubleBE"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), int_to_builder.clone());
-            }
-
-            // Float/Double -> Builder (floatLE/floatHost/doubleLE/doubleHost)
-            for (id, name) in [
-                (11495, "Data.ByteString.Builder.floatLE"),
-                (11496, "Data.ByteString.Builder.doubleLE"),
-                (11497, "Data.ByteString.Builder.floatHost"),
-                (11498, "Data.ByteString.Builder.doubleHost"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), int_to_builder.clone());
+            // Each encoder at its argument's type (`word16BE :: Word16 ->
+            // Builder`, `charUtf8 :: Char -> Builder`, …). They were all
+            // `Int -> Builder`, so a package's own signature
+            // (`putWord16be :: Word16 -> Builder; putWord16be = B.word16BE`)
+            // did not check. Codegen treats every one of them as a machine
+            // word, so the representation is unchanged.
+            let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+            let to_builder = |t: Ty| Scheme::mono(Ty::fun(t, self.builder_ty.clone()));
+            let entries: &[(usize, &str, Ty)] = &[
+                (11450, "singleton", self.word8_ty.clone()),
+                (11451, "word8", self.word8_ty.clone()),
+                (11452, "charUtf8", self.char_ty.clone()),
+                (11453, "intDec", self.int_ty.clone()),
+                (11454, "int8Dec", con("Int8")),
+                (11455, "int16Dec", con("Int16")),
+                (11456, "int32Dec", con("Int32")),
+                (11457, "int64Dec", con("Int64")),
+                (11458, "integerDec", self.integer_ty.clone()),
+                (11459, "wordDec", self.word_ty.clone()),
+                (11460, "word8Dec", self.word8_ty.clone()),
+                (11461, "word16Dec", self.word16_ty.clone()),
+                (11462, "word32Dec", self.word32_ty.clone()),
+                (11463, "word64Dec", self.word64_ty.clone()),
+                (11464, "char7", self.char_ty.clone()),
+                (11465, "char8", self.char_ty.clone()),
+                (11466, "word16BE", self.word16_ty.clone()),
+                (11467, "word32BE", self.word32_ty.clone()),
+                (11468, "word64BE", self.word64_ty.clone()),
+                (11469, "int16BE", con("Int16")),
+                (11470, "int32BE", con("Int32")),
+                (11471, "int64BE", con("Int64")),
+                (11472, "word16LE", self.word16_ty.clone()),
+                (11473, "word32LE", self.word32_ty.clone()),
+                (11474, "word64LE", self.word64_ty.clone()),
+                (11475, "int16LE", con("Int16")),
+                (11476, "int32LE", con("Int32")),
+                (11477, "int64LE", con("Int64")),
+                (11478, "word16Host", self.word16_ty.clone()),
+                (11479, "word32Host", self.word32_ty.clone()),
+                (11480, "word64Host", self.word64_ty.clone()),
+                (11481, "int16Host", con("Int16")),
+                (11482, "int32Host", con("Int32")),
+                (11483, "int64Host", con("Int64")),
+                (11484, "wordHex", self.word_ty.clone()),
+                (11485, "word8Hex", self.word8_ty.clone()),
+                (11486, "word16Hex", self.word16_ty.clone()),
+                (11487, "word32Hex", self.word32_ty.clone()),
+                (11488, "word64Hex", self.word64_ty.clone()),
+                (11489, "word8HexFixed", self.word8_ty.clone()),
+                (11490, "word16HexFixed", self.word16_ty.clone()),
+                (11491, "word32HexFixed", self.word32_ty.clone()),
+                (11492, "word64HexFixed", self.word64_ty.clone()),
+                (11493, "floatBE", self.float_ty.clone()),
+                (11494, "doubleBE", self.double_ty.clone()),
+                (11495, "floatLE", self.float_ty.clone()),
+                (11496, "doubleLE", self.double_ty.clone()),
+                (11497, "floatHost", self.float_ty.clone()),
+                (11498, "doubleHost", self.double_ty.clone()),
+            ];
+            for (id, name, arg) in entries {
+                env.register_value(
+                    DefId::new(*id),
+                    Symbol::intern(&format!("Data.ByteString.Builder.{name}")),
+                    to_builder(arg.clone()),
+                );
             }
 
             // String -> Builder (stringUtf8, string7, string8)
@@ -8277,12 +8674,21 @@ impl Builtins {
             // ByteString -> Builder
             let bs_to_builder =
                 Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.builder_ty.clone()));
-            for (id, name) in [
-                (11514, "Data.ByteString.Builder.byteString"),
-                (11515, "Data.ByteString.Builder.shortByteString"),
-            ] {
-                env.register_value(DefId::new(id), Symbol::intern(name), bs_to_builder.clone());
-            }
+            env.register_value(
+                DefId::new(11514),
+                Symbol::intern("Data.ByteString.Builder.byteString"),
+                bs_to_builder,
+            );
+            // ShortByteString -> Builder: a distinct type from `ByteString`
+            // (codegen copies it as a strict one).
+            env.register_value(
+                DefId::new(11515),
+                Symbol::intern("Data.ByteString.Builder.shortByteString"),
+                Scheme::mono(Ty::fun(
+                    Ty::Con(TyCon::new(Symbol::intern("ShortByteString"), Kind::Star)),
+                    self.builder_ty.clone(),
+                )),
+            );
 
             // LazyByteString -> Builder (lazyByteString)
             env.register_value(

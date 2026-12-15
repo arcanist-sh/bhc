@@ -1,0 +1,10 @@
+'B'
+Blue
+Diamonds
+7
+"Hi"
+[Hearts,Clubs]
+[Green,Red]
+4
+[Hearts,Spades,Clubs,Diamonds]
+(2.0,3.0,6.0,3.0)

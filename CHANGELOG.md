@@ -6,6 +6,1217 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Real` and `Integral` dictionaries are passed, as in GHC
+  (spec/BHC-BRIEF-0011): an `Integral a =>` or `Real a =>` function takes
+  `a`'s dictionary, and the class methods, `fromIntegral`, `realToFrac`,
+  `toRational`, `even`, `odd`, `gcd` and `lcm` at `a` use it, as do the
+  `Num` methods and literals (its `Real` field holds `Num`) and `==`/`<`
+  (it holds `Ord`). Integer literal patterns at `a` (`collatz 1 = 0`,
+  ``case n `mod` 3 of 0 -> …``) are tested with the dictionary's `==` and
+  `fromInteger`, and a local function with one (`go acc 0 = acc`) takes its
+  own dictionaries. `half :: Integral a => a -> a` and `digits`, `gcd`,
+  `collatz` and the like work at a user type (they computed on its
+  constructor's address). A user instance gets `Integral`'s class defaults
+  for the methods it leaves out.
+- `Fractional` dictionaries are passed, as in GHC
+  (spec/BHC-BRIEF-0011): a `Fractional a =>` function takes `a`'s
+  dictionary, its `Num` dictionary first, and `/`, `recip`, `fromRational`,
+  `realToFrac`, fractional literals and the `Num` methods at `a` use it, so
+  `avg :: Fractional a => [a] -> a` works at a user type (it divided two
+  constructors' addresses). A user instance defining only `/` or `recip`
+  gets the other from the class default, and an instance with a context
+  (`instance Fractional a => Fractional (V a)`) is used through its
+  dictionary, literals at its type too.
+- `Data.Map`'s `lookupMin`, `lookupMax`, `findMin`, `findMax`,
+  `deleteMin`, `deleteMax`, `minView`, `maxView`, `minViewWithKey`,
+  `maxViewWithKey`, `partition`, `foldr'`, `elemAt`, `restrictKeys`,
+  `withoutKeys`, `unionsWith` and `lookupLT`/`lookupGT`/`lookupLE`/`lookupGE`
+  (out of scope, or stubs that failed to compile).
+- `import M qualified as X` (ImportQualifiedPost), an `SCC` pragma before an
+  expression, a `(.., P)` export or import subspecification, and a
+  parenthesised infix definition with further arguments, ``(x `op` y) z =``.
+- `Data.List`'s `genericLength`, `genericTake`, `genericDrop`,
+  `genericSplitAt`, `genericIndex` and `genericReplicate`, where the integral
+  type is known; at a type variable they still fail to compile.
+- `sconcat` at a type variable, and `foldr1`, `foldl1`, `any`, `all`, `and`,
+  `or`, `find`, `concat`, `concatMap`, `notElem`, `maximumBy` and `minimumBy`
+  through a qualified `Data.Foldable`.
+- `-DNAME(args)=body` defines a function-like macro, so a package manager
+  can pass `MIN_VERSION_<pkg>(major1,major2,minor)` for each dependency (hx
+  does, hx#90).
+- `?callStack`, the implicit parameter `HasCallStack` stands for, is the
+  (always empty) `callStack`; `GHC.Stack.Types` and `prettySrcLoc` exist.
+- `Control.DeepSeq`'s `$!!` and `rwhnf`.
+- `Data.Word`'s `byteSwap16`/`32`/`64`, `Control.Applicative`'s
+  `WrappedMonad`, `Data.Semigroup`'s `stimesMonoid`, `stimesIdempotent` and
+  `stimesIdempotentMonoid` (closure IO model), and `Data.ByteString`'s
+  `foldl'`, `foldl` and `foldr`. integer-conversion builds.
+- `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): a
+  `Typeable` dictionary is passed, and is the type's runtime
+  representation, which they compare; decided at compile time where both
+  types are known. Where a type variable has no `Typeable` dictionary in
+  scope they still fail to compile rather than guess.
+- `Data.Ord`'s `Down` (also through `GHC.Exts`), with `getDown` (closure
+  IO model). vector builds.
+- `Control.Exception`'s `catches` and `Handler`, and `GHC.Stack`'s `SrcLoc`
+  with its fields (closure IO model; HUnit builds).
+- Higher-rank constrained arguments: a constructor field or function
+  parameter of type `forall vs. C => t` (vector's `Chunk Int (forall m.
+  (PrimMonad m, Vector v a) => … -> m ())`) takes the constraints'
+  dictionaries where a value is given for it and is passed them where it is
+  used. Its class methods reached code generation as stubs. Within one
+  module for now.
+- The rest of `RealFloat` in the Prelude: `floatRadix`, `floatDigits`,
+  `floatRange`, `exponent`, `significand` and `scaleFloat`, at `Double` and
+  `Float` (tagged's `RealFloat (Tagged s a)` instance).
+- `Data.Bits`' `shift`, `rotate`, `rotateL` and `rotateR` (all were stubs),
+  `isSigned` and `bitSizeMaybe`.
+- A wildcard in a type application (`fromIntegral @_ @Int`) leaves that
+  type to inference; it failed to parse.
+- bytestring's `Builder` is a `Semigroup` and `Monoid` (`<>`, `mempty`,
+  `mconcat`), and each encoder has its own argument type (`word16BE ::
+  Word16 -> Builder`, `charUtf8 :: Char -> Builder`, …; all were `Int`).
+  `Data.ByteString.Builder.Prim` (fixed and bounded primitives as the
+  `Builder` they produce) and `Data.ByteString.Builder.Extra` exist.
+- `Data.Int`'s `Int8`–`Int64` have their `Num`, `Eq`, `Ord`, `Show`,
+  `Enum`, `Bounded` and `Integral` instances; `5 :: Int64` did not check.
+- `GHC.Float`'s `castWord64ToDouble`, `castDoubleToWord64`,
+  `castWord32ToFloat` and `castFloatToWord32`.
+- `Data.Functor.Const`, also imported through `Control.Applicative
+  (Const (..))`; `Data.Complex` (its values are wrong at run time until
+  #186, a cross-module bug); `getPOSIXTime`, `getCPUTime` and
+  `cpuTimePrecision` from the system clocks. With them, `assoc` builds
+  through hx.
+- `Show` with precedence (BHC-BRIEF-0006): `showsPrec`, `shows`,
+  `showSpace`, `showString`, `showChar` and `showParen` work as in base. An
+  instance that defines only `showsPrec` prints through it (it printed an
+  empty line, or an address inside `Just`), and `showsPrec 11` of a builtin
+  type parenthesizes negatives and applications as GHC does. `showChar` is
+  now `Char -> ShowS`, as in base (it was `show` for `Char`).
+- `Data.List` re-exports the Prelude's list functions (`Data.List.sum`,
+  `L.maximum`), also in a module that defines a function of the same name.
+- `Read` with precedence (BHC-BRIEF-0006 step 4a): `readsPrec`,
+  `readParen` and `lex` (Haskell 2010's lexer, in the runtime). A
+  hand-written `readsPrec` instance built from them works, and `read`,
+  `reads` and `readMaybe` at its type go through it; `readsPrec` at a
+  builtin or derived type reads a parenthesized value (`(-4)`). With them,
+  `splitmix` builds through hx.
+- `Data.Bits`: `finiteBitSize`, `bitSize`, `countLeadingZeros`,
+  `countTrailingZeros`, `popCount`, `zeroBits`, `bit`, `testBit`,
+  `setBit`, `clearBit`, `complementBit`, `unsafeShiftL`/`unsafeShiftR`, at
+  the argument type's width; `shiftR` at a `Word` type is a logical shift.
+  The class functions are polymorphic (they were `Int -> Int`).
+- `properFraction` (its integral part an `Int`), `unzip3`, `foldl1'`, and
+  `asTypeOf`; `recip` at any `Fractional` type, also in polymorphic code.
+- `mappend` at a type whose `Monoid` instance does not define it is the
+  type's `<>`, as base's default.
+- A function written without a type signature is exported from a module
+  compiled with `-c`, with its inferred type; importers could not find it.
+- A quantified constraint (`(forall a. Eq a => Eq (t a)) =>`) in a class or
+  function context parses; it is dropped, as bhc does not reason with it.
+- A view pattern whose function is a lambda (`((\() -> True) -> False)`)
+  parses.
+- A list pattern binding (`[x, y, z] = take 3 xs`) and an infix definition
+  whose left operand is an as-pattern (`` c@(P a) `op` b = … ``) parse.
+- `readHex`, `readOct` and `readDec` at the machine-word types;
+  `showHex`/`showOct` at any of them (they were `Int`-only); `pi` at any
+  `Floating` type; a bundled `Data.Fixed` with `div'`, `mod'` and `divMod'`
+  (constrained to `RealFrac`, the integral results an `Int`).
+- A function generic over `MonadFail m` takes its `MonadFail` dictionary,
+  so `fail` (and `return`, through its `Monad` superclass) work at `Maybe`,
+  lists, `IO` and user monads; `fail` there was an unimplemented stub. With
+  it, `colour` builds through hx.
+- `Text.ParserCombinators.ReadP` and `Text.ParserCombinators.ReadPrec`
+  (BHC-BRIEF-0006 step 4b), as bundled Haskell: base's combinators and
+  result order, `readP_to_S`, `readPrec_to_S`, `prec`/`step`/`reset`.
+- `#include "MachDeps.h"` defines GHC's machine-dependency constants
+  (`SIZEOF_HSINT`, `WORD_SIZE_IN_BITS`, …) for a 64-bit target.
+- Foreign memory, step 1 of spec/BHC-BRIEF-0007: `Foreign.Ptr` (`Ptr` as an
+  address; `nullPtr`, `castPtr`, `plusPtr`, `minusPtr`, `alignPtr`,
+  `ptrToIntPtr`, …), `Foreign.Storable` (`peek`/`poke` and the
+  `ByteOff`/`ElemOff` forms, `sizeOf`, `alignment`) at the integral,
+  floating, `Char`, `Bool` and pointer types, and `Foreign.Marshal.Alloc`
+  (`malloc`, `mallocBytes`, `calloc`, `alloca`, `allocaBytes`, `free`).
+  Memory never moves and is not freed yet. `Foreign.C.ConstPtr` exists.
+- `Data.ByteString.Unsafe` (`unsafeTake`, `unsafeDrop`, `unsafeIndex`,
+  `unsafeHead`, …, `unsafeUseAsCString`, `unsafeUseAsCStringLen`) and
+  `Data.ByteString.Internal.accursedUnutterablePerformIO`, also through a
+  module that re-exports them; strict `splitAt` and `concat`. `some`/`many`
+  reach an `Alternative` instance's own definitions.
+- `Data.ByteString.Lazy.Internal`: the lazy ByteString's `Empty` and `Chunk`
+  constructors (in patterns and expressions), `chunk`, `foldrChunks`,
+  `foldlChunks`, `defaultChunkSize`, `smallChunkSize`; strict `break` and
+  `span`. `Foreign` re-exports `Foreign.Ptr`, `Foreign.Storable`,
+  `Foreign.Marshal.Alloc` and `Data.Bits`.
+- `Data.Array`, `Data.Array.IArray`, `Data.Array.Unboxed` and `Data.Ix`, as
+  bundled Haskell (they were stubs): arrays over any `Ix` index (integral
+  types, `Char`, `Bool`, tuples), `listArray`, `array`, `accumArray`, `(!)`,
+  `(//)`, `accum`, `ixmap`, `amap`, `Functor`/`Foldable`/`Eq`/`Ord`/`Show`.
+  Indexing is O(log n) (an `IntMap` underneath). Closure IO model only.
+- `decodeFloat` and `encodeFloat`, at `Double` and `Float`.
+- `Storable` is dictionary-passed: a `Storable a =>` function (binary's
+  `getPtr`) reads and writes at whatever type it is used at, and a user
+  `Storable` instance works through it; its instance bodies are checked.
+- `Data.ByteString.Short` (`toShort`, `fromShort`, `length`, `null`,
+  `empty`, `pack`, `unpack`, `index`); `Data.Fixed`'s `Fixed` type; the
+  containers' `fromDistinctAscList`/`fromAscList` and `IntSet`/`IntMap`
+  `toAscList`; `unsafeShiftL`, and `unsafeShiftR` at the signed types.
+- A kind signature inside a type, `TypeRep (a :: k)`, parses (and is not
+  checked).
+- A `default (…)` declaration is accepted, with a warning that bhc still
+  defaults to `Integer` and `Double`; it failed to parse.
+- `Show` at a type variable is passed as a dictionary (spec/BHC-BRIEF-0011,
+  closure IO model): a `Show a =>` function in a library, `showsPrec` used
+  as a value, and a user class's instance with a `Show` context
+  (`instance Show c => GShow (K1 i c)`) show at the right type. The
+  dictionary carries the type's descriptor; at a concrete type nothing
+  changes.
+- `Eq` and `Ord` at a type variable are passed as dictionaries too
+  (spec/BHC-BRIEF-0011 step 2, closure IO model): an `Eq a =>`/`Ord a =>`
+  function in a library, `compare` at a type such as `[Maybe a]`, `==`
+  under only an `Ord a` context, and a user class's instance with an `Eq`
+  context.
+- An `Alternative` context in an instance is passed as a dictionary
+  (spec/BHC-BRIEF-0011 step 3, closure IO model), so `Data.Monoid`'s `Alt`
+  is base's `Alternative f =>` instance and works at any `Alternative`, a
+  user parser included, not only `Maybe` and lists. The preprocessor
+  defines `__BHC_IO_CLOSURE__` under the closure IO model.
+- `Data.Functor.Classes` (closure IO model): `Eq1`, `Ord1`, `Show1`,
+  `Read1` and their binary forms, with the instances for `Maybe`, lists,
+  `Either`, pairs and `Identity`.
+- `Data.Tree` (closure IO model), as containers': `Tree`/`Forest`,
+  `flatten`, `levels`, `foldTree`, `unfoldTree`, `drawTree`.
+
+- `Type.Reflection` and `Type.Reflection.Unsafe` (closure IO model):
+  type-indexed `TypeRep` with `Con'`/`App`/`Fun`, `SomeTypeRep`,
+  `eqTypeRep`/`HRefl`, `splitApps`, `TyCon` and `KindRep`. `typeRep` is
+  an error (bhc has no `Typeable` evidence). With `GHC.Fingerprint`'s
+  `Fingerprint`, and `GHC.Exts`' `RuntimeRep`, `VecCount`, `VecElem` and
+  `Levity`, binary builds.
+- `Data.Void`, `liftM3`, `liftM4`, `liftM5` and `liftA3` are implemented
+  (they were stubs), and `Data.Semigroup` has `WrappedMonoid`.
+- `Data.ByteString.hGet` and `hGetContents` (strict) read from a handle;
+  `openBinaryFile` and `withBinaryFile` open files as `openFile` and
+  `withFile` do.
+- `unsafeCoerce` is implemented (the identity).
+- The preprocessor rescans a macro's expansion for further macros
+  (`#define PUTSUM(W) GUARD(W) = …`).
+- `ReadPrec`-based `Read` (closure IO model): `Text.Read.Lex` (`Lexeme`,
+  `lex`, `expect`, `readIntP` …); `GHC.Read`'s `lexP`, `expectP`,
+  `parens`, `paren`, `list`, `choose`, `readField`, `readNumber`,
+  `readListDefault` and `readListPrecDefault`, also through `Text.Read`;
+  `readPrec` and `readListPrec` as functions over `readsPrec`.
+  `Data.Functor.Classes`' `Read1`/`Read2` have `liftReadPrec` and
+  `liftReadListPrec`, with `readPrec1`, `readData`, `readUnaryWith`,
+  `readBinaryWith` and the `…Default`s. `ReadP` and `ReadPrec` are
+  `Alternative` and `MonadPlus`. `GHC.Show`'s `appPrec`, `appPrec1`,
+  `showSpace`, `showCommaSpace` and `showList__`.
+- `Read` at a type variable is dictionary-passed (BHC-BRIEF-0011):
+  `readsPrec` in a `Read a =>` function, in another module too, reads at
+  the caller's type. It read every type as `Int`.
+- `GHC.Generics`' `V1` and `URec` (`UAddr`, `UChar`, `UDouble`, `UFloat`,
+  `UInt`, `UWord`); `M1`, `K1`, `Par1`, `Rec1` and `Comp1` are newtypes, as
+  in base.
+- `coerce` is implemented (the identity: newtypes are erased).
+- GHC's comparison primops (`==#`, `eqChar#`, `<=##`, … and `isTrue#`)
+  answer an `Int#` as in GHC; `Char#`, `Int#`, `Double#`, `Float#` and
+  `Word#` in a type mean their boxed types, `Addr#` is `Ptr ()`, and
+  `Ptr`'s constructor is the identity on it.
+- `module P` in an export list re-exports what the imports under the alias
+  `P` bring (`import Data.Functor.Classes as P`).
+- `newtype (:.:) f g p = …`: a newtype named by an operator parses.
+- With these, `base-orphans` and `transformers-compat` build through hx.
+- GHC's state-token primops (closure IO model, BHC-BRIEF-0007 step 3):
+  `GHC.PrimState` gives `State#`, `MutVar#`, `MVar#`, `ByteArray#`,
+  `MutableByteArray#`, `Array#`, `SmallArray#` and their primops
+  (`newByteArray#`, `readIntArray#`, `copyByteArray#`, `newArray#`, …, per
+  element type) under bhc's boxed approximation, through `GHC.Exts`,
+  `GHC.Base` and `GHC.Prim`. The `IO` and `ST` constructors and patterns
+  convert to and from state transformers (`IO (\s -> …)`, `internal (IO
+  p) = p`). New modules: `GHC.ST`, `GHC.IO`, `GHC.ForeignPtr`,
+  `Foreign.ForeignPtr` (and `.Unsafe`), `Foreign.StablePtr`,
+  `Foreign.Marshal.Utils`, `Data.Array.Byte`, `Data.Proxy`, `GHC.IsList`
+  (`IsList` is a real class), `Control.Monad.ST.Lazy`,
+  `Control.Monad.Trans.Select`, `.Writer.CPS`, `.RWS` and `.RWS.CPS`;
+  `Data.Data`'s `DataType`/`Constr` and their functions; `build`,
+  `augment`, `oneShot`, `errorWithoutStackTrace`, `liftA2` at a type
+  variable, `sconcat`/`stimes` at a user type.
+- Type families: an associated type of an imported instance reduces
+  (interfaces carry the equations); a family application waits for its
+  argument when the binding's signature fixes it later; `m ~ ST
+  (PrimState m)` is solved as GHC flattens; two applications of one family
+  no longer make their arguments equal (families are not injective).
+- Parsing: kinded `forall` binders (`forall (m :: Type -> Type).`),
+  `deriving instance C a => C (T a)` and deriving strategies, `type role`,
+  a pattern signature in a `do` bind, `let` in a guard (plain bindings),
+  `(##)`, unboxed tuples in nested layouts, a lone `?` operator, a
+  qualified name with a MagicHash suffix (`GHC.Exts.setByteArray#`),
+  Template Haskell quotes (`[| … |]`, `[|| … ||]`, a value that fails if
+  used), a `#define` continued with `\`, and a macro call over several
+  lines.
+- A `foreign import` is a function other modules can import (interfaces
+  export it; it compiles to a wrapper of the C call), and its entity string
+  may name a header (`"stdlib.h labs"`).
+- With these, `primitive` builds through hx.
+- ShortByteString as GHC code uses it: the `SBS` constructor and pattern
+  (copying views over a byte array), `Data.ByteString.Short.Internal`,
+  bytestring's whole short-string API (the strict builtins where bhc has
+  one, the rest over lists), and Eq, Show, Semigroup and Monoid; the strict
+  ByteString's `<>` and `mempty` work too.
+- `assert`, `Foreign.Marshal.Array`, `reallocBytes`, the
+  `indexWord8ArrayAs…#` primop family and `Data.Foldable.foldr'`.
+- A failed pattern match names its module ("Non-exhaustive patterns in M
+  at bytes …").
+- GHC's text codecs: `GHC.IO.Buffer`, `GHC.IO.Encoding` (`.Types`,
+  `.Failure`, `.UTF8`, `.UTF16`) and `GHC.Foreign` (`peekCStringLen`,
+  `withCStringLen`, …); `System.IO` also exports `utf16le` and friends.
+  The process encodings are UTF-8 and a codec's state is `()`.
+- `Data.Type.Coercion`; base's exception types are `Exception` instances;
+  `CString`/`CStringLen` are the synonyms they are in base; `import Foreign`
+  re-exports `Foreign.Marshal.Array`.
+- Record pattern synonyms (`pattern P {f} <- C f where …`), with their
+  field selectors.
+- CPP: `#include "file"` is read from the including file's directory and
+  preprocessed with the current macros.
+- With these, `os-string` builds (11 modules; through hx it needs hx's fix
+  for imports in `#include`d files, arcanist-sh/hx#96) and its
+  `encodeUtf`/`decodeUtf` round-trip.
+- GHC's `Word#`/`Int#` arithmetic and bit primops (`timesWord2#`, `xor#`,
+  `byteSwap#`, shifts, narrowing, `popCnt#`, `clz#`, …) in `GHC.PrimOps`.
+- bytestring's `BS` constructor and pattern (copying views over a
+  `ForeignPtr`); a constructor view may have several fields.
+- `newtype instance` declarations (as `data instance`).
+- ghc-bignum's `Integer` constructors `IS`/`IP`/`IN` (partial views),
+  `GHC.Num.BigNat`, `GHC.Num.Natural`/`Numeric.Natural` (GHC's
+  representation; arithmetic through `Integer`); text's `Text arr off len`
+  and `Data.Text.Array`. A constructor view may be partial.
+- `Data.Functor.Compose`/`Sum`/`Product` (compile only: Functor and
+  Foldable are not yet dictionary-passed at a type variable), `Data.Tuple`'s
+  `Solo`, `GHC.Fingerprint.Type`, `typeRepFingerprint`,
+  `System.Mem.StableName`, `GHC.Conc.Sync.fromThreadId`, `isIEEE`,
+  `isDenormalized`, `isNegativeZero`; strict container folds
+  (`Map.foldlWithKey'`, `Set.foldl'`, `IntSet.foldl'`, …) and
+  `foldrChunks` for lazy ByteString and Text.
+- Unboxed sums (`(# a | #)`, `(# | b #)`, `(# a | b | c #)`) in
+  expressions, patterns and types, read as nested `Either`, as unboxed
+  tuples are read as tuples; `tagToEnum#`.
+- `Data.Bifoldable` (base's class, defaults and folds, with `Either` and
+  pair instances); deepseq's `NFData1`/`NFData2` (`liftRnf`, `liftRnf2`,
+  `rnf1`, `rnf2`); `Show2`'s `liftShowList2`; `Data.Semigroup`'s
+  `stimesIdempotent` and `stimesIdempotentMonoid`; `Data.Data`'s `gcast1`
+  and `gcast2`, which always answer `Nothing` (no `Typeable` evidence to
+  compare with).
+- `Data.Bifunctor` is base's class (`bimap`, `first`, `second`, with pair,
+  triple and `Either` instances and user instances); `bimap` had no
+  implementation. `Data.Foldable.fold` (at any Monoid; it had none either),
+  `Num` for `Sum` and `Product`, `fork#`/`forkOn#` and GHC.Conc's `ThreadId`
+  constructor, `GHC.IO.unsafeUnmask`, `BlockedIndefinitelyOnMVar`/`OnSTM`,
+  `asyncExceptionToException`/`FromException`. With them every module of
+  `async`'s library compiles (hx then fails linking its benchmark programs:
+  bhc does not link object files yet).
+- `bhc A.o Main.o -o prog` links object files `-c` compiled, with the
+  bundled library package's objects and each visible registered package's
+  archive (`library-dirs`/`hs-libraries` of its `.conf`, scoped by
+  `--package-id`): hx's link step. bhc read every input as source, so no
+  hx-built executable could link. (A package's C sources and `capi` imports
+  are not compiled yet.)
+- `foreign import capi` reaches what only C can: a `static inline`
+  function, a macro or (`value`) a constant from the declared header. As in
+  GHC, each import calls a generated wrapper; bhc writes them per module
+  (`Module.capi.c`, compiled beside the module's object with the package's
+  header directories) for `-c` and whole-program builds alike. hashable's
+  xxHash imports link, and an hx-built program using unordered-containers
+  and hashable runs.
+- `Control.Concurrent.yield`, and `Control.Exception`'s `MaskingState`
+  (`Unmasked`, `MaskedInterruptible`, `MaskedUninterruptible`) with
+  `getMaskingState` at that type: the states match, compare and show
+  (`print =<< getMaskingState` showed an address).
+- `System.IO.fixIO`, for an action that does not use its own result: bhc
+  cannot pass a value on unevaluated, so one that does fails with an error.
+
+### Changed
+
+- `Fractional`, `Real` and `Integral` dictionaries are on by default under
+  the closure IO model, as `Num`'s are (spec/BHC-BRIEF-0011).
+  `BHC_FRAC_DICTS=0` and `BHC_INT_DICTS=0` turn them off.
+- A `Num a =>` function takes `a`'s `Num` dictionary, as in GHC, under the
+  closure IO model (spec/BHC-BRIEF-0011): arithmetic at a type variable
+  uses the caller's number type, also for user `Num` instances and
+  newtype-derived ones. `BHC_NUM_DICTS=0` turns it off.
+- `showList` is `[a] -> ShowS`, as in base (it gave a `String`).
+
+### Fixed
+
+- A program's own exception shown through `SomeException` printed
+  `<<exception>>`: `catch … (\(e :: SomeException) -> … show e)` and
+  `print (toException (Bang 5))` now show the value (`Boom`, `Bang 5`), as
+  GHC does, and so does the message of an uncaught one.
+- A text encoding's name carried its failure mode: `show` of the file-system
+  encoding was `UTF-8//ROUNDTRIP` and of `mkTextEncoding "UTF-16BE//IGNORE"`
+  `UTF-16BE//IGNORE`. As in GHC 9.8 they are `UTF-8` and `UTF-16BE`, and
+  `utf16le` is `UTF16-LE`.
+- A function without a signature lost its numeric constraint: `k x y = 1`
+  was typed `a -> b -> c` rather than `Num c => a -> b -> c`, so `k () ()
+  + 0.5` printed `0.5`, `k () () :: Integer` crashed, and `putStrLn (k 1
+  2)` was accepted. A use of a function with a `Num`, `Fractional`, `Real`
+  or `Integral` constraint now asks for it at the use site, where it is
+  defaulted (`print (k True ())`) or rejected (`No instance for Num
+  [Char]`), and a binding with no arguments (`let v = k () ()`) is not
+  generalized over a numeric variable (the monomorphism restriction).
+- A user `Integral` or `Real` instance's methods were not used at its type:
+  `toInteger (M 7)`, `` M 47 `div` M 10 ``, `fromIntegral (M 42) :: Double`
+  and `even (M 4)` ran the builtins on the constructor (`toInteger (M 7)`
+  crashed; a newtype over `Int` only worked because it is erased). They now call the
+  instance (its method bodies are type-checked, so `toInteger a` inside
+  converts the `Int`), with `Integral`'s class defaults for the methods it
+  leaves out, and `realToFrac`, `even`, `odd`, `gcd` and `lcm` go through
+  its `toInteger`/`toRational`.
+- `sum`, `product` and `fromIntegral` at a type variable with a `Num`
+  dictionary went through the builtins, which add and convert machine
+  numbers, not the dictionary's methods. They now use the dictionary
+  (`fromIntegral` from a concrete integral type), so `total :: Num a => [a]
+  -> a; total xs = sum xs + fromIntegral (length xs)` gives GHC's result at
+  a user `Num` type.
+- The playground's evaluator knew tuples only up to five elements and none
+  of the operations a builtin `Eq` or `Ord` dictionary calls, so a program
+  passing one (a local `factorial n = if n <= 1 then 1 else …`) failed with
+  `unbound variable`. Tuples now go up to 15, as in GHC, and the dictionary
+  operations compare as the evaluator's own `==` and `compare` do.
+- With `BHC_NUM_DICTS=1`, a local function without a signature that does
+  arithmetic on its argument (`where twice y = y + y`) used the enclosing
+  function's `Num` dictionary at every type: inside `both :: Num a => a ->
+  (a, Int)`, `twice 3` crashed. As in GHC it is now generalized over its
+  `Num` (and `Eq`, `Ord`, `Show`) constraints and each use passes its own
+  type's dictionary, and a literal argument (`sumP = go 0`) no longer fixes
+  the enclosing signature's type variable at `Int`. A binding written
+  without arguments (`f = (,10)`) stays monomorphic, as the monomorphism
+  restriction says, and so does one that uses such a function (`total =
+  count xs + 0`). A local matching a literal (`isZ 0 = True`), or calling
+  a function with class constraints of its own (`n <- safeRead w`, which
+  needs `Read`), is compiled as before.
+- A local helper with its own class constraint (`where sh :: Show b => b ->
+  String`) used the enclosing function's dictionary instead of its own:
+  inside `f :: Show a => a -> …`, `sh True` printed a number. It now takes
+  its own dictionaries, like a top-level function, including in its
+  recursive calls.
+- `x ^ n` at a type the program gives its own `Num` instance (`V2 2 3 ^ 4`,
+  a polynomial type) multiplied two constructors' addresses and crashed. It
+  is now GHC's repeated squaring over the instance's `*` (closure IO model).
+- `x ^ n` at `Double` and `Float` multiplied in a different order from GHC
+  and rounded differently: `1.1 ^ 5` was `1.6105100000000008`, not
+  `1.6105100000000006`. It now multiplies as GHC does, at `Float` in single
+  precision.
+- `fromInteger` had no argument type: `fromInteger True` was accepted, and
+  in `fromInteger 7 :: Double` the literal was a machine `Int` whose bits were
+  read as the double (`3.5e-323`); `fromInteger 7 :: Integer` crashed.
+- A `Num` instance without `-` or `negate` takes the class defaults, `x - y
+  = x + negate y` and `negate x = fromInteger 0 - x`, in its dictionary,
+  where the slot held an error.
+- A recursive call passed to an unknown function at `Int`, `Double` or
+  another machine number (`x * g x (n - 1)` in a specialized copy) was passed
+  as a thunk, which a machine number cannot be; the callee read the thunk's
+  address as the number.
+- A local function matching a numeric literal (`let isZ 0 = True; isZ _ =
+  False`, `go 0 acc = acc; go n acc = …`) never matched it when used at
+  `Integer` or `Double`: `isZ (0 :: Integer)` was `False`, and a recursive
+  one overflowed the stack. Its copy at that type now compares the literal
+  at the type, types the argument it recurses on, and is also made when the
+  result type is left to defaulting.
+- `concat`, `and` and `or` at a `Foldable` other than a list (a derived
+  instance, `Maybe`, `Either`) were type errors; they now consume the
+  container's elements, as `sum` and `length` do.
+- The value in `Right v` of a `try` whose exception type is given only by
+  a pattern (`Left (e :: SomeException)`) had no type, and `print v`
+  printed an address. `try` applied to an IO action now has
+  `Control.Exception`'s type there.
+- `realToFrac` from a `Float` gave the double the value was held as:
+  `realToFrac (0.1 :: Float) :: Double` was `0.1`, not
+  `0.10000000149011612`.
+- `forever` at `Maybe`, `Either` or a list: `forever Nothing` was `Just ()`
+  under the closure IO model and never returned under the eager one. It
+  now stops at `Nothing`, `Left e` or `[]`, as in GHC.
+- `floor`, `ceiling`, `round`, `truncate` and `properFraction` of a
+  `Rational` read the ratio's pointer as a Double: `truncate (10 / 3 ::
+  Rational)` was `0`. They are now exact.
+- `(==)`, `(/=)`, `(<)`, `(<=)`, `(>)` and `(>=)` passed as a function at a
+  string, list, `Maybe`, tuple or `Integer` compared addresses:
+  `groupBy (==) ["a", "a"]` grouped nothing and `zipWith (==)` on strings
+  answered `False`.
+- `ArithException`'s constructors (`DivideByZero`, `Overflow`, …) were not
+  in scope as patterns, so `Left DivideByZero -> …` on a caught exception
+  did not compile.
+- A function that throws, its result read by a builtin (`fst`, `snd`,
+  `maybe`, `length`, `show`), segfaulted inside `try (evaluate ..)` instead
+  of being caught: a call's null result with an exception pending now
+  returns from the caller, and a builtin's argument is no longer lowered as
+  a tail call.
+- `void` had no type in the checker, so `void (Just 3)` inside `main` was
+  built at IO and printed an address.
+- `isLeft`, `isRight`, `isOctDigit`, `scanl`, `scanr`, `scanl1`, `scanr1`
+  and `unfoldr` had no type in the checker: `map isRight` printed `0`/`1`,
+  and a `scanl` or `unfoldr` producing strings printed addresses.
+- `Data.Map`'s `m ! k` crashed on every use: the map and key reached the
+  lookup in the wrong places. A missing key now raises GHC's error, which
+  `try` catches. `Data.IntMap`'s `!` was unbound and now works.
+- A local value whose type holds an unannotated literal's type (`let m =
+  M.fromList [(1, "a")]`) was generalized over it, so `print (M.toList m)`
+  printed the strings as addresses. The monomorphism restriction now keeps
+  that type, under both IO models.
+- A `Show` instance that defines only `show` was parenthesized inside
+  another value: `print (Just (C 4))` gave `Just (C 4)`, where base's default
+  `showsPrec` gives `Just C 4`. An instance defining `showsPrec` keeps its own
+  parentheses.
+- `Data.Map.foldMapWithKey` was a stub, so a program using it did not
+  compile.
+- `print` of a list built by a lambda applied in place, whose element type
+  is left to defaulting, printed the list's address.
+- `Data.Text.dropWhileEnd`, `takeWhileEnd` and `dropAround` on an
+  OverloadedStrings literal printed an address: the literal was left
+  unpacked because the functions had no type.
+- Under the eager IO model, a hand-written `foldMap` (`foldMap f (Two a b) =
+  f a <> f b`) failed to compile with "`<>` is not implemented": the method
+  took no `Monoid` dictionary, though its callers passed one. It now takes it
+  under both IO models, and a recursive `foldMap (foldMap f) rs` calls the
+  instance's own method.
+- A user `Traversable` instance whose `traverse` recurses through a list
+  (`Rose <$> f a <*> traverse (traverse f) rs`) used the list traversal
+  without the applicative's dictionary, so `traverse Just (Rose 1 [])` gave
+  `Nothing`. Closure IO model.
+- A `State` computation started from an unannotated `[]`
+  (`execState (modify (++ [1])) []`): the list's element type was not
+  inferred through `MonadState`'s functional dependency, `modify` got no
+  dictionary, and the program crashed. Closure IO model.
+- `join` at any monad once `Control.Monad` is imported: the import's `join`
+  was untyped, and `print (join [[1],[2,3]])` printed an address. The
+  builtin `join` was typed at lists only, so `join (Just (Just x))` was
+  rejected without the import.
+- A hand-written `showsPrec` of `instance Show a => Show (T a)` under
+  `ScopedTypeVariables`: `showsPrec 11 x` at the instance's `a` showed
+  anything but an `Int` as an address (`print (Wrap "s")`).
+- A user `Num`/`Fractional` instance with a numeric context
+  (`instance Num a => Num (V a)`) is used: `V 1 2 + V 3 4` reached the
+  builtin `+` and crashed, and so did `Data.Complex` arithmetic. Closure IO
+  model only.
+- `fromInteger` in a `Num`-polymorphic body used at `Int` returned the
+  `Integer`'s address (`conv n = fromInteger n + 1`).
+- `state` from `Control.Monad.State` under the eager IO model, which had
+  typed it but generated no code for it.
+- The function instances of `Functor`, `Applicative` and `Monad`:
+  `zip <*> tail` printed nothing, `(+) <$> (*2) <*> (+10)` added the wrong
+  things, and a `do` block over functions crashed.
+- Floating-point ranges (`[1.0, 1.5 .. 3.0]`, `[0.5 ..]`, `[1, 1.25 .. 2 ::
+  Float]`) failed with "expected integer value"; they now count as base does,
+  overshooting `[1.5 .. 3.0]` by up to half a step.
+- `subtract` at `Double` and `Integer` failed to type-check, and `subtract` and
+  `fromJust` warned that they were stubs.
+- `minBound`/`maxBound` at a tuple type segfaulted.
+- `maximumBy` returned the first of several equal maxima; base returns the
+  last.
+- No stub warnings for `Data.Set`, `Data.Map` and `Data.IntMap` functions bhc
+  implements, such as `S.elemAt`, `M.splitLookup` and `IM.fromListWith`.
+- `numerator`/`denominator` are typed `Integer` and return a boxed
+  `Integer`, so `Integer` arithmetic on them works and a tuple holding
+  one no longer prints a `fromRational … :: Double` beside it as raw
+  bits.
+- A pattern on base's `ErrorCall msg` binds the message (it was a stub
+  constructor that never matched), and `handle` honours its handler's
+  exception type like `catch` (an `ErrorCall` handler under `handle`
+  caught `IOException`s too).
+- An instance method defined as another method of its class at the
+  instance context's type (`instance Pretty a => Pretty [a] where pretty =
+  prettyList`, the `showList` pattern) takes that method from the context's
+  dictionary; it was taken at the instance itself and crashed.
+- `printf "%s"` of an argument typed `String` (`("ok" :: String)` under
+  `OverloadedStrings`) prints the characters, not `"ok"` with quotes; a
+  `Text` argument formats as its characters.
+- `readHex`/`readOct`/`readDec` at `Integer` (bignums included); at `Int`
+  they no longer warn that a stub is used.
+- `import System.IO` under the closure IO model no longer prints hundreds of
+  "stub function used" warnings from bhc's own bundled library modules.
+- `nub`, `group`, `delete`, `union`, `intersect`, `elem`, `notElem` and
+  `elemIndex` at an `Eq a =>` element compare through the `Eq` dictionary (or
+  one reaching it, such as `Ord a =>`); `elemIndex` at a derived-`Eq` type
+  too. They compared addresses: `nub` kept duplicate constructors and `elem`
+  was `False`. Closure IO model only.
+- `readMaybe`/`reads` at `Float`.
+- `maximum`, `minimum` and `sort` at an `Ord a =>` element type (and in a
+  class default under an `Ord` superclass) compare through the `Ord`
+  dictionary; they compared raw words, so `big = maximum` over a derived-`Ord`
+  enumeration returned its first constructor. Closure IO model only.
+- A class's default method that uses a builtin superclass at the class's
+  type (`class Show a => C a where render = show`, `same x y = x == y` under
+  `Eq a`) takes the method from the instance's superclass dictionary; it
+  printed addresses for instances that kept the default.
+- Local values that refer to each other (`where xs = 1 : ys; ys = 2 : xs`,
+  or two parsers joined by `<|>`) build their knot; each was lifted as a
+  producer calling the other's, and the program overflowed its stack or
+  crashed.
+- An `Alternative` instance that defines only `empty` and `<|>` gets base's
+  `many`, `some` and `optional`; they did not compile. `<|>`, `many` and
+  `some` imported from `Control.Applicative` keep their types, so a
+  hand-written parser's results print as values instead of numbers.
+- `Numeric.showEFloat` and `showGFloat`, and `printf`'s `%e` and `%g`, format
+  as GHC does (`1.2345e3`, `1.0e-4`); they did not compile.
+- `readMaybe` and `reads` at `Double` parse a `Double`; they parsed an `Int`
+  (`readMaybe "3.5" :: Maybe Double` was `Nothing`, `"3"` gave `1.5e-323`).
+- `realToFrac` of a `Rational` is its quotient (it read the pair's pointer as
+  a `Double`), and `toRational`'s result is a `Rational`, so a tuple holding
+  one shows its other components correctly.
+- `fromLeft`/`fromRight` imported from `Data.Either` keep their types:
+  `fromRight 'z' e` printed `122`.
+- `max`, `min`, `compare`, `maximum` and `minimum` over comparison results
+  (`max (x == y) False`, `maximum [a < b, c]`) order them as `Bool`s; they
+  dereferenced the raw result and crashed.
+- `Data.Set.notMember` answers the negation of `member`; it answered as
+  `member` did (`S.notMember 3 (S.fromList [3])` was `True`).
+- `Data.Set`'s `split`, `splitMember`, `minView`, `maxView`, `elemAt`,
+  `findIndex`, `lookupIndex`, `take`, `drop`, `splitAt`, `deleteAt`,
+  `lookupLT`/`lookupGT`/`lookupLE`/`lookupGE`, `disjoint`,
+  `cartesianProduct`, `mapMonotonic` and the `*Antitone` functions compile
+  and run; they were not in scope.
+- `Data.Map`'s `split`, `splitLookup`, `insertWithKey`, `insertLookupWithKey`,
+  `adjustWithKey`, `updateLookupWithKey`, `mapKeysWith`, `mapAccum`,
+  `mapAccumWithKey`, `lookupIndex`, `findIndex`, `take`, `drop`, `splitAt`,
+  `deleteAt`, `fromSet`, `fromListWithKey`, `partitionWithKey`, `mapEither`,
+  `spanAntitone`, `takeWhileAntitone` and `dropWhileAntitone` compile and
+  run; `differenceWith`, `keysSet` and `mapMaybeWithKey` print their results
+  (they printed addresses).
+- `Data.IntMap`'s `fromListWith`, `alter`, `foldrWithKey`, `unions`,
+  `notMember`, `findMin`/`findMax`, `deleteMin`/`deleteMax`, `partition`,
+  `insertWithKey`, `lookupMin`/`lookupMax`, `lookupLT` and the other
+  neighbour lookups, `splitLookup`, `minViewWithKey` and the rest of the
+  `Data.Map` API above work at `IntMap`; they were not in scope or did not
+  compile.
+- `Data.Text.compareLength` is `Text -> Int -> Ordering`; it was typed as
+  `length`, so no use of it type-checked.
+- A `Semigroup s =>` or `Monoid m =>` function used at `Maybe t` combines
+  two `Just`s with the element's `<>`; it aborted, or crashed reading a
+  `Monoid (Maybe a)` dictionary that did not exist.
+- `import M hiding (T(..))` hides `T`'s field selectors as well:
+  `import Data.Monoid hiding (First(..))` next to `Data.Semigroup` left
+  `Data.Monoid`'s `getFirst` in scope and the program did not type-check.
+- `Data.Text`'s `justifyLeft`, `justifyRight`, `center`, `transpose`,
+  `foldl`, `foldr`, `scanl`, `mapAccumL`, `unfoldr`, `splitAt`, `breakOn`,
+  `breakOnEnd`, `breakOnAll`, `inits`, `tails`, `chunksOf`,
+  `commonPrefixes`, `elem`, `find`, `findIndex`, `partition`, `index`,
+  `maximum`, `minimum`, `zip` and `zipWith` compile and run; they were
+  unimplemented or not in scope.
+- `traverse_`/`for_` tie the container's elements to the function:
+  `traverse_ print "ab"` printed the characters as numbers. Over a list they
+  run as `mapM_`, which also stops `for_ (zip [1 ..] xs) f` dropping elements
+  under the eager IO model.
+- `foldr f z` with its container still to come (`toList' = foldr (:) []`) at
+  a user `Foldable` folds through the instance; it walked the container as a
+  list and crashed.
+- `<>`, `mappend`, `mconcat` and `mempty` at `Maybe t` (`Just [1] <> Just
+  [2]`, `Just (Sum 1) <> Just (Sum 2)`, `mconcat [Just "a", Nothing]`) combine
+  two `Just`s with the element's own `<>`; the program aborted with
+  "Semigroup (Maybe a): <> of two Justs needs the element's instance", and
+  `mconcat` and `mempty` did not compile.
+- A point-free `traverse f`, `mapM f` or `sequenceA` at a hand-written
+  `Traversable` (`number = traverse f`) calls the instance's `traverse`; it
+  walked the tree as a list and crashed.
+- `Foldable` functions used as values at a user container (`fmap toList m`,
+  `map sum trees`, `map (any even) trees`) fold the container; they printed
+  addresses or crashed. `map toList xss` keeps its element type, and a
+  `foldMap` written as `f a <> foldMap (foldMap f) rs` folds every subtree.
+- `<>` combines functions that return `Ordering`, so
+  `sortBy (comparing age <> comparing name)` sorts by age, then name. Under the
+  eager IO model, `<>` at `Ordering` no longer stops compilation.
+- A local recursive group of one value and functions that refer back to it
+  (`where a = map f xs; f _ = … a …`) handed out a producer of the value
+  instead of the value: `consts 2` printed an address.
+
+- A hand-written `showsPrec` never received the precedence it was called at:
+  `showsPrec 7 (A (N 1) (N 2)) ""` and `print (M (A …) …)` printed `1 + 2 *
+  3` without the parentheses `showParen (p > 6)` asks for. The instance's own
+  method is now called.
+
+- A local binding named like a builtin was compiled as the builtin:
+  `caesar n = map shift where shift c = …` used `Data.Bits.shift` and
+  printed an empty string; `where rotate x = …` used `rotate`.
+
+- `||` and `&&` evaluated their right operand even when the left one
+  decided: `True || undefined` failed and `f n = n == 0 || f (n - 1)` never
+  stopped. They now short-circuit.
+- `and`/`or` over comparison results (`and [1 == 1]`, `or (map even xs)`)
+  printed nothing: the elements were read as `Bool` constructors.
+- `printf` accepts `%o` and `%X`.
+
+- A backtick operator always parsed at `infixl 9`: `10 ^ 20 \`mod\` 7` was
+  `10 ^ (20 \`mod\` 7)` and `(==) \`on\` map toLower` applied `on` to `map`.
+  Backtick operators now take base's fixities (`div`, `mod`, `quot`, `rem`
+  `infixl 7`; the shifts `infixl 8`; `xor` `infixl 6`; `seq` `infixr 0`; `on`
+  `infixl 0`) and the module's own `infixl`/`infixr` declarations.
+- `Just 5 <* Just 2` (and `<*` in `Either`) crashed, run as an IO action.
+
+- A class default method that returns through the class's `Monad`
+  superclass (`stx f = getx >>= \s -> … putx s' >> return a` in `class
+  Monad m => MS s m`, and so mtl's `state` in a `do` block) compiled
+  `return` with no monad and crashed.
+
+- `state` from `Control.Monad.State` did nothing: `runState (state f) 5`
+  printed nothing and `mapM (\x -> state …)` crashed. An imported class
+  method under its module-qualified name was not recognised as a method, so
+  the class's default was called instead of the instance's own `state`.
+
+- `filterM`, `foldM`, `zipWithM`, `zipWithM_` and `replicateM_` outside IO:
+  `filterM (const [True, False]) xs` (the powerset) and `filterM` in `Maybe`
+  or `Either` segfaulted, `foldM` in the list monad printed an address,
+  `zipWithM` there crashed, and after `import Control.Monad`
+  `replicateM_ 2 [1, 2]` ran as IO and printed nothing. They now run through
+  the monad's own `>>=`, and their types name any monad.
+
+- `sortBy (comparing (Down . snd))` sorted ascending: with a key that is not
+  a bare constructor, `comparing` compared the keys as machine integers
+  instead of through the key type's `Ord` (`Down`'s, or a user type's).
+- `print (showParen True (shows 4) "")` printed an address, and
+  `print (showString "x" (shows 4 ""))` a list of numbers: `showParen`,
+  `showString` and `showChar` had no type, so the result was not known to
+  be a `String`.
+- A `Num` or `Fractional` instance on a data type was not used: `V 1 2 +
+  V 3 4` ran the builtin `+` on the two constructors and crashed (a newtype
+  only worked because it is erased). Its methods are now called, literals at
+  the type go through its `fromInteger`/`fromRational`, `-` and `recip`
+  default as in the class, and `sum`/`product` fold with it. The instance's
+  own bodies are now type-checked, so `negate`/`fromInteger` on a `Double`
+  field there no longer work on the number's bits.
+- `>>` and `*>` at the list monad: a `guard` (or any unbound statement) in a
+  list `do` block crashed under the closure IO model and was ignored under
+  the eager one.
+- A self-referential list bound by `let`/`where`, `fibs = 0 : 1 : zipWith
+  (+) fibs (tail fibs)`, failed with `<<loop>>` (a top-level one worked).
+- `toRational` printed an address, read a `Double`'s bits as an integer and
+  an `Integer`'s pointer as its value; `fromRational` to `Double` was the
+  identity. A `Double` now converts to its exact fraction (as far as bhc's
+  64-bit `Rational` holds it).
+- `Foldable` functions over a `Data.Map`, `Data.IntMap` or `Data.Set`
+  (`sum`, `length`, `maximum`, `elem`, `mapM_`, `forM_`, `foldr`, `toList`,
+  …) and `fmap` over a `Map` walked the tree as a list: they crashed, or
+  `length` counted the tree's words.
+- `Data.Map.toDescList` and `Data.Set.toDescList` were ascending.
+- `toEnum` ignored the type it was used at: in a module deriving `Enum` for
+  one type, `toEnum 66 :: Char` and `map toEnum codes :: String` called that
+  type's `toEnum` and failed with "bad argument".
+- A generated record-field selector of a type with several constructors
+  drew a non-exhaustive pattern warning; GHC gives none by default.
+- `Data.Text.unsnoc` printed addresses (it was implemented in code
+  generation but reached it as a stub); `Data.ByteString.Char8.uncons` did
+  not compile, and `Data.ByteString.uncons`/`unsnoc` and
+  `Data.ByteString.Char8.unsnoc` were not in scope.
+- WASM: a recursive local function (`where`/`let`) trapped with an indirect
+  call type mismatch: its closure captured its own binder before the binder
+  held it. The closures of a recursive group are now patched once they all
+  exist. A multi-clause local function's fall-through to its next clause is
+  evaluated only when taken (`go 0 acc = acc; go n acc = go (n - 1) …`
+  recursed without end). `init` and `last` are implemented, and
+  `take n (iterate' f x)` is unrolled like `iterate`.
+- `Data.List`'s `permutations` (in GHC's order), `singleton`, `unsnoc`,
+  `zipWith4` and `iterate'` compile; `permutations` type-checked but had
+  no code generation, the others were not in scope. A qualified use of the
+  `Data.List` functions bhc defines over the list builtins (`L.zip4`) no
+  longer warns that it is a stub.
+- A list comprehension's guard and generator variable are typed by the
+  checker: the `[]` of a guard shared the guard expression's span and the
+  generator's lambda the outer `concatMap`'s, so under the eager IO model
+  `[x | x <- ws, x > 10]` over `[Word64]` compared signed.
+
+- `Word` and `Word64` are unsigned: `maxBound` is 18446744073709551615 and
+  `minBound` 0; comparisons, `compare`, `min`/`max`, `div`/`mod`/`quot`/`rem`,
+  `sort`/`maximum`/`minimum`, `Map`/`Set` keys and derived `Ord` order them
+  unsigned; `show` (also inside lists, tuples, `Maybe` and records),
+  `toInteger` and conversion to `Double` read the full word. They were signed
+  throughout, so `maxBound :: Word64` printed 9223372036854775807 and a
+  wrapped subtraction printed a negative number. Sections and lambdas over
+  `[Word64]`, and polymorphic `Integral` functions used at `Word64`, take the
+  unsigned operations too.
+- Under `--target=wasi`, `print` of a computed `String` (`takeWhile p s`)
+  showed only its first character.
+
+- `insertBy`, `deleteFirstsBy`, `dropWhileEnd`, `findIndices`,
+  `elemIndices`, `isSubsequenceOf`, `uncons`, `subsequences` and `zip4`
+  from `Data.List` were stubs, so a program using one did not compile; they
+  are now implemented, and partial applications such as
+  `foldr (insertBy cmp) []` work.
+- A `case` on a string literal with constructor alternatives
+  (`case "abc" of (c:_) -> …; _ -> …`) took the default alternative.
+- `foldr`, `minimum`, `maximum`, `length`, `maximumBy`, `minimumBy` and the
+  other `Foldable` functions over `Maybe` and `Either` crashed (the
+  container was walked as a list); they now fold its zero or one element.
+  `find`, `foldr1` and `foldl1` take any `Foldable`, and `toList` of an
+  empty `Maybe Char`/`Either e Char` shows as `""`.
+- `compare`, `min`, `max`, `gcd`, `lcm`, `divMod` and `quotRem` of
+  `Integer`s bound by a lambda or a comprehension's generators
+  (`[compare x y | x <- xs, y <- xs]`) compared the bignums' addresses or
+  crashed; `foldr min 0 xs` over `[Integer]` likewise. They now take the
+  type from the operator when the operands do not carry it.
+- `showsPrec d` of a derived infix constructor left out parentheses when
+  the text began with one (`showsPrec 11 ((-1) :+: Z)`) and ignored the
+  constructor's fixity (`showsPrec 6` of an `infixr 5` value); it now
+  parenthesizes as base does.
+- `M.fromListWith` merged every `Set` key into one, comparing the sets by
+  their elements' type, and `()` keys built by `zip` stayed apart; both
+  now compare by content, as with `M.fromList`.
+- Sized integers (`Int8` … `Int32`, `Word8` … `Word32`) wrap at their
+  width as in GHC. `(250 :: Word8) + 7` gave 257, `fromIntegral (-3 ::
+  Int) :: Word8` gave -3 and `sum`, `product`, `lcm` and polymorphic `Num`
+  functions at `Word8` overflowed; the constant folder, builtins, primitive
+  operations and calls now reduce a result to its type's range.
+- `fromIntegral` of an `Integer` beyond 64 bits to `Double` gave `0.0`; it
+  now rounds the whole bignum (`2^70` is `1.1805916207174113e21`), and to
+  `Int` it keeps the low 64 bits.
+- An annotation on one element of a list literal (`[Nothing :: Maybe Int]`,
+  `[7, 250 :: Word8]`) now types the whole list, so `isPrefixOf [Nothing]
+  [Nothing :: Maybe Int]` is `True`.
+- `maximumBy` and `minimumBy` imported by name (`import Data.List
+  (maximumBy)`) had no type, so `print (maximumBy cmp xs)` printed an
+  address and `not (maximumBy compare [1 :: Int])` type-checked. They take
+  the builtin's scheme, now `Foldable t => (a -> a -> Ordering) -> t a -> a`;
+  `foldl1` and `foldr1` lose a `forall a. a` placeholder the same way.
+- `sortOn` by a key mentioning the element (`sortOn (\x -> (x, x))`) over
+  lists, `Maybe`s or `Integer`s compared the key's parts as words, and
+  `isPrefixOf [Nothing] ms` (the first list unannotated) compared `Maybe`s
+  that way: the call's type kept a variable its arguments resolve.
+- A list literal under a type annotation (`([Just 1, Nothing] :: [Maybe
+  Int])`) had no type in Core, so the functions above compared its elements
+  as words; the annotation's element type now types its spine.
+- `isPrefixOf`, `isSuffixOf`, `isInfixOf` and `stripPrefix` over lists, tuples,
+  `Maybe` or user types compared elements as words (RTS `bhc_list_*_by`), and
+  `show` of a `maximumBy`/`minimumBy`/`head`/`last` call inside a tuple printed
+  an address.
+- Map keys and set elements of types a machine word does not order (`Integer`,
+  `Bool`, tuples, lists, `Maybe`, user types) were ordered by address: equal
+  keys did not meet, lookups missed and `toList` came out in allocation order.
+  They compare through the type's descriptor (key kind 5,
+  `bhc_container_key_comparator`). `insert` on an equal key keeps the new key,
+  as base does. Checked against GHC 9.8.4: 460 more expressions agree.
+- Maps and sets as keys, or inside `Maybe` and lists, compared by address in
+  the RTS's descriptor comparison; they compare by their ascending lists.
+- A derived `Show` of an infix constructor printed it prefix (`:+: 1 Z`); it is
+  `1 :+: Z`, with operands parenthesized by the constructor's fixity as base
+  does. `lookup` at `Bool` and `Integer` keys compared words and missed. A
+  field or `Just` payload is parenthesized by a space at its top level, so
+  `Just ((-1) :+: Z)` keeps its parentheses.
+- A derived `Eq` or `Ord` of a parameterized newtype (`newtype WP a = WP (a,
+  Int)`) compared its field by address: `WP ('a', 1) == WP ('a', 1)` was False.
+  It is derived as for the one-constructor data type. Checked against GHC
+  9.8.4: 71 more expressions agree.
+- `compare`, `<`, `max`, `sort` and the like on maps and sets compared their
+  addresses. They compare the ascending `(key, value)` and element lists, as
+  base does (RTS `bhc_map_compare`, `bhc_set_compare`). Checked against GHC
+  9.8.4: 106 more ordering expressions agree.
+- `max`, `min`, `sort`, `maximum` and `minimum` at a parameterized user type
+  (`P Integer Char`, `Tree Int`), alone or inside a tuple or `Maybe`, compared
+  addresses; and `compare x y` over values whose type only the operands give
+  (a list comprehension's) answered LT. Checked against GHC 9.8.4: 41 more
+  ordering expressions agree.
+- `nub`, `elem`, `lookup`, `group` and the like over lists, tuples, `Maybe`,
+  maps or sets compared elements by address; maps and sets inside other types,
+  a map's structured values, and `Ordering` and `Bool` values from a list
+  comprehension likewise. Checked against GHC 9.8.4: 282 more expressions agree.
+- `==` inside a container: `[Red] == [Red]`, `(1, Red) == (1, Red)`, `Just Red ==
+  Just Red` and the same at `Either`, and lists of `Bool`, compared addresses and
+  were False. Elements now compare by their own instance.
+- A derived instance of a type with a field written as a type synonym showed an
+  address and compared False.
+- Types of one name declared by two modules of a whole-program build (or a
+  multi-file `check`) are two types: the checker accepted one for the other, and
+  `show` and `==` ran the other type's code. Not yet under `-c`
+  (BHC-BRIEF-0012).
+- `fromIntegral`, `toInteger` and `realToFrac` at a type variable, within a
+  module: `f :: Integral i => i -> Int; f n = fromIntegral n` returned a
+  heap address at `Integer`, its `Double` counterpart read the integer's
+  bits as a double, and `toInteger` crashed at `Int`.
+- A local function polymorphic in several numeric types (`go :: (Integral a,
+  Num b) => a -> b`) used at two of them in one function answered addresses
+  and garbage doubles.
+- A self-recursive local function used at a numeric type other than `Int`, or
+  at several (`pw b k = if k == 0 then 1 else b * pw b (k - 1)` at `Integer`),
+  crashed or answered addresses.
+- The same for functions imported from a library: a module's `.bhc` body file
+  now carries the checker's types of its class-polymorphic functions, and an
+  imported function of several type variables is copied at numeric types.
+- Derived instances of a type from a module compiled with `-c`: `show` printed
+  the payload, an address or a blank line, `==` compared addresses, and an
+  enumeration crashed. Interfaces now list the derived methods (used where one
+  module only has a type of that name).
+- `max`/`min` of a literal and a value of a newtype with a derived `Ord` did not
+  compile where the `compare` was imported.
+- A `let` in a guard (`| let y = f x = …`, `| let m = n * 2, m > 10 = …`,
+  also over several lines and in case alternatives) did not parse.
+- With ScopedTypeVariables an instance head's variables scope over its
+  methods: `sumSize :: Tagged a` in hashable's generic instances meant the
+  method signature's `a`, and code generation failed.
+- A multi-parameter class's method used at one of several same-class
+  dictionaries (`instance (GSum arity a, GSum arity b) => …`) could take the
+  wrong one and crash.
+- A function argument pattern could not start with `(#`.
+- Through a package database, the names an exposed module re-exports from
+  one of its package's hidden modules (`Data.Hashable`'s `Hashable (..)`,
+  from `Data.Hashable.Class`) were not found, nor were the hidden modules'
+  instances.
+- A local function's later parameters took the first one's type (`let sc d
+  x = showsPrec d x` showed a `Char` as its code), and a type signature in
+  a `do` block's `let` was ignored.
+- Codegen's raw address conversions go through named boundary helpers; the
+  boundary lint failed since the foreign-memory primitives.
+- A bodiless `#define X` expanded to `1` in code; it expands to nothing, as
+  in cpp (async's `CALLSTACK`), and `#if X` stays true.
+- An imported constructor replaces one of bhc's placeholders for external
+  packages of the same name (X11's `Full`, unordered-containers' `HashMap`).
+- Under `-c`, an imported class-body default named like a builtin (`first`)
+  called the builtin.
+- A class's default method body was type-checked without its method's
+  signature, so its arguments' types were never pinned: a superclass method
+  called on one (`fill _ b x = put1 b x` under `class Sink Box a => Holder h
+  a`) found no instance and failed code generation, and an ill-typed
+  default was accepted. Defaults are now checked at their declared type
+  (#189, vector's `basicUnsafeCopy`).
+- `sconcat` and `stimes` were not in scope as values, so an instance that
+  defines `stimes` through the inner type's (`stimes n (Tagged a) = Tagged
+  (stimes n a)`) did not compile. An instance's own `stimes` is now called
+  with its context's dictionaries, and a type without one gets base's
+  default through its `<>`.
+- A `Bits` method at a type with its own `Bits` instance ran the machine
+  word operation on its representation, or failed code generation; it calls
+  the instance's definition.
+- `Proxy`, imported through `Data.Data` or `Data.Typeable`, was a stub.
+- A constructor with an existential type variable, imported through an
+  interface (`data Stream m a = forall s. Stream (s -> m (Step s a)) s`),
+  had one state type for the whole importing module, so two streams over
+  different states could not both be built (vector's `concatVectors`,
+  `enumFromTo_small`); and its bare `s` field did not share the stepper's
+  `s`.
+- `fromException` was `Just` at every type, so the first of `catches`'
+  handlers took any exception. It is `Just` only when a handler for the
+  type would catch it, also through an `Exception` dictionary (an
+  existential `Handler`'s), which now carries the type's tag.
+- An existential constructor imported from another module (an interface
+  or the same build) was built without its dictionaries; and a lambda
+  matching one in a parameter (`\(Handler h) rest -> …`) did not have them
+  in scope in its body.
+- A synonym for an imported type of its own name (`type Bundle = M.Bundle
+  Id`) expanded into itself until the compiler ran out of stack; and a
+  qualified `M.Bundle` beside it, meaning the imported type, was expanded
+  as the synonym, in the module and in its interface.
+- An existential constructor whose variable sits inside a field's type
+  (`forall e. C e => Handler (e -> String) e`) was built without its
+  dictionary, the dictionary being sought for the whole field's type; and
+  matched in a function's arguments, its fields were bound from the
+  dictionary's slot on.
+- A class method with type variables of its own (`fromGFinite :: f a ->
+  Integer`) was checked bare in an instance, so a literal in it defaulted
+  to `Int` before meeting the class's type (random).
+- bytestring's `PS` constructor and pattern (pointer, offset, length).
+- An associated type instance with a parenthesized head (`type (Item T) =
+  Char`, text-short) or written `type instance` did not parse.
+- `Control.Monad`'s `ap` was typed at lists only, so `(<*>) = Monad.ap`
+  (qualified) did not check; at the list monad it built a wrong value.
+- `mconcat` at a type variable did not use the `Monoid` dictionary in scope.
+- An unqualified import of a container module's own function named like a
+  Prelude one (`import Data.ByteString.Short.Internal (length)` with the
+  Prelude's hidden) took the Prelude's `Foldable` function and type, since
+  the aliased-`Data.Foldable` fix: os-string, and everything over it, failed
+  to build again.
+- Empty declarations in an explicit-brace class or instance body (`where
+  { ; {-# INLINE f #-} ; … }`) did not parse.
+- `-- ^` doc comments between positional constructor fields stopped the
+  field list (vector's `MVector {-# UNPACK #-} !Int -- ^ offset`).
+- A left section of a whole infix expression, `(length v - 1 -)`, did not
+  parse.
+- A class method under visible type applications (`measure @Box @Char`,
+  vector's `coerce (G.basicLength @MV.MVector @a)`) had no type at its
+  occurrence and reached code generation unresolved.
+- A module's own top-level function named like a `Foldable` consumer
+  (`toList`, `mapM_`, `sum`, …) was rewritten into the builtin over a
+  container, and the program crashed (vector's stream `toList`).
+- An `Int`-valued `case` on a `Bool` compared with `minBound` or `maxBound`
+  was taken for a `Bool` and crashed.
+- A wildcard binding `_ = e` (in a `let`, a `do` block's `let`, or a
+  `where`) was a parse error.
+- A constraint on a type family application (`describe :: C (Mut v) =>
+  v -> String`) found no instance at a call (`describe Box` needs
+  `C (Mut Box)`, which is `C MBox`), and the program crashed. Dictionary
+  resolution now reduces families in a constraint's arguments first.
+- An injective type family's result and annotation (`type family F a =
+  (r :: k) | r -> a`, TypeFamilyDependencies) did not parse (vector's
+  `Mutable`); the result's kind is the family's, the annotation is read
+  and not used.
+- An arithmetic sequence (`[x .. y]`) called whatever `enumFromTo` was in
+  scope, so in a module defining its own (vector-stream's streams) it did
+  not type-check. It is always the Prelude's `Enum` method, as in GHC.
+- `import Data.Foldable as Foldable` (unqualified, with an alias) renamed
+  the Prelude's `foldr` in scope to `Data.Foldable.foldr`, which nothing
+  implements, so any `foldr` failed code generation. A builtin keeps its
+  own name unless the module's name for it is itself a builtin. primitive
+  now builds.
+- Record fields sharing a signature (`a, b :: Int`, also across lines as in
+  old-locale's `TimeLocale`) did not parse.
+- A doc comment at an instance or class body's indentation after its last
+  item (`  -- | …` before the next declaration) was a parse error
+  (indexed-profunctors).
+- A program's own type named `Unit` showed its values as `()`.
+- `Data.Functor.Constant` is in the bundled transformers library, and
+  `GHC.Base`/`GHC.Char` export `unsafeChr` (vector-stream).
+- `F.sum`, `F.product`, `F.maximum`, `F.minimum` and `F.elem` under a
+  qualified `Data.Foldable` import were stubs that failed code generation
+  (primitive's SmallArray); they are now the Prelude's folds, which reach a
+  user `Foldable` instance too.
+- `import GHC.Types (…)` was "could not find module"; `GHC.Types` now
+  imports bhc's builtin types and `SPEC` (vector-stream). `ZipList` is in
+  `Control.Applicative` (indexed-traversable). Both are bundled modules
+  under the closure IO model.
+- `Fail.fail` through `import qualified Control.Monad.Fail as Fail` warned
+  "stub function used (external package not implemented)" although it ran;
+  it is now bound to the Prelude's `fail`.
+- In a whole-program build, a constructor imported from a sibling module
+  gave the checker a fresh variable for every field of a parameterless
+  type, so `Path mempty` had no `mempty` instance to pick and `a <> b` on
+  its fields none either (filepath's OsPath modules from source). Its
+  declared field types now come with it, as they already do through `.bhi`
+  interfaces (closure IO model).
+- `return` as an operand of `<|>` deep in a `do` block ran in IO, not the
+  monad `<|>` was used at (`atomically (retry <|> return x)` as a third
+  statement crashed, #175). A type with an unsolved part (`STM ?`) now still
+  carries its known monad to the operands.
+- A function polymorphic in its exception type (`thr :: Exception e => e
+  -> IO a`) never threw at base's own exception types: the call passed no
+  `Exception` dictionary, so the argument filled the dictionary's slot
+  (#174). Base's types now get the (empty) dictionary, and `throwIO` at an
+  unknown type throws an existing exception object as it is, so
+  `try @IOException (thr (userError …))` catches it.
+- Eager IO model: `==` between a Bool from a constructor field and a Bool
+  argument compared the two words, so `False == False` was False (#160).
+  Bool `==` and `/=` now compare tags.
+- Rational ordering compared addresses in several places (#163): `min`,
+  `max`, `maximum`, `minimum`, and a comparison in a section or lambda over
+  `[Rational]`; a bare integer literal in a `[Rational]` was a machine int
+  that crashed the comparison. All now compare by value.
+- A local recursive binding that builds cyclic data (`let xs = 1 : xs`,
+  `let r = Ring 1 (Ring 2 r)`) crashed, and `fix f` was lowered as `f`
+  (#182). The constructor cell is now allocated before its fields, and
+  `fix (\v -> body)` is the recursive binding `let v = body in v`.
+- A list comprehension with a refutable pattern (`[x | Just x <- ms]`)
+  left its element type uninferred, so bound through `return` and printed
+  it showed as an address (#180).
+- `import Prelude (Bool (..), …)`: an explicit Prelude list with a
+  `T (..)` item put every Prelude name in scope, so an imported `null` or
+  `span` lost to the Prelude's (filepath's OsPath modules). `T (..)` now
+  brings T's constructors, or a class's methods.
+- A handler for an exception type of the program's own caught every
+  exception (any type but the five builtin ones fell to the catch-all), so
+  `catch act (\(_ :: Boom) -> …)` also took an `ErrorCall` or another
+  type's exception and then failed to match it. A user exception now
+  carries a tag from its type's name where it is thrown (`throw`,
+  `throwIO`, `throwTo`, `toException`), and a handler takes the type from
+  `catch`'s own type; one thrown where its type was not known still reaches
+  any handler (closure IO model).
+- A foreign import of a C function codegen itself declares (an RTS
+  function) was declared a second time and renamed `name.1`, which links
+  nowhere; it reuses the declaration.
+- `traverse`/`sequenceA` (and the discarding forms) at an Applicative with
+  no Monad instance, async's `Concurrently`, ran no actions: they now go
+  through its `pure`/`fmap`/`<*>` (closure IO model), also point-free and
+  over a `Traversable` variable. In an instance method, `pure = Conc .
+  return` took the instance's own `pure` for the inner `return`, IO's.
+  With both, `mapConcurrently` works, and a program using async's `async`,
+  `wait`, `concurrently`, `race`, `mapConcurrently` and `cancel` runs
+  correctly.
+
+- With two constraints of one class in an instance context (`instance
+  (GSum a, GSum b) => …`), a method used at `a` could take `b`'s
+  dictionary and compute the wrong result.
+- A data family instance's constructors were not registered for code
+  generation (a nullary one used as a value was "not implemented") nor
+  exported under the family's `(..)`.
+- `Data.Set.foldl` had `foldr`'s type.
+- A builtin table's type name, bound as a stub constructor, blocked the
+  constructor views (`Text`).
+- A type application filled a signature's variables in the wrong order
+  (`trySafe @SomeException` with `trySafe :: Exception e => IO a -> …`
+  instantiated `a`); it now follows GHC: the context's variables first,
+  within a module and across interfaces.
+- `import Prelude hiding (x)` written after another import of `x` brought
+  the Prelude's `x` back; a name the module hides from the Prelude can now
+  be taken by a (re-exporting) import.
+- A multi-way `if` inside a guard took the enclosing guard's next
+  alternative as one of its own.
+- `f a@(negate -> n) b = …` never bound `n` (a view pattern under an
+  as-pattern was matched as a wildcard).
+- A qualified name with no builtin of its own (`List.foldl1'`) resolved to
+  the module's own definition of the bare name.
+- In a whole-program build, a library function named like a builtin
+  (`filter`, `foldr`) was compiled as the builtin.
+- `case e of () -> x` evaluated to 0 when `e` came from the runtime
+  (`unsafePerformIO (putStrLn s)`): `()`'s one alternative now matches
+  without a tag test.
+- A method name two classes declare (`lift`: transformers' `MonadTrans` and
+  Template Haskell's `Lift`) is resolved by the reference's own scheme.
+- `showsPrec`/`showList` used as values inside a `Show a => Show (T a)`
+  instance were stubs.
+- A name a module re-exports, defined by two modules (`prec` in ReadPrec
+  and in `GHC.Generics`), named the wrong one in a whole-program build when
+  the re-exporter was compiled before the second definer.
+- A library's own `lex` (or any of its definitions named like the builtin
+  `lex`) was compiled as the Prelude's lexer.
+- A constrained value passed as an operand (`lexP >> (readPrec :: ReadPrec
+  Bool)`) takes its dictionary at its own type, not the operand position's.
+- `showsPrec` used as a value at a type with variables
+  (`liftShowsPrec _ _ = showsPrec`) shows by the type's descriptor; it was
+  an unimplemented stub.
+- `==`, `compare` and the derived `Enum`/`Bounded` methods of a type from
+  another module: `==` compared addresses (False for equal values with
+  fields), and `[minBound .. maxBound]` at an imported enumeration never
+  ended.
+- GADT constructors are in a module's interface, and visible to a module
+  that imports it from source; under `-c` none were.
+- A guard that falls through to the next equation sees its clause's
+  `where` bindings.
+- A class method with a default signature (`DefaultSignatures`) no longer
+  demands the default's constraints at every use.
+- A local function used once as a value (`get = getWord8 >>= toBool
+  where toBool …`) keeps its monad, so its `fail` resolves.
+- Two dictionaries of one class in an instance context, told apart by
+  scoped type annotations, are no longer confused.
+- An instance method is checked at the type the class gives it when its
+  head has variables too: `sumSize = Tagged 1` is a `Word64`.
+- A constructor operator in parentheses (`(:&:)`, `(:*:)`) is a
+  constructor; `NE.:|` resolves through a qualified import.
+- A bundled module's names win over a builtin table's stubs.
+- `Data.Foldable`'s `mapM_`, `forM_`, `sequence_` and `sequenceA_` through
+  a qualified import.
+- Class-polymorphic numeric code at `Double`, `Float` and `Integer`:
+  `sum`/`product` in a specialized copy added machine ints (the copy spells
+  the list type `[] a`), and `divMod`, `quotRem`, `gcd` and `lcm` did not
+  make a binding specialize, so `halve :: Integral a => …` crashed at
+  `Integer`.
+- `[minBound .. maxBound]` in an `(Enum a, Bounded a) =>` binding of the
+  same module, at `Bool`, `Ordering` or an enumeration: its specialized copy
+  kept the checker's types unsubstituted, and enumerated from an address
+  (it never ended). From another module it is still wrong at `Bool` and
+  `Ordering`: the library's Core does not carry the builtins' types.
+- `throw` has its type `e -> a` (any result, not only an IO action), so
+  pure code and STM transactions can throw (#177).
+- A qualified builtin (`E.throw` under `import qualified Control.Exception
+  as E`) means the builtin even when the module defines a function of the
+  same name; it resolved to the module's own.
+- `# define NAME ()` is an object-like macro whose body is `()`; any `(`
+  on the line made it a malformed function-like one.
+- A name a module re-exports from a module bhc provides (binary's
+  `Data.Binary.Builder` re-exporting `toLazyByteString`) is that builtin in
+  importers; it was an unimplemented placeholder.
+- Pragmas followed by a documented declaration (`{-# INLINE … #-}`,
+  `{-# RULES … #-}`, then `-- | …`) parse; the doc comment was rejected.
+- An operator method defined as `(*) = …`, `(%) = …` or infix `a - b = …`
+  parses.
+- On WebAssembly, `show` and `print` of a `Char` give `'x'` (with GHC's
+  escapes); they printed the character's code.
+- A function without a type signature is generalized over its numeric
+  classes, as in Haskell: `f a = 1 - a` is `Num a => a -> a`. It was fixed
+  at `Int` (`f 0.25` was rejected), and where it did generalize, its
+  `Double` copy kept `Int` literals and computed garbage (`g a = a + 1` at
+  `2.5` printed an integer) (#187).
+- A class-polymorphic function that calls another one doing arithmetic
+  (`hue h = h \`mod'\` 360`, a polymorphic `<>` through a user instance)
+  is specialized too, so the callee runs at the caller's type; it ran the
+  generic body and printed wrong values at `Double` (#187).
+- A function over two numeric type variables (`dm :: (RealFrac a,
+  Integral b) => …`, `fromIntegral k * x`) is specialized with each
+  occurrence at its own resolved type; it was compiled once and computed
+  wrong values at `Double` (#187). Not yet for library functions, so the
+  bundled `Data.Fixed`'s `div'`/`divMod'` return an `Int`.
+- `^` in a class-polymorphic function: its `Double` copy counted the
+  exponent down from `3.0` and never stopped.
+- A fractional value where a class-polymorphic body expects a machine word
+  is stored as its bits instead of failing code generation.
+- A type a module re-exports without its constructors (`module Data.Colour
+  (Colour)`) no longer brings them into importers under `-c`; `colour`'s
+  `RGB` constructor shadowed another module's.
+- A qualified lazy ByteString type in a signature (`L.ByteString` under
+  `import qualified Data.ByteString.Lazy as L`) is the lazy type; it was the
+  strict one; so is a bare `ByteString` in a module that imports the type
+  unqualified from `Data.ByteString.Lazy` (pandoc's `Text.Pandoc.PDF`). The
+  lazy `Char8` functions and the lazy Text encodings (`encodeUtf8`,
+  `decodeUtf8`, `decodeUtf8'`, `decodeUtf8With`) are typed with lazy
+  ByteStrings, as the runtime implements them.
+- A program of several source files that imports a bundled module
+  (`Data.Monoid`) compiles that module; it was treated as a builtin, and
+  `getAlt` stopped compilation as unimplemented.
+- An imported constructor's application (`Box True`) is typed at its
+  resolved type when the constructor's own leaves a variable open.
+- Under `-c` (package builds) `Data.Monoid` and `Data.Semigroup` are the
+  bundled modules, compiled into the library package: `mempty :: Any` was
+  unimplemented. data-default builds.
+- `Data.Monoid` and `Data.Semigroup` name the builtin classes' methods in
+  their exports (`Mon.mappend`, `Semigroup.sconcat`), bound to the
+  Prelude's; `Data.Monoid` has `Alt` (at `Maybe` and lists) and
+  `Data.Semigroup` has `Arg`, `ArgMin`, `ArgMax`.
+- A default signature's constraints reach other modules through the
+  interface, so `instance Def Cfg` in one module uses a generic default
+  declared in another.
+- `GHC.Generics` is real (spec/BHC-BRIEF-0010, closure IO model): the
+  representation types (`V1`, `U1`, `K1`, `M1`, `:+:`, `:*:`, `Par1`,
+  `Rec1`, `:.:`), `Generic`/`Generic1` with `Rep`/`Rep1`, and the metadata
+  classes. `deriving Generic` gives `Rep` with `datatypeName`, `conName`,
+  `conIsRecord` and `selName`; sums and products are split as GHC splits
+  them. A generic default through `DefaultSignatures` works (`default def ::
+  (Generic a, GDefault (Rep a)) => a`).
+- Default method signatures (`DefaultSignatures`) are kept: the default is
+  checked at its signature and takes its constraints' dictionaries.
+- `Foreign.C.Types` (closure IO model): the C types are newtypes with the
+  numeric classes of their size, shown as numbers; `nullFunPtr` is a
+  `FunPtr`.
+- `Ordering`, `IntMap`, `IntSet`, `Seq` and `Proxy` have `mempty`/`<>`.
+- `==`, `compare` and the orderings at a parameterized type compare its
+  parameters at their types (spec/BHC-BRIEF-0009), for derived and
+  hand-written instances, local or imported: `P "ab" == P "ab"` with
+  `data P a = P a deriving Eq` was `False`, as was `C "ab" == C "ab"` under
+  `instance Eq a => Eq (C a)`. The runtime compares by type descriptor.
+  The eager IO model leaves some `==` at a derived type untyped, which keeps
+  the old behaviour there.
+- A hand-written `Show` instance over a parameterized type shows its
+  parameters at their types (spec/BHC-BRIEF-0008): `instance Show a => Show
+  (C a)` printed a `Double` as its bits, a `Char` as a number and a pair or
+  `String` as an address. `Data.Array` and `Data.Complex` show correctly.
+- A data constructor imported from a module compiled in the same build has
+  its declared type: `Mk (1 :: Double) 2` stored the `2` as an `Int`, and
+  `Mk (1 :: Double) (2 :: Int)` was accepted.
+- A `Show` instance written by hand in another module is used by `print`
+  and `show`; they printed a blank line or the value's address.
+- An instance with two context dictionaries of one class (`instance (G f,
+  G h) => G (f :*: h)`) selects each method from the right one; both used
+  the last, and a generic instance crashed.
+- A type family applied to more arguments than it takes (`Rep a x`) is not
+  decomposed in unification: `to (from x)` bound `a` to the representation.
+- At a ground instance (`instance Default Int8`) a method is checked at its
+  expected type: `def = 0` was an `Int`.
+- Instances a newtype derives through its wrapped type (`Num`, `Integral`,
+  …) are visible to importing modules, and an imported hand-written
+  `Bounded` is used.
+- Constant folding of `negate` wraps instead of panicking the compiler
+  (`-9223372036854775808`).
+- With two dictionaries of one class in scope (`f :: (Ix i, Ix j) => …`),
+  each method use selects from the dictionary for its own type; both used
+  the last one (wrong results, a segfault in `ixmap`).
+- `[l .. u]` at `Int32`, and `ord` of a `Char` bound by a pattern, failed
+  LLVM verification (an `i32` met a word).
+- An `undefined` argument is not evaluated before the call
+  (`sizeOf (undefined :: T)` through a `Storable` dictionary raised it).
+- A strict ByteString's elements are `Word8` (`head`, `last`, `index`,
+  `pack`, `unpack`, `cons`, `snoc`, `elem`, `singleton`), as in base; they
+  were `Int`.
+- A strict ByteString inside a tuple or `Just` shows as its string; it
+  showed as an address.
+- `print` of a sized integer (`Int8` … `Word64`) computed at run time prints
+  it; it printed an empty line or crashed (`print (fromIntegral n :: Int8)`).
+- `maxBound`/`minBound` at `Word8`, `Word16` and `Word32` are their own
+  (they were `Int`'s).
+- The cached library package of `-c` builds is keyed by the compiler build
+  as well as its version, so a rebuilt compiler does not reuse one an older
+  build made.
+
 ## [0.2.34] - 2026-11-23
 
 ### Added

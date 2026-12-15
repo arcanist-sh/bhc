@@ -47,6 +47,27 @@ pub fn generate_interface(
         })
         .collect();
     LAZY_TEXT_QUALIFIERS.with(|q| *q.borrow_mut() = lazy_text_qualifiers);
+    let lazy_bytestring_qualifiers: Vec<String> = ast
+        .imports
+        .iter()
+        .filter(|imp| {
+            matches!(
+                imp.module.to_string().as_str(),
+                "Data.ByteString.Lazy"
+                    | "Data.ByteString.Lazy.Char8"
+                    | "Data.ByteString.Lazy.Internal"
+            )
+        })
+        .flat_map(|imp| {
+            let mut names = vec![imp.module.to_string()];
+            if let Some(alias) = &imp.alias {
+                names.push(alias.to_string());
+            }
+            names
+        })
+        .collect();
+    LAZY_BYTESTRING_QUALIFIERS.with(|q| *q.borrow_mut() = lazy_bytestring_qualifiers);
+    BARE_BYTESTRING_LAZY.with(|b| b.set(bhc_ast::bare_bytestring_is_lazy(&ast.imports)));
 
     // Compute a simple hash from the source for consistency checking
     iface.header.module_hash = compute_module_hash(module_name);
@@ -112,14 +133,34 @@ pub fn generate_interface(
                     });
                 }
             }
+            // A foreign import is a function of its declared type, whose
+            // Haskell wrapper the module defines (bhc-hir-to-core).
+            bhc_ast::Decl::Foreign(fd) if matches!(fd.kind, bhc_ast::ForeignKind::Import) => {
+                iface.add_value(ExportedValue {
+                    name: fd.name.name.as_str().to_string(),
+                    signature: TypeSignature {
+                        type_vars: Vec::new(),
+                        constraints: Vec::new(),
+                        ty: expand_synonyms(convert_ast_type(&fd.ty), &aliases, 0),
+                    },
+                    inline: crate::InlineInfo::None,
+                    arity: None,
+                });
+            }
             bhc_ast::Decl::DataDecl(data) => {
                 let params: Vec<String> = data
                     .params
                     .iter()
                     .map(|p| p.name.name.as_str().to_string())
                     .collect();
-                let constructors: Vec<DataConstructor> =
-                    data.constrs.iter().map(convert_con_decl).collect();
+                // GADT constructors too (`data T a where C :: Int -> T a`):
+                // left out, an importer found none of them under `-c`.
+                let constructors: Vec<DataConstructor> = data
+                    .constrs
+                    .iter()
+                    .map(convert_con_decl)
+                    .chain(data.gadt_constrs.iter().map(convert_gadt_con_decl))
+                    .collect();
                 let kind = params_to_kind(params.len());
                 iface.add_type(ExportedType {
                     name: data.name.name.as_str().to_string(),
@@ -127,6 +168,40 @@ pub fn generate_interface(
                     kind,
                     definition: Some(TypeDefinition::Data(constructors)),
                 });
+            }
+            // A data family instance's constructors are exported under the
+            // family's name, all instances' together (hashable's
+            // `HashArgs (..)`); the importer types each at the family
+            // applied to fresh variables.
+            bhc_ast::Decl::DataInstanceDecl(inst) => {
+                let constructors: Vec<DataConstructor> = inst
+                    .constrs
+                    .iter()
+                    .map(convert_con_decl)
+                    .chain(inst.gadt_constrs.iter().map(convert_gadt_con_decl))
+                    .collect();
+                let name = inst.family_name.name.as_str().to_string();
+                let existing = iface.types.iter_mut().find(|t| t.name == name);
+                match existing {
+                    Some(ExportedType {
+                        definition: Some(TypeDefinition::Data(cons)),
+                        ..
+                    }) => {
+                        cons.extend(constructors);
+                    }
+                    Some(t) => t.definition = Some(TypeDefinition::Data(constructors)),
+                    None => {
+                        let params: Vec<String> =
+                            (0..inst.args.len()).map(|i| format!("f{i}")).collect();
+                        let kind = params_to_kind(params.len());
+                        iface.add_type(ExportedType {
+                            name,
+                            params,
+                            kind,
+                            definition: Some(TypeDefinition::Data(constructors)),
+                        });
+                    }
+                }
             }
             bhc_ast::Decl::Newtype(nt) => {
                 let params: Vec<String> = nt
@@ -154,7 +229,7 @@ pub fn generate_interface(
                 // applied to the rest — pandoc's `Future` was invisible to
                 // importing modules, so `liftA2 (<>)` in its `Semigroup`
                 // instance had no `>>=` to build from.
-                if !nt.params.is_empty() && bhc_types::io_closure_mode() {
+                if bhc_types::io_closure_mode() {
                     record_newtype_derived_instances(&mut iface, nt, ast, imported_class_methods);
                 } else if !nt.params.is_empty() {
                     for clause in &nt.deriving {
@@ -182,6 +257,7 @@ pub fn generate_interface(
                             types: vec![head],
                             constraints: Vec::new(),
                             methods,
+                            assoc_types: Vec::new(),
                         });
                     }
                 }
@@ -263,6 +339,20 @@ pub fn generate_interface(
                                         ty: expand_synonyms(convert_ast_type(&sig.ty), aliases, 0),
                                     },
                                     has_default: default_names.contains(name.name.as_str()),
+                                    default_constraints: cls
+                                        .default_sigs
+                                        .iter()
+                                        .filter_map(|d| match d {
+                                            bhc_ast::Decl::TypeSig(ds)
+                                                if ds.names.iter().any(|n| n.name == name.name) =>
+                                            {
+                                                Some(method_own_context(&ds.ty))
+                                            }
+                                            _ => None,
+                                        })
+                                        .flatten()
+                                        .filter(|c| c.class != *class_name)
+                                        .collect(),
                                 }
                             }))
                         } else {
@@ -314,11 +404,21 @@ pub fn generate_interface(
                         }
                     })
                     .collect();
+                let assoc_types = inst
+                    .assoc_type_defs
+                    .iter()
+                    .map(|d| crate::AssocTypeEquation {
+                        name: d.name.name.as_str().to_string(),
+                        args: d.args.iter().map(convert_ast_type).collect(),
+                        rhs: convert_ast_type(&d.rhs),
+                    })
+                    .collect();
                 iface.add_instance(ExportedInstance {
                     class: inst.class.name.as_str().to_string(),
                     types,
                     constraints,
                     methods,
+                    assoc_types,
                 });
             }
             // `deriving instance Monoid Blocks`: HIR->Core emits the methods
@@ -345,11 +445,71 @@ pub fn generate_interface(
                     types: vec![convert_ast_type(&sd.ty)],
                     constraints: Vec::new(),
                     methods,
+                    assoc_types: Vec::new(),
                 });
             }
-            // Other declarations (FunBind without sig, fixity, foreign, etc.) — skip for MVP
+            // Other declarations (fixity, foreign, etc.); a FunBind without a
+            // signature is exported below with its inferred type.
             _ => {}
         }
+    }
+
+    // Top-level functions written without a signature are exported with the
+    // type the checker inferred. They were left out, so an importer could not
+    // find them at all (colour's `Data.Colour.Chan.over`).
+    let signed: std::collections::HashSet<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            bhc_ast::Decl::TypeSig(sig) => Some(sig.names.iter().map(|n| n.name.as_str())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut unsigned: Vec<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            bhc_ast::Decl::FunBind(fb) => Some(fb.name.name.as_str()),
+            _ => None,
+        })
+        .filter(|name| !name.starts_with('$') && !signed.contains(name))
+        .collect();
+    unsigned.dedup();
+    for name in unsigned {
+        let scheme = typed.hir.items.iter().find_map(|item| match item {
+            bhc_hir::Item::Value(v) if v.name.as_str() == name => typed.def_schemes.get(&v.id),
+            _ => None,
+        });
+        let Some(scheme) = scheme else {
+            continue;
+        };
+        let Some(ty) = ty_to_iface(&scheme.ty) else {
+            continue;
+        };
+        let constraints: Option<Vec<Constraint>> = scheme
+            .constraints
+            .iter()
+            .map(|c| {
+                Some(Constraint {
+                    class: c.class.as_str().to_string(),
+                    args: c.args.iter().map(ty_to_iface).collect::<Option<Vec<_>>>()?,
+                })
+            })
+            .collect();
+        let Some(constraints) = constraints else {
+            continue;
+        };
+        iface.add_value(ExportedValue {
+            name: name.to_string(),
+            signature: TypeSignature {
+                type_vars: Vec::new(),
+                constraints,
+                ty: expand_synonyms(ty, &aliases, 0),
+            },
+            inline: crate::InlineInfo::None,
+            arity: None,
+        });
     }
 
     // Record re-exports so the consumer side can resolve names this module
@@ -449,8 +609,67 @@ pub fn generate_interface(
                         .map(|s| s.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
-                    if name != module_name {
+                    if name == module_name {
+                        continue;
+                    }
+                    // `module P` naming an import ALIAS (`import
+                    // Data.Functor.Classes as P`): what each unqualified
+                    // import under it brings, by the modules' real names.
+                    let aliased: Vec<&bhc_ast::ImportDecl> = ast
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.qualified
+                                && i.alias.as_ref().is_some_and(|a| {
+                                    a.parts
+                                        .iter()
+                                        .map(|s| s.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(".")
+                                        == name
+                                })
+                        })
+                        .collect();
+                    if aliased.is_empty() {
                         iface.reexports.insert(name, "*".to_string());
+                        continue;
+                    }
+                    for import in aliased {
+                        let origin = import
+                            .module
+                            .parts
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        match &import.spec {
+                            Some(bhc_ast::ImportSpec::Only(items)) => {
+                                for item in items {
+                                    match item {
+                                        bhc_ast::Import::Var(ident, _) => {
+                                            iface.reexports.insert(
+                                                ident.name.as_str().to_string(),
+                                                origin.clone(),
+                                            );
+                                        }
+                                        bhc_ast::Import::Type(ident, children, _) => {
+                                            let key =
+                                                if children.is_none() { "type0" } else { "type" };
+                                            iface.reexports.insert(
+                                                format!("{key}:{}", ident.name.as_str()),
+                                                origin.clone(),
+                                            );
+                                        }
+                                        bhc_ast::Import::Pattern(_, _) => {}
+                                    }
+                                }
+                            }
+                            // An open or hiding import: the whole module (a
+                            // hiding list is not subtracted).
+                            _ => {
+                                iface.reexports.insert(origin, "*".to_string());
+                            }
+                        }
                     }
                 }
                 bhc_ast::Export::Var(ident, _) => {
@@ -461,12 +680,19 @@ pub fn generate_interface(
                             .insert(name.to_string(), import_origin(name, false));
                     }
                 }
-                bhc_ast::Export::Type(ident, _, _) => {
+                bhc_ast::Export::Type(ident, children, _) => {
                     let name = ident.name.as_str();
                     if !local_types.contains(name) {
+                        // `type0:` for a type re-exported without children
+                        // (`module Data.Colour (Colour) where import
+                        // Data.Colour.Internal`): its constructors stay
+                        // hidden, as in GHC. Expanded, `Internal`'s `RGB`
+                        // constructor reached every importer and shadowed
+                        // `Data.Colour.RGB`'s.
+                        let key = if children.is_none() { "type0" } else { "type" };
                         iface
                             .reexports
-                            .insert(format!("type:{name}"), import_origin(name, true));
+                            .insert(format!("{key}:{name}"), import_origin(name, true));
                     }
                 }
                 bhc_ast::Export::Pattern(_, _) => {}
@@ -559,12 +785,44 @@ fn convert_pat(pat: &bhc_ast::Pat) -> Option<InterfacePat> {
 }
 
 /// Convert an AST constructor declaration to an interface DataConstructor.
+/// A GADT constructor's fields: the argument types of its signature, under
+/// any `forall` and context.
+fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
+    let mut ty = &con.ty;
+    while let bhc_ast::Type::Forall(_, inner, _)
+    | bhc_ast::Type::Constrained(_, inner, _)
+    | bhc_ast::Type::Paren(inner, _) = ty
+    {
+        ty = inner;
+    }
+    let mut fields = Vec::new();
+    while let bhc_ast::Type::Fun(arg, rest, _) = ty {
+        fields.push(convert_ast_type(arg));
+        ty = rest;
+    }
+    DataConstructor {
+        name: con.name.name.as_str().to_string(),
+        fields,
+        field_names: None,
+        existential_context: Vec::new(),
+    }
+}
+
 fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
+    let existential_context: Vec<Constraint> = con
+        .existential_context
+        .iter()
+        .map(|c| Constraint {
+            class: c.class.name.as_str().to_string(),
+            args: c.args.iter().map(convert_ast_type).collect(),
+        })
+        .collect();
     match &con.fields {
         bhc_ast::ConFields::Positional(types) => DataConstructor {
             name: con.name.name.as_str().to_string(),
             fields: types.iter().map(convert_ast_type).collect(),
             field_names: None,
+            existential_context,
         },
         bhc_ast::ConFields::Record(fields) => DataConstructor {
             name: con.name.name.as_str().to_string(),
@@ -575,6 +833,7 @@ fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
                     .map(|f| f.name.name.as_str().to_string())
                     .collect(),
             ),
+            existential_context,
         },
     }
 }
@@ -649,6 +908,20 @@ fn ty_to_iface(ty: &TyckTy) -> Option<Type> {
     })
 }
 
+/// Whether a synonym's right-hand side is an application of a type of the
+/// synonym's own name: `type Bundle = M.Bundle Id` (vector's
+/// Data.Vector.Fusion.Bundle). Names are bare here, so the expansion is
+/// expanded once; expanding it again read the imported type as the synonym
+/// and grew `Bundle Id Id Id …` to the depth bound.
+fn self_headed(name: &str, rhs: &Type) -> bool {
+    let mut head = rhs;
+    while let Type::App(f, _) = head {
+        head = f;
+    }
+    let bare = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+    matches!(head, Type::Con(h) if bare(h) == bare(name))
+}
+
 /// Recursively expand type synonyms in an interface `Type` so the emitted
 /// signature is self-contained (references no synonym a consumer might lack).
 /// Handles nullary (`type SourceName = String`) and parameterized
@@ -683,6 +956,9 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
                         for a in &args[params.len()..] {
                             result = Type::App(Box::new(result), Box::new(a.clone()));
                         }
+                        if self_headed(name, rhs) {
+                            return result;
+                        }
                         return expand_synonyms(result, aliases, depth + 1);
                     }
                 }
@@ -694,6 +970,9 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
         Type::Con(ref name) => {
             if let Some((params, rhs)) = aliases.get(name) {
                 if params.is_empty() {
+                    if self_headed(name, rhs) {
+                        return rhs.clone();
+                    }
                     return expand_synonyms(rhs.clone(), aliases, depth + 1);
                 }
             }
@@ -809,20 +1088,47 @@ fn record_newtype_derived_instances(
             _ => None,
         })
     };
-    let head = nt.params[..nt.params.len() - 1].iter().fold(
-        Type::Con(nt.name.name.as_str().to_string()),
-        |acc, p| {
-            Type::App(
-                Box::new(acc),
-                Box::new(Type::Var(p.name.name.as_str().to_string())),
-            )
-        },
-    );
+    // Classes over a type of kind `*` (`Num CInt`, `Num (Sum a)`), derived
+    // through the wrapped type: the newtype is erased at run time, so there
+    // are no methods to carry, but an importer must know the instance exists
+    // (Foreign.C.Types' `CInt`, BHC-BRIEF-0010).
+    const VALUE_CLASSES: &[&str] = &[
+        "Num",
+        "Real",
+        "Integral",
+        "Fractional",
+        "Floating",
+        "RealFrac",
+        "RealFloat",
+        "Bits",
+        "FiniteBits",
+    ];
+    let applied = |params: &[bhc_ast::TyVar]| {
+        params
+            .iter()
+            .fold(Type::Con(nt.name.name.as_str().to_string()), |acc, p| {
+                Type::App(
+                    Box::new(acc),
+                    Box::new(Type::Var(p.name.name.as_str().to_string())),
+                )
+            })
+    };
     for clause in &nt.deriving {
         let class = clause.class.name.as_str();
-        if STOCK.contains(&class) {
+        if VALUE_CLASSES.contains(&class) {
+            iface.add_instance(ExportedInstance {
+                class: class.to_string(),
+                types: vec![applied(&nt.params)],
+                methods: Vec::new(),
+                constraints: Vec::new(),
+                assoc_types: Vec::new(),
+            });
             continue;
         }
+        if STOCK.contains(&class) || nt.params.is_empty() {
+            continue;
+        }
+        let head = applied(&nt.params[..nt.params.len() - 1]);
         let methods: Vec<String> = match class {
             "Functor" => vec!["fmap".into(), "<$".into()],
             "Applicative" => vec!["pure".into(), "<*>".into(), "*>".into(), "<*".into()],
@@ -848,6 +1154,7 @@ fn record_newtype_derived_instances(
             types,
             constraints: Vec::new(),
             methods,
+            assoc_types: Vec::new(),
         });
     }
 }
@@ -859,8 +1166,38 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Likewise for the lazy ByteString modules.
+    static LAZY_BYTESTRING_QUALIFIERS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    static BYPASSED_QUALIFIED_TYPES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The qualified type names (`(qualifier, name)`) of the module about to
+/// have its interface generated that name a type other than a same-named
+/// synonym in scope, as bhc-lower decided (`qualified_type_bypasses_synonym`).
+pub fn set_bypassed_qualified_types(types: Vec<(String, String)>) {
+    BYPASSED_QUALIFIED_TYPES.with(|b| *b.borrow_mut() = types);
+}
+
+thread_local! {
+    /// Whether the module's bare `ByteString` is the lazy one.
+    static BARE_BYTESTRING_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
     match ty {
+        bhc_ast::Type::QualCon(module, ident, _)
+            if ident.name.as_str() == "ByteString"
+                && LAZY_BYTESTRING_QUALIFIERS
+                    .with(|q| q.borrow().contains(&module.to_string())) =>
+        {
+            Type::Con("LazyByteString".to_string())
+        }
         // Lazy `Text` shares the strict type's name; only its module tells
         // them apart. Written as `Text`, `renderANSI :: … -> TL.Text` reached
         // an importer as strict Text (see the matching case in `bhc-lower`).
@@ -871,7 +1208,34 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
             Type::Con("LazyText".to_string())
         }
         bhc_ast::Type::Var(tv, _) => Type::Var(tv.name.name.as_str().to_string()),
-        bhc_ast::Type::Con(ident, _) => Type::Con(ident.name.as_str().to_string()),
+        bhc_ast::Type::Con(ident, _)
+            if ident.name.as_str() == "ByteString" && BARE_BYTESTRING_LAZY.with(|b| b.get()) =>
+        {
+            Type::Con("LazyByteString".to_string())
+        }
+        // bhc's boxed approximation of the unboxed types, as bhc-lower's
+        // `lower_type` reads them.
+        bhc_ast::Type::Con(ident, _) if ident.name.as_str() == "Addr#" => Type::App(
+            Box::new(Type::Con("Ptr".to_string())),
+            Box::new(Type::Tuple(Vec::new())),
+        ),
+        bhc_ast::Type::Con(ident, _) => Type::Con(
+            bhc_types::boxed_approximation_type(ident.name.as_str())
+                .unwrap_or(ident.name.as_str())
+                .to_string(),
+        ),
+        // A qualified name bhc-lower kept qualified, as it names a type
+        // other than a synonym of that bare name in scope (vector's
+        // `M.Bundle` beside `type Bundle = M.Bundle Id`): kept here too, so
+        // the synonym is not expanded in its place.
+        bhc_ast::Type::QualCon(module, ident, _)
+            if BYPASSED_QUALIFIED_TYPES.with(|b| {
+                b.borrow()
+                    .contains(&(module.to_string(), ident.name.as_str().to_string()))
+            }) =>
+        {
+            Type::Con(format!("{module}.{}", ident.name.as_str()))
+        }
         bhc_ast::Type::QualCon(_module, ident, _) => Type::Con(ident.name.as_str().to_string()),
         bhc_ast::Type::App(f, x, _) => {
             Type::App(Box::new(convert_ast_type(f)), Box::new(convert_ast_type(x)))

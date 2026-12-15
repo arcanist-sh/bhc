@@ -73,10 +73,13 @@ impl<'src> Parser<'src> {
                 }
                 TokenKind::Backtick => {
                     // Infix function application: `x `mod` y` or `x `E.catch` y`.
-                    // Backtick-quoted identifiers have default precedence 9, left-assoc.
-                    // Bail BEFORE consuming any tokens if the precedence is too low —
-                    // otherwise we would strand the operator and its trailing operand.
-                    if 9 < min_prec {
+                    // The function's fixity: the module's declaration, else
+                    // base's (`div`/`mod` are `infixl 7`), else `infixl 9`.
+                    // Always 9, `10 ^ 20 `mod` 7` parsed as `10 ^ (20 `mod`
+                    // 7)`. Decided BEFORE consuming any tokens, so a too-low
+                    // precedence does not strand the operator and its operand.
+                    let (bt_prec, bt_assoc) = self.backtick_operator_info();
+                    if bt_prec < min_prec {
                         break;
                     }
                     self.advance(); // `
@@ -104,7 +107,7 @@ impl<'src> Parser<'src> {
                     self.advance();
                     self.expect(&TokenKind::Backtick)?;
                     op_consumed = true; // Already consumed the entire `func` operator
-                    (func, 9, Assoc::Left) // Default infix precedence
+                    (func, bt_prec, bt_assoc)
                 }
                 // Handle . (Dot token for function composition)
                 TokenKind::Dot => {
@@ -203,6 +206,22 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_prefix_expr_guarded(&mut self) -> ParseResult<Expr> {
+        // A cost-centre annotation on an expression, `{-# SCC "f" #-} do …`
+        // (base64-bytestring), says nothing to bhc.
+        while let Some(TokenKind::Pragma(content)) = self.current_kind() {
+            let word = content
+                .trim_start_matches("{-#")
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if !matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SCC" | "CORE" | "GENERATED"
+            ) {
+                break;
+            }
+            self.advance();
+        }
         if let Some(tok) = self.current() {
             // Handle prefix negation - lexer produces TokenKind::Minus for standalone `-`
             let is_minus = matches!(&tok.node.kind, TokenKind::Minus)
@@ -324,6 +343,8 @@ impl<'src> Parser<'src> {
                 | TokenKind::CharLit(_)
                 | TokenKind::StringLit(_)
                 | TokenKind::LParen
+                | TokenKind::LParenHash
+                | TokenKind::LBracketPipe
                 | TokenKind::LBracket
                 | TokenKind::Backslash
                 | TokenKind::Let
@@ -439,6 +460,27 @@ impl<'src> Parser<'src> {
             TokenKind::LParenHash => {
                 let start = self.current_span();
                 self.advance();
+                // An unboxed sum alternative, `(# | x #)` or `(# x | #)`.
+                let before = self.eat_sum_pipes();
+                if before > 0 || {
+                    let saved = (self.pos, self.phantom_rbraces);
+                    let is_sum = !self.check(&TokenKind::HashRParen)
+                        && self.parse_expr().is_ok()
+                        && self.check(&TokenKind::Pipe);
+                    (self.pos, self.phantom_rbraces) = saved;
+                    is_sum
+                } {
+                    let e = self.parse_expr()?;
+                    let after = self.eat_sum_pipes();
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    let span = start.to(end.span);
+                    return Ok(crate::unboxed_sum::expr(
+                        before,
+                        before + 1 + after,
+                        e,
+                        span,
+                    ));
+                }
                 let mut exprs = Vec::new();
                 if !self.check(&TokenKind::HashRParen) {
                     exprs.push(self.parse_expr()?);
@@ -456,6 +498,38 @@ impl<'src> Parser<'src> {
             }
 
             TokenKind::LBracket => self.parse_list_expr(),
+
+            // A Template Haskell quote (`[| e |]`, a `Lift` instance's body):
+            // bhc runs no Template Haskell, so the quote is skipped and stands
+            // for a value that fails if it is ever used.
+            TokenKind::LBracketPipe => {
+                let start = self.current_span();
+                self.advance();
+                let mut depth = 1usize;
+                while let Some(kind) = self.current_kind() {
+                    match kind {
+                        TokenKind::LBracketPipe => depth += 1,
+                        TokenKind::PipeRBracket => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.advance();
+                }
+                let end = self.expect(&TokenKind::PipeRBracket)?;
+                let span = start.to(end.span);
+                Ok(Expr::App(
+                    Box::new(Expr::Var(Ident::from_str("error"), span)),
+                    Box::new(Expr::Lit(
+                        Lit::String("Template Haskell quotes are not supported by bhc".to_string()),
+                        span,
+                    )),
+                    span,
+                ))
+            }
 
             TokenKind::Backslash => self.parse_lambda(),
 
@@ -511,6 +585,20 @@ impl<'src> Parser<'src> {
             })
     }
 
+    /// The fixity of the backtick operator starting at the current token
+    /// (a `` ` ``): by the function's bare name (`E.div` is `div`).
+    fn backtick_operator_info(&self) -> (u8, Assoc) {
+        let name = match self.tokens.get(self.pos + 1).map(|t| &t.node.kind) {
+            Some(TokenKind::Ident(sym) | TokenKind::ConId(sym)) => sym.as_str().to_string(),
+            Some(TokenKind::QualIdent(_, name)) => name.as_str().to_string(),
+            _ => return (9, Assoc::Left),
+        };
+        if let Some(&(prec, assoc)) = self.declared_fixities.get(&name) {
+            return (prec, assoc);
+        }
+        self.get_operator_info(&format!("`{name}`"))
+    }
+
     /// Get operator precedence and associativity.
     fn get_operator_info(&self, op: &str) -> (u8, Assoc) {
         // Module-declared fixities win over the default table.
@@ -521,7 +609,15 @@ impl<'src> Parser<'src> {
         match op {
             "." => (9, Assoc::Right),
             "^" | "^^" | "**" => (8, Assoc::Right),
-            "*" | "/" | "`div`" | "`mod`" => (7, Assoc::Left),
+            "*" | "/" | "`div`" | "`mod`" | "`quot`" | "`rem`" => (7, Assoc::Left),
+            // Data.Bits: `infixl 8 shift, rotate, shiftL, shiftR, rotateL,
+            // rotateR`, `infixl 6 xor`.
+            "`shift`" | "`rotate`" | "`shiftL`" | "`shiftR`" | "`rotateL`" | "`rotateR`"
+            | "`unsafeShiftL`" | "`unsafeShiftR`" => (8, Assoc::Left),
+            "`xor`" => (6, Assoc::Left),
+            // `infixr 0 seq`, `infixl 0 on` (Data.Function).
+            "`seq`" | "`deepseq`" => (0, Assoc::Right),
+            "`on`" => (0, Assoc::Left),
             "+" | "-" => (6, Assoc::Left),
             "<>" => (6, Assoc::Right),
             // `:|` is `Data.List.NonEmpty`'s cons — `infixr 5`, like `:`. Without
@@ -559,6 +655,56 @@ impl<'src> Parser<'src> {
             "$" | "$!" => (0, Assoc::Right),
             _ => (9, Assoc::Left), // Default
         }
+    }
+
+    /// The position of a left section's operator: the token just before
+    /// the `)` closing the parenthesis being parsed (the current token is
+    /// its first content), when that is an operator with an operand before
+    /// it and no top-level comma (a tuple) comes first. Only for an operand
+    /// of more than one token; `(x +)` is parsed below.
+    fn left_section_operator_pos(&self) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match &self.tokens[i].node.kind {
+                TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBracketPipe
+                | TokenKind::TickLBracket
+                | TokenKind::LBrace
+                | TokenKind::VirtualLBrace => depth += 1,
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::PipeRBracket
+                | TokenKind::RBrace
+                | TokenKind::VirtualRBrace => {
+                    if depth == 0 {
+                        if !matches!(self.tokens[i].node.kind, TokenKind::RParen) {
+                            return None;
+                        }
+                        let op = i.checked_sub(1)?;
+                        // At least two operand tokens, the last not itself an
+                        // operator or a backtick (`(x `op`)` is handled below).
+                        if op < self.pos + 2 {
+                            return None;
+                        }
+                        section_operator_ident(&self.tokens[op].node.kind)?;
+                        let before = &self.tokens[op - 1].node.kind;
+                        if section_operator_ident(before).is_some()
+                            || matches!(before, TokenKind::Backtick)
+                        {
+                            return None;
+                        }
+                        return Some(op);
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma | TokenKind::VirtualSemi if depth == 0 => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Parse a parenthesized expression, tuple, or operator section.
@@ -659,6 +805,44 @@ impl<'src> Parser<'src> {
                 section_body_span(span),
             );
             return Ok(Expr::Lam(vec![y_pat], Box::new(body), span));
+        }
+
+        // A left section of a whole infix expression, `(length v - 1 -)`
+        // (vector's `findIndexR`): the operator just before this paren's
+        // `)`. The expression in front is parsed with that operator standing
+        // in for the `)`, so the infix parser stops there.
+        if let Some(op_pos) = self.left_section_operator_pos() {
+            let op = section_operator_ident(&self.tokens[op_pos].node.kind)
+                .expect("checked by left_section_operator_pos");
+            let saved = std::mem::replace(&mut self.tokens[op_pos].node.kind, TokenKind::RParen);
+            let operand = self.parse_expr();
+            let at_op = self.pos == op_pos;
+            self.tokens[op_pos].node.kind = saved;
+            let operand = operand?;
+            if at_op {
+                self.advance(); // the operator
+                let end = self.expect(&TokenKind::RParen)?;
+                let span = start.to(end.span);
+                let y = Ident::from_str("$section_arg");
+                let body = Expr::Infix(
+                    Box::new(operand),
+                    op,
+                    Box::new(Expr::Var(y, Span::DUMMY)),
+                    section_body_span(span),
+                );
+                return Ok(Expr::Lam(
+                    vec![Pat::Var(y, Span::DUMMY)],
+                    Box::new(body),
+                    span,
+                ));
+            }
+            return Err(ParseError::Unexpected {
+                found: self
+                    .current_kind()
+                    .map_or("end of input".to_string(), |k| k.description().to_string()),
+                expected: "operator section".to_string(),
+                span: self.current_span(),
+            });
         }
 
         // For left sections like `(1 +)`, we need to parse without consuming operators
@@ -1050,6 +1234,23 @@ impl<'src> Parser<'src> {
         // Try pattern first - if it fails or isn't followed by `<-`, backtrack
         if self.is_pattern_start() {
             if let Ok(pat) = self.parse_pattern() {
+                // A pattern signature: `ar :: MutablePrimArray s a <- new`.
+                let pat = if self.check(&TokenKind::DoubleColon) {
+                    let sig_start = self.pos;
+                    self.advance();
+                    match self.parse_type() {
+                        Ok(ty) if self.check(&TokenKind::LeftArrow) => {
+                            let span = pat.span().to(ty.span());
+                            Pat::Ann(Box::new(pat), ty, span)
+                        }
+                        _ => {
+                            self.pos = sig_start;
+                            pat
+                        }
+                    }
+                } else {
+                    pat
+                };
                 if self.eat(&TokenKind::LeftArrow) {
                     let expr = self.parse_expr()?;
                     let span = start.to(expr.span());
@@ -1288,7 +1489,12 @@ impl<'src> Parser<'src> {
     /// Desugars `if | c1 -> e1 | c2 -> e2 | otherwise -> e3` into
     /// nested `if c1 then e1 else if c2 then e2 else e3`.
     fn parse_multi_way_if(&mut self, start: Span) -> ParseResult<Expr> {
-        let guarded_rhss = self.parse_guarded_rhss()?;
+        // The alternatives are a layout block (GHC): a `|` left of the first
+        // one's column belongs to an enclosing guard, as in os-string's
+        // `| c, … = if | … -> … | otherwise -> …` followed by
+        // `| otherwise = …` on its own line.
+        let first_column = self.column_of(self.current_span());
+        let guarded_rhss = self.parse_guarded_rhss_from(Some(first_column))?;
 
         if guarded_rhss.is_empty() {
             return Err(ParseError::Unexpected {
@@ -1432,18 +1638,43 @@ impl<'src> Parser<'src> {
 
     /// Parse guarded right-hand sides: `| guard -> expr | guard -> expr ...`
     fn parse_guarded_rhss(&mut self) -> ParseResult<Vec<GuardedRhs>> {
+        self.parse_guarded_rhss_from(None)
+    }
+
+    /// The column (0-based) where `span` starts in the source.
+    fn column_of(&self, span: Span) -> usize {
+        let offset = usize::try_from(span.lo.0).unwrap_or(0).min(self.src.len());
+        let line_start = self.src[..offset].rfind('\n').map_or(0, |i| i + 1);
+        self.src[line_start..offset].chars().count()
+    }
+
+    /// Guarded alternatives, each starting at `min_column` or to its right
+    /// when one is given.
+    fn parse_guarded_rhss_from(
+        &mut self,
+        min_column: Option<usize>,
+    ) -> ParseResult<Vec<GuardedRhs>> {
         let mut guarded_rhss = Vec::new();
-        while self.eat(&TokenKind::Pipe) {
+        loop {
+            // A guard's `let` block closed by the parser leaves the lexer's
+            // `}` before the next `|` (or after the last body).
+            self.skip_phantom_rbraces();
+            if !(self.check(&TokenKind::Pipe)
+                && min_column.is_none_or(|c| self.column_of(self.current_span()) >= c))
+            {
+                break;
+            }
+            self.advance();
             let start = self.current_span();
 
             // Parse guards (can be multiple, separated by commas)
             // Each guard is either:
             //   - A pattern guard: `pat <- expr`
             //   - A boolean guard: `expr`
+            //   - `let` bindings
             let mut guards = Vec::new();
             loop {
-                let guard = self.parse_guard_item()?;
-                guards.push(guard);
+                self.parse_guard_qualifier(&mut guards)?;
 
                 // Multiple guards can be separated by commas
                 if !self.eat(&TokenKind::Comma) {
@@ -1452,39 +1683,12 @@ impl<'src> Parser<'src> {
             }
 
             self.expect(&TokenKind::Arrow)?;
+            self.skip_phantom_rbraces();
             let body = self.parse_expr()?;
             let span = start.to(body.span());
             guarded_rhss.push(GuardedRhs { guards, body, span });
         }
         Ok(guarded_rhss)
-    }
-
-    /// Parse a single guard item (pattern guard `pat <- expr` or boolean guard `expr`).
-    fn parse_guard_item(&mut self) -> ParseResult<Guard> {
-        let start = self.current_span();
-
-        // Save position for backtracking
-        let saved_pos = self.pos;
-
-        // Try parsing as pattern guard: pat <- expr
-        if let Ok(pat) = self.parse_pattern() {
-            if self.eat(&TokenKind::LeftArrow) {
-                // This is a pattern guard
-                let expr = self.parse_expr()?;
-                let span = start.to(expr.span());
-                return Ok(Guard::Pattern(pat, expr, span));
-            }
-            // Not a pattern guard, backtrack
-            self.pos = saved_pos;
-        } else {
-            // Couldn't parse as pattern, reset position
-            self.pos = saved_pos;
-        }
-
-        // Parse as boolean guard
-        let expr = self.parse_expr()?;
-        let span = start.to(expr.span());
-        Ok(Guard::Expr(expr, span))
     }
 
     /// Parse a do expression.
@@ -1822,4 +2026,20 @@ pub(crate) enum Assoc {
     Left,
     Right,
     None,
+}
+
+/// The operator a token stands for in a section, if it is one.
+fn section_operator_ident(kind: &TokenKind) -> Option<Ident> {
+    Some(match kind {
+        TokenKind::Operator(sym) | TokenKind::ConOperator(sym) => Ident::new(*sym),
+        TokenKind::Star => Ident::from_str("*"),
+        TokenKind::Minus => Ident::from_str("-"),
+        TokenKind::Percent => Ident::from_str("%"),
+        TokenKind::Dot => Ident::from_str("."),
+        TokenKind::Bang => Ident::from_str("!"),
+        TokenKind::QualOperator(qual, sym) | TokenKind::QualConOperator(qual, sym) => {
+            Ident::from_str(&format!("{}.{}", qual.as_str(), sym.as_str()))
+        }
+        _ => return None,
+    })
 }

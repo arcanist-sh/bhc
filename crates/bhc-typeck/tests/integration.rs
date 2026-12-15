@@ -43,6 +43,7 @@ fn module_with_items(items: Vec<Item>) -> Module {
         strict_data: false,
         overloaded_lists: false,
         shadowed_type_names: Vec::new(),
+        rank_n_contexts: Vec::new(),
     }
 }
 
@@ -336,17 +337,26 @@ fn test_const_lambda() {
     let typed = result.unwrap();
     let scheme = typed.def_schemes.get(&def_id(0)).unwrap();
 
-    // const should have type a -> b -> Int
-    match &scheme.ty {
-        Ty::Fun(_, rest) => match rest.as_ref() {
-            Ty::Fun(_, to) => match to.as_ref() {
-                Ty::Con(c) => assert_eq!(c.name, Symbol::intern("Int")),
-                _ => panic!("Expected Int return type"),
-            },
-            _ => panic!("Expected nested function"),
-        },
-        _ => panic!("Expected function type"),
-    }
+    // `const x y = 1` is `Num c => a -> b -> c`, as GHC infers: a function
+    // binding is generalized over its literal's type, and the constraint is
+    // kept (dropping it left callers with no dictionary).
+    let Ty::Fun(_, rest) = &scheme.ty else {
+        panic!("Expected function type, got {scheme:?}");
+    };
+    let Ty::Fun(_, result) = rest.as_ref() else {
+        panic!("Expected nested function, got {scheme:?}");
+    };
+    let Ty::Var(result_var) = result.as_ref() else {
+        panic!("Expected a type variable result, got {scheme:?}");
+    };
+    assert!(
+        scheme
+            .constraints
+            .iter()
+            .any(|c| c.class == Symbol::intern("Num")
+                && c.args.first() == Some(&Ty::Var(result_var.clone()))),
+        "Expected `Num` on the result type, got {scheme:?}"
+    );
 }
 
 // =============================================================================

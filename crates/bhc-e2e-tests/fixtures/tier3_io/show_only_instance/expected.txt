@@ -1,0 +1,6 @@
+Just (Box 3)
+Just C 4
+[C 1,C 2]
+(C 5,Just C 6)
+Right C 7
+True

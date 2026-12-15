@@ -260,12 +260,16 @@ fn type_equality_operator(
     let Expr::Var(dr) = op.as_ref() else {
         return e;
     };
-    let is_eq = ctx
+    // `compare` likewise: over a comprehension's values it was LT whatever
+    // they were.
+    let Some(op_name) = ctx
         .lookup_var(dr.def_id)
-        .is_some_and(|v| matches!(v.name.as_str(), "==" | "/="));
-    if !is_eq {
+        .map(|v| v.name)
+        .filter(|n| matches!(n.as_str(), "==" | "/=" | "compare"))
+    else {
         return e;
-    }
+    };
+    let is_eq = matches!(op_name.as_str(), "==" | "/=");
     // Only `Text`, and only when BOTH operands say so: a scalar operand typed
     // `Char` made codegen force a raw character as a boxed object, and a
     // desugared section's operand carries a synthetic span whose recorded
@@ -282,17 +286,23 @@ fn type_equality_operator(
         // strings by address (`TagOpen n ~== TagOpen p` in a function with a
         // guarded clause, under the eager IO model).
         list
+    } else if let Some(t) = ground_structured_operands(ctx, a, x) {
+        // `Just m1 == Just m2`, `x == y` over a comprehension's `Ordering`s:
+        // codegen compares these by their contents only when it knows the type.
+        t
     } else {
         return e;
     };
-    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let result = if is_eq {
+        Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star))
+    } else {
+        Ty::Con(TyCon::new(Symbol::intern("Ordering"), Kind::Star))
+    };
     match e {
         core::Expr::App(g, rhs, sp) => match *g {
             core::Expr::App(head, lhs, sp2) => match *head {
-                core::Expr::Var(mut v, vs)
-                    if !is_fully_concrete_ty(&v.ty) && matches!(v.name.as_str(), "==" | "/=") =>
-                {
-                    v.ty = Ty::fun(t.clone(), Ty::fun(t, bool_ty));
+                core::Expr::Var(mut v, vs) if !is_fully_concrete_ty(&v.ty) && v.name == op_name => {
+                    v.ty = Ty::fun(t.clone(), Ty::fun(t, result));
                     core::Expr::App(
                         Box::new(core::Expr::App(Box::new(core::Expr::Var(v, vs)), lhs, sp2)),
                         rhs,
@@ -309,6 +319,34 @@ fn type_equality_operator(
         },
         other => other,
     }
+}
+
+/// The type both operands of an (in)equality are resolved at, when it is the
+/// same ground type on each side and one codegen compares by more than its
+/// machine word: a tuple, an applied type (`Maybe Color`, `Map Int [Int]`),
+/// `Ordering`, `Bool`, `Integer`, a floating type or `Text`.
+fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) -> Option<Ty> {
+    let structured = |o: &hir::Expr| -> Option<Ty> {
+        let t = ctx.resolved_expr_ty_opt(o.span())?;
+        if has_type_variables(&t) {
+            return None;
+        }
+        match &t {
+            Ty::Tuple(_) | Ty::App(..) => Some(t),
+            // Values compared by more than their machine word.
+            Ty::Con(c)
+                if matches!(
+                    c.name.as_str(),
+                    "Ordering" | "Bool" | "Integer" | "Double" | "Float" | "Text"
+                ) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        }
+    };
+    let lhs = structured(a)?;
+    (structured(x)? == lhs).then_some(lhs)
 }
 
 /// The list type both operands of an (in)equality are resolved at, when it
@@ -340,6 +378,11 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
         Expr::Con(def_ref) => lower_con(ctx, def_ref),
 
         Expr::App(f, x, span) => {
+            if ctx.show_targs.is_some() {
+                if let Some(e) = lower_show_with_targs(ctx, expr, *span)? {
+                    return Ok(e);
+                }
+            }
             let mut head = f.as_ref();
             while let Expr::App(g, _, _) = head {
                 head = g.as_ref();
@@ -406,7 +449,26 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
                 }
             }
             // Type annotations are erased in Core (types are tracked separately)
-            lower_expr(ctx, expr)
+            let lowered = lower_expr(ctx, expr)?;
+            // A list literal's cons cells carry no type, so `([Just 1,
+            // Nothing] :: [Maybe Int])` reached `sortOn`/`isPrefixOf` with
+            // none and its elements compared as words. Stamp the annotation's
+            // ground element type on the spine.
+            if matches!(expr.as_ref(), Expr::List(..)) {
+                if let Ty::List(elem) = ctx.expand_type_aliases(ty) {
+                    if elem.free_vars().is_empty() {
+                        return Ok(stamp_list_spine(lowered, &elem));
+                    }
+                }
+            }
+            // An integer literal annotated at a sized type (`250 :: Word8`)
+            // keeps the type: arithmetic on it wraps at that width, and a
+            // polymorphic callee's result type is read off it.
+            let expanded = ctx.expand_type_aliases(ty);
+            if is_sized_int_ty(&expanded) {
+                return Ok(stamp_int_literal(lowered, &expanded));
+            }
+            Ok(lowered)
         }
 
         Expr::TypeApp(expr, ty, span) => lower_type_app(ctx, expr, ty, *span),
@@ -444,9 +506,153 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
 /// `T.length` on it segfaulted. `fromString` is gone by Core (it lowers to
 /// identity, which is right for `String`), so the conversion has to key off the
 /// literal's own occurrence type.
+/// The Rational `n % 1`.
+fn rational_literal(n: i128, span: Span) -> core::Expr {
+    let ratio = Var {
+        name: Symbol::intern("%"),
+        id: VarId::new(0),
+        ty: Ty::Error,
+        checked_ty: Ty::Error,
+    };
+    let int = |v: i64| core::Expr::Lit(Literal::Int(v), Ty::Error, span);
+    core::Expr::App(
+        Box::new(core::Expr::App(
+            Box::new(core::Expr::Var(ratio, span)),
+            Box::new(int(n as i64)),
+            span,
+        )),
+        Box::new(int(1)),
+        span,
+    )
+}
+
 fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = lower_lit(lit, span)?;
+    // A fractional literal at a type the program gives its own `Fractional`
+    // instance: `fromRational (toRational d)` through that instance (`V 1 1 *
+    // 0.5` multiplied by a machine double's bits).
+    if let Lit::Float(f) = lit {
+        // At a type variable with a `Fractional` dictionary (BHC-BRIEF-0011):
+        // its `fromRational`, as GHC desugars the literal.
+        if let Some(dict) = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|t| fractional_dict_at_var(ctx, &t))
+        {
+            let from_rational = ctx
+                .select_method_from_dict(
+                    &dict,
+                    Symbol::intern("Fractional"),
+                    Symbol::intern("fromRational"),
+                    span,
+                )
+                .ok_or_else(|| {
+                    crate::LowerError::Internal("Fractional dictionary without fromRational".into())
+                })?;
+            let double = Ty::Con(TyCon::new(Symbol::intern("Double"), Kind::Star));
+            let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+            let to_rational = Var {
+                name: Symbol::intern("toRational"),
+                id: VarId::new(0),
+                ty: Ty::fun(double.clone(), rational),
+                checked_ty: Ty::Error,
+            };
+            let exact = core::Expr::App(
+                Box::new(core::Expr::Var(to_rational, span)),
+                Box::new(core::Expr::Lit(Literal::Double(*f), double, span)),
+                span,
+            );
+            return Ok(core::Expr::App(
+                Box::new(from_rational),
+                Box::new(exact),
+                span,
+            ));
+        }
+        let resolved = ctx
+            .resolved_expr_ty_opt(span)
+            .map(|t| ctx.expand_type_aliases(&t))
+            .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t));
+        if let Some(from_rational) = resolved
+            .as_ref()
+            .and_then(|t| {
+                ctx.class_registry()
+                    .resolve_instance(Symbol::intern("Fractional"), t)
+                    .filter(|(inst, _)| numeric_instance_callable(ctx, "Fractional", inst))
+                    .and_then(|(inst, _)| {
+                        inst.methods.get(&Symbol::intern("fromRational")).copied()
+                    })
+            })
+            .and_then(|id| ctx.lookup_var(id).cloned())
+        {
+            let double = Ty::Con(TyCon::new(Symbol::intern("Double"), Kind::Star));
+            let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+            let to_rational = Var {
+                name: Symbol::intern("toRational"),
+                id: VarId::new(0),
+                ty: Ty::fun(double.clone(), rational),
+                checked_ty: Ty::Error,
+            };
+            let exact = core::Expr::App(
+                Box::new(core::Expr::Var(to_rational, span)),
+                Box::new(core::Expr::Lit(Literal::Double(*f), double, span)),
+                span,
+            );
+            return Ok(core::Expr::App(
+                Box::new(core::Expr::Var(from_rational, span)),
+                Box::new(exact),
+                span,
+            ));
+        }
+        // A `Fractional` instance whose context takes a dictionary
+        // (`instance Fractional a => Fractional (V a)`, BHC-BRIEF-0011):
+        // `fromRational` of its dictionary.
+        if bhc_types::fractional_dicts_enabled() {
+            if let Some(from_rational) = resolved.as_ref().and_then(|t| {
+                ctx.resolve_method_at_concrete_type(
+                    Symbol::intern("fromRational"),
+                    Symbol::intern("Fractional"),
+                    t,
+                    span,
+                )
+            }) {
+                let double = Ty::Con(TyCon::new(Symbol::intern("Double"), Kind::Star));
+                let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+                let to_rational = Var {
+                    name: Symbol::intern("toRational"),
+                    id: VarId::new(0),
+                    ty: Ty::fun(double.clone(), rational),
+                    checked_ty: Ty::Error,
+                };
+                let exact = core::Expr::App(
+                    Box::new(core::Expr::Var(to_rational, span)),
+                    Box::new(core::Expr::Lit(Literal::Double(*f), double, span)),
+                    span,
+                );
+                return Ok(core::Expr::App(
+                    Box::new(from_rational),
+                    Box::new(exact),
+                    span,
+                ));
+            }
+        }
+    }
     if let Lit::Int(n) = lit {
+        // At a type variable with a `Num` dictionary in scope (BHC-BRIEF-0011):
+        // that dictionary's `fromInteger`, as GHC desugars every literal.
+        if let Some(dict) = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|t| num_dict_at_var(ctx, &t, span))
+        {
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let from_integer =
+                select_num_method(ctx, dict, "fromInteger", span).ok_or_else(|| {
+                    crate::LowerError::Internal("Num dictionary without fromInteger".into())
+                })?;
+            return Ok(core::Expr::App(
+                Box::new(from_integer),
+                Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
+                span,
+            ));
+        }
         // An integer literal typeck resolved at `Integer` is a bignum: as a
         // machine int it reached an `Integer` constructor field or argument
         // unboxed (`ModifiedJulianDay 0` stored a raw 0 the field's readers
@@ -458,6 +664,54 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             Ty::Con(c) => Some(c.name.as_str().to_string()),
             _ => None,
         };
+        // At a type the program gives its own `Num` instance: that instance's
+        // `fromInteger` (`V 1 2 * 2` multiplied by a machine `2`).
+        if let Some(from_integer) = resolved
+            .as_ref()
+            .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t))
+            .and_then(|t| {
+                ctx.class_registry()
+                    .resolve_instance(Symbol::intern("Num"), t)
+                    .filter(|(inst, _)| numeric_instance_callable(ctx, "Num", inst))
+                    .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+            })
+            .and_then(|id| ctx.lookup_var(id).cloned())
+        {
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            return Ok(core::Expr::App(
+                Box::new(core::Expr::Var(from_integer, span)),
+                Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
+                span,
+            ));
+        }
+        // A `Num` instance whose context takes a dictionary (`instance Num a
+        // => Num (Poly a)`, BHC-BRIEF-0011): `fromInteger` of its dictionary.
+        if crate::dictionary::num_dicts_enabled() {
+            if let Some(from_integer) = resolved
+                .clone()
+                .filter(|t| has_concrete_head(t) && !is_builtin_numeric_type(t))
+                .filter(|t| {
+                    ctx.class_registry()
+                        .resolve_instance(Symbol::intern("Num"), t)
+                        .is_some()
+                })
+                .and_then(|t| {
+                    ctx.resolve_method_at_concrete_type(
+                        Symbol::intern("fromInteger"),
+                        Symbol::intern("Num"),
+                        &t,
+                        span,
+                    )
+                })
+            {
+                let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+                return Ok(core::Expr::App(
+                    Box::new(from_integer),
+                    Box::new(core::Expr::Lit(Literal::Integer(*n), integer, span)),
+                    span,
+                ));
+            }
+        }
         match resolved.as_ref().and_then(con_name).as_deref() {
             Some("Integer") => {
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
@@ -475,6 +729,16 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             Some("Float") => {
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Float"), Kind::Star));
                 return Ok(core::Expr::Lit(Literal::Float(*n as f64), ty, span));
+            }
+            // At `Rational`: `n % 1`. A bare machine int in a `[Rational]`
+            // reached `bhc_rational_compare` as a null pointer (#163).
+            Some("Rational") => return Ok(rational_literal(*n, span)),
+            _ if resolved.as_ref().is_some_and(|t| {
+                matches!(t, Ty::App(f, _)
+                if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"))
+            }) =>
+            {
+                return Ok(rational_literal(*n, span));
             }
             _ => {}
         }
@@ -1045,6 +1309,200 @@ fn lower_fold_map_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core:
     ))
 }
 
+/// `maximum`/`minimum`/`sort` over a list whose element type is a type
+/// variable, through the `Ord` dictionary in scope (the binding's own
+/// `Ord a =>`, or a class's `Ord` superclass in its default method):
+/// `foldl1 max`, `foldl1 min`, `sortBy compare`.
+///
+/// The builtins compare raw words, so at a boxed element they compared
+/// addresses (`big :: Ord a => [a] -> a; big = maximum` returned the first
+/// constructor of a derived-`Ord` enumeration, not the largest).
+fn lower_ord_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let occ = crate::context::canonical_list_spelling(&occ);
+    let Ty::Fun(arg, _) = &occ else {
+        return None;
+    };
+    let Ty::List(elem) = arg.as_ref() else {
+        return None;
+    };
+    if !matches!(elem.as_ref(), Ty::Var(_)) {
+        return None;
+    }
+    let ord = Symbol::intern("Ord");
+    let method = match name {
+        "maximum" => "max",
+        "minimum" => "min",
+        _ => "compare",
+    };
+    let method_expr = class_method_in_scope(ctx, ord, method, span)?;
+    let builtin = if name == "sort" { "sortBy" } else { "foldl1" };
+    let f = Var {
+        name: Symbol::intern(builtin),
+        id: VarId::new(0),
+        ty: Ty::Error,
+        checked_ty: Ty::Error,
+    };
+    Some(core::Expr::App(
+        Box::new(core::Expr::Var(f, span)),
+        Box::new(method_expr),
+        span,
+    ))
+}
+
+/// `class.method` from the dictionary in scope: the class's own, or one
+/// whose class reaches it through superclasses (`Ord a =>` gives `Eq`'s
+/// `==`; a class default gets its class's superclasses).
+fn class_method_in_scope(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    if let Some(dict) = ctx.lookup_dict(class).cloned() {
+        return ctx.select_method_from_dict(&dict, class, Symbol::intern(method), span);
+    }
+    ctx.select_method_via_superclass(class, Symbol::intern(method), span)
+}
+
+/// The list functions that compare elements for equality, at a type-variable
+/// element, through the `Eq` dictionary in scope: `nub` is `nubBy (==)`,
+/// `elem x` is `any (x ==)`, `elemIndex x` is `findIndex (x ==)`, ...;
+/// `elemIndex` also at a concrete element (its builtin compared words).
+///
+/// The builtins compared raw words, i.e. addresses at a boxed element:
+/// `uniq :: Eq a => [a] -> [a]; uniq = nub` kept every duplicate, and
+/// `elem` under `Eq a =>` was always `False` for a constructor.
+fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let occ = crate::context::canonical_list_spelling(&occ);
+    let Ty::Fun(arg, _) = &occ else {
+        return None;
+    };
+    let elem_ty = match arg.as_ref() {
+        Ty::List(e) => e.as_ref().clone(),
+        t => t.clone(),
+    };
+    let eq = Symbol::intern("Eq");
+    let eq_expr = match &elem_ty {
+        Ty::Var(_) => class_method_in_scope(ctx, eq, "==", span)?,
+        t if name == "elemIndex" && has_concrete_head(t) && !has_type_variables(t) => {
+            let dict = ctx.resolve_dictionary(&Constraint::new(eq, t.clone(), span), span)?;
+            let dict_var = ctx.fresh_var("$dEqIdx", Ty::Error, span);
+            let sel = ctx.select_method_from_dict(&dict_var, eq, Symbol::intern("=="), span)?;
+            core::Expr::Let(
+                Box::new(Bind::NonRec(dict_var, Box::new(dict))),
+                Box::new(sel),
+                span,
+            )
+        }
+        _ => return None,
+    };
+    let builtin = |n: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let by = match name {
+        "nub" => Some("nubBy"),
+        "group" => Some("groupBy"),
+        "delete" => Some("deleteBy"),
+        "union" => Some("unionBy"),
+        "intersect" => Some("intersectBy"),
+        _ => None,
+    };
+    if let Some(by) = by {
+        return Some(app(builtin(by), eq_expr));
+    }
+    // \x -> any (eq x)   /   \x xs -> not (any (eq x) xs)   /   findIndex
+    let x = ctx.fresh_var("$el_x", Ty::Error, span);
+    let xs = ctx.fresh_var("$el_xs", Ty::Error, span);
+    let test = app(eq_expr, core::Expr::Var(x.clone(), span));
+    let body = match name {
+        "elem" => app(app(builtin("any"), test), core::Expr::Var(xs.clone(), span)),
+        "notElem" => app(
+            builtin("not"),
+            app(app(builtin("any"), test), core::Expr::Var(xs.clone(), span)),
+        ),
+        "elemIndex" => app(
+            app(builtin("findIndex"), test),
+            core::Expr::Var(xs.clone(), span),
+        ),
+        _ => return None,
+    };
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
+        span,
+    ))
+}
+
+/// `Data.Foldable.fold xs`, which has a type but no builtin implementation:
+/// `foldr mappend mempty xs` over the Monoid of the occurrence type `t m ->
+/// m` (`concat` at a list Monoid). async's `replicateConcurrently_` folds a
+/// list of `Concurrently ()`.
+fn lower_fold_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(container, result) = &occ else {
+        return None;
+    };
+    // The Monoid is the container's element type, which the argument fixes
+    // when the stub's loose result type does not (`[Acc] -> ?r`).
+    let element = match ctx.expand_type_aliases(container) {
+        Ty::List(m) => Some(m.as_ref().clone()),
+        Ty::App(_, m) => Some(m.as_ref().clone()),
+        _ => None,
+    };
+    let m_ty = match (ctx.expand_type_aliases(result), element) {
+        (Ty::Var(_), Some(m)) => ctx.expand_type_aliases(&m),
+        (r, _) => r,
+    };
+    let builtin = |name: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    if matches!(m_ty, Ty::List(_)) {
+        return Some(builtin("concat"));
+    }
+    let monoid = Symbol::intern("Monoid");
+    let dict_expr = match &m_ty {
+        Ty::Var(_) => core::Expr::Var(ctx.lookup_dict(monoid)?.clone(), span),
+        t if has_concrete_head(t) => {
+            ctx.resolve_dictionary(&Constraint::new(monoid, t.clone(), span), span)?
+        }
+        _ => return None,
+    };
+    let dict_var = ctx.fresh_var("$dFold", Ty::Error, span);
+    let mappend =
+        ctx.select_method_from_dict(&dict_var, monoid, Symbol::intern("mappend"), span)?;
+    let mempty = ctx.select_method_from_dict(&dict_var, monoid, Symbol::intern("mempty"), span)?;
+    let xs = ctx.fresh_var("$fold_xs", Ty::Error, span);
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let body = app(
+        app(app(builtin("foldr"), mappend), mempty),
+        core::Expr::Var(xs.clone(), span),
+    );
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dict_var, Box::new(dict_expr))),
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
+        span,
+    ))
+}
+
 /// Lower a variable reference to Core.
 ///
 /// This handles several cases:
@@ -1104,16 +1562,27 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
                 "+" | "-" | "*" | "/" | "negate" | "abs" | "signum"
             ) && matches!(&resolved, Ty::Fun(a, _)
                     if matches!(a.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "Double" | "Float")));
-            if integer || ground_list_eq || floating {
+            // Ordering and division at `Word`/`Word64` are unsigned; a
+            // comprehension's binder (`[x | x <- ws, x > 10]`) carries no type.
+            let word = matches!(
+                v.name.as_str(),
+                "<" | "<=" | ">" | ">=" | "div" | "mod" | "quot" | "rem"
+            ) && matches!(&resolved, Ty::Fun(a, _)
+                    if matches!(a.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "Word" | "Word64")));
+            if integer || ground_list_eq || floating || word {
                 v.ty = resolved;
-            } else if matches!(
+            } else if (matches!(
                 v.name.as_str(),
                 "+" | "-" | "*" | "div" | "mod" | "quot" | "rem"
-            ) && matches!(&resolved, Ty::Con(c) if c.name.as_str() == "Integer")
+            ) && matches!(&resolved, Ty::Con(c) if c.name.as_str() == "Integer"))
+                || (matches!(v.name.as_str(), "div" | "mod" | "quot" | "rem")
+                    && matches!(&resolved, Ty::Con(c)
+                        if matches!(c.name.as_str(), "Word" | "Word64")))
             {
                 // An infix application can record its span for the operator,
                 // so the type found there is the RESULT (`[x * x | x <- xs]`,
                 // #51). These operators' operands share the result's type.
+                // A `Word`/`Word64` division likewise, to divide unsigned.
                 v.ty = Ty::fun(resolved.clone(), Ty::fun(resolved.clone(), resolved));
             } else if matches!(v.name.as_str(), "negate" | "abs" | "signum")
                 && matches!(&resolved, Ty::Con(c)
@@ -1186,6 +1655,7 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     }
     // `sort`/`maximum`/`minimum` over a user type: codegen calls its derived
     // `compare` instead of comparing raw words (addresses, for a boxed value).
+    // A `Word`/`Word64` element likewise, to be ordered unsigned.
     if matches!(v.name.as_str(), "sort" | "maximum" | "minimum") {
         let resolved = ctx
             .resolved_expr_ty_opt(span)
@@ -1193,7 +1663,7 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         if let Some(resolved @ Ty::Fun(..)) = resolved {
             let user_elem = matches!(&resolved, Ty::Fun(a, _) if matches!(a.as_ref(),
                 Ty::List(e) if matches!(e.as_ref(), Ty::Con(c) if !matches!(c.name.as_str(),
-                    "Int" | "Integer" | "Double" | "Float" | "Char" | "Bool" | "Word"
+                    "Int" | "Integer" | "Double" | "Float" | "Char" | "Bool"
                         | "Text" | "String" | "Ordering"))));
             if user_elem {
                 v.ty = resolved;
@@ -1223,6 +1693,19 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         }
         return;
     }
+    if matches!(
+        v.name.as_str(),
+        "maximumBy" | "minimumBy" | "Data.List.maximumBy" | "Data.List.minimumBy"
+    ) {
+        // Their result is an element of the list: `show` of it reads the type
+        // from here, and printed an address for one it did not know.
+        if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
+            if !has_type_variables(&resolved) {
+                v.ty = resolved;
+            }
+        }
+        return;
+    }
     if matches!(v.name.as_str(), "show" | "print") {
         // Codegen otherwise picks a Show instance from the argument's shape,
         // which an `if` whose branches mix a literal and a variable defeats
@@ -1247,6 +1730,23 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
         }
         return;
     }
+    if matches!(v.name.as_str(), "forever" | "Control.Monad.forever") {
+        // Codegen loops an IO action, but at `Maybe`, `Either` or a list
+        // `forever m` is `m` when it short-circuits; it tells the two apart
+        // by the monad in this type.
+        if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
+            let resolved = crate::context::canonical_list_spelling(&resolved);
+            if matches!(&resolved, Ty::Fun(a, _) if matches!(a.as_ref(), Ty::List(_))
+                || matches!(a.as_ref(), Ty::App(f, _) if matches!(f.as_ref(),
+                    Ty::Con(c) if c.name.as_str() == "Maybe")
+                    || matches!(f.as_ref(), Ty::App(g, _) if matches!(g.as_ref(),
+                        Ty::Con(c) if c.name.as_str() == "Either"))))
+            {
+                v.ty = resolved;
+            }
+        }
+        return;
+    }
     if v.name.as_str() == "^" {
         // `(^)`'s base and exponent types differ (`Integer ^ Int`); codegen
         // picks the multiplication from the resolved base type.
@@ -1260,9 +1760,16 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     if matches!(v.name.as_str(), "floor" | "ceiling" | "round" | "truncate") {
         // At `Integer` the result is a bignum; codegen's rounding answers a
         // machine word unless the occurrence says so.
+        // At a `Rational` argument codegen rounds the ratio, not a Double.
         if let Some(resolved) = ctx.resolved_expr_ty_opt(span) {
-            if matches!(&resolved, Ty::Fun(_, r)
-                if matches!(r.as_ref(), Ty::Con(c) if c.name.as_str() == "Integer"))
+            let is_ratio = |t: &Ty| match t {
+                Ty::Con(c) => c.name.as_str() == "Rational",
+                Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
+                _ => false,
+            };
+            if matches!(&resolved, Ty::Fun(a, r)
+                if is_ratio(a)
+                    || matches!(r.as_ref(), Ty::Con(c) if c.name.as_str() == "Integer"))
             {
                 v.ty = resolved;
             }
@@ -1278,7 +1785,19 @@ fn stamp_integer_conversion_ty(ctx: &LowerContext, span: Span, e: &mut core::Exp
     let Some(resolved) = ctx.resolved_expr_ty_opt(span) else {
         return;
     };
+    // Named by the signature's own type variables, so a copy specialized at
+    // `i := Integer` finds them: the checker's `t1 -> t2` named nothing the
+    // specializer substitutes, and `toI :: Integral i => i -> Int; toI n =
+    // fromIntegral n` returned the bignum's address. Codegen acts only where
+    // both sides are concrete, so an unspecialized body is unchanged.
+    let resolved = ctx.to_signature_vars_pub(&resolved);
     if let Ty::Fun(a, r) = &resolved {
+        let simple = |t: &Ty| matches!(t, Ty::Con(_) | Ty::Var(_));
+        let has_var = [a, r].iter().any(|t| matches!(t.as_ref(), Ty::Var(_)));
+        if has_var && simple(a) && simple(r) {
+            v.ty = resolved.clone();
+            return;
+        }
         let is_con = |t: &Ty, name: Option<&str>| matches!(t, Ty::Con(c) if name.is_none_or(|n| c.name.as_str() == n));
         let floating = |t: &Ty| is_con(t, Some("Double")) || is_con(t, Some("Float"));
         if (is_con(a, Some("Integer")) && is_con(r, None))
@@ -1362,6 +1881,82 @@ fn lower_function_arrow_combinator(
     ))
 }
 
+/// Whether `ty` is `(->) r a`: a value of the function functor.
+fn is_function_functor_app(ty: &Ty) -> bool {
+    matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::App(arrow, _)
+        if matches!(arrow.as_ref(), Ty::Con(c) if c.name.as_str() == "->")))
+}
+
+/// A builtin Applicative/Monad method used at the function instance
+/// (`(->) r`), as base defines it:
+///
+/// - `pure a`/`return a` is `\_ -> a`
+/// - `fmap f g`/`f <$> g` is `\x -> f (g x)`
+/// - `f <*> g` is `\x -> f x (g x)`
+/// - `m >>= k` is `\x -> k (m x) x`
+/// - `f *> g`/`f >> g` is `g`, and `f <* g` is `f`
+///
+/// The builtins had no such instance: `zip <*> tail` printed nothing,
+/// `(+) <$> (*2) <*> (+10)` added the wrong things (a function `fmap`
+/// given more arguments than its two), and a `do` block over
+/// functions crashed. `None` at any other type.
+fn lower_function_monad_method(
+    ctx: &mut LowerContext,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    // Under the eager IO model an infix operator carries its whole
+    // application's span, so the type there is the result: a function-functor
+    // value for every method but `pure`/`return`, which are never infix.
+    let eager_infix_result = !matches!(method, "pure" | "return") && is_function_functor_app(&occ);
+    let Ty::Fun(first, rest) = occ else {
+        return eager_infix_result.then(|| function_monad_lambda(ctx, method, span))?;
+    };
+    let at_function = if matches!(method, "pure" | "return") {
+        is_function_functor_app(&rest)
+    } else if matches!(method, "fmap" | "<$>") {
+        matches!(rest.as_ref(), Ty::Fun(g, _) if is_function_functor_app(g))
+    } else {
+        // A do block's `>>=` carries the span of `m >>=`, typed
+        // `(a -> m b) -> m b`: the monad shows in the result.
+        is_function_functor_app(&first) || is_function_functor_app(&rest)
+    };
+    if !at_function {
+        return None;
+    }
+    function_monad_lambda(ctx, method, span)
+}
+
+/// The function-instance definition of `method` (see
+/// [`lower_function_monad_method`]).
+fn function_monad_lambda(ctx: &mut LowerContext, method: &str, span: Span) -> Option<core::Expr> {
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let a = ctx.fresh_var("$fm_a", Ty::Error, span);
+    let b = ctx.fresh_var("$fm_b", Ty::Error, span);
+    let x = ctx.fresh_var("$fm_x", Ty::Error, span);
+    Some(match method {
+        "pure" | "return" => lam(a.clone(), lam(x, var(&a))),
+        "<*>" => {
+            let body = app(app(var(&a), var(&x)), app(var(&b), var(&x)));
+            lam(a, lam(b, lam(x, body)))
+        }
+        ">>=" => {
+            let body = app(app(var(&b), app(var(&a), var(&x))), var(&x));
+            lam(a, lam(b, lam(x, body)))
+        }
+        "fmap" | "<$>" => {
+            let body = app(var(&a), app(var(&b), var(&x)));
+            lam(a, lam(b, lam(x, body)))
+        }
+        "*>" | ">>" => lam(a, lam(b.clone(), lam(x.clone(), app(var(&b), var(&x))))),
+        "<*" => lam(a.clone(), lam(b, lam(x.clone(), app(var(&a), var(&x))))),
+        _ => return None,
+    })
+}
+
 /// `minBound`/`maxBound` resolved at a builtin bounded type, as the literal.
 /// Codegen answers a bare `maxBound` with the program's only user `Bounded`
 /// type when there is one, so `maxBound :: Int` printed that type's last
@@ -1374,7 +1969,47 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         _ => return None,
     };
     let ty = ctx.resolved_expr_ty_opt(def_ref.span)?;
-    let Ty::Con(c) = &ty else {
+    bound_at_type(&ty, is_max, def_ref.span)
+}
+
+/// `minBound`/`maxBound` at `ty`: the literal at a builtin bounded type, and
+/// at a (ground) tuple the tuple of its components' bounds, as base's
+/// `Bounded (a, b)` instance builds it. A component that is no literal is a
+/// bare `minBound`/`maxBound` typed at it, which code generation answers for
+/// `Bool`, `Ordering`, `()` and a derived `Bounded`. A bare bound at a tuple
+/// reached code generation untyped and crashed.
+fn bound_at_type(ty: &Ty, is_max: bool, span: Span) -> Option<core::Expr> {
+    if let Ty::Tuple(elems) = ty {
+        if elems.len() < 2 || !ty.is_ground() {
+            return None;
+        }
+        let name = if is_max { "maxBound" } else { "minBound" };
+        let tuple = Var {
+            name: Symbol::intern(&format!("({})", ",".repeat(elems.len() - 1))),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        };
+        return Some(
+            elems
+                .iter()
+                .fold(core::Expr::Var(tuple, span), |acc, elem| {
+                    let field = bound_at_type(elem, is_max, span).unwrap_or_else(|| {
+                        core::Expr::Var(
+                            Var {
+                                name: Symbol::intern(name),
+                                id: VarId::new(0),
+                                ty: elem.clone(),
+                                checked_ty: elem.clone(),
+                            },
+                            span,
+                        )
+                    });
+                    core::Expr::App(Box::new(acc), Box::new(field), span)
+                }),
+        );
+    }
+    let Ty::Con(c) = ty else {
         return None;
     };
     let lit = match c.name.as_str() {
@@ -1382,15 +2017,629 @@ fn builtin_bound_literal(ctx: &LowerContext, def_ref: &DefRef) -> Option<core::E
         "Int32" => Literal::Int(i64::from(if is_max { i32::MAX } else { i32::MIN })),
         "Int16" => Literal::Int(i64::from(if is_max { i16::MAX } else { i16::MIN })),
         "Int8" => Literal::Int(i64::from(if is_max { i8::MAX } else { i8::MIN })),
+        // `Word`/`Word64`'s maximum is the all-ones word, which codegen
+        // shows, orders and converts unsigned.
+        "Word" | "Word64" => Literal::Int(if is_max { -1 } else { 0 }),
+        "Word32" => Literal::Int(if is_max { i64::from(u32::MAX) } else { 0 }),
+        "Word16" => Literal::Int(if is_max { i64::from(u16::MAX) } else { 0 }),
+        "Word8" => Literal::Int(if is_max { i64::from(u8::MAX) } else { 0 }),
         "Char" => Literal::Char(if is_max { char::MAX } else { '\0' }),
         _ => return None,
     };
-    Some(core::Expr::Lit(lit, ty, def_ref.span))
+    Some(core::Expr::Lit(lit, ty.clone(), span))
+}
+
+/// Whether `ty` is one of the numeric types code generation implements
+/// itself (the class registry lists their instances too, but their arithmetic
+/// is the builtins'), so a literal or `+` there is left to the backend.
+fn is_builtin_numeric_type(ty: &Ty) -> bool {
+    let head = match ty {
+        Ty::App(f, _) => f.as_ref(),
+        other => other,
+    };
+    match head {
+        Ty::Prim(_) => true,
+        Ty::Con(c) => matches!(
+            c.name.as_str(),
+            "Int"
+                | "Integer"
+                | "Double"
+                | "Float"
+                | "Word"
+                | "Word8"
+                | "Word16"
+                | "Word32"
+                | "Word64"
+                | "Int8"
+                | "Int16"
+                | "Int32"
+                | "Int64"
+                | "Natural"
+                | "Rational"
+                | "Ratio"
+                | "CInt"
+                | "CDouble"
+                | "CSize"
+                | "CChar"
+                | "CLong"
+                | "CUInt"
+                | "CFloat"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a user instance of a numeric class (`Num`, `Fractional`) can be
+/// called directly, with no dictionary arguments. An unconstrained one can.
+/// A constrained one needs its context's dictionaries, which a direct call
+/// does not pass. But the numeric classes are not dictionary-passed, so an
+/// instance constrained only by them (`Num a => Num (V a)`, `RealFloat a =>
+/// Num (Complex a)`) has methods that take none: `V 1 2 + V 3 4` reached the
+/// builtin `+` and crashed. That holds only under the closure IO model,
+/// whose numeric specialization clones such a method at the element type;
+/// the eager model left its `a + c` at a type variable as machine-int
+/// addition, and `V 1.5 2 * V 3 4 :: V Double` printed zeros.
+fn numeric_instance_callable(
+    ctx: &LowerContext,
+    class: &str,
+    inst: &crate::dictionary::InstanceInfo,
+) -> bool {
+    if inst.instance_constraints.is_empty() {
+        return true;
+    }
+    let registry = ctx.class_registry();
+    io_closure_mode()
+        && !inst
+            .instance_constraints
+            .iter()
+            .any(|c| registry.instance_context_needs_dict_param(Symbol::intern(class), c.class))
+}
+
+/// `foldl op (fromInteger unit)`: `sum`/`product` of a user `Num` type.
+fn foldl_from(op: core::Expr, from_integer: core::Expr, unit: i128, span: Span) -> core::Expr {
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let start = app(
+        from_integer,
+        core::Expr::Lit(core::Literal::Integer(unit), integer, span),
+    );
+    let foldl = core::Expr::Var(
+        Var {
+            name: Symbol::intern("foldl"),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    app(app(foldl, op), start)
+}
+
+/// A `Num`/`Fractional` method used at a type the program gives its own
+/// instance: that instance's method. Those classes are not dictionary-passed,
+/// so `V 1 2 + V 3 4` (`data V = V Int Int; instance Num V`) reached the
+/// builtin `+`, which added the two constructors' pointers and crashed. A
+/// newtype only worked because it is erased to its field.
+///
+/// `x - y` with no `-` in the instance is `x + negate y`, and `negate x` with
+/// no `negate` is `fromInteger 0 - x`, the class defaults.
+fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let bare = name
+        .as_str()
+        .strip_prefix("Prelude.")
+        .unwrap_or(name.as_str());
+    let class = match bare {
+        "+" | "-" | "*" | "negate" | "abs" | "signum" | "fromInteger" | "sum" | "product" => "Num",
+        "/" | "recip" | "fromRational" => "Fractional",
+        "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" | "toInteger" => "Integral",
+        "toRational" => "Real",
+        "fromIntegral" | "realToFrac" => {
+            return lower_conversion_from_user_type(ctx, bare, def_ref.span)
+        }
+        "even" | "odd" | "gcd" | "lcm" => {
+            return lower_integral_function_at_user_type(ctx, bare, def_ref.span)
+        }
+        _ => return None,
+    };
+    let span = def_ref.span;
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    // The class's type: the parameter's, or for the conversions and the
+    // list folds the result's. An operator's occurrence may carry the whole
+    // application's span, and so its result's type: the class's type too.
+    let (param, class_ty) = match &occurrence {
+        Ty::Fun(param, result) => {
+            let class_ty = if bare.starts_with("from") || matches!(bare, "sum" | "product") {
+                result.as_ref().clone()
+            } else {
+                param.as_ref().clone()
+            };
+            (param.as_ref().clone(), class_ty)
+        }
+        // `quotRem`/`divMod`'s result is a pair of the class's type.
+        Ty::Tuple(halves) if matches!(bare, "quotRem" | "divMod") => match halves.as_slice() {
+            [t, _] => (t.clone(), t.clone()),
+            _ => return None,
+        },
+        result
+            if !matches!(
+                bare,
+                "sum" | "product" | "fromInteger" | "fromRational" | "toInteger" | "toRational"
+            ) =>
+        {
+            (result.clone(), result.clone())
+        }
+        _ => return None,
+    };
+    let class_ty = ctx.expand_type_aliases(&class_ty);
+    if !has_concrete_head(&class_ty) || is_builtin_numeric_type(&class_ty) {
+        return None;
+    }
+    let methods = {
+        let (inst, _) = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern(class), &class_ty)?;
+        if !numeric_instance_callable(ctx, class, inst) {
+            // A context that takes a dictionary (`instance Num a => Num
+            // (Poly a)` with dictionary-passed `Num`, BHC-BRIEF-0011): the
+            // method of the instance's dictionary, built with the context's.
+            if bhc_types::numeric_class_dict_passed(class) {
+                let num = Symbol::intern(class);
+                if !matches!(bare, "sum" | "product") {
+                    return ctx.resolve_method_at_concrete_type(
+                        Symbol::intern(bare),
+                        num,
+                        &class_ty,
+                        span,
+                    );
+                }
+                // `sum`/`product` over a list: a left fold of the
+                // dictionary's `+`/`*` from its `fromInteger 0`/`1`.
+                if !is_list_ty(&param) {
+                    return None;
+                }
+                let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
+                let op =
+                    ctx.resolve_method_at_concrete_type(Symbol::intern(op), num, &class_ty, span)?;
+                let from_integer = ctx.resolve_method_at_concrete_type(
+                    Symbol::intern("fromInteger"),
+                    num,
+                    &class_ty,
+                    span,
+                )?;
+                return Some(foldl_from(op, from_integer, unit, span));
+            }
+            return None;
+        }
+        inst.methods.clone()
+    };
+    let method = |ctx: &LowerContext, m: &str| {
+        methods
+            .get(&Symbol::intern(m))
+            .and_then(|id| ctx.lookup_var(*id).cloned())
+    };
+    if matches!(bare, "sum" | "product") {
+        // Only over a list: `sum` of another `Foldable` keeps its own path.
+        if !is_list_ty(&param) {
+            return None;
+        }
+        let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
+        let (op, from_integer) = (method(ctx, op)?, method(ctx, "fromInteger")?);
+        return Some(foldl_from(
+            core::Expr::Var(op, span),
+            core::Expr::Var(from_integer, span),
+            unit,
+            span,
+        ));
+    }
+    if let Some(v) = method(ctx, bare) {
+        return Some(core::Expr::Var(v, span));
+    }
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    match bare {
+        "-" => {
+            let (plus, negate) = (method(ctx, "+")?, method(ctx, "negate")?);
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let y = ctx.fresh_var("$num_y", class_ty.clone(), span);
+            let body = app(
+                app(
+                    core::Expr::Var(plus, span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                app(
+                    core::Expr::Var(negate, span),
+                    core::Expr::Var(y.clone(), span),
+                ),
+            );
+            Some(core::Expr::Lam(
+                x,
+                Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                span,
+            ))
+        }
+        // recip x = fromInteger 1 / x, with `Num`'s `fromInteger`.
+        "recip" => {
+            let divide = method(ctx, "/")?;
+            let from_integer = ctx
+                .class_registry()
+                .resolve_instance(Symbol::intern("Num"), &class_ty)
+                .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+                .and_then(|id| ctx.lookup_var(id).cloned())?;
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let one = app(
+                core::Expr::Var(from_integer, span),
+                core::Expr::Lit(core::Literal::Integer(1), integer, span),
+            );
+            let body = app(
+                app(core::Expr::Var(divide, span), one),
+                core::Expr::Var(x.clone(), span),
+            );
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        "negate" => {
+            let (minus, from_integer) = (method(ctx, "-")?, method(ctx, "fromInteger")?);
+            let x = ctx.fresh_var("$num_x", class_ty.clone(), span);
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let zero = app(
+                core::Expr::Var(from_integer, span),
+                core::Expr::Lit(core::Literal::Integer(0), integer, span),
+            );
+            let body = app(
+                app(core::Expr::Var(minus, span), zero),
+                core::Expr::Var(x.clone(), span),
+            );
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" => {
+            integral_default(ctx, &class_ty, bare, &method, span)
+        }
+        _ => None,
+    }
+}
+
+/// `even`/`odd`/`gcd`/`lcm` at a type the program gives its own `Integral`
+/// instance: the builtin on the values' `toInteger`s (and `gcd`/`lcm`'s
+/// result back with the type's `fromInteger`), which for a lawful instance is
+/// GHC's definition through `rem`. The builtins took the constructor for a
+/// machine number (`even (M 4)` crashed).
+fn lower_integral_function_at_user_type(
+    ctx: &mut LowerContext,
+    bare: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    let Ty::Fun(t, _) = &occurrence else {
+        return None;
+    };
+    let t = ctx.expand_type_aliases(t);
+    if !has_concrete_head(&t) || is_builtin_numeric_type(&t) {
+        return None;
+    }
+    let method_of = |ctx: &LowerContext, class: &str, m: &str| {
+        let (inst, _) = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern(class), &t)?;
+        if !numeric_instance_callable(ctx, class, inst) {
+            return None;
+        }
+        inst.methods
+            .get(&Symbol::intern(m))
+            .copied()
+            .and_then(|id| ctx.lookup_var(id).cloned())
+    };
+    let to_integer = method_of(ctx, "Integral", "toInteger")?;
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let builtin = |ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(bare),
+                id: VarId::new(0),
+                ty: ty.clone(),
+                checked_ty: ty,
+            },
+            Span::default(),
+        )
+    };
+    let x = ctx.fresh_var("$int_x", t.clone(), span);
+    let on = |v: &Var| {
+        app(
+            core::Expr::Var(to_integer.clone(), span),
+            core::Expr::Var(v.clone(), span),
+        )
+    };
+    if matches!(bare, "even" | "odd") {
+        let body = app(builtin(Ty::fun(integer, bool_ty)), on(&x));
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
+    let from_integer = method_of(ctx, "Num", "fromInteger")?;
+    let y = ctx.fresh_var("$int_y", t, span);
+    let op = builtin(Ty::fun(integer.clone(), Ty::fun(integer.clone(), integer)));
+    let body = app(
+        core::Expr::Var(from_integer, span),
+        app(app(op, on(&x)), on(&y)),
+    );
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+        span,
+    ))
+}
+
+/// `fromIntegral`/`realToFrac` from a type the program gives its own
+/// `Integral`/`Real` instance: `fromInteger . toInteger` (`fromRational .
+/// toRational`) with that instance's method. The builtins convert a machine
+/// number, and `fromIntegral (M 42) :: Double` read the constructor's
+/// address. The target's conversion is the builtin typed at it, or a
+/// dictionary's at a type variable.
+fn lower_conversion_from_user_type(
+    ctx: &mut LowerContext,
+    bare: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let occurrence = refined_occurrence_ty(ctx, span)?;
+    let Ty::Fun(source, target) = &occurrence else {
+        return None;
+    };
+    let source = ctx.expand_type_aliases(source);
+    if !has_concrete_head(&source) || is_builtin_numeric_type(&source) {
+        return None;
+    }
+    let (class, to, from, via) = if bare == "fromIntegral" {
+        ("Integral", "toInteger", "fromInteger", "Integer")
+    } else {
+        ("Real", "toRational", "fromRational", "Rational")
+    };
+    let (inst, _) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern(class), &source)?;
+    if !numeric_instance_callable(ctx, class, inst) {
+        return None;
+    }
+    let to_method = inst
+        .methods
+        .get(&Symbol::intern(to))
+        .copied()
+        .and_then(|id| ctx.lookup_var(id).cloned())?;
+    let via_ty = Ty::Con(TyCon::new(Symbol::intern(via), Kind::Star));
+    let target = target.as_ref().clone();
+    let convert = if let Some(dict) = if bare == "fromIntegral" {
+        num_dict_at_var(ctx, &target, span)
+    } else {
+        None
+    } {
+        select_num_method(ctx, dict, from, span)?
+    } else if let Some(dict) = (bare == "realToFrac")
+        .then(|| fractional_dict_at_var(ctx, &target))
+        .flatten()
+    {
+        ctx.select_method_from_dict(
+            &dict,
+            Symbol::intern("Fractional"),
+            Symbol::intern(from),
+            span,
+        )?
+    } else if is_builtin_numeric_type(&target) {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(from),
+                id: VarId::new(0),
+                ty: Ty::fun(via_ty.clone(), target.clone()),
+                checked_ty: Ty::fun(via_ty.clone(), target.clone()),
+            },
+            Span::default(),
+        )
+    } else {
+        return None;
+    };
+    let x = ctx.fresh_var("$conv_x", source, span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = app(
+        convert,
+        app(
+            core::Expr::Var(to_method, span),
+            core::Expr::Var(x.clone(), span),
+        ),
+    );
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
+/// `Integral`'s class defaults at a user instance's type `class_ty`, for a
+/// method the instance does not define: `quot`/`rem` are `quotRem`'s halves
+/// and `div`/`mod` `divMod`'s; with neither, the operation on the values'
+/// `toInteger`s, converted back with the type's `fromInteger` (the same
+/// result for a lawful instance). `quotRem`/`divMod` pair their halves.
+fn integral_default(
+    ctx: &mut LowerContext,
+    class_ty: &Ty,
+    bare: &str,
+    method: &dyn Fn(&LowerContext, &str) -> Option<Var>,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let named = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let x = ctx.fresh_var("$int_x", class_ty.clone(), span);
+    let y = ctx.fresh_var("$int_y", class_ty.clone(), span);
+    let (xe, ye) = (
+        core::Expr::Var(x.clone(), span),
+        core::Expr::Var(y.clone(), span),
+    );
+    let lam2 = |body: core::Expr| {
+        core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(y.clone(), Box::new(body), span)),
+            span,
+        )
+    };
+    // One half of a pair method the instance defines.
+    let half = |pair: &str, first: bool| -> Option<core::Expr> {
+        let pair = method(ctx, pair)?;
+        let sel = if first { "fst" } else { "snd" };
+        Some(app(
+            named(sel, Ty::Error),
+            app(app(core::Expr::Var(pair, span), xe.clone()), ye.clone()),
+        ))
+    };
+    // The operation through `Integer`.
+    let via_integer = |ctx: &LowerContext, op: &str| -> Option<core::Expr> {
+        let to_integer = method(ctx, "toInteger")?;
+        let from_integer = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern("Num"), class_ty)
+            .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("fromInteger")).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())?;
+        let int_op = named(
+            op,
+            Ty::fun(integer.clone(), Ty::fun(integer.clone(), integer.clone())),
+        );
+        let on = |v: &core::Expr| app(core::Expr::Var(to_integer.clone(), span), v.clone());
+        Some(app(
+            core::Expr::Var(from_integer, span),
+            app(app(int_op, on(&xe)), on(&ye)),
+        ))
+    };
+    let one = |ctx: &LowerContext, op: &str| -> Option<core::Expr> {
+        match op {
+            "quot" => half("quotRem", true).or_else(|| via_integer(ctx, "quot")),
+            "rem" => half("quotRem", false).or_else(|| via_integer(ctx, "rem")),
+            "div" => half("divMod", true).or_else(|| via_integer(ctx, "div")),
+            "mod" => half("divMod", false).or_else(|| via_integer(ctx, "mod")),
+            _ => None,
+        }
+    };
+    let body = match bare {
+        "quotRem" | "divMod" => {
+            let (a, b) = if bare == "quotRem" {
+                ("quot", "rem")
+            } else {
+                ("div", "mod")
+            };
+            let (first, second) = (one(ctx, a)?, one(ctx, b)?);
+            // Typed: the eager model's codegen builds an untyped pair's
+            // first field wrong (`(,M (-7))`).
+            let pair = Ty::Tuple(vec![class_ty.clone(), class_ty.clone()]);
+            let con = named(
+                "(,)",
+                Ty::fun(class_ty.clone(), Ty::fun(class_ty.clone(), pair)),
+            );
+            app(app(con, first), second)
+        }
+        op => one(ctx, op)?,
+    };
+    Some(lam2(body))
+}
+
+/// `>>`/`*>` at the list monad, as `\m k -> m >>= \_ -> k` with `>>=` typed
+/// at lists. The builtin `>>` took any `[a] >> [b]` for an IO sequence: a
+/// `guard` statement in a list `do` block crashed under the closure IO model
+/// ("not a closure") and was ignored under the eager one.
+fn lower_list_then(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    let bare = name
+        .as_str()
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(_, b)| b);
+    if !matches!(bare, ">>" | "*>") {
+        return None;
+    }
+    let span = def_ref.span;
+    let list_elem = |ty: &Ty| match ty {
+        Ty::List(e) => Some(e.as_ref().clone()),
+        Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List")) => {
+            Some(e.as_ref().clone())
+        }
+        _ => None,
+    };
+    // A `do` statement's `>>` carries the span of `>> e`, so the type
+    // recorded there is that section's, `[b] -> [b]`; an operator's carries
+    // the whole application's, so it is the result, `[b]`. The first
+    // operand's element type is then not known (nor needed).
+    let (a, b) = match refined_occurrence_ty(ctx, span)? {
+        Ty::Fun(first, rest) => match rest.as_ref() {
+            Ty::Fun(second, _) => (list_elem(&first)?, list_elem(second)?),
+            result => {
+                let b = list_elem(&first)?;
+                list_elem(result)?;
+                (Ty::Error, b)
+            }
+        },
+        result => (Ty::Error, list_elem(&result)?),
+    };
+    let list = |t: &Ty| Ty::List(Box::new(t.clone()));
+    let m = ctx.fresh_var("$then_m", list(&a), span);
+    let k = ctx.fresh_var("$then_k", list(&b), span);
+    let ignored = ctx.fresh_var("$then_ignored", a.clone(), span);
+    let bind_ty = Ty::fun(list(&a), Ty::fun(Ty::fun(a, list(&b)), list(&b)));
+    let bind = core::Expr::Var(
+        Var {
+            name: Symbol::intern(">>="),
+            id: VarId::new(0),
+            ty: bind_ty,
+            checked_ty: Ty::Error,
+        },
+        span,
+    );
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let cont = core::Expr::Lam(ignored, Box::new(core::Expr::Var(k.clone(), span)), span);
+    let body = app(app(bind, core::Expr::Var(m.clone(), span)), cont);
+    Some(core::Expr::Lam(
+        m,
+        Box::new(core::Expr::Lam(k, Box::new(body), span)),
+        span,
+    ))
 }
 
 fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr> {
     if let Some(bound) = builtin_bound_literal(ctx, def_ref) {
         return Ok(bound);
+    }
+    if let Some(library_fn) = crate::list_library::lower_list_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
+    if let Some(library_fn) = crate::list_library::lower_map_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
+    if let Some(library_fn) = crate::text_library::lower_text_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
+    if let Some(library_fn) = crate::list_library::lower_set_library_fn(ctx, def_ref) {
+        return Ok(library_fn);
+    }
+    if let Some(method) = lower_user_numeric_method(ctx, def_ref) {
+        return Ok(method);
+    }
+    if let Some(then) = lower_list_then(ctx, def_ref) {
+        return Ok(then);
+    }
+    // A variable bound from a higher-rank constrained argument takes the
+    // constraints' dictionaries where it is used (`crate::rank_n`).
+    if let Some(rc) = ctx.rank_n_binder(def_ref.def_id) {
+        let var = lower_var_inner(ctx, def_ref)?;
+        return Ok(crate::rank_n::apply_dictionaries(
+            ctx,
+            &rc,
+            var,
+            def_ref.span,
+        ));
     }
     let mut expr = lower_var_inner(ctx, def_ref)?;
     // The builtin `read` is dispatched on its result type in codegen
@@ -1424,8 +2673,40 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
                 v.name = Symbol::intern(&format!("Data.ByteString.{op}"));
             }
         }
+        // The `IntMap` functions that are their `Data.Map` namesakes at `Int`
+        // keys (one runtime representation; typeck's `INTMAP_VIA_MAP`).
+        if let Some(op) = v.name.as_str().strip_prefix("Data.IntMap.") {
+            if matches!(
+                op,
+                "fromListWith"
+                    | "alter"
+                    | "foldrWithKey"
+                    | "unions"
+                    | "notMember"
+                    | "filterWithKey"
+                    | "mapMaybe"
+                    | "mapMaybeWithKey"
+                    | "toDescList"
+                    | "intersectionWith"
+                    | "unionWithKey"
+                    | "differenceWith"
+            ) {
+                v.name = Symbol::intern(&format!("Data.Map.{op}"));
+            }
+        }
         if v.name.as_str() == "Data.ByteString.map" {
             return Ok(bytestring_map(ctx, def_ref.span));
+        }
+        if matches!(
+            v.name.as_str(),
+            "Data.ByteString.uncons" | "Data.ByteString.unsnoc"
+        ) {
+            let unsnoc = v.name.as_str().ends_with("unsnoc");
+            return Ok(crate::list_library::lower_bytestring_uncons(
+                ctx,
+                def_ref.span,
+                unsnoc,
+            ));
         }
         // As a value (`mapM_ BC.putStrLn xs`, `BC.putStrLn . f`) the action
         // builtin has no wrapper; under a lambda the call is saturated.
@@ -1461,11 +2742,7 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
         };
         if range_arity > 0 && matches!(v.ty, Ty::Error) {
             if let Some(Ty::List(elem)) = ctx.resolved_expr_ty_opt(def_ref.span) {
-                let wanted = if v.name.as_str() == "enumFromTo" {
-                    &["Double", "Float", "Integer"][..]
-                } else {
-                    &["Integer"][..]
-                };
+                let wanted = ["Double", "Float", "Integer"];
                 if matches!(elem.as_ref(), Ty::Con(c) if wanted.contains(&c.name.as_str())) {
                     let e = elem.as_ref().clone();
                     v.ty = (0..range_arity)
@@ -1530,7 +2807,9 @@ fn bytestring_class_op(ctx: &mut LowerContext, name: &str, span: Span) -> Option
     let Ty::Fun(operand, result) = &resolved else {
         return None;
     };
-    if !matches!(operand.as_ref(), Ty::Con(c) if c.name.as_str() == "ByteString") {
+    // A ShortByteString is a strict ByteString at run time, and shows the same.
+    if !matches!(operand.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "ByteString" | "ShortByteString"))
+    {
         return None;
     }
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
@@ -1609,6 +2888,8 @@ fn char8_is_strict_primitive(op: &str) -> bool {
             | "putStr"
             | "putStrLn"
             | "map"
+            | "uncons"
+            | "unsnoc"
     )
 }
 
@@ -1686,12 +2967,9 @@ fn generic_read(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::
         Some(("Prelude" | "Text.Read" | "GHC.Read", op)) => op,
         Some(_) => return None,
     };
-    let reader = match bare {
-        "read" => "$read_generic",
-        "readMaybe" => "$readMaybe_generic",
-        "reads" => "$reads_generic",
-        _ => return None,
-    };
+    if !matches!(bare, "read" | "readMaybe" | "reads") {
+        return None;
+    }
     let Ty::Fun(_, result) = ctx.resolved_expr_ty_opt(span)? else {
         return None;
     };
@@ -1707,12 +2985,132 @@ fn generic_read(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::
         },
         _ => return None,
     };
+    if let Some(e) = read_via_hand_written(ctx, bare, &target, span) {
+        return Some(e);
+    }
+    generic_read_at(ctx, bare, &target, span, false)
+}
+
+/// `read`, `readMaybe` or `reads` at a type whose `Read` instance is written
+/// by hand, through its `readsPrec` as in base: `reads = readsPrec 0`, and
+/// `read`/`readMaybe` take the first parse whose remainder is only white
+/// space (`lex` of it gives `""`). `None` for any other type.
+fn read_via_hand_written(
+    ctx: &mut LowerContext,
+    bare: &str,
+    target: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if matches!(target, Ty::Var(_) | Ty::Error) {
+        return None;
+    }
+    let read_class = Symbol::intern("Read");
+    let reads_prec = Symbol::intern("readsPrec");
+    let hand_written = ctx
+        .class_registry()
+        .resolve_instance(read_class, target)
+        .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
+        .and_then(|id| ctx.lookup_var(id))
+        .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
+    if !hand_written {
+        return None;
+    }
+    let method = ctx.resolve_method_at_concrete_type(reads_prec, read_class, target, span)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let b = |n: &str| nullary_var(n, span);
+    let reads = app(method, core::Expr::Lit(Literal::Int(0), Ty::Error, span));
+    if bare == "reads" {
+        return Some(reads);
+    }
+    let s = ctx.fresh_var("$read_s", Ty::Error, span);
+    let q = ctx.fresh_var("$read_q", Ty::Error, span);
+    let x = ctx.fresh_var("$read_x", Ty::Error, span);
+    let t = ctx.fresh_var("$read_t", Ty::Error, span);
+    let ignored = ctx.fresh_var("$read_end", Ty::Error, span);
+    let results = ctx.fresh_var("$read_results", Ty::Error, span);
+    let pair_con = core::DataCon {
+        name: Symbol::intern("(,)"),
+        ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let empty = core::Expr::Lit(Literal::String(Symbol::intern("")), Ty::Error, span);
+    // concatMap (\q -> case q of (x, t) -> map (\_ -> x) (lexExpect "" t))
+    let complete = core::Expr::Lam(
+        q.clone(),
+        Box::new(core::Expr::Case(
+            Box::new(var(&q)),
+            vec![core::Alt {
+                con: core::AltCon::DataCon(pair_con),
+                binders: vec![x.clone(), t.clone()],
+                rhs: app(
+                    app(b("map"), core::Expr::Lam(ignored, Box::new(var(&x)), span)),
+                    app(app(b("$lex_expect"), empty), var(&t)),
+                ),
+            }],
+            Ty::Error,
+            span,
+        )),
+        span,
+    );
+    let found = app(app(b("concatMap"), complete), app(reads, var(&s)));
+    let first = app(b("head"), var(&results));
+    let body = match bare {
+        "readMaybe" => make_if_expr(
+            app(b("null"), var(&results)),
+            b("Nothing"),
+            app(b("Just"), first),
+            span,
+        ),
+        _ => make_if_expr(
+            app(b("null"), var(&results)),
+            make_error_expr("Prelude.read: no parse", span),
+            first,
+            span,
+        ),
+    };
+    Some(core::Expr::Lam(
+        s,
+        Box::new(core::Expr::Let(
+            Box::new(Bind::NonRec(results, Box::new(found))),
+            Box::new(body),
+            span,
+        )),
+        span,
+    ))
+}
+
+/// [`generic_read`] at a given `target` type: `bare` is `read`, `readMaybe`
+/// or `reads`. With `scalars`, `Int`/`Double`/`Float` use the generic reader
+/// too (it accepts `(-4)`, which the builtin `reads` does not).
+fn generic_read_at(
+    ctx: &mut LowerContext,
+    bare: &str,
+    target: &Ty,
+    span: Span,
+    scalars: bool,
+) -> Option<core::Expr> {
+    let reader = match bare {
+        "read" => "$read_generic",
+        "readMaybe" => "$readMaybe_generic",
+        "reads" => "$reads_generic",
+        _ => return None,
+    };
+    let target = target.clone();
     if has_type_variables(&target) {
         return None;
     }
     let scalar =
         |t: &Ty| matches!(t, Ty::Con(c) if matches!(c.name.as_str(), "Int" | "Double" | "Float"));
-    if scalar(&target) || (bare == "read" && matches!(&target, Ty::List(e) if scalar(e))) {
+    // What codegen's builtins read themselves: `read` at the scalars and
+    // lists of them, `readMaybe`/`reads` only at `Int` (they parsed every
+    // target as an `Int`: `readMaybe "3.5" :: Maybe Double` was `Nothing`).
+    let builtin_reads = match bare {
+        "read" => scalar(&target) || matches!(&target, Ty::List(e) if scalar(e)),
+        _ => matches!(&target, Ty::Con(c) if c.name.as_str() == "Int"),
+    };
+    if !scalars && builtin_reads {
         return None;
     }
     let description = crate::read_desc::read_description(&ctx.read_shapes, &target)?;
@@ -1759,6 +3157,43 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         }
     }
 
+    // `<>` at `Maybe t`, before class-method dispatch picks the builtin
+    // instance, which has no element instance to call.
+    if matches!(var_name.map(|n| n.as_str()), Some("<>" | "mappend")) {
+        if let Some(e) = lower_maybe_semigroup(ctx, def_ref.span) {
+            return Ok(e);
+        }
+    }
+    // `mempty` at `Maybe t` is `Nothing`.
+    if var_name.is_some_and(|n| n.as_str().rsplit('.').next() == Some("mempty")) {
+        if let Some(Ty::App(head, _)) = ctx.resolved_expr_ty_opt(def_ref.span) {
+            if matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe") {
+                return Ok(nullary_var("Nothing", def_ref.span));
+            }
+        }
+    }
+    if var_name.is_some_and(|n| n.as_str().rsplit('.').next() == Some("mconcat")) {
+        if let Some(e) = lower_maybe_mconcat(ctx, def_ref.span) {
+            return Ok(e);
+        }
+    }
+
+    // The function instances of Applicative/Monad (`(->) r`).
+    if let Some(bare) = var_name.map(|n| n.as_str().rsplit('.').next().unwrap_or("")) {
+        if matches!(
+            bare,
+            "pure" | "return" | "fmap" | "<$>" | "<*>" | ">>=" | "*>" | "<*" | ">>"
+        ) && !ctx.is_local_value_def(def_ref.def_id)
+            && !ctx.is_local_binder(def_ref.def_id)
+            && ctx.lookup_scheme(def_ref.def_id).is_none()
+        {
+            let bare = bare.to_string();
+            if let Some(e) = lower_function_monad_method(ctx, &bare, def_ref.span) {
+                return Ok(e);
+            }
+        }
+    }
+
     if let Some(e) = try_lower_bare_sequence(ctx, def_ref)? {
         return Ok(e);
     }
@@ -1797,8 +3232,78 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         if let Some(e) = lower_monad_plus_builtin(ctx, name, def_ref.span) {
             return Ok(e);
         }
-        if !ctx.is_local_value_def(def_ref.def_id) {
+        // A builtin only: neither a top-level definition of this module nor a
+        // local binder (`where shift c = …` in a Caesar cipher was lowered
+        // as Data.Bits' `shift`).
+        if !ctx.is_local_value_def(def_ref.def_id) && !ctx.is_local_binder(def_ref.def_id) {
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
+                return Ok(e);
+            }
+            if ctx.show_targs.is_some() {
+                if let Some(e) = lower_show_value_with_targs(ctx, name, def_ref.span) {
+                    return Ok(e);
+                }
+            }
+            if let Some(e) = lower_show_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_num_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_fractional_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_integral_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_power_at_user_num(ctx, def_ref) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_eq_ord_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_show_combinator(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            // Only the builtins: a library's own `lex` (Text.Read.Lex's,
+            // a `ReadP Lexeme`) is an ordinary definition.
+            if let Some(e) = lower_read_at_type_var(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_read_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_generic_list_fn(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_typeable_cast(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_from_exception_via_dict(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_bits_user_instance(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_bits_builtin(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_sconcat_stimes(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_mappend_default(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_mconcat_via_dict(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_ordering_monoid(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_instance_some_many(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_foreign_builtin(ctx, name, def_ref.span) {
                 return Ok(e);
             }
         }
@@ -1813,7 +3318,13 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         // parsec writes `instance Applicative (ParsecT s u m) where (<*>) = ap`.
         // codegen has no implementation and emits `stub: ap not implemented`,
         // which is where `readMarkdown` stopped once its parsers ran at all.
-        if name.as_str() == "ap" {
+        // `ap` at the list monad.
+        if is_control_monad_ap(name)
+            && matches!(ctx.resolved_expr_ty_opt(def_ref.span), Some(Ty::Fun(a, _)) if is_list_ty(&a))
+        {
+            return Ok(list_ap_lambda(ctx, def_ref.span));
+        }
+        if is_control_monad_ap(name) {
             // The occurrence type when typeck recorded one, else the instance
             // being defined — `(<*>) = ap` is a bare Var with no type of its
             // own, and it is exactly the case that matters.
@@ -1873,11 +3384,50 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 }
             }
         }
+        // The builtin (no scheme of its own), not a program's `maximum`.
+        // Eager mode's derived `Ord` dictionaries have no `max`/`min` slot.
+        if io_closure_mode()
+            && !ctx.is_local_value_def(def_ref.def_id)
+            && !ctx.is_local_binder(def_ref.def_id)
+            && ctx.lookup_scheme(def_ref.def_id).is_none()
+        {
+            let bare = name.as_str().rsplit('.').next().unwrap_or("");
+            if matches!(bare, "maximum" | "minimum" | "sort") {
+                if let Some(e) = lower_ord_list_via_dict(ctx, bare, def_ref.span) {
+                    return Ok(e);
+                }
+            }
+            if matches!(
+                bare,
+                "nub"
+                    | "group"
+                    | "delete"
+                    | "union"
+                    | "intersect"
+                    | "elem"
+                    | "notElem"
+                    | "elemIndex"
+            ) {
+                if let Some(e) = lower_eq_list_via_dict(ctx, bare, def_ref.span) {
+                    return Ok(e);
+                }
+            }
+        }
         if matches!(
             name.as_str(),
             "foldMap" | "F.foldMap" | "Data.Foldable.foldMap"
         ) {
             if let Some(lam) = lower_fold_map_via_monoid(ctx, def_ref.span) {
+                return Ok(lam);
+            }
+        }
+        // The builtin `fold`, or the builtin table's stub of it (named by its
+        // module), not a program's own function of that name.
+        if name.as_str() == "Data.Foldable.fold"
+            || (name.as_str() == "fold"
+                && bhc_index::Idx::index(def_ref.def_id) < crate::BUILTIN_DEF_LIMIT)
+        {
+            if let Some(lam) = lower_fold_via_monoid(ctx, def_ref.span) {
                 return Ok(lam);
             }
         }
@@ -1920,46 +3470,13 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 }
             }
         }
-        // `mappend`/`<>` at Ordering (parsec's `compareErrorPos x y =
-        // Mon.mappend (compare …) (compare …)`): Ordering has no Semigroup
-        // instance registered anywhere, so the occurrence stubbed at runtime.
-        // Synthesize the Ordering semigroup: `\x y -> case x of EQ -> y;
-        // _ -> x`.
+        if let Some(e) = lower_foldable_consumer_value(ctx, name, def_ref)? {
+            return Ok(e);
+        }
+        // `<>` at `Ordering` or at a function into it.
         if matches!(name.as_str(), "mappend" | "<>") {
-            let is_ordering = |t: &Ty| matches!(t, Ty::Con(tc) if tc.name.as_str() == "Ordering");
-            if let Some(Ty::Fun(a, r)) = ctx.resolved_expr_ty_opt(def_ref.span) {
-                if let Ty::Fun(b, res) = r.as_ref() {
-                    if is_ordering(&a) && is_ordering(b) && is_ordering(res) {
-                        let span = def_ref.span;
-                        let x = ctx.fresh_var("$ord_x", Ty::Error, span);
-                        let y = ctx.fresh_var("$ord_y", Ty::Error, span);
-                        let eq_con = DataCon {
-                            name: Symbol::intern("EQ"),
-                            ty_con: TyCon::new(Symbol::intern("Ordering"), Kind::Star),
-                            tag: 1,
-                            arity: 0,
-                        };
-                        let case = core::Expr::Case(
-                            Box::new(core::Expr::Var(x.clone(), span)),
-                            vec![
-                                Alt {
-                                    con: AltCon::DataCon(eq_con),
-                                    binders: vec![],
-                                    rhs: core::Expr::Var(y.clone(), span),
-                                },
-                                Alt {
-                                    con: AltCon::Default,
-                                    binders: vec![],
-                                    rhs: core::Expr::Var(x.clone(), span),
-                                },
-                            ],
-                            Ty::Error,
-                            span,
-                        );
-                        let inner = core::Expr::Lam(y, Box::new(case), span);
-                        return Ok(core::Expr::Lam(x, Box::new(inner), span));
-                    }
-                }
+            if let Some(e) = lower_ordering_semigroup(ctx, def_ref.span) {
+                return Ok(e);
             }
         }
         // A QUALIFIED reference to a monad-family operator inside an instance
@@ -2037,7 +3554,20 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             // Monoid (Future s a)`: the alias is `<>` at `Future s a`. The
             // in-scope `Semigroup` dictionary is the ELEMENT's, and taking it
             // ran Inlines' `<>` on two Futures.
-            if ctx.is_instance_alias(def_ref.span) {
+            // Not when the aliased method is at the instance CONTEXT's type
+            // variable: `pretty = prettyList` in `instance Pretty a => Pretty
+            // [a]` is the element's `prettyList` (from the `Pretty a`
+            // dictionary), at `a`, not at `[a]`; taken at the instance it
+            // called itself on the wrong type.
+            let at_context_var = ctx.current_instance_type().is_some_and(has_concrete_head)
+                && ctx
+                    .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
+                    .is_some_and(|params| {
+                        params
+                            .first()
+                            .is_some_and(|p| matches!(ctx.to_signature_vars_pub(p), Ty::Var(_)))
+                    });
+            if ctx.is_instance_alias(def_ref.span) && !at_context_var {
                 // Only through an instance the program declares: `sh = show`
                 // in `instance Sh Bool` has no `Show Bool` instance to
                 // resolve, and constructing one built a bogus dictionary
@@ -2060,8 +3590,24 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             }
             // This is a class method - we need to select it from a dictionary
             // Look for an in-scope dictionary for this class
-            let dict_matches = in_scope_dict_matches(ctx, class_name, def_ref.span);
-            if let Some(dict_var) = ctx.lookup_dict(class_name).filter(|_| dict_matches) {
+            // A dictionary registered for exactly the occurrence's type
+            // variables is its, whatever the most recent dictionary is:
+            // `in_scope_dict_matches` looks only at that one, so in
+            // `instance (SumSize a, SumSize b) => SumSize (a :+: b)` (binary)
+            // `sumSize :: Tagged a Word64` took `b`'s.
+            let exact =
+                ctx.lookup_dict_exact_at_occurrence(class_name, def_ref.def_id, def_ref.span);
+            let dict_matches =
+                exact.is_some() || in_scope_dict_matches(ctx, class_name, def_ref.span);
+            // `Num` methods at a type variable were selected already
+            // (`lower_num_at_type_var`, by the occurrence's exact variable);
+            // one that was not is at a machine number, not the dictionary
+            // in scope (`n - 1` at `Int` inside `power :: Num a => …`).
+            let num_method = bhc_types::numeric_class_dict_passed(class_name.as_str());
+            let occurrence_dict = exact
+                .or_else(|| ctx.lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span))
+                .filter(|_| dict_matches && !num_method);
+            if let Some(dict_var) = occurrence_dict.as_ref() {
                 // Select the method from the dictionary. `<$>` is `fmap`: the
                 // Functor dictionary has no slot under the operator's name, so
                 // `Con <$> action` in an instance method with its own
@@ -2074,6 +3620,29 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 };
                 if let Some(method_expr) =
                     ctx.select_method_from_dict(dict_var, class_name, slot, def_ref.span)
+                {
+                    return Ok(method_expr);
+                }
+            } else if !ctx.is_user_class(class_name)
+                // `Eq`/`Ord` only where their dictionaries are evidence
+                // (closure IO model); the eager model's builtin `Eq`
+                // dictionary held an untyped `==` that answered False.
+                && (class_name.as_str() == "Show"
+                    || (io_closure_mode() && matches!(class_name.as_str(), "Eq" | "Ord")))
+                && ctx.current_default_class().is_some()
+                && ctx.lookup_dict(class_name).is_none()
+                && matches!(
+                    ctx.resolved_expr_ty_opt(def_ref.span),
+                    Some(Ty::Fun(ref a, _)) if matches!(a.as_ref(), Ty::Var(_))
+                )
+            {
+                // A class's default method using a builtin superclass at the
+                // class's own type (`class Show a => C a where r = show`):
+                // the method comes out of the class dictionary's superclass
+                // slot. The bare builtin had no type to show at and printed
+                // an address.
+                if let Some(method_expr) =
+                    ctx.select_method_via_superclass(class_name, name, def_ref.span)
                 {
                     return Ok(method_expr);
                 }
@@ -2133,6 +3702,35 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                         def_ref.span,
                     ) {
                         return Ok(method_expr);
+                    }
+                }
+                // The dictionary for the occurrence's own type first, direct
+                // or through a superclass of a holder about that type: with
+                // `(GSum a, GSum b)` in scope, `sumSize :: Tagged a` is `a`'s
+                // superclass, which the untyped hop below cannot tell from
+                // `b`'s.
+                if let Some([want]) = ctx
+                    .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
+                    .as_deref()
+                {
+                    let want = ctx.to_signature_vars_pub(want);
+                    if matches!(want, Ty::Var(_)) {
+                        if let Some(dict) = ctx.dict_known_for_var(class_name, &want, def_ref.span)
+                        {
+                            let dict_var = ctx.fresh_var("$dict_for", Ty::Error, def_ref.span);
+                            if let Some(sel) = ctx.select_method_from_dict(
+                                &dict_var,
+                                class_name,
+                                name,
+                                def_ref.span,
+                            ) {
+                                return Ok(core::Expr::Let(
+                                    Box::new(Bind::NonRec(dict_var, Box::new(dict))),
+                                    Box::new(sel),
+                                    def_ref.span,
+                                ));
+                            }
+                        }
                     }
                 }
                 // No direct dict in scope — try superclass extraction.
@@ -2766,17 +4364,27 @@ fn try_infer_arg_type(ctx: &LowerContext, expr: &hir::Expr) -> Option<Ty> {
                     // Try to determine the result type using the constructor's type
                     // signature. If the type checker has the constructor's type, use it.
                     let con_ty = ctx.lookup_type(def_ref.def_id);
+                    // Typeck's recorded type for this application, when it
+                    // is fully concrete.
+                    let resolved = ctx
+                        .resolved_expr_ty_opt(*app_span)
+                        .filter(|ty| !has_type_variables(ty) && !matches!(ty, Ty::Error));
                     if let Some(result_ty) =
                         extract_constructor_result_type(&con_ty, &con_args, ctx)
                     {
+                        // The constructor's result with its variables still
+                        // open (`Box t` for an imported `Box True`) loses to
+                        // the application's resolved type: a dictionary built
+                        // at `Box t` had no `Show t` (BHC-BRIEF-0011).
+                        if has_type_variables(&result_ty) {
+                            if let Some(ty) = resolved {
+                                return Some(ty);
+                            }
+                        }
                         return Some(result_ty);
                     }
-                    // Typeck's recorded type for this application, when it
-                    // is fully concrete.
-                    if let Some(ty) = ctx.resolved_expr_ty_opt(*app_span) {
-                        if !has_type_variables(&ty) && !matches!(ty, Ty::Error) {
-                            return Some(ty);
-                        }
+                    if let Some(ty) = resolved {
+                        return Some(ty);
                     }
                     // A bare head is only the type of a constructor whose type
                     // takes no arguments. For `Many [1] :: Many Int` it bound
@@ -2940,6 +4548,13 @@ fn peel_app_chain(expr: &hir::Expr) -> Option<(&DefRef, Vec<&hir::Expr>)> {
 /// inferred concrete type, recording type-variable bindings in `subst`.
 /// Only the first binding for each variable is kept.
 pub(crate) fn match_ty(param: &Ty, concrete: &Ty, subst: &mut bhc_types::Subst) {
+    // A type family application (`Rep a x` in `to :: Rep a x -> a`) matches
+    // nothing structurally: the occurrence has it reduced to the
+    // representation, and descending bound `a` to the inner sum
+    // (BHC-BRIEF-0010). The family's argument is read off elsewhere.
+    if is_generic_family_app(param) {
+        return;
+    }
     match (param, concrete) {
         (Ty::Var(tv), c) => {
             // Concrete wins over an earlier var-to-var binding: typeck can
@@ -3525,9 +5140,20 @@ pub(crate) fn propagate_expected_ty(
     }
     // The walk is bounded: a deeply nested spine gains nothing from more
     // levels, and the hint only ever refines what typeck already recorded.
-    if depth > 6 || ty_has_error(expected) {
+    if depth > 6 || matches!(expected, Ty::Error) {
         return;
     }
+    // An error inside the type (`STM ERR`, an argument position typeck left
+    // unsolved) says nothing about that part, but the rest still holds: the
+    // monad of `atomically`'s argument is STM whatever it carries. Refusing
+    // the whole type left `return` deep in a `do` block at IO (#175).
+    let erased;
+    let expected = if ty_has_error(expected) {
+        erased = erase_error_parts(expected);
+        &erased
+    } else {
+        expected
+    };
     match expr {
         Expr::Var(def_ref) => {
             ctx.record_expected_ty(def_ref.span, expected.clone());
@@ -3631,6 +5257,27 @@ pub(crate) fn propagate_expected_ty(
             propagate_spine(ctx, head, &args, expected, depth);
         }
         _ => {}
+    }
+}
+
+/// `ty` with each error part replaced by an unknown type variable, from the
+/// range `monadic_operand_tys` uses for "some type" (never one typeck or
+/// lowering allocates).
+fn erase_error_parts(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Error => Ty::Var(bhc_types::TyVar::new_star(0xFFE0_0010)),
+        Ty::App(f, a) => Ty::App(
+            Box::new(erase_error_parts(f)),
+            Box::new(erase_error_parts(a)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(erase_error_parts(a)),
+            Box::new(erase_error_parts(r)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(erase_error_parts(e))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(erase_error_parts).collect()),
+        Ty::Forall(vs, body) => Ty::Forall(vs.clone(), Box::new(erase_error_parts(body))),
+        other => other.clone(),
     }
 }
 
@@ -4095,10 +5742,40 @@ fn resolve_constrained_fn_dicts(
         let occ_ty = crate::context::canonical_list_spelling(&ctx.expand_type_aliases(&occ_ty));
         match_ty(&scheme_ty, &occ_ty, &mut subst);
     }
+    // A `Num`-constrained variable the occurrence binds to the enclosing
+    // signature's own (rigid) variable stays there: an argument's type does
+    // not override it. `sumP :: Num a => [a] -> a; sumP = go 0` with a
+    // generalized local `go` had `go`'s variable bound to `a`, then to the
+    // literal `0`'s `Int`, and `go` was handed `Int`'s dictionary.
+    let pinned: Vec<(bhc_types::TyVar, Ty)> = if crate::dictionary::num_dicts_enabled() {
+        user_constraints
+            .iter()
+            .filter(|c| bhc_types::numeric_class_dict_passed(c.class.as_str()))
+            .filter_map(|c| match c.args.first() {
+                Some(Ty::Var(x)) => match subst.get(x) {
+                    Some(Ty::Var(w))
+                        if matches!(
+                            ctx.to_signature_vars_pub(&Ty::Var(w.clone())),
+                            Ty::Var(s) if s.id != w.id
+                        ) =>
+                    {
+                        Some((x.clone(), Ty::Var(w.clone())))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (p, arg) in param_tys.iter().zip(args.iter()) {
         if let Some(at) = try_infer_arg_type(ctx, arg) {
             match_ty(p, &at, &mut subst);
         }
+    }
+    for (x, w) in pinned {
+        subst.insert(&x, w);
     }
     // Arguments alone may not pin the constrained variables — inside a
     // top-level CAF (`p1 = choice [char 'y', char 'x'] :: Parser Char`) no
@@ -4192,8 +5869,37 @@ fn resolve_constrained_fn_dicts(
                 let mut hint = bhc_types::Subst::new();
                 match_ty(&occ_result, result_of(&expected), &mut hint);
                 for v in occ_result.free_vars() {
+                    // With dictionary-passed `Num` (BHC-BRIEF-0011), the
+                    // enclosing signature's own (rigid) variable under a
+                    // `Num` constraint is not instantiated by a hint: `sq x`
+                    // in `sumSq :: Num a => [a] -> a` recorded a defaulted
+                    // `Int -> Int`, and its `Num a` dictionary was then `Num
+                    // Int`'s. Only there: for every class, the hint is what
+                    // picks a monad's dictionary under `lift`, and pandoc's
+                    // writers got the wrong `StateT` one.
+                    let rigid = crate::dictionary::num_dicts_enabled()
+                        && user_constraints.iter().any(|c| {
+                            // The constraint names the scheme's variable;
+                            // the occurrence's own is its image in `subst`.
+                            bhc_types::numeric_class_dict_passed(c.class.as_str())
+                                && c.args.iter().any(|a| match a {
+                                    Ty::Var(x) => {
+                                        x.id == v.id
+                                            || matches!(
+                                                subst.get(x),
+                                                Some(Ty::Var(w)) if w.id == v.id
+                                            )
+                                    }
+                                    _ => false,
+                                })
+                        })
+                        && matches!(
+                            ctx.to_signature_vars_pub(&Ty::Var(v.clone())),
+                            Ty::Var(w) if w.id != v.id
+                        );
                     match hint.get(&v) {
                         Some(Ty::Var(w)) if w.id == v.id => {}
+                        Some(_) if rigid => {}
                         Some(t) if !subst.contains(&v) => subst.insert(&v, t.clone()),
                         _ => {}
                     }
@@ -4403,6 +6109,18 @@ fn lower_constrained_fn_value(
     // `Parsec` synonym on both sides so a `ParsecT` scheme aligns with a
     // `Parsec` expected type (see `normalize_parsec`).
     let mut subst = bhc_types::Subst::new();
+    // The occurrence's own resolved type first: the expected type can leave
+    // the constrained variable open (a monadic operand is expected at
+    // `m Error`), and `lexP >> (readPrec :: ReadPrec Bool)` then built its
+    // `Read` dictionary at no type.
+    if let Some(occ_ty) = ctx.resolved_expr_ty_opt(def_ref.span) {
+        let occ_ty = crate::context::canonical_list_spelling(&ctx.expand_type_aliases(&occ_ty));
+        match_ty(
+            &normalize_parsec(&scheme_ty),
+            &normalize_parsec(&occ_ty),
+            &mut subst,
+        );
+    }
     match_ty(
         &normalize_parsec(&scheme_ty),
         &normalize_parsec(expected_ty),
@@ -4433,8 +6151,13 @@ fn resolve_user_dicts(
     span: Span,
 ) -> Option<Vec<core::Expr>> {
     let mut dicts = Vec::with_capacity(user_constraints.len());
+    // What completing one constraint learns (`Stream s m t` fixes `t` by its
+    // functional dependency) applies to the later ones: `Show t` in parsec's
+    // `eof :: (Stream s m t, Show t) => …` is then `Show Char`.
+    let mut subst = subst.clone();
     for c in user_constraints {
         let mut concrete_args: Vec<Ty> = c.args.iter().map(|t| subst.apply(t)).collect();
+        let before = concrete_args.clone();
         // A constraint with NOTHING pinned can still be satisfied by a
         // dictionary in scope for that very variable. pandoc's `anyChar ::
         // (Monad m, Stream s m Char, UpdateSourcePos s Char) => …` used inside
@@ -4517,8 +6240,17 @@ fn resolve_user_dicts(
                             _ => None,
                         }
                     });
-            // Leave it to other paths (bare lowering) if still not concrete.
-            concrete_args = completed?;
+            // Leave it to other paths (bare lowering) if still not concrete;
+            // a Show dictionary resolves at an open type too (its fallback,
+            // BHC-BRIEF-0011), so it never blocks the others.
+            match completed {
+                Some(args) => concrete_args = args,
+                None if crate::dictionary::is_desc_dict_class(c.class.as_str()) => {}
+                None => return None,
+            }
+            for (b, a) in before.iter().zip(&concrete_args) {
+                match_ty(b, a, &mut subst);
+            }
         }
         let concrete = Constraint::new_multi(c.class, concrete_args, span);
         let dict = ctx.resolve_dictionary(&concrete, span)?;
@@ -5505,12 +7237,16 @@ fn lower_user_traversal(
     if !io_closure_mode() {
         return Ok(None);
     }
+    // A point-free `label = traverse f` arrives without its container (it
+    // is eta-expanded only after lowering); the container becomes a lambda
+    // parameter. Left to the builtin, the `Tree` was walked as a list.
     let (fn_pos, cont_pos) = match (name.as_str(), args.len()) {
-        ("traverse" | "mapM", 2) => (Some(0), 1),
+        ("traverse" | "mapM", 1 | 2) => (Some(0), 1),
         ("for" | "forM", 2) => (Some(1), 0),
-        ("sequenceA" | "sequence", 1) => (None, 0),
+        ("sequenceA" | "sequence", 0 | 1) => (None, 0),
         _ => return Ok(None),
     };
+    let missing_container = args.len() == cont_pos;
     let container_ty = call_arg_ty(ctx, head_ref, args, cont_pos);
     let Some(Ty::App(con_ty, _)) = container_ty else {
         return Ok(None);
@@ -5562,8 +7298,16 @@ fn lower_user_traversal(
             core::Expr::Lam(v.clone(), Box::new(core::Expr::Var(v, span)), span)
         }
     };
-    let cont = lower_expr(ctx, args[cont_pos])?;
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    if missing_container {
+        let c = ctx.fresh_var("$trav_c", Ty::App(con_ty, Box::new(Ty::Error)), span);
+        let call = app(
+            app(app(core::Expr::Var(method, span), dict), func),
+            core::Expr::Var(c.clone(), span),
+        );
+        return Ok(Some(core::Expr::Lam(c, Box::new(call), span)));
+    }
+    let cont = lower_expr(ctx, args[cont_pos])?;
     Ok(Some(app(
         app(app(core::Expr::Var(method, span), dict), func),
         cont,
@@ -5600,19 +7344,104 @@ fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
     ))
 }
 
+/// The `foldMap` of the `Foldable` instance at `con_ty`, if it has one.
+fn user_fold_map_method(ctx: &LowerContext, con_ty: &Ty) -> Option<core::Var> {
+    let fold_map = Symbol::intern("foldMap");
+    ctx.class_registry()
+        .resolve_instance(Symbol::intern("Foldable"), con_ty)
+        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
+        .and_then(|id| ctx.lookup_var(id).cloned())
+}
+
+/// The `Monoid` dictionary a user `foldMap` is called with, at `monoid_ty`.
+fn fold_map_monoid_dict(
+    ctx: &mut LowerContext,
+    monoid_ty: &Ty,
+    head_span: Span,
+    span: Span,
+) -> Option<core::Expr> {
+    let monoid = Symbol::intern("Monoid");
+    let dict = match monoid_ty {
+        Ty::Var(_) => ctx
+            .dict_known_for_var(monoid, monoid_ty, head_span)
+            .or_else(|| ctx.dict_in_scope_or_via_superclass(monoid, head_span)),
+        _ => ctx.resolve_dictionary(
+            &bhc_types::Constraint::new(monoid, monoid_ty.clone(), span),
+            span,
+        ),
+    };
+    dict.or_else(|| list_monoid_dict(monoid_ty, span))
+}
+
+/// `foldMap g` without its container, at a type whose hand-written instance
+/// defines `foldMap`: `\c -> foldMap@T dict g c`. Rose trees write
+/// `foldMap f (Rose a rs) = f a <> foldMap (foldMap f) rs`; the inner
+/// `foldMap f` went to the list builtin, which walked each `Rose` as a cons
+/// cell and kept only the root. Under either IO model.
+fn try_lower_user_fold_map_partial(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    g: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let Expr::Var(head_ref) = f else {
+        return Ok(None);
+    };
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
+    let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    if !matches!(
+        name.as_str(),
+        "foldMap" | "Data.Foldable.foldMap" | "Prelude.foldMap"
+    ) {
+        return Ok(None);
+    }
+    let Some(Ty::Fun(container_ty, monoid_ty)) = ctx.resolved_expr_ty_opt(span) else {
+        return Ok(None);
+    };
+    let con_ty = match container_ty.as_ref() {
+        Ty::App(con_ty, _) if applied_head_name(con_ty).is_some() => con_ty.as_ref().clone(),
+        _ => return Ok(None),
+    };
+    if matches!(
+        applied_head_name(&con_ty)
+            .map(|n| n.as_str().to_string())
+            .as_deref(),
+        Some("[]" | "List" | "Maybe")
+    ) || !defines_fold_map(ctx, &con_ty)
+    {
+        return Ok(None);
+    }
+    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
+        return Ok(None);
+    };
+    let Some(dict) = fold_map_monoid_dict(ctx, &monoid_ty, head_ref.span, span) else {
+        return Ok(None);
+    };
+    let g = lower_expr(ctx, g)?;
+    let c = ctx.fresh_var("$fold_map_c", container_ty.as_ref().clone(), span);
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let call = app(
+        app(app(core::Expr::Var(method, span), dict), g),
+        core::Expr::Var(c.clone(), span),
+    );
+    Ok(Some(core::Expr::Lam(c, Box::new(call), span)))
+}
+
 /// `foldMap g c` where `c`'s type has a hand-written `Foldable` instance
 /// that defines `foldMap`: a call of that method with the `Monoid`
 /// dictionary of the result type first, as the instance method expects
 /// (#183). `None` for any other call, and when no dictionary resolves.
+/// Under either IO model: the method takes that dictionary in both.
 fn try_lower_user_fold_map(
     ctx: &mut LowerContext,
     f: &hir::Expr,
     x: &hir::Expr,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
-    if !io_closure_mode() {
-        return Ok(None);
-    }
     let Expr::App(head, g, _) = f else {
         return Ok(None);
     };
@@ -5642,13 +7471,7 @@ fn try_lower_user_fold_map(
     ) {
         return Ok(None);
     }
-    let fold_map = Symbol::intern("foldMap");
-    let Some(method) = ctx
-        .class_registry()
-        .resolve_instance(Symbol::intern("Foldable"), &con_ty)
-        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned())
-    else {
+    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
         return Ok(None);
     };
     // The monoid: the call's result type, else `g`'s result type.
@@ -5664,17 +7487,7 @@ fn try_lower_user_fold_map(
     let Some(monoid_ty) = result_ty else {
         return Ok(None);
     };
-    let monoid = Symbol::intern("Monoid");
-    let dict = match &monoid_ty {
-        Ty::Var(_) => ctx
-            .dict_known_for_var(monoid, &monoid_ty, head_ref.span)
-            .or_else(|| ctx.dict_in_scope_or_via_superclass(monoid, head_ref.span)),
-        _ => ctx.resolve_dictionary(
-            &bhc_types::Constraint::new(monoid, monoid_ty.clone(), span),
-            span,
-        ),
-    };
-    let Some(dict) = dict.or_else(|| list_monoid_dict(&monoid_ty, span)) else {
+    let Some(dict) = fold_map_monoid_dict(ctx, &monoid_ty, head_ref.span, span) else {
         return Ok(None);
     };
     let g = lower_expr(ctx, g)?;
@@ -6003,6 +7816,144 @@ fn lower_monadic_lift(
     Ok(Some(body))
 }
 
+/// A list traversal at an Applicative with no `>>=` of its own, through its
+/// `pure`, `fmap` and `<*>`:
+///
+/// ```text
+/// traverse f xs  = foldr (\x acc -> (:) <$> f x <*> acc) (pure []) xs
+/// traverse_ f xs = foldr (\x acc -> (\_ r -> r) <$> f x <*> acc) (pure ()) xs
+/// ```
+///
+/// (`sequenceA`/`sequenceA_` with `f` the identity). `None` unless the
+/// container is a list and the instance has all three methods.
+#[allow(clippy::too_many_arguments)]
+fn lower_applicative_list_traversal(
+    ctx: &mut LowerContext,
+    args: &[&hir::Expr],
+    applicative_ty: &Ty,
+    collect: bool,
+    elems: bool,
+    flipped: bool,
+    missing_list: bool,
+    head_span: Span,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    // Closure IO model only: the eager model runs an IO action as it is
+    // built, so composing them through `<*>` loses their order and output.
+    // An applicative that is still a variable takes its methods from the
+    // in-scope dictionary (a hand-written `traverse`'s `Applicative f`).
+    let at_var = matches!(applicative_ty, Ty::Var(_));
+    if !io_closure_mode() || (applied_head_name(applicative_ty).is_none() && !at_var) {
+        return Ok(None);
+    }
+    // The container: an argument, or (`traverse g` point-free, as async's
+    // `mapConcurrently f = runConcurrently . traverse (Concurrently . f)`)
+    // a lambda parameter.
+    let (f_h, list_h) = match (elems, flipped, missing_list, args) {
+        (true, _, false, [list]) => (None, Some(*list)),
+        (true, _, true, []) => (None, None),
+        (false, false, false, [f, list]) => (Some(*f), Some(*list)),
+        (false, false, true, [f]) => (Some(*f), None),
+        (false, true, false, [list, f]) => (Some(*f), Some(*list)),
+        _ => return Ok(None),
+    };
+    // A list, or a container type bhc cannot tell (a `Traversable t =>`
+    // variable, which is not dictionary-passed and is a list in practice,
+    // as for the builtin `traverse`).
+    let list_like = |t: &Ty| match t {
+        Ty::List(_) | Ty::Var(_) => true,
+        Ty::App(f, _) => matches!(
+            applied_head_name(f)
+                .map(|n| n.as_str().to_string())
+                .as_deref(),
+            None | Some("[]" | "List")
+        ),
+        _ => false,
+    };
+    if let Some(list) = list_h {
+        if !ctx
+            .resolved_expr_ty_opt(list.span())
+            .is_none_or(|t| list_like(&t))
+        {
+            return Ok(None);
+        }
+    }
+    let resolve = |ctx: &mut LowerContext, name: &str, class: &str| {
+        if at_var {
+            ctx.select_method_via_superclass(Symbol::intern(class), Symbol::intern(name), head_span)
+        } else {
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern(name),
+                Symbol::intern(class),
+                applicative_ty,
+                span,
+            )
+        }
+    };
+    let (Some(pure_e), Some(ap_e), Some(fmap_e)) = (
+        resolve(ctx, "pure", "Applicative"),
+        resolve(ctx, "<*>", "Applicative"),
+        resolve(ctx, "fmap", "Functor"),
+    ) else {
+        return Ok(None);
+    };
+    let f_core = match f_h {
+        Some(f) => Some(lower_expr(ctx, f)?),
+        None => None,
+    };
+    let missing = list_h
+        .is_none()
+        .then(|| ctx.fresh_var("$atrav_xs", Ty::Error, span));
+    let list_core = match (list_h, &missing) {
+        (Some(list), _) => lower_expr(ctx, list)?,
+        (None, Some(v)) => core::Expr::Var(v.clone(), span),
+        (None, None) => return Ok(None),
+    };
+    let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    let x = ctx.fresh_var("$atrav_x", Ty::Error, span);
+    let acc = ctx.fresh_var("$atrav_acc", Ty::Error, span);
+    let action = match f_core {
+        Some(f) => app(f, core::Expr::Var(x.clone(), span)),
+        None => core::Expr::Var(x.clone(), span),
+    };
+    let (combine, empty) = if collect {
+        (nullary_var(":", span), nullary_var("[]", span))
+    } else {
+        let ignored = ctx.fresh_var("$atrav_i", Ty::Error, span);
+        let rest = ctx.fresh_var("$atrav_r", Ty::Error, span);
+        (
+            core::Expr::Lam(
+                ignored,
+                Box::new(core::Expr::Lam(
+                    rest.clone(),
+                    Box::new(core::Expr::Var(rest, span)),
+                    span,
+                )),
+                span,
+            ),
+            nullary_var("()", span),
+        )
+    };
+    let step = core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(
+            acc.clone(),
+            Box::new(app(
+                app(ap_e, app(app(fmap_e, combine), action)),
+                core::Expr::Var(acc, span),
+            )),
+            span,
+        )),
+        span,
+    );
+    let foldr = nullary_var("foldr", span);
+    let traversal = app(app(app(foldr, step), app(pure_e, empty)), list_core);
+    Ok(Some(match missing {
+        Some(v) => core::Expr::Lam(v, Box::new(traversal), span),
+        None => traversal,
+    }))
+}
+
 /// `\mf mx -> mf >>= \g -> mx >>= \v -> pure (g v)` at `monad_ty`: `ap` used
 /// as a value, which is how parsec defines `<*>` for `ParsecT`.
 fn lower_ap_lambda(ctx: &mut LowerContext, monad_ty: &Ty, span: Span) -> Option<core::Expr> {
@@ -6160,6 +8111,48 @@ fn lower_lift_a2_lambda(ctx: &mut LowerContext, monad_ty: &Ty, span: Span) -> Op
 
 /// `ap mf mx` = `mf >>= \g -> mx >>= \v -> pure (g v)`, at a monad codegen
 /// does not run eagerly.
+/// `ap` at the list monad, from list functions alone: `\fs xs -> concatMap
+/// (\g -> map g xs) fs`.
+fn list_ap_lambda(ctx: &mut LowerContext, span: Span) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let fs = ctx.fresh_var("$ap_fs", Ty::Error, span);
+    let xs = ctx.fresh_var("$ap_xs", Ty::Error, span);
+    let g = ctx.fresh_var("$ap_g", Ty::Error, span);
+    let each = core::Expr::Lam(
+        g.clone(),
+        Box::new(app(
+            app(nullary_var("map", span), core::Expr::Var(g, span)),
+            core::Expr::Var(xs.clone(), span),
+        )),
+        span,
+    );
+    let body = app(
+        app(nullary_var("concatMap", span), each),
+        core::Expr::Var(fs.clone(), span),
+    );
+    core::Expr::Lam(
+        fs,
+        Box::new(core::Expr::Lam(xs, Box::new(body), span)),
+        span,
+    )
+}
+
+/// Whether `ty` is a list type, as `[a]` or as `[] a`.
+fn is_list_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::List(_) => true,
+        Ty::App(f, _) => {
+            matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "[]" | "List"))
+        }
+        _ => false,
+    }
+}
+
+/// `Control.Monad`'s `ap`, bare or qualified (`Monad.ap`, dlist).
+fn is_control_monad_ap(name: Symbol) -> bool {
+    matches!(name.as_str(), "ap" | "Control.Monad.ap")
+}
+
 fn lower_monadic_ap(
     ctx: &mut LowerContext,
     mf: &hir::Expr,
@@ -6248,24 +8241,39 @@ fn lower_monadic_fold_family(
     let Some(monad_ty) = traversal_monad_ty(ctx, span, head_span, args.len()) else {
         return Ok(None);
     };
-    if monad_runs_eagerly(&monad_ty) || applied_head_name(&monad_ty).is_none() {
-        return Ok(None);
-    }
-    let (Some(bind_e), Some(pure_e)) = (
-        ctx.resolve_method_at_concrete_type(
-            Symbol::intern(">>="),
-            Symbol::intern("Monad"),
-            &monad_ty,
-            span,
-        ),
-        ctx.resolve_method_at_concrete_type(
-            Symbol::intern("pure"),
-            Symbol::intern("Applicative"),
-            &monad_ty,
-            span,
-        ),
-    ) else {
-        return Ok(None);
+    // `Maybe`, `Either e` and lists through the traversals' `>>=`/`pure`:
+    // codegen's loops never stopped at a `Nothing` or branched over a list's
+    // choices (`filterM (const [True, False])`, the powerset, segfaulted).
+    let builtin_monad = matches!(
+        applied_head_name(&monad_ty).as_ref().map(|n| n.as_str()),
+        Some("Maybe" | "Either" | "[]" | "List")
+    );
+    let (bind_e, pure_e) = if builtin_monad {
+        let Some(ops) = traversal_ops(ctx, &monad_ty, span) else {
+            return Ok(None);
+        };
+        ops
+    } else {
+        if monad_runs_eagerly(&monad_ty) || applied_head_name(&monad_ty).is_none() {
+            return Ok(None);
+        }
+        let (Some(bind_e), Some(pure_e)) = (
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern(">>="),
+                Symbol::intern("Monad"),
+                &monad_ty,
+                span,
+            ),
+            ctx.resolve_method_at_concrete_type(
+                Symbol::intern("pure"),
+                Symbol::intern("Applicative"),
+                &monad_ty,
+                span,
+            ),
+        ) else {
+            return Ok(None);
+        };
+        (bind_e, pure_e)
     };
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
     let var = |v: &Var| core::Expr::Var(v.clone(), span);
@@ -6428,6 +8436,2012 @@ fn defines_fold_map(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
         .is_some_and(|(inst, _)| inst.methods.contains_key(&Symbol::intern("foldMap")))
 }
 
+/// `Read`'s precedence functions (BHC-BRIEF-0006):
+///
+/// - `lex` is the runtime lexer (`bhc_lex`).
+/// - `readParen b g` is base's: `optional r = g r ++ mandatory r`,
+///   `mandatory r = [(x, u) | ("(", s) <- lex r, (x, t) <- optional s,
+///   (")", u) <- lex t]`, then `mandatory` if `b` else `optional`. The
+///   parentheses are matched in the runtime (`bhc_lex_expect`).
+/// - `readsPrec` at the type its occurrence is used at: that type's
+///   hand-written `readsPrec`, or else `reads` at the type (builtin and
+///   derived instances), ignoring the precedence, as `reads` accepts a value
+///   in parentheses or not.
+fn lower_read_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    if !matches!(bare, "lex" | "readParen" | "readsPrec") {
+        return None;
+    }
+    // Prelude's `lex` is a `ReadS String`; a library's own `lex` of
+    // another type (Text.Read.Lex's `ReadP Lexeme`) is an ordinary
+    // definition.
+    if bare == "lex"
+        && ctx.expr_ty_opt(span).is_some_and(|t| match t {
+            Ty::Fun(_, result) => !matches!(*result, Ty::List(_) | Ty::Var(_) | Ty::Error),
+            Ty::Var(_) | Ty::Error => false,
+            _ => true,
+        })
+    {
+        return None;
+    }
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let b = |n: &str| nullary_var(n, span);
+    let string_lit = |t: &str| core::Expr::Lit(Literal::String(Symbol::intern(t)), Ty::Error, span);
+    match bare {
+        "lex" => {
+            let s = ctx.fresh_var("$lex_s", Ty::Error, span);
+            Some(lam(s.clone(), app(b("$lex"), var(&s))))
+        }
+        "readParen" => {
+            // Typed from the occurrence (`Bool -> ReadS T -> ReadS T`), so the
+            // result's type is known where it is shown.
+            let occ = ctx
+                .resolved_expr_ty_opt(span)
+                .map(|t| crate::context::canonical_list_spelling(&t))
+                .unwrap_or(Ty::Error);
+            let reads_ty = fun_result(&occ)
+                .and_then(|t| fun_arg(&t))
+                .unwrap_or(Ty::Error);
+            let string_ty = fun_arg(&reads_ty).unwrap_or(Ty::Error);
+            let bool_ty = fun_arg(&occ).unwrap_or(Ty::Error);
+            let flag = ctx.fresh_var("$rp_b", bool_ty, span);
+            let g = ctx.fresh_var("$rp_g", reads_ty.clone(), span);
+            let r0 = ctx.fresh_var("$rp_r0", string_ty, span);
+            let optional = ctx.fresh_var("$rp_optional", reads_ty.clone(), span);
+            let mandatory = ctx.fresh_var("$rp_mandatory", reads_ty.clone(), span);
+            // optional = \r -> g r ++ mandatory r
+            let r = ctx.fresh_var("$rp_r", Ty::Error, span);
+            let optional_body = lam(
+                r.clone(),
+                app(
+                    app(b("++"), app(var(&g), var(&r))),
+                    app(var(&mandatory), var(&r)),
+                ),
+            );
+            // mandatory = \r -> concatMap (\s -> concatMap (\q -> case q of
+            //   (x, t) -> map (\u -> (x, u)) (lexExpect ")" t)) (optional s))
+            //   (lexExpect "(" r)
+            let r2 = ctx.fresh_var("$rp_r", Ty::Error, span);
+            let s_v = ctx.fresh_var("$rp_s", Ty::Error, span);
+            let q = ctx.fresh_var("$rp_q", Ty::Error, span);
+            let x = ctx.fresh_var("$rp_x", Ty::Error, span);
+            let t = ctx.fresh_var("$rp_t", Ty::Error, span);
+            let u = ctx.fresh_var("$rp_u", Ty::Error, span);
+            let pair = app(app(b("(,)"), var(&x)), var(&u));
+            let close = app(app(b("$lex_expect"), string_lit(")")), var(&t));
+            let pair_con = core::DataCon {
+                name: Symbol::intern("(,)"),
+                ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+                tag: 0,
+                arity: 2,
+            };
+            let per_result = lam(
+                q.clone(),
+                core::Expr::Case(
+                    Box::new(var(&q)),
+                    vec![core::Alt {
+                        con: core::AltCon::DataCon(pair_con),
+                        binders: vec![x.clone(), t.clone()],
+                        rhs: app(app(b("map"), lam(u, pair)), close),
+                    }],
+                    Ty::Error,
+                    span,
+                ),
+            );
+            let per_open = lam(
+                s_v.clone(),
+                app(
+                    app(b("concatMap"), per_result),
+                    app(var(&optional), var(&s_v)),
+                ),
+            );
+            let open = app(app(b("$lex_expect"), string_lit("(")), var(&r2));
+            let mandatory_body = lam(r2, app(app(b("concatMap"), per_open), open));
+            let mut chosen = make_if_expr(var(&flag), var(&mandatory), var(&optional), span);
+            if let core::Expr::Case(_, _, ty, _) = &mut chosen {
+                *ty = reads_ty;
+            }
+            let body = core::Expr::Let(
+                Box::new(Bind::Rec(vec![
+                    (optional, Box::new(optional_body)),
+                    (mandatory, Box::new(mandatory_body)),
+                ])),
+                Box::new(app(chosen, var(&r0))),
+                span,
+            );
+            Some(lam(flag, lam(g, lam(r0, body))))
+        }
+        _ => {
+            // readsPrec :: Int -> String -> [(T, String)] at this occurrence.
+            let occ = ctx.resolved_expr_ty_opt(span)?;
+            let target = match fun_result(&occ).and_then(|t| fun_result(&t)) {
+                Some(Ty::List(pair)) => match *pair {
+                    Ty::Tuple(parts) if parts.len() == 2 => parts[0].clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            reads_prec_at(ctx, target, span)
+        }
+    }
+}
+
+/// `readsPrec` at the type `target`: that type's hand-written `readsPrec`,
+/// or else `reads` at the type (builtin and derived instances), ignoring the
+/// precedence, as `reads` accepts a value in parentheses or not.
+pub(crate) fn reads_prec_at(ctx: &mut LowerContext, target: Ty, span: Span) -> Option<core::Expr> {
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    let read_class = Symbol::intern("Read");
+    let reads_prec = Symbol::intern("readsPrec");
+    let hand_written = !matches!(target, Ty::Var(_) | Ty::Error)
+        && ctx
+            .class_registry()
+            .resolve_instance(read_class, &target)
+            .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
+            .and_then(|id| ctx.lookup_var(id))
+            .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
+    if hand_written {
+        return ctx.resolve_method_at_concrete_type(reads_prec, read_class, &target, span);
+    }
+    let d = ctx.fresh_var("$rp_d", Ty::Error, span);
+    let reads = match generic_read_at(ctx, "reads", &target, span, true) {
+        Some(e) => e,
+        None => {
+            // `Int`/`Double`/`Float` (and an unknown type): the builtin
+            // `reads`, typed so codegen reads that type.
+            let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+                Symbol::intern("Char"),
+                Kind::Star,
+            ))));
+            let ty = Ty::Fun(
+                Box::new(string.clone()),
+                Box::new(Ty::List(Box::new(Ty::Tuple(vec![target, string])))),
+            );
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern("reads"),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        }
+    };
+    Some(lam(d, reads))
+}
+
+/// The width in bits of a fixed-size integral type, for `Data.Bits`.
+fn fixed_int_width(ty: &Ty) -> Option<i64> {
+    let Ty::Con(c) = ty else {
+        return None;
+    };
+    match c.name.as_str() {
+        "Int" | "Word" | "Int64" | "Word64" => Some(64),
+        "Int32" | "Word32" => Some(32),
+        "Int16" | "Word16" => Some(16),
+        "Int8" | "Word8" => Some(8),
+        _ => None,
+    }
+}
+
+/// `Data.List`'s `generic*` functions over the `Int` ones, the count (or the
+/// length) converted from or to the integral type the occurrence is at.
+/// They were bound and typed but had no implementation (split's
+/// `genericSplitAt`).
+fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let (module, bare) = match name.as_str().rsplit_once('.') {
+        Some((m, b)) => (Some(m), b),
+        None => (None, name.as_str()),
+    };
+    if !module.is_none_or(|m| matches!(m, "Data.List" | "Data.OldList"))
+        || !matches!(
+            bare,
+            "genericLength"
+                | "genericTake"
+                | "genericDrop"
+                | "genericSplitAt"
+                | "genericIndex"
+                | "genericReplicate"
+        )
+    {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span);
+    // The integral type: the count's, or `genericLength`'s result.
+    let count_ty = occ.as_ref().and_then(|t| match bare {
+        "genericLength" => fun_result(t),
+        "genericIndex" => fun_result(t).and_then(|r| fun_arg(&r)),
+        _ => fun_arg(t),
+    });
+    let is_con =
+        |names: &[&str]| matches!(&count_ty, Some(Ty::Con(c)) if names.contains(&c.name.as_str()));
+    // At a type variable (`Integral i =>`) there is no conversion to call:
+    // leave the stub, whose use is a compile error, not a wrong answer.
+    let fixed = [
+        "Int", "Int8", "Int16", "Int32", "Int64", "Word", "Word8", "Word16", "Word32", "Word64",
+        "Integer",
+    ];
+    let floating_length = bare == "genericLength" && is_con(&["Double", "Float"]);
+    if !(is_con(&fixed) || floating_length) {
+        return None;
+    }
+    let (int_ty, integer_ty) = (
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star)),
+    );
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let typed = |n: &str, from: &Ty, to: &Ty| {
+        let ty = Ty::fun(from.clone(), to.clone());
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: ty.clone(),
+                checked_ty: ty,
+            },
+            span,
+        )
+    };
+    let to_int = |e: core::Expr| {
+        if is_con(&["Integer"]) {
+            app(typed("fromIntegral", &integer_ty, &int_ty), e)
+        } else {
+            e
+        }
+    };
+    // The function underneath carries the occurrence's type with the count at
+    // `Int`, and the binders theirs: `show` and friends read them, and an
+    // untyped `take 2 "abc"` printed a list of numbers or an address.
+    let arg = |t: &Option<Ty>| t.as_ref().and_then(fun_arg).unwrap_or(Ty::Error);
+    let res = |t: &Option<Ty>| t.as_ref().and_then(fun_result);
+    let arg1 = arg(&occ);
+    let rest = res(&occ);
+    if bare == "genericLength" {
+        let xs = ctx.fresh_var("$gen_xs", arg1.clone(), span);
+        let len = app(
+            typed("length", &arg1, &int_ty),
+            core::Expr::Var(xs.clone(), span),
+        );
+        let body = match &count_ty {
+            Some(t) if !is_con(&["Int"]) => app(typed("fromIntegral", &int_ty, t), len),
+            _ => len,
+        };
+        return Some(core::Expr::Lam(xs, Box::new(body), span));
+    }
+    let arg2 = arg(&rest);
+    let result = res(&rest).unwrap_or(Ty::Error);
+    let (count_first, under) = match bare {
+        "genericTake" => (true, "take"),
+        "genericDrop" => (true, "drop"),
+        "genericSplitAt" => (true, "splitAt"),
+        "genericReplicate" => (true, "replicate"),
+        _ => (false, "!!"),
+    };
+    let x = ctx.fresh_var("$gen_x", arg1.clone(), span);
+    let y = ctx.fresh_var("$gen_y", arg2.clone(), span);
+    let (xe, ye) = (
+        core::Expr::Var(x.clone(), span),
+        core::Expr::Var(y.clone(), span),
+    );
+    let (f, a1, a2) = if count_first {
+        let f = typed(under, &int_ty, &Ty::fun(arg2, result));
+        (f, to_int(xe), ye)
+    } else {
+        let f = typed(under, &arg1, &Ty::fun(int_ty.clone(), result));
+        (f, xe, to_int(ye))
+    };
+    let body = app(app(f, a1), a2);
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(y, Box::new(body), span)),
+        span,
+    ))
+}
+
+/// `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): the
+/// value itself, in `Just`, when the two types the occurrence relates have
+/// the same representation (`Typeable` dictionaries,
+/// [`crate::dictionary::typeable_rep`]), else `Nothing`; decided here when
+/// both types are known. `None`, leaving the stub, when a type variable has
+/// no dictionary: answering `Nothing` would change what the program does.
+fn lower_typeable_cast(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let (module, bare) = match name.as_str().rsplit_once('.') {
+        Some((m, b)) => (Some(m), b),
+        None => (None, name.as_str()),
+    };
+    if !matches!(bare, "cast" | "gcast" | "gcast1" | "gcast2")
+        || !module.is_none_or(|m| matches!(m, "Data.Typeable" | "Data.Data" | "Data.Dynamic"))
+    {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(from, to) = &occ else {
+        return None;
+    };
+    let Ty::App(_, to) = to.as_ref() else {
+        return None;
+    };
+    // The two types compared: the value's and the result's, or, for the
+    // `gcast`s, the parts of them under `c` (and, for `gcast1`/`gcast2`, the
+    // type constructor applied to the trailing arguments).
+    fn under(ty: &Ty, drop: usize) -> Option<Ty> {
+        let Ty::App(_, inner) = ty else {
+            return None;
+        };
+        let mut t = inner.as_ref().clone();
+        for _ in 0..drop {
+            let Ty::App(f, _) = t else {
+                return None;
+            };
+            t = *f;
+        }
+        Some(t)
+    }
+    let (a, b) = match bare {
+        "cast" => (from.as_ref().clone(), to.as_ref().clone()),
+        "gcast" => (under(from, 0)?, under(to, 0)?),
+        "gcast1" => (under(from, 1)?, under(to, 1)?),
+        _ => (under(from, 2)?, under(to, 2)?),
+    };
+    let scope = ctx.scope_dicts_for_construction_pub();
+    // In the signature's own variables, which its `Typeable` dictionaries
+    // are registered at.
+    let rep = |t: &Ty| {
+        let t = ctx.to_signature_vars_pub(&ctx.expand_type_aliases(t));
+        crate::dictionary::typeable_rep(&t, &scope, span)
+    };
+    let ra = rep(&a)?;
+    let rb = rep(&b)?;
+    let x = ctx.fresh_var("$cast_x", Ty::Error, span);
+    let just = core::Expr::App(
+        Box::new(nullary_var("Just", span)),
+        Box::new(core::Expr::Var(x.clone(), span)),
+        span,
+    );
+    let body = match (ra, rb) {
+        (crate::dictionary::TypeRep::Static(p), crate::dictionary::TypeRep::Static(q)) => {
+            if p == q {
+                just
+            } else {
+                nullary_var("Nothing", span)
+            }
+        }
+        (ra, rb) => {
+            let eq = core::Expr::App(
+                Box::new(core::Expr::App(
+                    Box::new(nullary_var("$typerep_eq", span)),
+                    Box::new(ra.into_expr(span)),
+                    span,
+                )),
+                Box::new(rb.into_expr(span)),
+                span,
+            );
+            make_if_expr(eq, just, nullary_var("Nothing", span), span)
+        }
+    };
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
+/// `fromException` at a type variable with an `Exception` dictionary in
+/// scope (an existential `Handler`'s, in HUnit's `catches`): compared with
+/// the type's tag the dictionary carries. At a known type codegen reads the
+/// type itself.
+fn lower_from_exception_via_dict(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next()? != "fromException" {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::App(_, target) = fun_result(&occ)? else {
+        return None;
+    };
+    if !matches!(target.as_ref(), Ty::Var(_)) {
+        return None;
+    }
+    let dict = ctx.lookup_dict(Symbol::intern("Exception"))?.clone();
+    Some(core::Expr::App(
+        Box::new(nullary_var("$from_exception_dyn", span)),
+        Box::new(core::Expr::Var(dict, span)),
+        span,
+    ))
+}
+
+/// `e`, a `case` on a `Bool` (`make_if_expr`'s, built untyped), typed as
+/// `ty`, so that what it is compared or shown with knows its type.
+fn with_case_ty(e: core::Expr, ty: Ty) -> core::Expr {
+    match e {
+        core::Expr::Case(scrut, alts, _, span) => core::Expr::Case(scrut, alts, ty, span),
+        other => other,
+    }
+}
+
+/// A `Bits`/`FiniteBits` method at a type with its own instance (tagged's
+/// `Bits (Tagged s a)`): that instance's definition, given its context's
+/// dictionaries. bhc lowers these methods by the operand's machine type
+/// (below), which for a user type either ran the word operation on its
+/// representation or reached the stub. By the first argument's type, for
+/// the methods that take the bits value first.
+fn lower_bits_user_instance(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    let class = match bare {
+        ".&." | ".|." | "xor" | "complement" | "shift" | "rotate" | "setBit" | "clearBit"
+        | "complementBit" | "testBit" | "bitSizeMaybe" | "bitSize" | "isSigned" | "shiftL"
+        | "unsafeShiftL" | "shiftR" | "unsafeShiftR" | "rotateL" | "rotateR" | "popCount" => "Bits",
+        "finiteBitSize" | "countLeadingZeros" | "countTrailingZeros" => "FiniteBits",
+        _ => return None,
+    };
+    let operand = ctx
+        .resolved_expr_ty_opt(span)
+        .and_then(|occ| fun_arg(&occ))?;
+    let Ty::Con(head) = applied_head_ty(&operand) else {
+        return None;
+    };
+    if fixed_int_width(&Ty::Con(head.clone())).is_some()
+        || matches!(head.name.as_str(), "Integer" | "Natural" | "Bool")
+    {
+        return None;
+    }
+    ctx.instance_own_method(Symbol::intern(class), Symbol::intern(bare), &operand, span)
+}
+
+/// `Data.Bits`' size and counting functions at the argument's type, whose
+/// width they depend on, and the Prelude's `asTypeOf`:
+///
+/// - `finiteBitSize`/`bitSize` are the width, a constant.
+/// - `countLeadingZeros`, `countTrailingZeros` and `popCount` count on the
+///   64-bit word the value is stored in, masked to the width (`$clz`,
+///   `$ctz`, `$popcnt`); a narrower type's leading zeros above its width
+///   are subtracted, and a zero counts as many trailing zeros as the width.
+/// - `shiftR` at an unsigned type is a logical shift of the masked value.
+/// - `zeroBits` is `0` (no bit set) at every type, and `bit i` is `1` shifted
+///   left by `i`; `testBit`, `setBit`, `clearBit` and `complementBit` are
+///   built from it.
+/// - `asTypeOf x _ = x`, `unzip3` as three `map`s, and `foldl1'` as the
+///   builtin `foldl1` (the same result).
+/// - `readHex`/`readOct`/`readDec` at a machine-word type, read by the
+///   runtime (`bhc_read_radix`).
+/// - `shift` by the sign of its count, and `rotate`/`rotateL`/`rotateR` over
+///   the width; `isSigned` and `bitSizeMaybe` by the type.
+///
+/// `readHex`/`readOct`/`readDec` at `Integer`, through the generic reader
+/// (which reads bignums and GHC's `0x`/`0o` literals):
+///
+/// ```text
+/// \s -> case span isHexDigit s of
+///          (ds, rest) -> if null ds then [] else [(read ("0x" ++ ds), rest)]
+/// ```
+fn read_radix_integer(
+    ctx: &mut LowerContext,
+    radix: i64,
+    integer: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let read = generic_read_at(ctx, "read", integer, span, true)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let (is_digit, prefix) = match radix {
+        16 => ("isHexDigit", "0x"),
+        8 => ("isOctDigit", "0o"),
+        _ => ("isDigit", ""),
+    };
+    let string_ty = Ty::List(Box::new(Ty::Con(TyCon::new(
+        Symbol::intern("Char"),
+        Kind::Star,
+    ))));
+    let s = ctx.fresh_var("$read_radix_s", Ty::Error, span);
+    let ds = ctx.fresh_var("$read_radix_ds", Ty::Error, span);
+    let rest = ctx.fresh_var("$read_radix_rest", Ty::Error, span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let text = app(
+        app(
+            b("++"),
+            core::Expr::Lit(Literal::String(Symbol::intern(prefix)), string_ty, span),
+        ),
+        var(&ds),
+    );
+    let pair = app(app(b("(,)"), app(read, text)), var(&rest));
+    let singleton = app(app(b(":"), pair), b("[]"));
+    // No digits: no reading, and `read` (which fails on "0x") not reached.
+    let body = make_if_expr(app(b("null"), var(&ds)), b("[]"), singleton, span);
+    let split = app(app(b("span"), b(is_digit)), var(&s));
+    let tuple = core::DataCon {
+        name: Symbol::intern("(,)"),
+        ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let case = core::Expr::Case(
+        Box::new(split),
+        vec![core::Alt {
+            con: core::AltCon::DataCon(tuple),
+            binders: vec![ds, rest],
+            rhs: body,
+        }],
+        Ty::Error,
+        span,
+    );
+    Some(core::Expr::Lam(s, Box::new(case), span))
+}
+
+fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    if let Some(radix) = match bare {
+        "readHex" => Some(16),
+        "readOct" => Some(8),
+        "readDec" => Some(10),
+        _ => None,
+    } {
+        let occ = ctx.resolved_expr_ty_opt(span);
+        let target = occ.as_ref().and_then(fun_result).and_then(|t| match t {
+            Ty::List(pair) => match *pair {
+                Ty::Tuple(parts) if parts.len() == 2 => Some(parts[0].clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let Some(integer @ Ty::Con(c)) = &target {
+            if c.name.as_str() == "Integer" {
+                return read_radix_integer(ctx, radix, integer, span);
+            }
+        }
+        let s = ctx.fresh_var("$read_radix_s", Ty::Error, span);
+        let call = app(
+            app(b("$read_radix"), int(radix)),
+            core::Expr::Var(s.clone(), span),
+        );
+        return Some(core::Expr::Lam(s, Box::new(call), span));
+    }
+    if bare == "foldl1'" {
+        // The same result as the builtin `foldl1`.
+        return Some(b("foldl1"));
+    }
+    if bare == "unzip3" {
+        // unzip3 xs = (map sel0 xs, map sel1 xs, map sel2 xs), each `selN`
+        // a case on the triple.
+        let xs = ctx.fresh_var("$unzip3_xs", Ty::Error, span);
+        let triple = core::DataCon {
+            name: Symbol::intern("(,,)"),
+            ty_con: TyCon::new(Symbol::intern("(,,)"), Kind::Star),
+            tag: 0,
+            arity: 3,
+        };
+        let mut parts = Vec::new();
+        for index in 0..3 {
+            let t = ctx.fresh_var("$unzip3_t", Ty::Error, span);
+            let fields: Vec<Var> = (0..3)
+                .map(|_| ctx.fresh_var("$unzip3_f", Ty::Error, span))
+                .collect();
+            let select = core::Expr::Lam(
+                t.clone(),
+                Box::new(core::Expr::Case(
+                    Box::new(core::Expr::Var(t, span)),
+                    vec![core::Alt {
+                        con: core::AltCon::DataCon(triple.clone()),
+                        binders: fields.clone(),
+                        rhs: core::Expr::Var(fields[index].clone(), span),
+                    }],
+                    Ty::Error,
+                    span,
+                )),
+                span,
+            );
+            parts.push(app(
+                app(b("map"), select),
+                core::Expr::Var(xs.clone(), span),
+            ));
+        }
+        let mut tuple = b("(,,)");
+        for part in parts {
+            tuple = app(tuple, part);
+        }
+        return Some(core::Expr::Lam(xs, Box::new(tuple), span));
+    }
+    if bare == "zeroBits" {
+        return Some(int(0));
+    }
+    // `shift x i`: left for a non-negative `i`, else right by `-i` (the
+    // right shift chosen by the operand's type, as `shiftR` is). The
+    // rotations, over the operand's width: `rotate x i` is `rotateL x (i
+    // `mod` w)`, `rotateR x i` is `rotateL x (w - i `mod` w)`, and `rotateL x
+    // k` is `x `shiftL` k .|. x `lshr` (w - k)` masked to the width, `x`
+    // itself for `k == 0`. A signed type narrower than the word (its value
+    // kept sign-extended) is left to the stub.
+    if bare == "shift" {
+        // A signed operand's right shift is the builtin's (arithmetic).
+        let right =
+            lower_bits_builtin(ctx, Symbol::intern("shiftR"), span).unwrap_or_else(|| b("shiftR"));
+        let x = ctx.fresh_var("$shift_x", Ty::Error, span);
+        let i = ctx.fresh_var("$shift_i", Ty::Error, span);
+        let xe = || core::Expr::Var(x.clone(), span);
+        let ie = || core::Expr::Var(i.clone(), span);
+        // Typed as the operand, so a comparison with it (`shift x 63 ==
+        // minBound`) knows the type of the other side.
+        let result_ty = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|occ| fun_arg(&occ))
+            .unwrap_or(Ty::Error);
+        let body = with_case_ty(
+            make_if_expr(
+                app(app(b(">="), ie()), int(0)),
+                app(app(b("shiftL"), xe()), ie()),
+                app(app(right, xe()), app(b("negate"), ie())),
+                span,
+            ),
+            result_ty,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
+    if matches!(bare, "rotate" | "rotateL" | "rotateR") {
+        let arg_ty = ctx.resolved_expr_ty_opt(span).and_then(|occ| fun_arg(&occ));
+        let width = match &arg_ty {
+            None | Some(Ty::Var(_) | Ty::Error) => 64,
+            Some(t) => fixed_int_width(t)?,
+        };
+        let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
+        if width < 64 && !unsigned {
+            return None;
+        }
+        let x = ctx.fresh_var("$rot_x", Ty::Error, span);
+        let i = ctx.fresh_var("$rot_i", Ty::Error, span);
+        let xe = || core::Expr::Var(x.clone(), span);
+        let i_mod = app(app(b("mod"), core::Expr::Var(i.clone(), span)), int(width));
+        let k_expr = if bare == "rotateR" {
+            app(app(b("-"), int(width)), i_mod)
+        } else {
+            i_mod
+        };
+        let k = ctx.fresh_var("$rot_k", Ty::Error, span);
+        let ke = || core::Expr::Var(k.clone(), span);
+        let mask = |e: core::Expr| {
+            if width == 64 {
+                e
+            } else {
+                app(app(b(".&."), e), int((1i64 << width) - 1))
+            }
+        };
+        let rotated = mask(app(
+            app(b(".|."), app(app(b("shiftL"), xe()), ke())),
+            app(
+                app(b("$lshr"), mask(xe())),
+                app(app(b("-"), int(width)), ke()),
+            ),
+        ));
+        let body = core::Expr::Let(
+            Box::new(Bind::NonRec(
+                k.clone(),
+                Box::new(app(app(b("mod"), k_expr), int(width))),
+            )),
+            Box::new(with_case_ty(
+                make_if_expr(app(app(b("=="), ke()), int(0)), xe(), rotated, span),
+                arg_ty.clone().unwrap_or(Ty::Error),
+            )),
+            span,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
+    // The unchecked shifts are the shifts (bhc's shift amounts are not
+    // checked either); `unsafeShiftR` at an unsigned type is the logical
+    // shift below.
+    if bare == "unsafeShiftL" {
+        return Some(b("shiftL"));
+    }
+    if matches!(bare, "testBit" | "setBit" | "clearBit" | "complementBit") {
+        // testBit x i = x .&. bit i /= 0; setBit x i = x .|. bit i;
+        // clearBit x i = x .&. complement (bit i); complementBit x i =
+        // x `xor` bit i.
+        let x = ctx.fresh_var("$bit_x", Ty::Error, span);
+        let i = ctx.fresh_var("$bit_i", Ty::Error, span);
+        let xe = core::Expr::Var(x.clone(), span);
+        let the_bit = app(app(b("shiftL"), int(1)), core::Expr::Var(i.clone(), span));
+        let body = match bare {
+            "testBit" => app(app(b("/="), app(app(b(".&."), xe), the_bit)), int(0)),
+            "setBit" => app(app(b(".|."), xe), the_bit),
+            "clearBit" => app(app(b(".&."), xe), app(b("complement"), the_bit)),
+            _ => app(app(b("xor"), xe), the_bit),
+        };
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(i, Box::new(body), span)),
+            span,
+        ));
+    }
+    if bare == "bit" {
+        let i = ctx.fresh_var("$bit_i", Ty::Error, span);
+        let shifted = app(app(b("shiftL"), int(1)), core::Expr::Var(i.clone(), span));
+        return Some(core::Expr::Lam(i, Box::new(shifted), span));
+    }
+    if bare == "asTypeOf" {
+        let x = ctx.fresh_var("$astype_x", Ty::Error, span);
+        let ignored = ctx.fresh_var("$astype_y", Ty::Error, span);
+        return Some(core::Expr::Lam(
+            x.clone(),
+            Box::new(core::Expr::Lam(
+                ignored,
+                Box::new(core::Expr::Var(x, span)),
+                span,
+            )),
+            span,
+        ));
+    }
+    if !matches!(
+        bare,
+        "finiteBitSize"
+            | "bitSize"
+            | "countLeadingZeros"
+            | "countTrailingZeros"
+            | "popCount"
+            | "shiftR"
+            | "unsafeShiftR"
+            | "isSigned"
+            | "bitSizeMaybe"
+    ) {
+        return None;
+    }
+    // The operand's type. An infix occurrence can be recorded with the whole
+    // application's type instead (the eager IO model's operator sections):
+    // for a shift, whose result type is its operand's, that is the same.
+    let shift = matches!(bare, "shiftR" | "unsafeShiftR");
+    let arg_ty = ctx.resolved_expr_ty_opt(span).and_then(|occ| match occ {
+        Ty::Fun(..) | Ty::Forall(..) => fun_arg(&occ),
+        Ty::Con(_) if shift => Some(occ),
+        _ => None,
+    });
+    let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
+    // `isSigned` by the type (a `Word` is unsigned; `Int`, its sized
+    // variants and `Integer` are signed); `bitSizeMaybe` is the width of a
+    // fixed-width type and `Nothing` for `Integer`.
+    if matches!(bare, "isSigned" | "bitSizeMaybe") {
+        let x = ctx.fresh_var("$bits_x", Ty::Error, span);
+        let body = if bare == "isSigned" {
+            b(if unsigned { "False" } else { "True" })
+        } else {
+            match &arg_ty {
+                None | Some(Ty::Var(_) | Ty::Error) => app(b("Just"), int(64)),
+                Some(t) => match fixed_int_width(t) {
+                    Some(width) => app(b("Just"), int(width)),
+                    None => b("Nothing"),
+                },
+            }
+        };
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
+    if matches!(bare, "shiftR" | "unsafeShiftR") && !unsigned {
+        return (bare == "unsafeShiftR").then(|| b("shiftR"));
+    }
+    // An argument of unknown type is taken as the 64-bit word (`Int`); a
+    // known type that is not fixed-width (`Integer`) is left to the stub.
+    let width = match &arg_ty {
+        None | Some(Ty::Var(_) | Ty::Error) => 64,
+        Some(t) => fixed_int_width(t)?,
+    };
+    let x = ctx.fresh_var("$bits_x", Ty::Error, span);
+    let xe = core::Expr::Var(x.clone(), span);
+    let masked = || {
+        if width == 64 {
+            xe.clone()
+        } else {
+            app(app(b(".&."), xe.clone()), int((1i64 << width) - 1))
+        }
+    };
+    let body = match bare {
+        "finiteBitSize" | "bitSize" => int(width),
+        "countLeadingZeros" => {
+            let clz = app(b("$clz"), masked());
+            if width == 64 {
+                clz
+            } else {
+                app(app(b("-"), clz), int(64 - width))
+            }
+        }
+        "shiftR" | "unsafeShiftR" => {
+            let n = ctx.fresh_var("$bits_n", Ty::Error, span);
+            let shifted = app(app(b("$lshr"), masked()), core::Expr::Var(n.clone(), span));
+            core::Expr::Lam(n, Box::new(shifted), span)
+        }
+        "countTrailingZeros" => {
+            let arg = if width == 64 {
+                xe.clone()
+            } else {
+                app(app(b(".|."), xe.clone()), int(1i64 << width))
+            };
+            app(b("$ctz"), arg)
+        }
+        _ => app(b("$popcnt"), masked()),
+    };
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
+/// `some`/`many` at a type whose `Alternative` instance defines them (and
+/// has no context): that instance's method. They are not methods of bhc's
+/// builtin `Alternative` class, so binary's `instance Alternative Get`,
+/// whose `many p` recurses through `many`, reached the unimplemented
+/// builtin.
+fn lower_instance_some_many(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "some" | "many" | "optional") {
+        return None;
+    }
+    // The type it is used at; inside the instance's own methods (which the
+    // type checker does not check for a builtin class), the instance's.
+    let ty = match ctx.resolved_expr_ty_opt(span).and_then(|t| fun_arg(&t)) {
+        Some(ty) => ty,
+        None if ctx.current_instance_class().map(|c| c.as_str()) == Some("Alternative") => {
+            ctx.current_instance_type()?.clone()
+        }
+        None => return None,
+    };
+    let head = {
+        let mut t = &ty;
+        while let Ty::App(f, _) = t {
+            t = f;
+        }
+        t.clone()
+    };
+    if !matches!(head, Ty::Con(_)) {
+        return None;
+    }
+    let (inst, _) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern("Alternative"), &head)
+        .or_else(|| {
+            ctx.class_registry()
+                .resolve_instance(Symbol::intern("Alternative"), &ty)
+        })?;
+    if !inst.instance_constraints.is_empty() {
+        return None;
+    }
+    if bare == "optional" {
+        return default_optional(ctx, &ty, &head, span);
+    }
+    match inst.methods.get(&Symbol::intern(bare)) {
+        Some(&id) => {
+            let method = ctx.lookup_var(id)?.clone();
+            Some(core::Expr::Var(method, span))
+        }
+        None => default_some_many(ctx, bare == "some", &ty, &head, span),
+    }
+}
+
+/// base's `optional v = Just <$> v <|> pure Nothing`, with the instance's
+/// methods (it is not a class method, so no instance defines it).
+fn default_optional(ctx: &mut LowerContext, ty: &Ty, head: &Ty, span: Span) -> Option<core::Expr> {
+    let method = |ctx: &mut LowerContext, name: &str, class: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(name), Symbol::intern(class), head, span)
+    };
+    let alt = method(ctx, "<|>", "Alternative")?;
+    let pure_e = method(ctx, "pure", "Applicative")?;
+    let fmap_e = method(ctx, "fmap", "Functor")?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = ctx.fresh_var("$alt_v", ty.clone(), span);
+    let body = app(
+        app(
+            alt,
+            app(
+                app(fmap_e, nullary_var("Just", span)),
+                core::Expr::Var(v.clone(), span),
+            ),
+        ),
+        app(pure_e, nullary_var("Nothing", span)),
+    );
+    Some(core::Expr::Lam(v, Box::new(body), span))
+}
+
+/// base's defaults for an `Alternative` instance that defines neither:
+///
+/// ```text
+/// \v -> let many_v = some_v <|> pure []
+///           some_v = (:) <$> v <*> many_v
+///       in many_v            -- or some_v
+/// ```
+///
+/// with the instance's `<|>` and its `Applicative`/`Functor` methods. A
+/// hand-written parser (`instance Alternative Parser` with `empty` and `<|>`
+/// only) reached the unimplemented builtin.
+fn default_some_many(
+    ctx: &mut LowerContext,
+    some: bool,
+    ty: &Ty,
+    head: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    // The constructor classes' instances are keyed at the head (`Parser`).
+    let method = |ctx: &mut LowerContext, name: &str, class: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(name), Symbol::intern(class), head, span)
+    };
+    let alt = method(ctx, "<|>", "Alternative")?;
+    let pure_e = method(ctx, "pure", "Applicative")?;
+    let ap = method(ctx, "<*>", "Applicative")?;
+    let fmap_e = method(ctx, "fmap", "Functor")?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let v = ctx.fresh_var("$alt_v", ty.clone(), span);
+    let many_v = ctx.fresh_var("$alt_many", Ty::Error, span);
+    let some_v = ctx.fresh_var("$alt_some", Ty::Error, span);
+    let many_rhs = app(
+        app(alt, core::Expr::Var(some_v.clone(), span)),
+        app(pure_e, nullary_var("[]", span)),
+    );
+    let some_rhs = app(
+        app(
+            ap,
+            app(
+                app(fmap_e, nullary_var(":", span)),
+                core::Expr::Var(v.clone(), span),
+            ),
+        ),
+        core::Expr::Var(many_v.clone(), span),
+    );
+    let result = if some { some_v.clone() } else { many_v.clone() };
+    let body = core::Expr::Let(
+        Box::new(core::Bind::Rec(vec![
+            (many_v, Box::new(many_rhs)),
+            (some_v, Box::new(some_rhs)),
+        ])),
+        Box::new(core::Expr::Var(result, span)),
+        span,
+    );
+    Some(core::Expr::Lam(v, Box::new(body), span))
+}
+
+/// `<>` at `ty`: its instance's, or at a type variable the `Semigroup`
+/// dictionary in scope's.
+fn semigroup_op(ctx: &mut LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let semigroup = Symbol::intern("Semigroup");
+    ctx.resolve_method_at_concrete_type(Symbol::intern("<>"), semigroup, ty, span)
+        .or_else(|| {
+            // At a variable the occurrence's type names afresh (an instance
+            // method's body, `Semigroup a =>`): the one `Semigroup` dictionary
+            // in scope.
+            if !matches!(ty, Ty::Var(_)) {
+                return None;
+            }
+            let dict = ctx.lookup_dict(semigroup)?.clone();
+            crate::dictionary::select_method(
+                &dict,
+                semigroup,
+                Symbol::intern("<>"),
+                ctx.class_registry(),
+                span,
+            )
+        })
+}
+
+/// base's default `stimes n x`, as `foldr1 (<>) (replicate n x)` over the
+/// `<>` of `ty`'s `Semigroup` instance or of the dictionary in scope for it:
+/// the same value, and like base an error for `n <= 0`. Only for a count
+/// that is a machine word (`Int`, or a type left open, which bhc passes as
+/// one); an `Integer` count is left to the stub.
+fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let count_ty = fun_arg(occ)?;
+    if !matches!(&count_ty, Ty::Var(_) | Ty::Error)
+        && !matches!(&count_ty, Ty::Con(c) if c.name.as_str() == "Int")
+    {
+        return None;
+    }
+    let op = semigroup_op(ctx, ty, span)?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let n = ctx.fresh_var("$stimes_n", Ty::Error, span);
+    let x = ctx.fresh_var("$stimes_x", ty.clone(), span);
+    let copies = app(
+        app(
+            nullary_var("replicate", span),
+            core::Expr::Var(n.clone(), span),
+        ),
+        core::Expr::Var(x.clone(), span),
+    );
+    let body = app(app(nullary_var("foldr1", span), op), copies);
+    Some(core::Expr::Lam(
+        n,
+        Box::new(core::Expr::Lam(x, Box::new(body), span)),
+        span,
+    ))
+}
+
+/// `sconcat` or `stimes` at a concrete type: the type's `Semigroup`
+/// instance's own definition (bhc's `Semigroup` class has only `<>`, so they
+/// are not dispatched as methods), or for `sconcat` base's default, `foldr1
+/// (<>)` over the non-empty list. primitive's `PrimArray` uses `sconcat` and
+/// `stimes` at `ByteArray`.
+fn lower_sconcat_stimes(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "sconcat" | "stimes") {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    // From the arguments: the builtin schemes leave the result open.
+    let arg_is_list = matches!(fun_arg(&occ), Some(Ty::List(_)));
+    let ty = match bare {
+        "sconcat" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            Ty::App(_, e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&fun_result(&occ)?)?,
+    };
+    let semigroup = Symbol::intern("Semigroup");
+    if matches!(applied_head_ty(&ty), Ty::Var(_) | Ty::Error) {
+        // At a type variable (tagged's `stimes n (Tagged a) = Tagged (stimes
+        // n a)` under `Semigroup a`): base's default over the `<>` of the
+        // dictionary in scope.
+        if !matches!(ty, Ty::Var(_)) {
+            return None;
+        }
+        if bare == "stimes" {
+            return default_stimes(ctx, &occ, &ty, span);
+        }
+        // `sconcat` there (parsec's `fmap Semigroup.sconcat . sequence`) is
+        // the fold below, over the same `<>`.
+    } else {
+        // The instance's own, given its context's dictionaries (`instance
+        // Semigroup a => Semigroup (Tagged s a)`'s method takes `Semigroup a`).
+        if let Some(own) = ctx.instance_own_method(semigroup, Symbol::intern(bare), &ty, span) {
+            return Some(own);
+        }
+        if bare != "sconcat" {
+            return default_stimes(ctx, &occ, &ty, span);
+        }
+    }
+    let op = semigroup_op(ctx, &ty, span)?;
+    let ne = ctx.fresh_var("$sconcat_ne", Ty::Error, span);
+    // bhc's builtin `sconcat` takes the elements as a list: fold it.
+    if arg_is_list {
+        let body = core::Expr::App(
+            Box::new(core::Expr::App(
+                Box::new(nullary_var("foldr1", span)),
+                Box::new(op),
+                span,
+            )),
+            Box::new(core::Expr::Var(ne.clone(), span)),
+            span,
+        );
+        return Some(core::Expr::Lam(ne, Box::new(body), span));
+    }
+    let x = ctx.fresh_var("$sconcat_x", ty.clone(), span);
+    let xs = ctx.fresh_var("$sconcat_xs", Ty::List(Box::new(ty)), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let list = app(
+        app(nullary_var(":", span), core::Expr::Var(x.clone(), span)),
+        core::Expr::Var(xs.clone(), span),
+    );
+    let folded = app(app(nullary_var("foldr1", span), op), list);
+    let ne_con = core::DataCon {
+        name: Symbol::intern(":|"),
+        ty_con: TyCon::new(Symbol::intern("NonEmpty"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let body = core::Expr::Case(
+        Box::new(core::Expr::Var(ne.clone(), span)),
+        vec![core::Alt {
+            con: core::AltCon::DataCon(ne_con),
+            binders: vec![x, xs],
+            rhs: folded,
+        }],
+        Ty::Error,
+        span,
+    );
+    Some(core::Expr::Lam(ne, Box::new(body), span))
+}
+
+fn applied_head_ty(t: &Ty) -> &Ty {
+    match t {
+        Ty::App(f, _) => applied_head_ty(f),
+        other => other,
+    }
+}
+
+/// `mappend` at a type whose `Monoid` instance does not define it is the
+/// type's `Semigroup` `<>`, base's default (`mappend = (<>)`). colour's
+/// `instance Monoid (Colour a)` defines only `mempty` and `mconcat`, and
+/// uses `mappend` as a value (`foldl1' mappend`).
+fn lower_mappend_default(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next() != Some("mappend") {
+        return None;
+    }
+    let ty = fun_arg(&ctx.resolved_expr_ty_opt(span)?)?;
+    if matches!(ty, Ty::Var(_) | Ty::Error) {
+        return None;
+    }
+    let monoid = Symbol::intern("Monoid");
+    let defines_mappend = ctx
+        .class_registry()
+        .resolve_instance(monoid, &ty)
+        .map(|(inst, _)| inst.methods.contains_key(&Symbol::intern("mappend")))?;
+    if defines_mappend {
+        return None;
+    }
+    ctx.resolve_method_at_concrete_type(
+        Symbol::intern("<>"),
+        Symbol::intern("Semigroup"),
+        &ty,
+        span,
+    )
+}
+
+/// `mconcat` at a type variable with a `Monoid` dictionary in scope (dlist's
+/// `fold = Monoid.mconcat . toList`, in a `Foldable` method under `Monoid
+/// m`): the dictionary's own `mconcat`. The builtin has no dictionary to
+/// use there.
+fn lower_mconcat_via_dict(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if name.as_str().rsplit('.').next() != Some("mconcat") {
+        return None;
+    }
+    let monoid = Symbol::intern("Monoid");
+    let Some(occ) = ctx.resolved_expr_ty_opt(span) else {
+        // A builtin class's instance method has no occurrence types (typeck
+        // does not check them): `fold = Monoid.mconcat . toList` in a
+        // `Foldable` instance, whose `Monoid` dictionary is in scope.
+        ctx.current_instance_class()?;
+        let dict = ctx.lookup_dict(monoid)?.clone();
+        return crate::dictionary::select_method(
+            &dict,
+            monoid,
+            Symbol::intern("mconcat"),
+            ctx.class_registry(),
+            span,
+        );
+    };
+    let ty = match fun_arg(&occ)? {
+        Ty::List(e) => *e,
+        Ty::App(f, e) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]") => *e,
+        _ => return None,
+    };
+    if !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let ty = ctx.to_signature_vars_pub(&ty);
+    let method = |ctx: &mut LowerContext, m: &str| {
+        ctx.resolve_method_at_concrete_type(Symbol::intern(m), monoid, &ty, span)
+            .or_else(|| {
+                let dict = ctx.lookup_dict(monoid)?.clone();
+                crate::dictionary::select_method(
+                    &dict,
+                    monoid,
+                    Symbol::intern(m),
+                    ctx.class_registry(),
+                    span,
+                )
+            })
+    };
+    method(ctx, "mconcat")
+}
+
+/// `Ordering`'s `Monoid` (base's): `mempty` is `EQ`, and `a <> b` is `a`
+/// unless `a` is `EQ` (data-default's `instance Default Ordering where def =
+/// mempty` had no instance to use). Likewise `IntMap`'s, `IntSet`'s and
+/// `Proxy`'s. By the occurrence's type.
+fn lower_ordering_monoid(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "mempty" | "<>" | "mappend" | "mconcat") {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let ordering_ty = match bare {
+        "mempty" => occ.clone(),
+        "mconcat" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&occ)?,
+    };
+    // The containers' and Proxy's, which have no instance to resolve:
+    // `IntMap`/`IntSet` are a union with `empty`, `Proxy` has one value.
+    let head = {
+        let mut h = &ordering_ty;
+        while let Ty::App(f, _) = h {
+            h = f;
+        }
+        match h {
+            Ty::Con(c) => c.name.as_str().to_string(),
+            _ => return None,
+        }
+    };
+    if let Some(module) = match head.as_str() {
+        "IntMap" => Some("Data.IntMap"),
+        "IntSet" => Some("Data.IntSet"),
+        _ => None,
+    } {
+        return match bare {
+            "mempty" => Some(nullary_var(&format!("{module}.empty"), span)),
+            "<>" | "mappend" => Some(nullary_var(&format!("{module}.union"), span)),
+            _ => Some(nullary_var(&format!("{module}.unions"), span)),
+        };
+    }
+    if head == "Seq" {
+        return match bare {
+            "mempty" => Some(nullary_var("Data.Sequence.empty", span)),
+            "<>" | "mappend" => Some(nullary_var("Data.Sequence.><", span)),
+            _ => None,
+        };
+    }
+    // `Proxy` is a name without a constructor in bhc; its one value is
+    // never inspected, so the unit value stands for it.
+    if head == "Proxy" && bare == "mempty" {
+        return Some(nullary_var("()", span));
+    }
+    if head != "Ordering" {
+        return None;
+    }
+    let ty_con = TyCon::new(Symbol::intern("Ordering"), Kind::Star);
+    let con = |n: &str| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(n),
+                id: VarId::new(0),
+                ty: ordering_ty.clone(),
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    if bare == "mempty" {
+        return Some(con("EQ"));
+    }
+    let a = ctx.fresh_var("$ord_a", ordering_ty.clone(), span);
+    let b = ctx.fresh_var("$ord_b", ordering_ty.clone(), span);
+    let eq = DataCon {
+        name: Symbol::intern("EQ"),
+        ty_con,
+        tag: 1,
+        arity: 0,
+    };
+    let case = core::Expr::Case(
+        Box::new(core::Expr::Var(a.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(eq),
+                binders: vec![],
+                rhs: core::Expr::Var(b.clone(), span),
+            },
+            Alt {
+                con: AltCon::Default,
+                binders: vec![],
+                rhs: core::Expr::Var(a.clone(), span),
+            },
+        ],
+        ordering_ty.clone(),
+        span,
+    );
+    let append = core::Expr::Lam(a, Box::new(core::Expr::Lam(b, Box::new(case), span)), span);
+    if bare == "mconcat" {
+        // mconcat = foldr (<>) EQ
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        return Some(app(app(nullary_var("foldr", span), append), con("EQ")));
+    }
+    Some(append)
+}
+
+/// The size in bytes and kind (0 unsigned, 1 signed, 2 floating) of a type
+/// `Storable` handles directly (spec/BHC-BRIEF-0007).
+fn storable_layout(ty: &Ty) -> Option<(i64, i64)> {
+    match ty {
+        Ty::Con(c) => Some(match c.name.as_str() {
+            "Word8" | "CUChar" | "CBool" => (1, 0),
+            "Int8" | "CChar" | "CSChar" => (1, 1),
+            "Word16" | "CUShort" => (2, 0),
+            "Int16" | "CShort" => (2, 1),
+            "Word32" | "CUInt" | "Char" => (4, 0),
+            "Int32" | "CInt" | "Bool" => (4, 1),
+            "Word" | "Word64" | "CULong" | "CSize" | "CULLong" | "WordPtr" | "CUIntPtr" => (8, 0),
+            "Int" | "Int64" | "CLong" | "CLLong" | "IntPtr" | "CIntPtr" | "CPtrdiff" => (8, 1),
+            "Double" | "CDouble" => (8, 2),
+            "Float" | "CFloat" => (4, 2),
+            _ => return None,
+        }),
+        // Pointers are machine words.
+        Ty::App(f, _) => match f.as_ref() {
+            Ty::Con(c) if matches!(c.name.as_str(), "Ptr" | "FunPtr" | "StablePtr") => Some((8, 0)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Foreign.Ptr`, `Foreign.Storable` and `Foreign.Marshal.Alloc` over the
+/// foreign-memory primitives (spec/BHC-BRIEF-0007). A `Ptr` is its address
+/// as a word, so its arithmetic is the word's; `peek`/`poke` and friends
+/// take the element type from the occurrence, and an element type without a
+/// layout here (a user `Storable` instance) is left to class dispatch.
+fn lower_foreign_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    // `decodeFloat`/`encodeFloat` (binary's Double/Float instances): the
+    // runtime decodes the IEEE bits; which width is the occurrence's type
+    // (`decodeFloat :: T -> (Integer, Int)`, `encodeFloat :: Integer -> Int
+    // -> T`). At an unresolved type, Double.
+    if matches!(name.as_str(), "decodeFloat" | "encodeFloat") {
+        let occ = ctx.resolved_expr_ty_opt(span);
+        let float_ty = occ.as_ref().and_then(|t| {
+            if name.as_str() == "decodeFloat" {
+                fun_arg(t)
+            } else {
+                fun_result(&fun_result(t)?)
+            }
+        });
+        let single = matches!(&float_ty, Some(Ty::Con(c)) if c.name.as_str() == "Float");
+        let prim = format!(
+            "${}{}",
+            if name.as_str() == "decodeFloat" {
+                "decode_float"
+            } else {
+                "encode_float"
+            },
+            if single { "_single" } else { "" }
+        );
+        return Some(nullary_var(&prim, span));
+    }
+    // `Data.ByteString.foldl' f z bs` (and `foldl`, `foldr`) folds the
+    // bytes: the list fold over `Data.ByteString.unpack bs`
+    // (integer-conversion).
+    if let Some((fold, unpack)) = match name.as_str() {
+        "Data.ByteString.foldl'" => Some(("foldl'", "Data.ByteString.unpack")),
+        "Data.ByteString.foldl" => Some(("foldl", "Data.ByteString.unpack")),
+        "Data.ByteString.foldr" => Some(("foldr", "Data.ByteString.unpack")),
+        _ => None,
+    } {
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let f = ctx.fresh_var("$bsfold_f", Ty::Error, span);
+        let z = ctx.fresh_var("$bsfold_z", Ty::Error, span);
+        let bs = ctx.fresh_var("$bsfold_bs", Ty::Error, span);
+        let body = app(
+            app(
+                app(nullary_var(fold, span), core::Expr::Var(f.clone(), span)),
+                core::Expr::Var(z.clone(), span),
+            ),
+            app(nullary_var(unpack, span), core::Expr::Var(bs.clone(), span)),
+        );
+        return Some(core::Expr::Lam(
+            f,
+            Box::new(core::Expr::Lam(
+                z,
+                Box::new(core::Expr::Lam(bs, Box::new(body), span)),
+                span,
+            )),
+            span,
+        ));
+    }
+    // `Data.ByteString.splitAt n bs = (take n bs, drop n bs)`, over the
+    // builtins (binary's `Get.Internal`). By its full name: bare `splitAt`
+    // is the list function.
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.splitAt" | "Data.ByteString.Char8.splitAt"
+    ) {
+        // Typed, so the pair's type (and so how it is shown) is known.
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let pair_ty = Ty::Tuple(vec![bs_ty.clone(), bs_ty.clone()]);
+        let n = ctx.fresh_var("$bs_n", int_ty.clone(), span);
+        let bs = ctx.fresh_var("$bs_s", bs_ty.clone(), span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let half_ty = Ty::fun(int_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone()));
+        let half = |op: &str| app(app(typed(op, half_ty.clone()), var(&n)), var(&bs));
+        let pair_con_ty = Ty::fun(bs_ty.clone(), Ty::fun(bs_ty, pair_ty));
+        let pair = app(
+            app(typed("(,)", pair_con_ty), half("Data.ByteString.take")),
+            half("Data.ByteString.drop"),
+        );
+        return Some(core::Expr::Lam(
+            n,
+            Box::new(core::Expr::Lam(bs, Box::new(pair), span)),
+            span,
+        ));
+    }
+    // Data.ByteString.Short: a ShortByteString is a strict ByteString at run
+    // time, so the conversions are the identity and the rest are the strict
+    // builtins.
+    if let Some(op) = name.as_str().strip_prefix("Data.ByteString.Short.") {
+        let strict = match op {
+            "toShort" | "fromShort" => {
+                let x = ctx.fresh_var("$sbs_x", Ty::Error, span);
+                return Some(core::Expr::Lam(
+                    x.clone(),
+                    Box::new(core::Expr::Var(x, span)),
+                    span,
+                ));
+            }
+            _ if bhc_types::SHORT_BYTESTRING_STRICT_OPS.contains(&op) => op,
+            _ => return None,
+        };
+        return Some(nullary_var(&format!("Data.ByteString.{strict}"), span));
+    }
+    // Data.ByteString.Lazy.Internal (spec/BHC-BRIEF-0007): `chunk c r` is
+    // `r` when `c` is empty, else `Chunk c r`; the folds go over `toChunks`;
+    // base's chunk sizes.
+    match name.as_str() {
+        "Data.ByteString.Lazy.Internal.chunk" => {
+            let chunk_con = ctx.lookup_var(DefId::new(12232))?.clone();
+            let c = ctx.fresh_var("$lbs_c", Ty::Error, span);
+            let r = ctx.fresh_var("$lbs_r", Ty::Error, span);
+            let app =
+                |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+            let var = |v: &Var| core::Expr::Var(v.clone(), span);
+            let built = app(app(core::Expr::Var(chunk_con, span), var(&c)), var(&r));
+            let is_empty = app(nullary_var("Data.ByteString.null", span), var(&c));
+            let body = make_if_expr(is_empty, var(&r), built, span);
+            return Some(core::Expr::Lam(
+                c,
+                Box::new(core::Expr::Lam(r, Box::new(body), span)),
+                span,
+            ));
+        }
+        "Data.ByteString.Lazy.Internal.foldrChunks"
+        | "Data.ByteString.Lazy.Internal.foldlChunks"
+        | "Data.ByteString.Lazy.foldrChunks"
+        | "Data.ByteString.Lazy.foldlChunks" => {
+            let fold = if name.as_str().ends_with("foldrChunks") {
+                "foldr"
+            } else {
+                "foldl"
+            };
+            let f = ctx.fresh_var("$lbs_f", Ty::Error, span);
+            let z = ctx.fresh_var("$lbs_z", Ty::Error, span);
+            let l = ctx.fresh_var("$lbs_l", Ty::Error, span);
+            let app =
+                |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+            let var = |v: &Var| core::Expr::Var(v.clone(), span);
+            let chunks = app(nullary_var("Data.ByteString.Lazy.toChunks", span), var(&l));
+            let body = app(app(app(nullary_var(fold, span), var(&f)), var(&z)), chunks);
+            return Some(core::Expr::Lam(
+                f,
+                Box::new(core::Expr::Lam(
+                    z,
+                    Box::new(core::Expr::Lam(l, Box::new(body), span)),
+                    span,
+                )),
+                span,
+            ));
+        }
+        "Data.ByteString.Lazy.Internal.defaultChunkSize" => {
+            return Some(core::Expr::Lit(Literal::Int(32752), Ty::Error, span));
+        }
+        "Data.ByteString.Lazy.Internal.smallChunkSize" => {
+            return Some(core::Expr::Lit(Literal::Int(4080), Ty::Error, span));
+        }
+        _ => {}
+    }
+    // `Data.ByteString.break p bs` splits at the first byte satisfying `p`
+    // (`span p` at the first one that does not): `splitAt (go 0) bs` with
+    // `go i = if i >= length bs then i else if p (index bs i) then i else go
+    // (i + 1)`, over the builtins (binary's `Get`).
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.break" | "Data.ByteString.span"
+    ) {
+        let is_span = name.as_str().ends_with("span");
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let int_ty = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let b = |n: &str| nullary_var(n, span);
+        let p = ctx.fresh_var("$bsb_p", Ty::Error, span);
+        let bs = ctx.fresh_var("$bsb_s", bs_ty.clone(), span);
+        let go = ctx.fresh_var("$bsb_go", Ty::fun(int_ty.clone(), int_ty.clone()), span);
+        let i = ctx.fresh_var("$bsb_i", int_ty.clone(), span);
+        let len = app(b("Data.ByteString.length"), var(&bs));
+        let byte = app(app(b("Data.ByteString.index"), var(&bs)), var(&i));
+        let hit = app(var(&p), byte);
+        let hit = if is_span { app(b("not"), hit) } else { hit };
+        let next = app(
+            var(&go),
+            app(
+                app(b("+"), var(&i)),
+                core::Expr::Lit(Literal::Int(1), Ty::Error, span),
+            ),
+        );
+        let inner = make_if_expr(hit, var(&i), next, span);
+        let at_end = app(app(b(">="), var(&i)), len);
+        let go_body = core::Expr::Lam(
+            i.clone(),
+            Box::new(make_if_expr(at_end, var(&i), inner, span)),
+            span,
+        );
+        // let k = go 0 in (take k bs, drop k bs), typed so the pair shows.
+        let k = ctx.fresh_var("$bsb_k", int_ty.clone(), span);
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let half_ty = Ty::fun(int_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone()));
+        let half = |op: &str| app(app(typed(op, half_ty.clone()), var(&k)), var(&bs));
+        let pair_ty = Ty::Tuple(vec![bs_ty.clone(), bs_ty.clone()]);
+        let pair_con_ty = Ty::fun(bs_ty.clone(), Ty::fun(bs_ty.clone(), pair_ty));
+        let pair = app(
+            app(typed("(,)", pair_con_ty), half("Data.ByteString.take")),
+            half("Data.ByteString.drop"),
+        );
+        let start = app(var(&go), core::Expr::Lit(Literal::Int(0), Ty::Error, span));
+        let split = core::Expr::Let(
+            Box::new(Bind::NonRec(k, Box::new(start))),
+            Box::new(pair),
+            span,
+        );
+        let body = core::Expr::Let(
+            Box::new(Bind::Rec(vec![(go, Box::new(go_body))])),
+            Box::new(split),
+            span,
+        );
+        return Some(core::Expr::Lam(
+            p,
+            Box::new(core::Expr::Lam(bs, Box::new(body), span)),
+            span,
+        ));
+    }
+    // `Data.ByteString.concat = foldr append empty`, over the builtins.
+    if matches!(
+        name.as_str(),
+        "Data.ByteString.concat" | "Data.ByteString.Char8.concat"
+    ) {
+        let bs_ty = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let typed = |name: &str, ty: Ty| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: ty.clone(),
+                    checked_ty: ty,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let append = typed(
+            "Data.ByteString.append",
+            Ty::fun(bs_ty.clone(), Ty::fun(bs_ty.clone(), bs_ty.clone())),
+        );
+        let empty = typed("Data.ByteString.empty", bs_ty.clone());
+        let xs = ctx.fresh_var("$bs_xs", Ty::List(Box::new(bs_ty)), span);
+        let body = app(
+            app(app(nullary_var("foldr", span), append), empty),
+            core::Expr::Var(xs.clone(), span),
+        );
+        return Some(core::Expr::Lam(xs, Box::new(body), span));
+    }
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let lam1 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let e = body(core::Expr::Var(x.clone(), span));
+        core::Expr::Lam(x, Box::new(e), span)
+    };
+    let lam2 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr, core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let y = ctx.fresh_var("$ffi_y", Ty::Error, span);
+        let e = body(
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(e), span)), span)
+    };
+    // Pointer arithmetic and conversions: no type needed.
+    match bare {
+        "nullPtr" | "nullFunPtr" => return Some(int(0)),
+        "castPtr" | "castFunPtr" | "castPtrToFunPtr" | "castFunPtrToPtr" | "ptrToIntPtr"
+        | "intPtrToPtr" | "ptrToWordPtr" | "wordPtrToPtr" => return Some(lam1(ctx, &|p| p)),
+        "plusPtr" => return Some(lam2(ctx, &|p, n| app(app(b("+"), p), n))),
+        "minusPtr" => return Some(lam2(ctx, &|p, q| app(app(b("-"), p), q))),
+        "alignPtr" => {
+            // ((p + n - 1) `div` n) * n
+            return Some(lam2(ctx, &|p, n| {
+                let up = app(app(b("-"), app(app(b("+"), p), n.clone())), int(1));
+                app(app(b("*"), app(app(b("div"), up), n.clone())), n)
+            }));
+        }
+        "free" => return Some(lam1(ctx, &|p| app(b("$mem_free"), p))),
+        // unsafeUseAsCString bs f = f (address of bs's bytes); the bytes
+        // never move, and are not NUL-terminated (as in base).
+        "unsafeUseAsCString" => {
+            return Some(lam2(ctx, &|bs, f| app(f, app(b("$bs_address"), bs))));
+        }
+        "unsafeUseAsCStringLen" => {
+            return Some(lam2(ctx, &|bs, f| {
+                let pair = app(
+                    app(b("(,)"), app(b("$bs_address"), bs.clone())),
+                    app(b("Data.ByteString.length"), bs),
+                );
+                app(f, pair)
+            }));
+        }
+        "mallocBytes" | "callocBytes" => return Some(lam1(ctx, &|n| app(b("$mem_alloc"), n))),
+        "reallocBytes" => {
+            return Some(lam2(ctx, &|p, n| app(app(b("$mem_realloc"), p), n)));
+        }
+        "allocaBytes" => {
+            // allocaBytes n f = $mem_alloc n >>= f (never reclaimed, as nothing is)
+            return Some(lam2(ctx, &|n, f| {
+                app(app(b(">>="), app(b("$mem_alloc"), n)), f)
+            }));
+        }
+        _ => {}
+    }
+    if !matches!(
+        bare,
+        "sizeOf"
+            | "alignment"
+            | "peek"
+            | "poke"
+            | "peekByteOff"
+            | "pokeByteOff"
+            | "peekElemOff"
+            | "pokeElemOff"
+            | "malloc"
+            | "calloc"
+            | "alloca"
+    ) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let io_arg = |t: &Ty| match t {
+        Ty::App(f, x) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "IO") => {
+            Some(x.as_ref().clone())
+        }
+        _ => None,
+    };
+    let ptr_arg = |t: &Ty| match t {
+        Ty::App(f, x) if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ptr") => {
+            Some(x.as_ref().clone())
+        }
+        _ => None,
+    };
+    // The element type each name is used at.
+    let elem = match bare {
+        "sizeOf" | "alignment" => fun_arg(&occ)?,
+        "peek" | "peekElemOff" | "peekByteOff" => {
+            let mut t = occ.clone();
+            while let Some(r) = fun_result(&t) {
+                t = r;
+            }
+            io_arg(&t)?
+        }
+        "poke" | "pokeElemOff" => ptr_arg(&fun_arg(&occ)?)?,
+        // Ptr b -> Int -> a -> IO ()
+        "pokeByteOff" => fun_arg(&fun_result(&fun_result(&occ)?)?)?,
+        "malloc" | "calloc" => ptr_arg(&io_arg(&occ)?)?,
+        // (Ptr a -> IO b) -> IO b
+        _ => ptr_arg(&fun_arg(&fun_arg(&occ)?)?)?,
+    };
+    if storable_layout(&elem).is_none() && crate::context::STORABLE_METHODS.contains(&bare) {
+        // No builtin layout: the method comes from a `Storable` dictionary,
+        // the one in scope at a type variable (`getPtr :: Storable a => …`),
+        // or the type's own instance (a user record).
+        let class = Symbol::intern("Storable");
+        let method = Symbol::intern(bare);
+        if let Ty::Var(_) = elem {
+            let dict = ctx.dict_in_scope_or_via_superclass(class, span)?;
+            let core::Expr::Var(dict_var, _) = dict else {
+                return None;
+            };
+            return ctx.select_method_from_dict(&dict_var, class, method, span);
+        }
+        return ctx.resolve_method_at_concrete_type(method, class, &elem, span);
+    }
+    storable_method_at(ctx, bare, &elem, span)
+}
+
+/// A `Storable` method (or `malloc`/`calloc`/`alloca`) at element type
+/// `elem`, over the foreign-memory primitives; `None` when `elem` has no
+/// layout here. Used at a concrete occurrence and to build the `Storable`
+/// dictionary of a builtin type (`storable_dict`).
+pub(crate) fn storable_method_at(
+    ctx: &mut LowerContext,
+    bare: &str,
+    elem: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let b = |n: &str| nullary_var(n, span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let lam1 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let e = body(core::Expr::Var(x.clone(), span));
+        core::Expr::Lam(x, Box::new(e), span)
+    };
+    let lam2 = |ctx: &mut LowerContext, body: &dyn Fn(core::Expr, core::Expr) -> core::Expr| {
+        let x = ctx.fresh_var("$ffi_x", Ty::Error, span);
+        let y = ctx.fresh_var("$ffi_y", Ty::Error, span);
+        let e = body(
+            core::Expr::Var(x.clone(), span),
+            core::Expr::Var(y.clone(), span),
+        );
+        core::Expr::Lam(x, Box::new(core::Expr::Lam(y, Box::new(e), span)), span)
+    };
+    let (size, kind) = storable_layout(elem)?;
+    let code = int(size * 4 + kind);
+    Some(match bare {
+        "sizeOf" | "alignment" => lam1(ctx, &|_| int(size)),
+        "peek" => lam1(ctx, &|p| {
+            app(app(app(b("$mem_peek"), code.clone()), p), int(0))
+        }),
+        "peekByteOff" => lam2(ctx, &|p, off| {
+            app(app(app(b("$mem_peek"), code.clone()), p), off)
+        }),
+        "peekElemOff" => lam2(ctx, &|p, i| {
+            let off = app(app(b("*"), i), int(size));
+            app(app(app(b("$mem_peek"), code.clone()), p), off)
+        }),
+        "poke" => lam2(ctx, &|p, v| {
+            app(app(app(app(b("$mem_poke"), code.clone()), p), int(0)), v)
+        }),
+        "pokeByteOff" | "pokeElemOff" => {
+            let p = ctx.fresh_var("$ffi_p", Ty::Error, span);
+            let i = ctx.fresh_var("$ffi_i", Ty::Error, span);
+            let v = ctx.fresh_var("$ffi_v", Ty::Error, span);
+            let ie = core::Expr::Var(i.clone(), span);
+            let off = if bare == "pokeElemOff" {
+                app(app(b("*"), ie), int(size))
+            } else {
+                ie
+            };
+            let call = app(
+                app(
+                    app(app(b("$mem_poke"), code), core::Expr::Var(p.clone(), span)),
+                    off,
+                ),
+                core::Expr::Var(v.clone(), span),
+            );
+            core::Expr::Lam(
+                p,
+                Box::new(core::Expr::Lam(
+                    i,
+                    Box::new(core::Expr::Lam(v, Box::new(call), span)),
+                    span,
+                )),
+                span,
+            )
+        }
+        "malloc" | "calloc" => app(b("$mem_alloc"), int(size)),
+        // alloca f = $mem_alloc size >>= f
+        _ => lam1(ctx, &|f| {
+            app(app(b(">>="), app(b("$mem_alloc"), int(size))), f)
+        }),
+    })
+}
+
+/// The parameter type of a function type, looking through `forall`s.
+fn fun_arg(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fun(a, _) => Some(a.as_ref().clone()),
+        Ty::Forall(_, t) => fun_arg(t),
+        _ => None,
+    }
+}
+
+/// The result type of a function type, looking through `forall`s.
+fn fun_result(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fun(_, r) => Some(r.as_ref().clone()),
+        Ty::Forall(_, t) => fun_result(t),
+        _ => None,
+    }
+}
+
+/// `showsPrec d x` and `shows x` (`showsPrec 0`), BHC-BRIEF-0006. Where
+/// `x`'s type has a hand-written `Show` instance that defines `showsPrec`,
+/// that method. Otherwise `x` is shown at its type and parenthesized as
+/// GHC's builtin and derived instances do: a negative number when `d > 6`,
+/// an application (text with a space, not already bracketed or quoted) when
+/// `d > 10`; then the rest of the output follows. `None` when the head is
+/// neither, or `x`'s type is unknown.
+fn try_lower_shows_prec(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    x: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let (head_ref, prec) = match f {
+        Expr::App(head, d, _) => match head.as_ref() {
+            Expr::Var(r) => (r, Some(d.as_ref())),
+            _ => return Ok(None),
+        },
+        Expr::Var(r) => (r, None),
+        _ => return Ok(None),
+    };
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
+    let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    match (bare, prec.is_some()) {
+        ("showsPrec", true) | ("shows", false) => {}
+        _ => return Ok(None),
+    }
+    // The argument's type, or else the one the occurrence of `showsPrec` /
+    // `shows` was instantiated at (`Int -> a -> ShowS`, `a -> ShowS`): a
+    // pattern variable in an instance method has no recorded type of its own.
+    let from_head = || {
+        let head_ty = ctx.resolved_expr_ty_opt(head_ref.span)?;
+        let head_ty = if prec.is_some() {
+            fun_result(&head_ty)?
+        } else {
+            head_ty
+        };
+        fun_arg(&head_ty)
+    };
+    let x_ty_opt = ctx
+        .resolved_expr_ty_opt(x.span())
+        .or_else(|| try_infer_arg_type(ctx, x))
+        .or_else(from_head);
+    let Some(x_ty) = x_ty_opt else {
+        return Ok(None);
+    };
+    if matches!(x_ty, Ty::Error) {
+        return Ok(None);
+    }
+    let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+    let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
+    let d = match prec {
+        Some(d) => lower_expr(ctx, d)?,
+        None => int(0),
+    };
+    let show_class = Symbol::intern("Show");
+    let shows_prec = Symbol::intern("showsPrec");
+    // A hand-written `showsPrec` at this type, with the instance's
+    // dictionaries applied (`instance Show a => Show (T a)`).
+    let has_user_method = !matches!(x_ty, Ty::Var(_))
+        && ctx
+            .class_registry()
+            .resolve_instance(show_class, &x_ty)
+            .is_some_and(|(inst, _)| inst.methods.contains_key(&shows_prec));
+    // An unconstrained instance's own `showsPrec`, called directly: the
+    // dictionary `resolve_method_at_concrete_type` builds for `Show` at a
+    // concrete type is the descriptor one, whose `showsPrec` dropped the
+    // precedence (`showParen (p > 6)` never parenthesised).
+    let direct_method = if has_user_method {
+        let registry = ctx.class_registry();
+        registry
+            .resolve_instance(show_class, &x_ty)
+            // No context dictionary to pass: an unconstrained instance, or a
+            // context the instance's methods take no parameter for (`Show a
+            // =>` of `instance Show (T a)` — its recursive `showsPrec 6 b` at
+            // `T a` otherwise had no `Show a` dictionary in scope and fell to
+            // the unknown type's descriptor).
+            .filter(|(inst, _)| {
+                inst.instance_constraints
+                    .iter()
+                    .all(|c| !registry.instance_context_needs_dict_param(show_class, c.class))
+            })
+            .and_then(|(inst, _)| inst.methods.get(&shows_prec).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())
+            .map(|v| core::Expr::Var(v, span))
+    } else {
+        None
+    };
+    let user_method = if direct_method.is_some() {
+        direct_method
+    } else if has_user_method {
+        ctx.resolve_method_at_concrete_type(shows_prec, show_class, &x_ty, span)
+    } else {
+        None
+    };
+    // At a type variable `show` is the builtin one, as for a `show x` there:
+    // `Show` is not dictionary-passed.
+    let x_core = lower_expr(ctx, x)?;
+    if let Some(method) = user_method {
+        return Ok(Some(app(app(method, d), x_core)));
+    }
+    // `let x' = x; s = show x' in \rest -> wrap d s ++ rest`, `x'` at its type
+    // so `show` dispatches on it.
+    let xv = ctx.fresh_var("$shows_x", x_ty, span);
+    let dv = ctx.fresh_var("$shows_d", Ty::Error, span);
+    let sv = ctx.fresh_var("$shows_s", Ty::Error, span);
+    let rest = ctx.fresh_var("$shows_rest", Ty::Error, span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let b = |n: &str| nullary_var(n, span);
+    let app2 = |f: core::Expr, a: core::Expr, c: core::Expr| app(app(f, a), c);
+    let chr = |c: char| core::Expr::Lit(Literal::Char(c), Ty::Error, span);
+    let head = app(b("head"), var(&sv));
+    let negative = app2(
+        b("&&"),
+        app2(b(">"), var(&dv), int(6)),
+        app2(b("=="), head.clone(), chr('-')),
+    );
+    let bracketed = app2(
+        b("||"),
+        app2(b("=="), head.clone(), chr('(')),
+        app2(
+            b("||"),
+            app2(b("=="), head.clone(), chr('[')),
+            app2(
+                b("||"),
+                app2(b("=="), head.clone(), chr('"')),
+                app2(b("=="), head, chr('\'')),
+            ),
+        ),
+    );
+    let compound = app2(
+        b("&&"),
+        app2(b(">"), var(&dv), int(10)),
+        app2(
+            b("&&"),
+            app2(b("elem"), chr(' '), var(&sv)),
+            app(b("not"), bracketed),
+        ),
+    );
+    let wrapped = app2(
+        b(":"),
+        chr('('),
+        app2(b("++"), var(&sv), app2(b(":"), chr(')'), b("[]"))),
+    );
+    let heuristic = make_if_expr(app2(b("||"), negative, compound), wrapped, var(&sv), span);
+    // Native code parenthesizes as base does (`bhc_show_infix_operand`): by
+    // the text's top-level spaces and operators and the module's fixities,
+    // so `showsPrec 11 ((-1) :+: Z)` is bracketed though its text starts
+    // with a bracket, and `showsPrec 6` of an `infixr 5` constructor is too.
+    // The heuristic is the WASM backend's.
+    let fixities = core::Expr::Lit(
+        Literal::String(Symbol::intern(&ctx.fixity_table)),
+        Ty::Error,
+        span,
+    );
+    let text = app(
+        app(
+            app(app(b("$show_prec_text"), heuristic), var(&dv)),
+            fixities,
+        ),
+        var(&sv),
+    );
+    let body = app2(b("++"), text, var(&rest));
+    let show_x = app(b("show"), var(&xv));
+    Ok(Some(core::Expr::Let(
+        Box::new(Bind::NonRec(xv, Box::new(x_core))),
+        Box::new(core::Expr::Let(
+            Box::new(Bind::NonRec(dv, Box::new(d))),
+            Box::new(core::Expr::Let(
+                Box::new(Bind::NonRec(sv, Box::new(show_x))),
+                Box::new(core::Expr::Lam(rest, Box::new(body), span)),
+                span,
+            )),
+            span,
+        )),
+        span,
+    )))
+}
+
 /// The list of a container whose hand-written `Foldable` instance defines
 /// `foldMap` but no `foldr`: `foldMap (\x -> [x]) container`, with the
 /// list's `Monoid` dictionary. `length`, `sum`, `foldr` and the other folds
@@ -6473,6 +10487,22 @@ fn fold_map_list(
     ))
 }
 
+/// The builtin listing a runtime container's values in key order, for a
+/// `Map`, `IntMap` or `Set` type constructor name: what their `Foldable`
+/// instances fold over.
+fn runtime_container_elems(type_name: &str) -> Option<&'static str> {
+    match type_name {
+        "Map" | "Data.Map.Map" | "Data.Map.Internal.Map" | "Data.Map.Strict.Map" => {
+            Some("Data.Map.elems")
+        }
+        "IntMap" | "Data.IntMap.IntMap" | "Data.IntMap.Internal.IntMap" => {
+            Some("Data.IntMap.elems")
+        }
+        "Set" | "Data.Set.Set" | "Data.Set.Internal.Set" => Some("Data.Set.toList"),
+        _ => None,
+    }
+}
+
 fn foldable_list(
     ctx: &mut LowerContext,
     container_ty: &Ty,
@@ -6501,33 +10531,66 @@ fn foldable_list(
         return None;
     }
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    // The runtime containers fold over their values in key order: their own
+    // `elems`/`toList`. Through the list builtins a `Map` was walked as a
+    // cons cell (`sum m` crashed, `length m` counted tree words).
+    if let Some(elems) = head.as_deref().and_then(runtime_container_elems) {
+        let list = app(nullary_var(elems, span), container);
+        return Some(typed_list(ctx, elem_ty, list, span));
+    }
     let container = match fold_map_list(ctx, foldable_ty, container, span) {
         Ok(list) => return Some(typed_list(ctx, elem_ty, list, span)),
         Err(container) => *container,
     };
-    let list = if head.as_deref() == Some("Maybe") {
+    // `Maybe` and `Either e` have no instance in the class registry: their
+    // one-or-none element is read off the constructor (`Nothing`/`Left _`
+    // give `[]`, `Just x`/`Right x` give `[x]`).
+    let builtin_shape = match head.as_deref() {
+        Some("Maybe") => Some(("Maybe", ("Nothing", 0), ("Just", 1))),
+        Some("Either") => Some(("Either", ("Left", 1), ("Right", 1))),
+        _ => None,
+    };
+    let list = if let Some((type_name, (empty_con, empty_arity), (full_con, _))) = builtin_shape {
         let x = ctx.fresh_var("$foldable_x", Ty::Error, span);
-        let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::Star);
+        let ty_con = TyCon::new(Symbol::intern(type_name), Kind::Star);
         let con = |name: &str, tag, arity| {
             AltCon::DataCon(DataCon {
                 name: Symbol::intern(name),
-                ty_con: maybe.clone(),
+                ty_con: ty_con.clone(),
                 tag,
                 arity,
             })
         };
+        // `[]` typed `[elem]`: with a known constructor the simplifier keeps
+        // only this alternative, and `toList (Left 3 :: Either Int Char)`
+        // printed `[]` for `""`.
+        let nil = || {
+            let list_ty = Ty::List(Box::new(elem_ty.as_ref().clone()));
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern("[]"),
+                    id: VarId::new(0),
+                    ty: crate::context::canonical_list_spelling(&list_ty),
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
         let singleton = app(
             app(nullary_var(":", span), core::Expr::Var(x.clone(), span)),
-            nullary_var("[]", span),
+            nil(),
         );
+        let ignored: Vec<Var> = (0..empty_arity)
+            .map(|_| ctx.fresh_var("$foldable_none", Ty::Error, span))
+            .collect();
         let alts = vec![
             Alt {
-                con: con("Nothing", 0, 0),
-                binders: vec![],
-                rhs: nullary_var("[]", span),
+                con: con(empty_con, 0, empty_arity),
+                binders: ignored,
+                rhs: nil(),
             },
             Alt {
-                con: con("Just", 1, 1),
+                con: con(full_con, 1, 1),
                 binders: vec![x],
                 rhs: singleton,
             },
@@ -6620,6 +10683,12 @@ fn lower_foldable_consumer(
     args: &[&hir::Expr],
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    // Not the module's own function of the name: a stream library's
+    // top-level `toList :: Stream m a -> m [a]` was rewritten into the
+    // builtin over a "container", and the program crashed.
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
     // Only the Foldable-generic functions: `Data.Map.toList` (pairs, not
     // values), `Set.elem`, `M.null`, … are the container's own and take it
     // as it is. Rewriting those broke pandoc's baked-in data-file lookup.
@@ -6635,9 +10704,72 @@ fn lower_foldable_consumer(
     if let ("foldr", 3) = (bare, args.len()) {
         return lower_user_foldr(ctx, head_ref, args, span);
     }
+    // `foldr f z` with the container to come (`toList = foldr (:) []` at a
+    // `Tree`): `\c -> foldr f z (list of c)`. The builtin walked the tree
+    // as a list and crashed.
+    if let ("foldr", 2) = (bare, args.len()) {
+        let Some(occ) = ctx.resolved_expr_ty_opt(head_ref.span) else {
+            return Ok(None);
+        };
+        let third = match &occ {
+            Ty::Fun(_, r) => match r.as_ref() {
+                Ty::Fun(_, r) => match r.as_ref() {
+                    Ty::Fun(c, _) => Some(c.as_ref().clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        // Under the eager IO model the head shares its application's span,
+        // whose type is the `t a -> b` still to be applied.
+        let container_ty = third.or_else(|| match &occ {
+            Ty::Fun(c, _) if !io_closure_mode() => Some(c.as_ref().clone()),
+            _ => None,
+        });
+        let Some(cty) = container_ty.filter(is_foldable_non_list) else {
+            return Ok(None);
+        };
+        let c = ctx.fresh_var("$foldr_c", cty.clone(), span);
+        let Some(list) = foldable_list(ctx, &cty, core::Expr::Var(c.clone(), span), span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        let body = app(app(app(nullary_var("foldr", span), f), z), list);
+        return Ok(Some(core::Expr::Lam(c, Box::new(body), span)));
+    }
+    // `fmap f m` over a `Map`/`IntMap` maps its values: the generic `fmap`
+    // walked the tree as a list and segfaulted.
+    if let ("fmap" | "<$>", 2) = (bare, args.len()) {
+        let map_fn = match call_arg_ty(ctx, head_ref, args, 1) {
+            Some(Ty::App(f, _)) => match applied_head_name(&f).map(|n| n.as_str()) {
+                Some(n) => match runtime_container_elems(n) {
+                    Some("Data.Map.elems") => Some("Data.Map.map"),
+                    Some("Data.IntMap.elems") => Some("Data.IntMap.map"),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(map_fn) = map_fn {
+            let f = lower_expr(ctx, args[0])?;
+            let m = lower_expr(ctx, args[1])?;
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            return Ok(Some(app(app(nullary_var(map_fn, span), f), m)));
+        }
+    }
     let container_pos = match (bare, args.len()) {
-        ("sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList", 1) => 0,
+        (
+            "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" | "concat"
+            | "and" | "or",
+            1,
+        ) => 0,
         ("elem" | "notElem" | "any" | "all" | "mapM_" | "traverse_", 2) => 1,
+        ("maximumBy" | "minimumBy" | "foldr1" | "foldl1" | "concatMap" | "find", 2) => 1,
         ("forM_" | "for_", 2) => 0,
         ("foldl" | "foldl'", 3) => 2,
         ("foldMap", 2) => 1,
@@ -6664,7 +10796,7 @@ fn lower_foldable_consumer(
         // A newtype keeps the builtin, but `toList`'s list still needs its
         // element type (`toList (Bag "xy")` printed `[120,121]`).
         if let ("toList", Ty::App(_, elem_ty)) = (bare, &container_ty) {
-            let call = lower_expr(ctx, &hir::Expr::Var(*head_ref))?;
+            let call = lower_consumer_head(ctx, head_ref)?;
             let arg = lower_expr(ctx, args[0])?;
             let list = core::Expr::App(Box::new(call), Box::new(arg), span);
             return Ok(Some(typed_list(ctx, elem_ty, list, span)));
@@ -6676,7 +10808,7 @@ fn lower_foldable_consumer(
     if bare == "toList" {
         return Ok(Some(list));
     }
-    let mut result = lower_expr(ctx, &hir::Expr::Var(*head_ref))?;
+    let mut result = lower_consumer_head(ctx, head_ref)?;
     let mut list = Some(list);
     for (i, arg) in args.iter().enumerate() {
         let arg_core = match list.take_if(|_| i == container_pos) {
@@ -6686,6 +10818,97 @@ fn lower_foldable_consumer(
         result = core::Expr::App(Box::new(result), Box::new(arg_core), span);
     }
     Ok(Some(result))
+}
+
+thread_local! {
+    /// Set while [`lower_foldable_consumer_value`] lowers the head it wraps,
+    /// so that occurrence takes the ordinary path.
+    static FOLDABLE_VALUE_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The builtin head of a `Foldable` consumer whose container argument is
+/// already its list, lowered without [`lower_foldable_consumer_value`]'s
+/// eta-expansion (which would fold the list a second time as the container).
+fn lower_consumer_head(ctx: &mut LowerContext, head_ref: &DefRef) -> LowerResult<core::Expr> {
+    let prev = FOLDABLE_VALUE_GUARD.with(|g| g.replace(true));
+    let head = lower_expr(ctx, &hir::Expr::Var(*head_ref));
+    FOLDABLE_VALUE_GUARD.with(|g| g.set(prev));
+    head
+}
+
+/// A `Foldable` consumer used as a value (`fmap toList m`, `map sum trees`,
+/// `any even` passed on) at a non-list container: `\a1..an -> head a1 ..
+/// (list an) ..`, the container replaced by its list as
+/// [`lower_foldable_consumer`] does for a saturated call. As a bare value the
+/// builtin walked a `Tree` as a cons cell: `fmap toList (Just t)` printed an
+/// address and `fmap sum (Just t)` crashed.
+fn lower_foldable_consumer_value(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    def_ref: &DefRef,
+) -> LowerResult<Option<core::Expr>> {
+    if FOLDABLE_VALUE_GUARD.with(std::cell::Cell::get) || ctx.is_local_value_def(def_ref.def_id) {
+        return Ok(None);
+    }
+    let bare = match name.as_str().rsplit_once('.') {
+        None => name.as_str(),
+        Some(("Prelude" | "Data.Foldable" | "Data.List" | "Data.OldList" | "GHC.List", op)) => op,
+        Some(_) => return Ok(None),
+    };
+    let (arity, container_pos) = match bare {
+        "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" | "concat"
+        | "and" | "or" => (1, 0),
+        "elem" | "notElem" | "any" | "all" | "concatMap" | "find" => (2, 1),
+        "maximumBy" | "minimumBy" | "foldr1" | "foldl1" => (2, 1),
+        "foldl" | "foldl'" => (3, 2),
+        _ => return Ok(None),
+    };
+    let span = def_ref.span;
+    let Some(mut occ) = ctx.resolved_expr_ty_opt(span) else {
+        return Ok(None);
+    };
+    let mut param_tys = Vec::with_capacity(arity);
+    for _ in 0..arity {
+        let Ty::Fun(p, r) = occ else {
+            return Ok(None);
+        };
+        param_tys.push(*p);
+        occ = *r;
+    }
+    let container_ty = param_tys[container_pos].clone();
+    if !is_foldable_non_list(&container_ty) {
+        return Ok(None);
+    }
+    let params: Vec<_> = param_tys
+        .into_iter()
+        .map(|t| ctx.fresh_var("$fold_arg", t, span))
+        .collect();
+    let container = core::Expr::Var(params[container_pos].clone(), span);
+    let Some(list) = foldable_list(ctx, &container_ty, container, span) else {
+        return Ok(None);
+    };
+    let body = if bare == "toList" {
+        match &container_ty {
+            Ty::App(_, elem_ty) => typed_list(ctx, &elem_ty.clone(), list, span),
+            _ => list,
+        }
+    } else {
+        let mut call = lower_consumer_head(ctx, def_ref)?;
+        let mut list = Some(list);
+        for (i, p) in params.iter().enumerate() {
+            let a = match list.take_if(|_| i == container_pos) {
+                Some(l) => l,
+                None => core::Expr::Var(p.clone(), span),
+            };
+            call = core::Expr::App(Box::new(call), Box::new(a), span);
+        }
+        call
+    };
+    let lam = params
+        .into_iter()
+        .rev()
+        .fold(body, |acc, p| core::Expr::Lam(p, Box::new(acc), span));
+    Ok(Some(lam))
 }
 
 /// `foldr f z c` over a type with a hand-written `Foldable` instance: that
@@ -6709,6 +10932,23 @@ fn lower_user_foldr(
         || (ctx.is_newtype_name(con) && !defines_fold_map(ctx, &con_ty))
     {
         return Ok(None);
+    }
+    // `Maybe`/`Either e`: the list's `foldr` over their one-or-none element
+    // list. The builtin walked `Just 'a'` as a cons cell and crashed; a
+    // `Map`/`Set` likewise folds over its values.
+    if matches!(con.as_str(), "Maybe" | "Either") || runtime_container_elems(con.as_str()).is_some()
+    {
+        let Some(container_ty) = call_arg_ty(ctx, head_ref, args, 2) else {
+            return Ok(None);
+        };
+        let container = lower_expr(ctx, args[2])?;
+        let Some(list) = foldable_list(ctx, &container_ty, container, span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        return Ok(Some(app(app(app(nullary_var("foldr", span), f), z), list)));
     }
     // An instance with `foldMap` but no `foldr`: the list's `foldr` over the
     // list `foldMap` builds.
@@ -6766,6 +11006,11 @@ fn lower_monadic_traversal_spine(
     args: Vec<&hir::Expr>,
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    // A function the module defines itself is called as written, whatever
+    // its name (a user `toList`, `mapM_`).
+    if ctx.is_local_value_def(head_ref.def_id) {
+        return Ok(None);
+    }
     let Some(name) = ctx.lookup_var(head_ref.def_id).map(|v| v.name) else {
         return Ok(None);
     };
@@ -6874,7 +11119,24 @@ fn lower_monadic_traversal_spine_inner(
 ) -> LowerResult<Option<core::Expr>> {
     // `ap mf mx` is `<*>` written through the Monad; codegen has no
     // implementation for it and aborts with `stub: ap not implemented`.
-    if name.as_str() == "ap" && args.len() == 2 {
+    if is_control_monad_ap(name) && args.len() == 2 {
+        // At the list monad, the list's `<*>`.
+        let at_list = ctx
+            .resolved_expr_ty_opt(span)
+            .is_some_and(|t| is_list_ty(&t))
+            || matches!(ctx.resolved_expr_ty_opt(head_ref.span), Some(Ty::Fun(a, _)) if is_list_ty(&a));
+        if at_list {
+            let f = core::Expr::App(
+                Box::new(list_ap_lambda(ctx, span)),
+                Box::new(lower_expr(ctx, args[0])?),
+                span,
+            );
+            return Ok(Some(core::Expr::App(
+                Box::new(f),
+                Box::new(lower_expr(ctx, args[1])?),
+                span,
+            )));
+        }
         return lower_monadic_ap(ctx, args[0], args[1], head_ref.span, span);
     }
     // `void`, `liftM` and `liftM2` are the same shape: bind each action, then
@@ -6988,6 +11250,16 @@ fn lower_monadic_traversal_spine_inner(
         return Ok(Some(e));
     }
     let mut short_circuit = short_circuit_monad_ops(ctx, &monad_ty, span);
+    // The list monad, through `concatMap`: `zipWithM` at a list found no
+    // `>>=` instance and crashed in codegen's IO loop.
+    if short_circuit.is_none()
+        && matches!(
+            applied_head_name(&monad_ty).as_ref().map(|n| n.as_str()),
+            Some("[]" | "List")
+        )
+    {
+        short_circuit = traversal_ops(ctx, &monad_ty, span);
+    }
     // A monad that is still a variable (`traverse g mx` under `Monad m =>`)
     // takes `>>=` and `pure` from the in-scope dictionary; codegen's builtin
     // traversal cannot run actions of an unknown monad and segfaulted (#63).
@@ -7004,6 +11276,22 @@ fn lower_monadic_traversal_spine_inner(
         );
         if let (Some(b), Some(p)) = (bind, pure) {
             short_circuit = Some((b, p));
+        } else if let Some(e) = lower_applicative_list_traversal(
+            ctx,
+            args,
+            &monad_ty,
+            collect,
+            elems,
+            flipped,
+            missing_list,
+            head_ref.span,
+            span,
+        )? {
+            // Only an `Applicative` in scope (a hand-written `traverse`'s
+            // `Applicative f`): `traverse (traverse g) rs` inside it went to
+            // the builtin, which ran at no applicative at all, and
+            // `traverse Just (Rose 1 [])` was `Nothing`.
+            return Ok(Some(e));
         }
     }
     if short_circuit.is_none()
@@ -7048,7 +11336,19 @@ fn lower_monadic_traversal_spine_inner(
             if std::env::var("BHC_DBG_TRAV").is_ok() {
                 eprintln!("trav {}: no >>= at {:?}", name.as_str(), monad_ty);
             }
-            return Ok(None);
+            // An Applicative that is no Monad (async's `Concurrently`):
+            // the list traversal through `pure`/`fmap`/`<*>`.
+            return lower_applicative_list_traversal(
+                ctx,
+                args,
+                &monad_ty,
+                collect,
+                elems,
+                flipped,
+                missing_list,
+                head_ref.span,
+                span,
+            );
         };
         let Some(pure_e) = ctx
             .resolve_method_at_concrete_type(
@@ -7211,7 +11511,28 @@ fn lower_monadic_traversal_spine_inner(
         )
     };
 
-    let elem = ctx.fresh_var("$trav_x", Ty::Error, span);
+    // The element typed when its type is known (from `f`'s argument, else
+    // the traversed list's element): `traverse_ print "ab"` showed the
+    // characters as numbers through the untyped binder.
+    let elem_ty = fn_expr
+        .and_then(|e| ctx.resolved_expr_ty_opt(e.span()))
+        .and_then(|t| match t {
+            Ty::Fun(a, _) => Some(*a),
+            _ => None,
+        })
+        .or_else(|| {
+            list_expr
+                .filter(|_| foldable_cty.is_none())
+                .and_then(|e| ctx.resolved_expr_ty_opt(e.span()))
+                .and_then(|t| match crate::dictionary::string_as_char_list(&t) {
+                    Ty::List(e) => Some(*e),
+                    _ => None,
+                })
+        })
+        .map(|t| crate::dictionary::string_as_char_list(&t))
+        .filter(|t| t.free_vars().is_empty())
+        .unwrap_or(Ty::Error);
+    let elem = ctx.fresh_var("$trav_x", elem_ty, span);
     let rest = ctx.fresh_var("$trav_k", Ty::Error, span);
     // `f x`, or the element itself when it already is the action.
     let action = match fn_core {
@@ -7611,7 +11932,10 @@ fn parse_printf_format(fmt: &str) -> Option<Vec<PrintfPiece>> {
             precision = Some(p.parse().unwrap_or(0));
         }
         let conv = chars.next()?;
-        if !matches!(conv, 'd' | 'i' | 's' | 'c' | 'f' | 'x' | 'v') {
+        if !matches!(
+            conv,
+            'd' | 'i' | 's' | 'c' | 'f' | 'e' | 'g' | 'x' | 'X' | 'o' | 'v'
+        ) {
             return None;
         }
         if !text.is_empty() {
@@ -7728,11 +12052,22 @@ fn try_lower_printf(
                 let value_ty = ctx
                     .resolved_expr_ty_opt(value.span())
                     .map(|t| crate::context::canonical_list_spelling(&t));
-                let is_string = matches!(&value_ty, Some(Ty::List(e))
-                    if matches!(e.as_ref(), Ty::Con(c) if c.name.as_str() == "Char"));
+                // `[Char]`, or spelled `String` (`("ok" :: String)` under
+                // OverloadedStrings), which was shown with its quotes.
+                let is_string = match &value_ty {
+                    Some(Ty::List(e)) => {
+                        matches!(e.as_ref(), Ty::Con(c) if c.name.as_str() == "Char")
+                    }
+                    Some(Ty::Con(c)) => c.name.as_str() == "String",
+                    _ => false,
+                };
+                let is_text = matches!(&value_ty, Some(Ty::Con(c))
+                    if matches!(c.name.as_str(), "Text" | "Data.Text.Text"));
                 let lowered = lower_expr(ctx, value)?;
                 let formatted = match conv {
                     's' | 'v' if is_string => lowered,
+                    // text's `PrintfArg Text` formats the characters.
+                    's' | 'v' if is_text => app(nullary_var("Data.Text.unpack", span), lowered),
                     'c' => app(app(nullary_var("replicate", span), lit_int(1)), lowered),
                     'f' => app(
                         app(
@@ -7743,7 +12078,24 @@ fn try_lower_printf(
                         ),
                         lowered,
                     ),
+                    // GHC's `printf` formats `%e`/`%g` as `showEFloat` and
+                    // `formatRealFloat FFGeneric` do (`1.2345e3`, not C's).
+                    'e' | 'g' => app(
+                        app(
+                            app(
+                                nullary_var("$printf_exp", span),
+                                lit_int(precision.map_or(-1, |p| p as i64)),
+                            ),
+                            lowered,
+                        ),
+                        lit_int(i64::from(*conv == 'g')),
+                    ),
                     'x' => app(app(nullary_var("showHex", span), lowered), lit_str("")),
+                    'X' => app(
+                        app(nullary_var("map", span), nullary_var("toUpper", span)),
+                        app(app(nullary_var("showHex", span), lowered), lit_str("")),
+                    ),
+                    'o' => app(app(nullary_var("showOct", span), lowered), lit_str("")),
                     _ => {
                         let Some(ty) = value_ty.filter(|t| !has_type_variables(t)) else {
                             return Ok(None);
@@ -8009,9 +12361,11 @@ fn try_lower_structural_lookup(
     };
     let structural = match &key_ty {
         Ty::Tuple(_) | Ty::List(_) | Ty::App(..) => true,
+        // Not `Bool` (a boxed constructor) or `Integer` (a bignum): compared
+        // as words, `lookup True [(True, 0)]` was Nothing.
         Ty::Con(tc) => !matches!(
             tc.name.as_str(),
-            "Int" | "Char" | "Bool" | "Word" | "Double" | "Float" | "Integer"
+            "Int" | "Char" | "Word" | "Double" | "Float"
         ),
         _ => false,
     };
@@ -8313,8 +12667,94 @@ enum PlusMonad {
     List,
 }
 
-/// Which of `Maybe`/list a value type `m a` is in.
-/// `GHC.Stack`'s operations, which bhc does not track: a call stack is
+/// The `ShowS` combinators, as the functions on strings they are in base
+/// (BHC-BRIEF-0006): `showString s = (s ++)`, `showChar c = (c :)`,
+/// `showSpace = (' ' :)`, `showParen b p = if b then showChar '(' . p .
+/// showChar ')' else p`. `showParen` was a stub and `showChar` the
+/// type-specialised `show` for `Char` (`Char -> String`), so a hand-written
+/// `showsPrec` built from them did not compile or crashed.
+fn lower_show_combinator(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next().unwrap_or("");
+    if !matches!(
+        bare,
+        "showString" | "showChar" | "showSpace" | "showParen" | "showList"
+    ) {
+        return None;
+    }
+    // `showList xs s`: the runtime's list printer (`showList`, one argument,
+    // typed at the elements so codegen prints them) followed by `s`.
+    if bare == "showList" {
+        let list_ty = ctx
+            .resolved_expr_ty_opt(span)
+            .and_then(|t| fun_arg(&t))
+            .filter(|t| matches!(t, Ty::List(_)))?;
+        let string = Ty::List(Box::new(Ty::Con(TyCon::new(
+            Symbol::intern("Char"),
+            Kind::Star,
+        ))));
+        let printer_ty = Ty::Fun(Box::new(list_ty.clone()), Box::new(string));
+        let printer = core::Expr::Var(
+            Var {
+                name: Symbol::intern("showList"),
+                id: VarId::new(0),
+                ty: printer_ty.clone(),
+                checked_ty: printer_ty,
+            },
+            span,
+        );
+        let xs = ctx.fresh_var("$show_list_xs", list_ty, span);
+        let rest = ctx.fresh_var("$show_list_rest", Ty::Error, span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let body = app(
+            app(
+                nullary_var("++", span),
+                app(printer, core::Expr::Var(xs.clone(), span)),
+            ),
+            core::Expr::Var(rest.clone(), span),
+        );
+        return Some(core::Expr::Lam(
+            xs,
+            Box::new(core::Expr::Lam(rest, Box::new(body), span)),
+            span,
+        ));
+    }
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let var = |v: &Var| core::Expr::Var(v.clone(), span);
+    let chr = |c: char| core::Expr::Lit(Literal::Char(c), Ty::Error, span);
+    let cons = |h: core::Expr, t: core::Expr| app(app(nullary_var(":", span), h), t);
+    let rest = ctx.fresh_var("$shows_rest", Ty::Error, span);
+    let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
+    Some(match bare {
+        "showString" => {
+            let s = ctx.fresh_var("$shows_str", Ty::Error, span);
+            lam(
+                s.clone(),
+                lam(
+                    rest.clone(),
+                    app(app(nullary_var("++", span), var(&s)), var(&rest)),
+                ),
+            )
+        }
+        "showChar" => {
+            let c = ctx.fresh_var("$shows_char", Ty::Error, span);
+            lam(c.clone(), lam(rest.clone(), cons(var(&c), var(&rest))))
+        }
+        "showSpace" => lam(rest.clone(), cons(chr(' '), var(&rest))),
+        _ => {
+            let b = ctx.fresh_var("$shows_paren", Ty::Error, span);
+            let p = ctx.fresh_var("$shows_inner", Ty::Error, span);
+            let wrapped = cons(chr('('), app(var(&p), cons(chr(')'), var(&rest))));
+            let plain = app(var(&p), var(&rest));
+            lam(
+                b.clone(),
+                lam(p, lam(rest, make_if_expr(var(&b), wrapped, plain, span))),
+            )
+        }
+    })
+}
+
+/// `Control.DeepSeq`'s `$!!` and `rwhnf`, and `GHC.Stack`'s operations,
+/// which bhc does not track: a call stack is
 /// always empty, so `withFrozenCallStack` is the identity, `getCallStack`
 /// gives `[]` and `prettyCallStack` gives `""`. They failed code generation,
 /// and `exceptions` uses `withFrozenCallStack` in `throwM`'s callers. A
@@ -8344,6 +12784,40 @@ fn lower_call_stack_builtin(name: Symbol, span: Span) -> Option<core::Expr> {
                 span,
             ))
         }
+        // `f $!! x`: `x` to normal form, then `f x`; bhc's `deepseq`
+        // evaluates its first argument and returns its second.
+        "$!!" => {
+            let f = Var {
+                name: Symbol::intern("$dsf"),
+                id: VarId::new(0xFFE0_0104),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            let x = Var {
+                name: Symbol::intern("$dsx"),
+                id: VarId::new(0xFFE0_0105),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            let body = app(
+                app(
+                    nullary_var("deepseq", span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                app(
+                    core::Expr::Var(f.clone(), span),
+                    core::Expr::Var(x.clone(), span),
+                ),
+            );
+            Some(core::Expr::Lam(
+                f,
+                Box::new(core::Expr::Lam(x, Box::new(body), span)),
+                span,
+            ))
+        }
+        "rwhnf" => Some(lam(nullary_var("()", span))),
         "callStack" | "emptyCallStack" => Some(nullary_var("[]", span)),
         "getCallStack" | "prettyCallStack" | "prettySrcLoc" => Some(lam(nullary_var("[]", span))),
         _ => None,
@@ -8356,6 +12830,7 @@ fn is_io_like(ty: &Ty) -> bool {
     matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::Con(c) if matches!(c.name.as_str(), "IO" | "Q")))
 }
 
+/// Which of `Maybe`/list a value type `m a` is in.
 fn plus_monad_of(ty: &Ty) -> Option<PlusMonad> {
     match ty {
         Ty::List(_) => Some(PlusMonad::List),
@@ -8559,6 +13034,14 @@ fn lower_app(
     // interface rather than local inference.
     propagate_constructor_field_tys(ctx, f, x);
 
+    // An argument of type `forall vs. C => t`: the value takes the
+    // constraints' dictionaries (`crate::rank_n`).
+    if let Some(rc) = crate::rank_n::context_for_arg(ctx, f) {
+        let f_core = lower_expr(ctx, f)?;
+        let x_core = crate::rank_n::lower_abstracted(ctx, &rc, x)?;
+        return Ok(core::Expr::App(Box::new(f_core), Box::new(x_core), span));
+    }
+
     // `liftA2 f ma mb`: typeck leaves nothing on `f`, so a CLASS METHOD there
     // (`liftA2 (<>) one two` — pandoc's `Semigroup (Future s a)`) has no type to
     // dispatch on and reaches codegen as the builtin, which for a user type is a
@@ -8570,6 +13053,9 @@ fn lower_app(
     // `Data.Text.concatMap f t` = `Data.Text.concat (map f (Data.Text.unpack
     // t))`; bhc has no builtin for it, and pandoc's XML escaping calls it
     // (point-free, `T.concatMap escape`, as well as saturated).
+    if let Some(result) = try_lower_maybe_semigroup_app(ctx, f, x, span)? {
+        return Ok(result);
+    }
     if let Some(result) = try_lower_structural_elem(ctx, f, x, span)? {
         return Ok(result);
     }
@@ -8598,6 +13084,12 @@ fn lower_app(
     if let Some(result) = try_lower_user_fold_map(ctx, f, x, span)? {
         return Ok(result);
     }
+    if let Some(result) = try_lower_user_fold_map_partial(ctx, f, x, span)? {
+        return Ok(result);
+    }
+    if let Some(result) = try_lower_shows_prec(ctx, f, x, span)? {
+        return Ok(result);
+    }
 
     // `mapM_`/`mapM`/`sequence_`/… at a monad codegen does not run eagerly.
     if let Some(result) = try_lower_monadic_traversal(ctx, f, x, span)? {
@@ -8616,7 +13108,28 @@ fn lower_app(
     // Check if f is a Var referencing a class method or constrained function
     if let Expr::Var(def_ref) = f {
         if let Some(var) = ctx.lookup_var(def_ref.def_id).cloned() {
-            let method_name = canonical_functor_method(var.name);
+            let mut method_name = canonical_functor_method(var.name);
+            // An imported method under its module-qualified Core name
+            // (`Control.Monad.State.Class.state`) is the class's method when
+            // its own scheme carries that class's constraint. Unrecognised,
+            // the name was applied to the dictionary as a plain function —
+            // the class DEFAULT, so an instance's own `state` was bypassed
+            // and `runState (state f) 5` printed nothing.
+            if ctx
+                .class_method_of_def(def_ref.def_id, method_name)
+                .is_none()
+            {
+                if let Some((_, bare)) = method_name.as_str().rsplit_once('.') {
+                    let bare = Symbol::intern(bare);
+                    let constrained_by_class = ctx.is_class_method(bare).is_some_and(|class| {
+                        ctx.lookup_scheme(def_ref.def_id)
+                            .is_some_and(|s| s.constraints.iter().any(|c| c.class == class))
+                    });
+                    if constrained_by_class {
+                        method_name = bare;
+                    }
+                }
+            }
 
             // Case 1: Class method resolution
             if let Some(class_name) = ctx.class_method_of_def(def_ref.def_id, method_name) {
@@ -8627,7 +13140,9 @@ fn lower_app(
                 // Select the method from the dictionary and apply the argument.
                 let dict_matches = in_scope_dict_matches(ctx, class_name, span);
                 if is_user && dict_matches {
-                    if let Some(dict_var) = ctx.lookup_dict(class_name).cloned() {
+                    if let Some(dict_var) =
+                        ctx.lookup_dict_at_occurrence(class_name, def_ref.def_id, def_ref.span)
+                    {
                         if let Some(method_expr) =
                             ctx.select_method_from_dict(&dict_var, class_name, method_name, span)
                         {
@@ -8755,6 +13270,26 @@ fn lower_app(
                                     span,
                                 ));
                             }
+                        }
+                        // The argument does not pin the instance (`state f`
+                        // of `MonadState s m | m -> s`: `f`'s type names only
+                        // `s`): the occurrence's monad does, through the
+                        // dependency. Left to Case 3, the method's name was
+                        // applied to the dictionary — the class DEFAULT, whose
+                        // `return` had no monad: `runState (state f) 5`
+                        // printed nothing.
+                        if let Some(method_expr) = ctx.select_method_by_result_type(
+                            class_name,
+                            method_name,
+                            def_ref.def_id,
+                            def_ref.span,
+                        ) {
+                            let x_core = lower_expr(ctx, x)?;
+                            return Ok(core::Expr::App(
+                                Box::new(method_expr),
+                                Box::new(x_core),
+                                span,
+                            ));
                         }
                         // Fall through to Case 3 if we couldn't resolve
                     } else {
@@ -8911,9 +13446,23 @@ fn lower_app(
                     // pick the parser again. Falling out leaves the builtin
                     // `return`, which `annotate_ty` types from this same
                     // occurrence so codegen reads `Just` off it.
+                    // Or, when the application has no recorded type (one the
+                    // lowering built: a point-free `pure = Conc . return`
+                    // eta-expanded to `\x -> Conc (return x)`), the result of
+                    // the `return` occurrence's own type, `a -> IO a`; else
+                    // the instance being defined (4. below) took it and
+                    // `pure` returned a Conc inside a Conc (async's
+                    // Concurrently).
                     let own_monad = match ctx.resolved_expr_ty_opt(span) {
                         Some(Ty::App(head, _)) => Some(*head),
-                        _ => None,
+                        Some(_) => None,
+                        None => match ctx.resolved_expr_ty_opt(def_ref.span) {
+                            Some(Ty::Fun(_, result)) => match *result {
+                                Ty::App(head, _) => Some(*head),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
                     }
                     .filter(has_concrete_head);
                     let own_is_codegen_monad =
@@ -9150,7 +13699,11 @@ fn lower_app(
                 // Dict in scope (from existential pattern): select method from dict,
                 // then apply all collected args + final arg
                 if is_user {
-                    if let Some(dict_var) = ctx.lookup_dict(class_name).cloned() {
+                    if let Some(dict_var) = ctx.lookup_dict_at_occurrence(
+                        class_name,
+                        head_def_ref.def_id,
+                        head_def_ref.span,
+                    ) {
                         if let Some(method_expr) =
                             ctx.select_method_from_dict(&dict_var, class_name, method_name, span)
                         {
@@ -10085,8 +14638,18 @@ fn lower_app(
         if let Some(info) = ctx.lookup_constructor(def_ref.def_id).cloned() {
             if info.existential_dict_count > 0 {
                 let mut result = lower_expr(ctx, f)?;
-                // Infer the argument type to construct existential constraints
-                if let Some(arg_ty) = try_infer_arg_type(ctx, x) {
+                // The constraints at the types this construction gives the
+                // existential variables: the declared field types matched
+                // against the constructor's occurrence type. `Handler (\(Boom
+                // s) -> …)` is `Exception Boom`; taken from the whole field's
+                // type (`Boom -> IO a`) it resolved to nothing and the
+                // dictionary was dropped, so a match on the constructor fell
+                // through.
+                if let Some(dicts) = existential_dicts_at(ctx, def_ref, &info) {
+                    for dict in dicts {
+                        result = core::Expr::App(Box::new(result), Box::new(dict), span);
+                    }
+                } else if let Some(arg_ty) = try_infer_arg_type(ctx, x) {
                     for class_name in &info.existential_classes {
                         let constraint = Constraint::new(*class_name, arg_ty.clone(), span);
                         if let Some(dict_expr) = ctx.resolve_dictionary(&constraint, def_ref.span) {
@@ -10106,6 +14669,68 @@ fn lower_app(
     Ok(core::Expr::App(Box::new(f_core), Box::new(x_core), span))
 }
 
+/// Bind the type variables of `pat` to the parts of `ty` at the same
+/// positions, where the two have the same shape; parts that differ are
+/// skipped rather than failing the match (the field's monad still a variable
+/// at the construction, `Boom -> m x` against `e -> IO a`, says nothing about
+/// `e`). The first binding of a variable wins.
+fn bind_type_vars(pat: &Ty, ty: &Ty, binds: &mut rustc_hash::FxHashMap<u32, Ty>) {
+    match (pat, ty) {
+        (Ty::Var(v), _) => {
+            binds.entry(v.id).or_insert_with(|| ty.clone());
+        }
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            bind_type_vars(f1, f2, binds);
+            bind_type_vars(a1, a2, binds);
+        }
+        (Ty::List(a), Ty::List(b)) => bind_type_vars(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys) {
+                bind_type_vars(x, y, binds);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The dictionaries an existential constructor takes at this occurrence,
+/// one per constraint of its declared context, instantiated by matching its
+/// declared field types against the occurrence's type. `None` when the
+/// context or a dictionary is not known.
+fn existential_dicts_at(
+    ctx: &mut LowerContext,
+    def_ref: &DefRef,
+    info: &crate::context::ConstructorInfo,
+) -> Option<Vec<core::Expr>> {
+    let constraints = info.existential_context.clone();
+    if constraints.is_empty()
+        || constraints.len() != info.existential_dict_count as usize
+        || info.field_types.is_empty()
+    {
+        return None;
+    }
+    let mut occ = ctx.resolved_expr_ty_opt(def_ref.span)?;
+    let mut binds = rustc_hash::FxHashMap::default();
+    for field in &info.field_types {
+        let Ty::Fun(arg, rest) = occ else {
+            return None;
+        };
+        bind_type_vars(field, &arg, &mut binds);
+        occ = *rest;
+    }
+    let mut dicts = Vec::with_capacity(constraints.len());
+    for c in &constraints {
+        let args: Vec<Ty> = c
+            .args
+            .iter()
+            .map(|a| crate::substitute(a, &binds))
+            .collect();
+        let constraint = Constraint::new_multi(c.class, args, def_ref.span);
+        dicts.push(ctx.resolve_dictionary(&constraint, def_ref.span)?);
+    }
+    Some(dicts)
+}
+
 /// Lower a type application expression.
 ///
 /// Type applications like `f @Int` are used to instantiate polymorphic functions
@@ -10119,6 +14744,18 @@ fn lower_type_app(
     ty: &Ty,
     span: Span,
 ) -> LowerResult<core::Expr> {
+    // A wildcard anywhere in `f @_ @Int` leaves that parameter to inference,
+    // and the remaining arguments would read as the wrong positions: lower
+    // `f` alone and let the inferred types say what it is used at.
+    let mut head = expr;
+    let mut has_wildcard = matches!(ty, Ty::Error);
+    while let Expr::TypeApp(inner, t, _) = head {
+        has_wildcard |= matches!(t, Ty::Error);
+        head = inner.as_ref();
+    }
+    if has_wildcard {
+        return lower_expr(ctx, head);
+    }
     // Check if this is a type application to a class method
     if let Expr::Var(def_ref) = expr {
         if let Some(var) = ctx.lookup_var(def_ref.def_id) {
@@ -10208,6 +14845,12 @@ fn lower_lambda(
     // its type. The registration above happens BEFORE the body is lowered
     // precisely so every occurrence in the body sees the same Var, so retyping
     // here reaches all of them.
+    // What is left after these parameters: the expected type of a lambda
+    // body that is itself a lambda. `sc d x = …` is `\d -> \x -> …` with one
+    // span for both, and the inner lambda, looking its type up by that span,
+    // took the whole `Int -> Char -> ShowS` and typed `x` as `Int` (a local
+    // `showsPrec d x` then showed a `Char` as its code).
+    let mut rest_ty: Option<Ty> = None;
     if let Some(expected) = ctx.expected_ty_opt(span) {
         let mut ty = expected;
         for pat in pats {
@@ -10215,6 +14858,7 @@ fn lower_lambda(
             crate::binding::retype_pattern_binders(ctx, pat, arg_ty.as_ref());
             ty = ret_ty.as_ref().clone();
         }
+        rest_ty = Some(ty);
     } else if let Some(own) = ctx.resolved_expr_ty_opt(span) {
         // Otherwise the lambda's own inferred type, for the parameters whose
         // type changes their representation: an `Integer` (a boxed bignum) or
@@ -10224,8 +14868,18 @@ fn lower_lambda(
         let mut ty = own;
         for pat in pats {
             let Ty::Fun(arg_ty, ret_ty) = ty else { break };
+            // A Rational (a boxed pair) too: `filter (> 0)` over
+            // `[Rational]` compared addresses (#163).
+            let is_ratio = |t: &Ty| match t {
+                Ty::Con(c) => c.name.as_str() == "Rational",
+                Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
+                _ => false,
+            };
+            // A `Word`/`Word64` too: it orders, divides and shows unsigned
+            // (`filter (> 10)` over `[Word64]` dropped `maxBound`).
             if matches!(arg_ty.as_ref(), Ty::Con(c)
-                if matches!(c.name.as_str(), "Integer" | "Double" | "Float"))
+                if matches!(c.name.as_str(), "Integer" | "Double" | "Float" | "Word" | "Word64"))
+                || is_ratio(arg_ty.as_ref())
             {
                 crate::binding::retype_pattern_binders(ctx, pat, arg_ty.as_ref());
             }
@@ -10234,7 +14888,55 @@ fn lower_lambda(
     }
 
     // Now lower the body (pattern vars are registered)
-    let body_core = lower_expr(ctx, body)?;
+    let inner_lambda_span = match body {
+        hir::Expr::Lam(_, _, inner_span) => Some(*inner_span),
+        _ => None,
+    };
+    let saved_inner = match (inner_lambda_span, &rest_ty) {
+        (Some(inner_span), Some(rest)) => {
+            let saved = ctx.expected_ty_opt(inner_span);
+            ctx.record_expected_ty(inner_span, rest.clone());
+            Some((inner_span, saved))
+        }
+        _ => None,
+    };
+    // A parameter matched against an existential constructor (`\(Handler h)
+    // rest -> …`) brings its dictionaries into scope for the body, as a
+    // `case` alternative does: binders made here, in scope while the body
+    // is lowered, and handed to the pattern below.
+    let mut param_dicts: Vec<Vec<Var>> = Vec::with_capacity(pats.len());
+    let mut pushed = false;
+    for pat in pats {
+        let classes = get_existential_classes(ctx, pat);
+        if classes.is_empty() {
+            param_dicts.push(Vec::new());
+            continue;
+        }
+        if !pushed {
+            ctx.push_dict_scope();
+            pushed = true;
+        }
+        let vars: Vec<Var> = classes
+            .iter()
+            .map(|class| {
+                let v = ctx.fresh_var(&format!("$dict_{}", class.as_str()), Ty::Error, span);
+                ctx.register_dict(*class, v.clone());
+                v
+            })
+            .collect();
+        param_dicts.push(vars);
+    }
+    let body_core = lower_expr(ctx, body);
+    if pushed {
+        ctx.pop_dict_scope();
+    }
+    if let Some((inner_span, saved)) = saved_inner {
+        match saved {
+            Some(t) => ctx.record_expected_ty(inner_span, t),
+            None => ctx.forget_expected_ty(inner_span),
+        }
+    }
+    let body_core = body_core?;
 
     // Every parameter gets its lambda binder first, and the pattern matches
     // go INSIDE all of them: `\(a, b) x -> e` is `\lam x -> case lam of
@@ -10243,8 +14945,8 @@ fn lower_lambda(
     // returning a closure, and a builtin fold that applies its function to
     // both arguments at once (`foldl (\(a, b) x -> …)`) crashed.
     let mut binders: Vec<Var> = Vec::with_capacity(pats.len());
-    let mut matches: Vec<(Var, &hir::Pat)> = Vec::new();
-    for pat in pats {
+    let mut matches: Vec<(Var, &hir::Pat, Vec<Var>)> = Vec::new();
+    for (pat, dicts) in pats.iter().zip(param_dicts) {
         match pat {
             hir::Pat::Var(name, def_id, _) => {
                 let var = ctx.lookup_var(*def_id).cloned().unwrap_or_else(|| Var {
@@ -10259,14 +14961,17 @@ fn lower_lambda(
             _ => {
                 let arg_var = ctx.fresh_var("lam", Ty::Error, span);
                 binders.push(arg_var.clone());
-                matches.push((arg_var, pat));
+                matches.push((arg_var, pat, dicts));
             }
         }
     }
 
     // Wrap the body in the matches, the first pattern outermost.
     let mut result = body_core;
-    for (arg_var, pat) in matches.into_iter().rev() {
+    for (arg_var, pat, dicts) in matches.into_iter().rev() {
+        if !dicts.is_empty() {
+            ctx.existential_dict_binders = dicts;
+        }
         let alt = lower_pat_to_alt(ctx, pat, result, span)?;
         let default_alt = Alt {
             con: AltCon::Default,
@@ -10348,6 +15053,20 @@ fn lower_let(
     // First, pre-register all binding variables so they're available
     // when lowering the body (and for recursive references in RHSes)
     let vars = preregister_bindings(ctx, bindings)?;
+
+    // A local function with its own constraint (`where sh :: Show b => b ->
+    // String`) takes its own dictionaries (see `local_dict_constraints`):
+    // its signature is its scheme, so the body's calls (`sh True`) — and its
+    // own recursive ones — apply them. Without it every use reached the
+    // ENCLOSING function's dictionary, and `sh True` showed a Bool with an
+    // Int's `show`.
+    for binding in bindings {
+        if let (hir::Pat::Var(_, def_id, _), Some(sig)) = (&binding.pat, &binding.sig) {
+            if !local_dict_constraints(ctx, binding).is_empty() {
+                ctx.insert_local_scheme(*def_id, sig.clone());
+            }
+        }
+    }
 
     // Hand each binder's type down to its right-hand side, so a `let`-bound
     // FUNCTION can type its parameters from it (see `lower_lambda`). A local
@@ -10784,7 +15503,12 @@ fn lower_local_binding_rhs(
     // signature's result and parameter types and substitute what they pin.
     // Without this the constraint stays `Stream ?s ?m Char`, resolves to
     // nothing, and the value is emitted still awaiting its dictionary.
-    if let Some(ty) = expected.as_mut() {
+    //
+    // Not for a local that takes its own dictionaries: its variables are its
+    // own (`twice :: forall t. Num t => t -> t` under `g :: Num a => a -> …`
+    // is not at `a`).
+    let own_dicts = binding.sig.is_none() && !local_dict_constraints(ctx, binding).is_empty();
+    if let Some(ty) = expected.as_mut().filter(|_| !own_dicts) {
         if has_type_variables(ty) {
             if let Some(sig) = ctx.current_binding_sig().cloned() {
                 let mut candidates = Vec::new();
@@ -10812,9 +15536,63 @@ fn lower_local_binding_rhs(
     // unresolved types against this signature; without it only the enclosing
     // definition's signature is visible and the inner constraint stays open.
     let saved_sig = ctx.set_current_binding_sig(expected.clone());
+    // Its own constraints' dictionaries are in scope for the RHS and become
+    // its leading parameters, as `lower_value_def` does at top level.
+    let constraints = local_dict_constraints(ctx, binding);
+    let dict_vars: Vec<Var> = constraints.iter().map(|c| ctx.make_dict_var(c)).collect();
+    if !dict_vars.is_empty() {
+        ctx.push_dict_scope();
+        for (c, d) in constraints.iter().zip(&dict_vars) {
+            if c.args.is_empty() {
+                ctx.register_dict(c.class, d.clone());
+            } else {
+                ctx.register_dict_at(c.class, c.args.clone(), d.clone());
+            }
+        }
+    }
     let lowered = lower_value_arg(ctx, &binding.rhs, expected.as_ref());
+    if !dict_vars.is_empty() {
+        ctx.pop_dict_scope();
+    }
     ctx.restore_current_binding_sig(saved_sig);
-    lowered
+    let span = binding.span;
+    Ok(dict_vars
+        .into_iter()
+        .rev()
+        .fold(lowered?, |body, d| core::Expr::Lam(d, Box::new(body), span)))
+}
+
+/// The dictionary-passed constraints a local function binding's own
+/// signature declares (`where pw :: Num b => b -> Int -> b`), each a
+/// leading dictionary parameter of the binding. Only a variable binding
+/// with a signature: an unsigned local is not generalized over a class.
+fn local_dict_constraints(
+    ctx: &LowerContext,
+    binding: &hir::Binding,
+) -> Vec<bhc_types::Constraint> {
+    match (&binding.pat, &binding.sig) {
+        (hir::Pat::Var(..), Some(sig)) => sig
+            .constraints
+            .iter()
+            .filter(|c| ctx.constraint_is_dict_passed(c))
+            .cloned()
+            .collect(),
+        // Without a signature, the scheme the checker recorded for a local
+        // function it generalized over a numeric variable (`where twice y =
+        // y + y`, `forall t. Num t => t -> t`); see the checker's
+        // `abstract_local_num_constraints`.
+        (hir::Pat::Var(_, def_id, _), None) if crate::dictionary::num_dicts_enabled() => ctx
+            .lookup_scheme(*def_id)
+            .map(|s| {
+                s.constraints
+                    .iter()
+                    .filter(|c| ctx.constraint_is_dict_passed(c))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 fn lower_single_let_binding(
@@ -10935,6 +15713,33 @@ fn lower_case(
 
             let core_alt = lower_pat_to_alt(ctx, &alt.pat, rhs, span)?;
             core_alts.push(core_alt);
+        }
+        // Integer literals at a dictionary-passed type variable
+        // (BHC-BRIEF-0011): tested through its `Eq` and `Num` dictionaries.
+        // `case n `mod` 3 of 0 -> …` under `Integral a` and a local `cnt 0
+        // = 0` compared a user type's value as a machine word.
+        if bhc_types::integral_dicts_enabled() {
+            let lit_ty = ctx
+                .resolved_expr_ty_opt(scrutinee.span())
+                .filter(|t| matches!(t, Ty::Var(_)))
+                .or_else(|| {
+                    alts.iter().find_map(|alt| match &alt.pat {
+                        hir::Pat::Lit(hir::Lit::Int(_), lit_span) => ctx
+                            .resolved_expr_ty_opt(*lit_span)
+                            .filter(|t| matches!(t, Ty::Var(_))),
+                        _ => None,
+                    })
+                });
+            if let Some(ty) = lit_ty {
+                let sv = ctx.fresh_var("$lit_scrut", ty, span);
+                if let Some(chain) = dictionary_literal_chain(ctx, &sv, &core_alts, span) {
+                    return Ok(core::Expr::Let(
+                        Box::new(Bind::NonRec(sv, Box::new(scrutinee_core))),
+                        Box::new(chain),
+                        span,
+                    ));
+                }
+            }
         }
         // A value that matches no alternative must fail: `case B of A -> 0`
         // was 0, the only alternative there was.
@@ -11364,7 +16169,63 @@ fn lower_tuple(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> Lower
     Ok(result)
 }
 
+/// Whether `ty` is a sized integer type (`Int8` … `Word32`), whose
+/// values the backend keeps in range by the type.
+fn is_sized_int_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(c) if matches!(
+        c.name.as_str().rsplit('.').next().unwrap_or(""),
+        "Int8" | "Int16" | "Int32" | "Word8" | "Word16" | "Word32"
+    ))
+}
+
+/// Give an untyped integer literal, or one under `negate`, the type `ty`.
+fn stamp_int_literal(expr: core::Expr, ty: &Ty) -> core::Expr {
+    match expr {
+        core::Expr::Lit(lit @ Literal::Int(_), Ty::Error, span) => {
+            core::Expr::Lit(lit, ty.clone(), span)
+        }
+        core::Expr::App(f, arg, span) if matches!(f.as_ref(), core::Expr::Var(v, _) if v.name.as_str() == "negate") => {
+            core::Expr::App(f, Box::new(stamp_int_literal(*arg, ty)), span)
+        }
+        other => other,
+    }
+}
+
 /// Lower a list expression to Core.
+/// Type the `(:)`/`[]` spine of a lowered list literal at `[elem]`, leaving
+/// any other expression as it is.
+fn stamp_list_spine(expr: core::Expr, elem: &Ty) -> core::Expr {
+    let list = Ty::List(Box::new(elem.clone()));
+    match expr {
+        core::Expr::App(cons_app, rest, span) => match *cons_app {
+            core::Expr::App(cons, head, cspan)
+                if matches!(cons.as_ref(), core::Expr::Var(v, _) if v.name.as_str() == ":"
+                    && matches!(v.ty, Ty::Error)) =>
+            {
+                let core::Expr::Var(mut v, vspan) = *cons else {
+                    unreachable!("matched a Var above")
+                };
+                v.ty = Ty::fun(elem.clone(), Ty::fun(list.clone(), list.clone()));
+                core::Expr::App(
+                    Box::new(core::Expr::App(
+                        Box::new(core::Expr::Var(v, vspan)),
+                        head,
+                        cspan,
+                    )),
+                    Box::new(stamp_list_spine(*rest, elem)),
+                    span,
+                )
+            }
+            other => core::Expr::App(Box::new(other), rest, span),
+        },
+        core::Expr::Var(mut v, span) if v.name.as_str() == "[]" && matches!(v.ty, Ty::Error) => {
+            v.ty = list;
+            core::Expr::Var(v, span)
+        }
+        other => other,
+    }
+}
+
 fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerResult<core::Expr> {
     // Build list from right to left: [a,b,c] = a : (b : (c : []))
     let nil_var = Var {
@@ -11381,8 +16242,17 @@ fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerR
     };
 
     let mut result = core::Expr::Var(nil_var, span);
+    // An element annotated at a ground type (`[7, 250, 12 :: Word8]`,
+    // `[Nothing :: Maybe Int]`) types the whole list.
+    let mut annotated: Option<Ty> = None;
 
     for elem in elems.iter().rev() {
+        if let Expr::Ann(_, ty, _) = elem {
+            let expanded = ctx.expand_type_aliases(ty);
+            if annotated.is_none() && expanded.free_vars().is_empty() {
+                annotated = Some(expanded);
+            }
+        }
         let elem_core = lower_expr(ctx, elem)?;
         // Apply (:) to elem and result
         let cons_app = core::Expr::App(
@@ -11393,7 +16263,10 @@ fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerR
         result = core::Expr::App(Box::new(cons_app), Box::new(result), span);
     }
 
-    Ok(result)
+    Ok(match annotated {
+        Some(elem_ty) => stamp_list_spine(result, &elem_ty),
+        None => result,
+    })
 }
 
 /// Lower a record construction to Core.
@@ -11689,16 +16562,1628 @@ fn make_pattern_error(span: Span) -> core::Expr {
         checked_ty: Ty::Error,
     };
     let msg = core::Expr::Lit(
-        Literal::String(Symbol::intern(&format!(
-            "Non-exhaustive patterns at bytes {}..{}",
-            span.lo.0, span.hi.0
-        ))),
+        Literal::String(Symbol::intern(&crate::pattern::pattern_error_message(span))),
         Ty::Error,
         span,
     );
     core::Expr::App(
         Box::new(core::Expr::Var(error_var, span)),
         Box::new(msg),
+        span,
+    )
+}
+/// `showsPrec`, `showList`, `shows` or `show` used as a VALUE inside a
+/// hand-written Show instance's targs form (`showsPrec p a =
+/// arrayLiftShowsPrec showsPrec showList p a`, primitive), at a type that
+/// mentions the instance head's variables: eta-expanded over the descriptor
+/// show of [`lower_show_with_targs`].
+fn lower_show_value_with_targs(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "showsPrec" | "showList" | "shows" | "show") {
+        return None;
+    }
+    let (targs, positions) = ctx.show_targs.clone()?;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let shown = match bare {
+        "showsPrec" => fun_arg(&fun_result(&occ)?)?,
+        _ => fun_arg(&occ)?,
+    };
+    let mut marked = mark_show_head_vars(ctx, &shown, &positions);
+    // An element type inference left unlinked to the instance head (the
+    // `a` of `liftSP showsPrec showList` is the callee's own): with one head
+    // variable to show, it is that one.
+    if !mentions_targ(&marked) && positions.len() == 1 && !marked.free_vars().is_empty() {
+        let i = *positions.values().next()?;
+        let one: rustc_hash::FxHashMap<u32, usize> =
+            marked.free_vars().iter().map(|v| (v.id, i)).collect();
+        marked = mark_show_head_vars(ctx, &marked, &one);
+    }
+    if !mentions_targ(&marked) {
+        return None;
+    }
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let x = ctx.fresh_var("$sv_x", shown.clone(), span);
+    let typed_value = core::Expr::Cast(
+        Box::new(core::Expr::Var(x.clone(), span)),
+        core::Coercion {
+            source_ty: shown,
+            result_ty: marked,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    );
+    let targs_e = core::Expr::Var(targs, span);
+    let d = ctx.fresh_var("$sv_d", Ty::Error, span);
+    let shown_str = if bare == "showsPrec" {
+        app(
+            app(
+                app(nullary_var("$show_field_prec", span), targs_e),
+                core::Expr::Var(d.clone(), span),
+            ),
+            typed_value,
+        )
+    } else {
+        app(app(nullary_var("$show_field", span), targs_e), typed_value)
+    };
+    let lam = |v: Var, b: core::Expr| core::Expr::Lam(v, Box::new(b), span);
+    let body = if bare == "show" {
+        shown_str
+    } else {
+        let s = ctx.fresh_var("$sv_s", Ty::Error, span);
+        lam(
+            s.clone(),
+            app(
+                app(nullary_var("++", span), shown_str),
+                core::Expr::Var(s, span),
+            ),
+        )
+    };
+    let with_x = lam(x, body);
+    Some(if bare == "showsPrec" {
+        lam(d, with_x)
+    } else {
+        with_x
+    })
+}
+
+/// Inside a hand-written Show instance's `$instance_showt_T`
+/// (BHC-BRIEF-0008, `ctx.show_targs`): `show e`, `shows e` and
+/// `showsPrec d e` where `e`'s type mentions the instance head's variables,
+/// shown through the descriptors in `targs` (`$show_field`,
+/// `$show_field_prec`), the type's parameters marked `$targ<i>` as a derived
+/// show marks them. Further arguments (`showsPrec d e s`) are applied to the
+/// result. `None` for any other application.
+fn lower_show_with_targs(
+    ctx: &mut LowerContext,
+    app_expr: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let mut args = Vec::new();
+    let mut head = app_expr;
+    while let hir::Expr::App(f, a, _) = head {
+        args.push(a.as_ref());
+        head = f.as_ref();
+    }
+    args.reverse();
+    let hir::Expr::Var(def_ref) = head else {
+        return Ok(None);
+    };
+    let Some(name) = ctx.lookup_var(def_ref.def_id).map(|v| v.name) else {
+        return Ok(None);
+    };
+    if let ("==" | "/=" | "compare", [a, b, rest @ ..]) = (name.as_str(), args.as_slice()) {
+        return lower_compare_with_targs(ctx, name.as_str(), a, b, rest, span);
+    }
+    let (prec, value, rest) = match (name.as_str(), args.as_slice()) {
+        ("show" | "shows", [e, rest @ ..]) => (None, *e, rest),
+        ("showsPrec", [d, e, rest @ ..]) => (Some(*d), *e, rest),
+        _ => return Ok(None),
+    };
+    let Some((targs, positions)) = ctx.show_targs.clone() else {
+        return Ok(None);
+    };
+    let Some(value_ty) = ctx.resolved_expr_ty_opt(value.span()) else {
+        return Ok(None);
+    };
+    let marked = mark_show_head_vars(ctx, &value_ty, &positions);
+    if !mentions_targ(&marked) {
+        return Ok(None);
+    }
+    // The value at its marked type: a reflexive cast, which the simplifier
+    // keeps (a `let` of it was inlined away, losing the type), and codegen
+    // lowers as the value while `build_show_descriptor` reads its type.
+    let value_core = lower_expr(ctx, value)?;
+    let typed_value = core::Expr::Cast(
+        Box::new(value_core),
+        core::Coercion {
+            source_ty: value_ty,
+            result_ty: marked,
+            kind: core::CoercionKind::Refl,
+        },
+        span,
+    );
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let targs_e = core::Expr::Var(targs, span);
+    let shown = match prec {
+        None => app(app(nullary_var("$show_field", span), targs_e), typed_value),
+        Some(d) => {
+            let d_core = lower_expr(ctx, d)?;
+            app(
+                app(app(nullary_var("$show_field_prec", span), targs_e), d_core),
+                typed_value,
+            )
+        }
+    };
+    // `show e` is the string; `shows e` and `showsPrec d e` are `(str ++)`.
+    let mut result = if name.as_str() == "show" {
+        shown
+    } else {
+        let s = ctx.fresh_var("$show_s", Ty::Error, span);
+        let body = app(
+            app(nullary_var("++", span), shown),
+            core::Expr::Var(s.clone(), span),
+        );
+        core::Expr::Lam(s, Box::new(body), span)
+    };
+    for arg in rest {
+        let arg_core = lower_expr(ctx, arg)?;
+        result = app(result, arg_core);
+    }
+    Ok(Some(result))
+}
+
+/// `ty` with each type variable that stands for an instance head's variable
+/// (through `sig_var_origins`, possibly several copies deep) replaced by
+/// `$targ<position>`.
+fn mark_show_head_vars(
+    ctx: &LowerContext,
+    ty: &Ty,
+    positions: &rustc_hash::FxHashMap<u32, usize>,
+) -> Ty {
+    match ty {
+        Ty::Var(v) => {
+            let mut id = v.id;
+            for _ in 0..4 {
+                if let Some(&i) = positions.get(&id) {
+                    return Ty::Con(TyCon::new(Symbol::intern(&format!("$targ{i}")), Kind::Star));
+                }
+                match ctx.sig_var_origins.get(&id) {
+                    Some(&next) => id = next,
+                    None => break,
+                }
+            }
+            ty.clone()
+        }
+        Ty::App(f, a) => Ty::App(
+            Box::new(mark_show_head_vars(ctx, f, positions)),
+            Box::new(mark_show_head_vars(ctx, a, positions)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(mark_show_head_vars(ctx, a, positions)),
+            Box::new(mark_show_head_vars(ctx, b, positions)),
+        ),
+        Ty::List(a) => Ty::List(Box::new(mark_show_head_vars(ctx, a, positions))),
+        Ty::Tuple(ts) => Ty::Tuple(
+            ts.iter()
+                .map(|t| mark_show_head_vars(ctx, t, positions))
+                .collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+/// Whether `ty` mentions a `$targ<i>` marker.
+fn mentions_targ(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(c) => c.name.as_str().starts_with("$targ"),
+        Ty::App(f, a) | Ty::Fun(f, a) => mentions_targ(f) || mentions_targ(a),
+        Ty::List(a) => mentions_targ(a),
+        Ty::Tuple(ts) => ts.iter().any(mentions_targ),
+        _ => false,
+    }
+}
+
+/// `a == b`, `a /= b` or `compare a b` inside an instance's targs form
+/// (BHC-BRIEF-0009) where the operands' type mentions the head's variables:
+/// `$eq_field targs a b` (negated for `/=`) or `$compare_field targs a b`,
+/// the operands at their marked type.
+fn lower_compare_with_targs(
+    ctx: &mut LowerContext,
+    op: &str,
+    a: &hir::Expr,
+    b: &hir::Expr,
+    rest: &[&hir::Expr],
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let Some((targs, positions)) = ctx.show_targs.clone() else {
+        return Ok(None);
+    };
+    let Some(operand_ty) = ctx
+        .resolved_expr_ty_opt(a.span())
+        .or_else(|| ctx.resolved_expr_ty_opt(b.span()))
+    else {
+        return Ok(None);
+    };
+    let marked = mark_show_head_vars(ctx, &operand_ty, &positions);
+    if !mentions_targ(&marked) {
+        return Ok(None);
+    }
+    let typed = |ctx: &mut LowerContext, e: &hir::Expr| -> LowerResult<core::Expr> {
+        let core_e = lower_expr(ctx, e)?;
+        Ok(core::Expr::Cast(
+            Box::new(core_e),
+            core::Coercion {
+                source_ty: operand_ty.clone(),
+                result_ty: marked.clone(),
+                kind: core::CoercionKind::Refl,
+            },
+            span,
+        ))
+    };
+    let a_core = typed(ctx, a)?;
+    let b_core = typed(ctx, b)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let prim = if op == "compare" {
+        "$compare_field"
+    } else {
+        "$eq_field"
+    };
+    let mut result = app(
+        app(
+            app(nullary_var(prim, span), core::Expr::Var(targs, span)),
+            a_core,
+        ),
+        b_core,
+    );
+    if op == "/=" {
+        result = app(nullary_var("not", span), result);
+    }
+    for arg in rest {
+        let arg_core = lower_expr(ctx, arg)?;
+        result = app(result, arg_core);
+    }
+    Ok(Some(result))
+}
+
+/// Whether `ty` is an application of GHC.Generics' `Rep` or `Rep1`.
+pub(crate) fn is_generic_family_app(ty: &Ty) -> bool {
+    let mut head = ty;
+    while let Ty::App(f, _) = head {
+        head = f;
+    }
+    matches!(head, Ty::Con(c) if matches!(c.name.as_str(), "Rep" | "Rep1"))
+        && !matches!(ty, Ty::Con(_))
+}
+
+/// `show`, `showsPrec`, `showList`, `shows` or `print` at a type with type
+/// variables, under a `Show` dictionary in scope (BHC-BRIEF-0011): the method
+/// selected from it (for a bare variable) or from a dictionary built from
+/// the variables' descriptors. Typed lowering could not show a value whose
+/// type is a variable. `None` when no dictionary is in scope.
+fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "show" | "showsPrec" | "showList" | "shows" | "print") {
+        return None;
+    }
+    let show = Symbol::intern("Show");
+    let dict_in_scope = ctx.lookup_dict(show).is_some();
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let shown = match bare {
+        "showsPrec" => fun_arg(&fun_result(&occ)?)?,
+        "showList" => match fun_arg(&occ)? {
+            Ty::List(e) => *e,
+            _ => return None,
+        },
+        _ => fun_arg(&occ)?,
+    };
+    if shown.free_vars().is_empty() {
+        return None;
+    }
+    // With no Show dictionary in scope, only a type with a constructor
+    // head: its descriptor (variables as the unknown type) shows it.
+    // `instance Show1 V where liftShowsPrec _ _ = showsPrec` at `V a`
+    // (base-orphans) was otherwise left to an unimplemented stub.
+    // `show` and `print` keep their own paths, which see more of the type.
+    // A bare variable too when the method is a VALUE (not an application's
+    // head): `liftSP showsPrec showList` in a hand-written Show instance's
+    // plain form shows through the unknown type's descriptor; it was a stub.
+    let value_use =
+        !ctx.app_head_spans.contains(&span) && matches!(bare, "showsPrec" | "showList" | "shows");
+    if !dict_in_scope
+        && ((matches!(shown, Ty::Var(_)) && !value_use) || matches!(bare, "show" | "print"))
+    {
+        return None;
+    }
+    let dict = match &shown {
+        Ty::Var(_) if !dict_in_scope => {
+            // A value use with no dictionary (see above): the unknown type.
+            let desc = crate::dictionary::type_desc_of(Ty::Error, span);
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::show_dict_expr(desc, &mut fresh, span)
+        }
+        Ty::Var(_) => {
+            let want = [ctx.to_signature_vars_pub(&shown)];
+            let var = match ctx.lookup_dict_for(show, &want) {
+                Ok(Some(d)) => d,
+                _ => ctx.lookup_dict(show)?.clone(),
+            };
+            core::Expr::Var(var, span)
+        }
+        _ => {
+            let desc = ctx.type_desc_expr(&shown, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::show_dict_expr(desc, &mut fresh, span)
+        }
+    };
+    // Bind the dictionary so a method is selected from a variable.
+    let dv = ctx.fresh_var("$show_dict", Ty::Error, span);
+    let method = |m: &str| Symbol::intern(m);
+    let pick = match bare {
+        "show" | "print" => method("show"),
+        "showList" => method("showList"),
+        _ => method("showsPrec"),
+    };
+    let selected = ctx.select_method_from_dict(&dv, show, pick, span)?;
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = match bare {
+        "shows" => app(selected, core::Expr::Lit(Literal::Int(0), Ty::Error, span)),
+        "print" => {
+            let x = ctx.fresh_var("$print_x", Ty::Error, span);
+            core::Expr::Lam(
+                x.clone(),
+                Box::new(app(
+                    nullary_var("putStrLn", span),
+                    app(selected, core::Expr::Var(x, span)),
+                )),
+                span,
+            )
+        }
+        _ => selected,
+    };
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(dict))),
+        Box::new(body),
+        span,
+    ))
+}
+
+/// `readsPrec` or `reads` at a type variable with a `Read` dictionary in
+/// scope (BHC-BRIEF-0011): `readsPrec` selected from it. `None` when none
+/// is in scope, and the occurrence is lowered as before.
+fn lower_read_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "readsPrec" | "reads") {
+        return None;
+    }
+    let read = Symbol::intern("Read");
+    ctx.lookup_dict(read)?;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let results = match bare {
+        "readsPrec" => fun_result(&fun_result(&occ)?)?,
+        _ => fun_result(&occ)?,
+    };
+    let target = match results {
+        Ty::List(pair) => match *pair {
+            Ty::Tuple(parts) if parts.len() == 2 => parts[0].clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(target, Ty::Var(_)) {
+        return None;
+    }
+    let want = [ctx.to_signature_vars_pub(&target)];
+    let dict = match ctx.lookup_dict_for(read, &want) {
+        Ok(Some(d)) => d,
+        _ => ctx.lookup_dict(read)?.clone(),
+    };
+    let selected = ctx.select_method_from_dict(&dict, read, Symbol::intern("readsPrec"), span)?;
+    Some(match bare {
+        "reads" => core::Expr::App(
+            Box::new(selected),
+            Box::new(core::Expr::Lit(Literal::Int(0), Ty::Error, span)),
+            span,
+        ),
+        _ => selected,
+    })
+}
+
+/// An `Eq` or `Ord` method at a type with type variables, under a dictionary
+/// in scope (BHC-BRIEF-0011): selected from it (for a bare variable; an `Eq`
+/// method through an `Ord` dictionary's superclass), or from a dictionary
+/// built from the variables' descriptors. `None` when none is in scope.
+fn lower_eq_ord_at_type_var(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    let class = match bare {
+        "==" | "/=" => Symbol::intern("Eq"),
+        "compare" | "<" | "<=" | ">" | ">=" | "min" | "max" => Symbol::intern("Ord"),
+        _ => return None,
+    };
+    let ord = Symbol::intern("Ord");
+    if ctx.lookup_dict(class).is_none() && ctx.lookup_dict(ord).is_none() {
+        // A subclass's dictionary for the variable holds one: `Integral
+        // a`'s, through its `Real` field (BHC-BRIEF-0011). `b == 0` in
+        // `myGcd :: Integral a => …` compared a user type's values as
+        // machine words.
+        let occ = ctx.resolved_expr_ty_opt(span)?;
+        let operand = fun_arg(&occ)?;
+        if !matches!(operand, Ty::Var(_)) {
+            return None;
+        }
+        let dict = ctx.lookup_superclass_dict_for_var_exact(class, &operand, span)?;
+        let dv = ctx.fresh_var("$cmp_dict", Ty::Error, span);
+        let selected = ctx.select_method_from_dict(&dv, class, Symbol::intern(bare), span)?;
+        return Some(core::Expr::Let(
+            Box::new(Bind::NonRec(dv, Box::new(dict))),
+            Box::new(selected),
+            span,
+        ));
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let operand = fun_arg(&occ)?;
+    if operand.free_vars().is_empty() {
+        return None;
+    }
+    let dict = match &operand {
+        Ty::Var(_) => {
+            let want = [ctx.to_signature_vars_pub(&operand)];
+            match ctx.lookup_dict_for(class, &want) {
+                Ok(Some(d)) => core::Expr::Var(d, span),
+                _ => match ctx.lookup_dict(class).cloned() {
+                    Some(d) => core::Expr::Var(d, span),
+                    None => ctx.dict_in_scope_or_via_superclass(class, span)?,
+                },
+            }
+        }
+        _ => {
+            let desc = ctx.type_desc_expr(&operand, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::desc_dict_expr(class.as_str(), desc, &mut fresh, span)?
+        }
+    };
+    let dv = ctx.fresh_var("$cmp_dict", Ty::Error, span);
+    let selected = ctx.select_method_from_dict(&dv, class, Symbol::intern(bare), span)?;
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(dict))),
+        Box::new(selected),
+        span,
+    ))
+}
+
+/// The type `t` a `<>`/`mappend` occurrence combines: from the operator's
+/// own `t -> t -> t` type, or, under the eager IO model (where an infix
+/// operator shares its application's span), the application's result.
+fn semigroup_occurrence_elem_ty(ctx: &LowerContext, span: Span) -> Option<Ty> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    match &occ {
+        Ty::Fun(a, r) => match r.as_ref() {
+            Ty::Fun(b, res) if a.as_ref() == b.as_ref() && b.as_ref() == res.as_ref() => {
+                Some(a.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+    .or_else(|| (!io_closure_mode()).then(|| occ.clone()))
+}
+
+/// `<>`/`mappend` at `Maybe t`: base's instance, `Nothing <> b = b`,
+/// `a <> Nothing = a`, `Just x <> Just y = Just (x <> y)` with `t`'s own
+/// `<>` (`++` at a list). Codegen's builtin had no element instance to call
+/// and aborted on two `Just`s.
+fn lower_maybe_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let elem = semigroup_occurrence_elem_ty(ctx, span)?;
+    maybe_semigroup_at(ctx, elem, span)
+}
+
+/// `mconcat` at `[Maybe t]`: `foldr (<>) Nothing` with
+/// [`lower_maybe_semigroup`]'s `<>`. The type is the occurrence's
+/// `[Maybe t] -> Maybe t`, or under the eager IO model (where the head shares
+/// its application's span) the application's `Maybe t`.
+fn lower_maybe_mconcat(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let elem = match &occ {
+        Ty::Fun(a, r) => match a.as_ref() {
+            Ty::List(e) if e.as_ref() == r.as_ref() => r.as_ref().clone(),
+            _ => return None,
+        },
+        _ if !io_closure_mode() => occ.clone(),
+        _ => return None,
+    };
+    let op = maybe_semigroup_at(ctx, elem.clone(), span)?;
+    let xs = ctx.fresh_var("$maybe_mconcat_xs", Ty::List(Box::new(elem)), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = app(
+        app(
+            app(nullary_var("foldr", span), op),
+            nullary_var("Nothing", span),
+        ),
+        core::Expr::Var(xs.clone(), span),
+    );
+    Some(core::Expr::Lam(xs, Box::new(body), span))
+}
+
+/// The `<>` of [`lower_maybe_semigroup`] at the given `Maybe t`.
+fn maybe_semigroup_at(ctx: &mut LowerContext, elem: Ty, span: Span) -> Option<core::Expr> {
+    let Ty::App(head, inner) = &elem else {
+        return None;
+    };
+    if !matches!(head.as_ref(), Ty::Con(c) if c.name.as_str() == "Maybe") {
+        return None;
+    }
+    let inner = inner.as_ref().clone();
+    let is_list = match &inner {
+        Ty::List(_) => true,
+        Ty::Con(c) => c.name.as_str() == "String",
+        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
+        _ => false,
+    };
+    let op = if is_list {
+        nullary_var("++", span)
+    } else {
+        semigroup_op(ctx, &inner, span)?
+    };
+    let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::star_to_star());
+    let nothing = DataCon {
+        name: Symbol::intern("Nothing"),
+        ty_con: maybe.clone(),
+        tag: 0,
+        arity: 0,
+    };
+    let just = DataCon {
+        name: Symbol::intern("Just"),
+        ty_con: maybe,
+        tag: 1,
+        arity: 1,
+    };
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let a = ctx.fresh_var("$maybe_sg_a", elem.clone(), span);
+    let b = ctx.fresh_var("$maybe_sg_b", elem.clone(), span);
+    let x = ctx.fresh_var("$maybe_sg_x", inner.clone(), span);
+    let y = ctx.fresh_var("$maybe_sg_y", inner, span);
+    let both = app(
+        nullary_var("Just", span),
+        app(
+            app(op, core::Expr::Var(x.clone(), span)),
+            core::Expr::Var(y.clone(), span),
+        ),
+    );
+    let on_b = core::Expr::Case(
+        Box::new(core::Expr::Var(b.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(nothing.clone()),
+                binders: vec![],
+                rhs: core::Expr::Var(a.clone(), span),
+            },
+            Alt {
+                con: AltCon::DataCon(just.clone()),
+                binders: vec![y],
+                rhs: both,
+            },
+        ],
+        elem.clone(),
+        span,
+    );
+    let body = core::Expr::Case(
+        Box::new(core::Expr::Var(a.clone(), span)),
+        vec![
+            Alt {
+                con: AltCon::DataCon(nothing),
+                binders: vec![],
+                rhs: core::Expr::Var(b.clone(), span),
+            },
+            Alt {
+                con: AltCon::DataCon(just),
+                binders: vec![x],
+                rhs: on_b,
+            },
+        ],
+        elem,
+        span,
+    );
+    let inner_lam = core::Expr::Lam(b, Box::new(body), span);
+    Some(core::Expr::Lam(a, Box::new(inner_lam), span))
+}
+
+/// `<>`/`mappend` at `Ordering` or at a function returning `Ordering`.
+///
+/// No `Semigroup Ordering` instance is registered anywhere (parsec's
+/// `compareErrorPos x y = mappend (compare …) (compare …)` stubbed), and
+/// neither is `Semigroup b => Semigroup (a -> b)`, the instance behind
+/// `sortBy (comparing age <> comparing name)`. Synthesizes
+/// `\x y -> case x of EQ -> y; _ -> x` at `Ordering`, and
+/// `\f g x1..xn -> let o = f x1..xn in case o of EQ -> g x1..xn; _ -> o` at
+/// an n-ary function into `Ordering`.
+///
+/// The element type comes from the operator's own `t -> t -> t` type. Under
+/// the eager IO model an infix operator shares its application's span, so
+/// the recorded type is the application's result, which for `<>` is `t`
+/// itself.
+fn lower_ordering_semigroup(ctx: &mut LowerContext, span: Span) -> Option<core::Expr> {
+    let is_ordering = |t: &Ty| matches!(t, Ty::Con(tc) if tc.name.as_str() == "Ordering");
+    let elem = semigroup_occurrence_elem_ty(ctx, span)?;
+    let mut arity = 0usize;
+    let mut cur: &Ty = &elem;
+    while let Ty::Fun(_, r) = cur {
+        arity += 1;
+        cur = r.as_ref();
+    }
+    if !is_ordering(cur) {
+        return None;
+    }
+    let eq_con = DataCon {
+        name: Symbol::intern("EQ"),
+        ty_con: TyCon::new(Symbol::intern("Ordering"), Kind::Star),
+        tag: 1,
+        arity: 0,
+    };
+    let pick = |scrut: core::Var, on_eq: core::Expr| {
+        core::Expr::Case(
+            Box::new(core::Expr::Var(scrut.clone(), span)),
+            vec![
+                Alt {
+                    con: AltCon::DataCon(eq_con.clone()),
+                    binders: vec![],
+                    rhs: on_eq,
+                },
+                Alt {
+                    con: AltCon::Default,
+                    binders: vec![],
+                    rhs: core::Expr::Var(scrut, span),
+                },
+            ],
+            Ty::Error,
+            span,
+        )
+    };
+    let f = ctx.fresh_var("$ord_x", Ty::Error, span);
+    let g = ctx.fresh_var("$ord_y", Ty::Error, span);
+    if arity == 0 {
+        let case = pick(f.clone(), core::Expr::Var(g.clone(), span));
+        let inner = core::Expr::Lam(g, Box::new(case), span);
+        return Some(core::Expr::Lam(f, Box::new(inner), span));
+    }
+    let xs: Vec<_> = (0..arity)
+        .map(|_| ctx.fresh_var("$ordf_x", Ty::Error, span))
+        .collect();
+    let apply = |h: &core::Var| {
+        xs.iter().fold(core::Expr::Var(h.clone(), span), |acc, x| {
+            core::Expr::App(
+                Box::new(acc),
+                Box::new(core::Expr::Var(x.clone(), span)),
+                span,
+            )
+        })
+    };
+    let o = ctx.fresh_var("$ordf_o", Ty::Error, span);
+    let case = pick(o.clone(), apply(&g));
+    let mut lam = core::Expr::Let(
+        Box::new(Bind::NonRec(o, Box::new(apply(&f)))),
+        Box::new(case),
+        span,
+    );
+    for x in xs.iter().rev() {
+        lam = core::Expr::Lam(x.clone(), Box::new(lam), span);
+    }
+    lam = core::Expr::Lam(g, Box::new(lam), span);
+    Some(core::Expr::Lam(f, Box::new(lam), span))
+}
+
+/// `a <> b` (or `mappend a b`, a section of either, or `mconcat xs`) at
+/// `Maybe t`: the
+/// applied operator never reaches `lower_var`, because class-method dispatch
+/// picks the builtin instance first. See [`lower_maybe_semigroup`].
+fn try_lower_maybe_semigroup_app(
+    ctx: &mut LowerContext,
+    f: &hir::Expr,
+    x: &hir::Expr,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let mut args = vec![x];
+    let mut head = f;
+    while let Expr::App(g, a, _) = head {
+        args.push(a.as_ref());
+        head = g.as_ref();
+    }
+    let Expr::Var(dr) = head else {
+        return Ok(None);
+    };
+    if args.len() > 2 {
+        return Ok(None);
+    }
+    let name = ctx.lookup_var(dr.def_id).map(|v| v.name);
+    let bare = name
+        .as_ref()
+        .map(|n| n.as_str().rsplit('.').next().unwrap_or(""));
+    let op = match bare {
+        Some("<>" | "mappend") => lower_maybe_semigroup(ctx, dr.span),
+        Some("mconcat") if args.len() == 1 => lower_maybe_mconcat(ctx, dr.span),
+        _ => return Ok(None),
+    };
+    let Some(op) = op else {
+        return Ok(None);
+    };
+    let mut e = op;
+    for a in args.into_iter().rev() {
+        let a = lower_expr(ctx, a)?;
+        e = core::Expr::App(Box::new(e), Box::new(a), span);
+    }
+    Ok(Some(e))
+}
+
+/// The `Num` dictionary in scope for `ty` when `ty` is a type variable
+/// (BHC-BRIEF-0011, numeric step): the one registered for that variable.
+/// `None` when numeric dictionaries are off, the
+/// type is not a variable, or no dictionary is in scope.
+fn num_dict_at_var(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::num_dicts_enabled() || !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let num = Symbol::intern("Num");
+    if let Some(d) = ctx.lookup_dict_for_var_exact(num, ty) {
+        return Some(core::Expr::Var(d, span));
+    }
+    // A subclass's dictionary for the variable (`Fractional a`) holds its
+    // `Num` dictionary.
+    if let Some(d) = ctx.lookup_superclass_dict_for_var_exact(num, ty, span) {
+        return Some(d);
+    }
+    // A variable of the enclosing signature with no dictionary of its own
+    // is not another one's: `a`'s `Num` in `(Integral a, Num b) => a -> b`
+    // is not `b`'s dictionary.
+    let sig_var = ctx.to_signature_vars_pub(ty);
+    let other_sig_var = ctx.current_binding_sig().is_some_and(|sig| {
+        let in_sig =
+            |t: &Ty| matches!(t, Ty::Var(v) if sig.free_vars().iter().any(|w| w.id == v.id));
+        in_sig(&sig_var)
+            && ctx.lookup_dict_args(num).is_some_and(|args| match args {
+                [a] => {
+                    let a = ctx.to_signature_vars_pub(a);
+                    in_sig(&a) && a != sig_var
+                }
+                _ => false,
+            })
+    });
+    if other_sig_var {
+        return None;
+    }
+    // An unresolved variable (`acc + x` in an unsigned local `go`) may be
+    // the one the dictionary in scope is for.
+    match ctx.lookup_dict_for(num, std::slice::from_ref(&sig_var)) {
+        Ok(Some(d)) => return Some(core::Expr::Var(d, span)),
+        Ok(None) => return None,
+        Err(()) => {}
+    }
+    // No `Num` dictionary in scope at all: a subclass's holds one (a class
+    // method's own `Fractional a`, registered without its variable), its
+    // first field (`Integral`'s through its `Real` one).
+    for (class, depth) in [("Fractional", 1), ("Real", 1), ("Integral", 2)] {
+        if !bhc_types::numeric_class_dict_passed(class)
+            || dict_is_other_sig_vars(ctx, Symbol::intern(class), &sig_var)
+        {
+            continue;
+        }
+        // `Real`/`Integral` only when the dictionary in scope is for this
+        // variable (or registered without one): a local's own variable
+        // (`scale x = x / 4` in `mixed :: Integral i => i -> Double`) is not
+        // `i`, whose `fromInteger` built the `4` as an `Integer`.
+        if class != "Fractional"
+            && ctx
+                .lookup_dict_args(Symbol::intern(class))
+                .is_some_and(|args| match args {
+                    [a] => ctx.to_signature_vars_pub(a) != sig_var,
+                    _ => false,
+                })
+        {
+            continue;
+        }
+        if let Ok(Some(d)) =
+            ctx.lookup_dict_for(Symbol::intern(class), std::slice::from_ref(&sig_var))
+        {
+            return Some(first_fields(core::Expr::Var(d, span), depth, span));
+        }
+    }
+    None
+}
+
+/// A case on integer literals at a type variable whose `Eq` and `Num` are
+/// dictionary-passed (BHC-BRIEF-0011), as a chain of tests: `if scrut ==
+/// fromInteger n then rhs else …`, ending in the default alternative's
+/// right-hand side. `None` when the alternatives are not all integer
+/// literals (and an optional default) or a dictionary is missing.
+pub(crate) fn dictionary_literal_chain(
+    ctx: &mut LowerContext,
+    scrutinee: &Var,
+    alts: &[core::Alt],
+    span: Span,
+) -> Option<core::Expr> {
+    if !bhc_types::integral_dicts_enabled() || !matches!(scrutinee.ty, Ty::Var(_)) {
+        return None;
+    }
+    let mut tests = Vec::new();
+    let mut default = None;
+    for alt in alts {
+        match &alt.con {
+            core::AltCon::Lit(core::Literal::Int(n)) => tests.push((i128::from(*n), &alt.rhs)),
+            core::AltCon::Lit(core::Literal::Integer(n)) => tests.push((*n, &alt.rhs)),
+            core::AltCon::Default if default.is_none() => default = Some(alt),
+            _ => return None,
+        }
+    }
+    if tests.is_empty() {
+        return None;
+    }
+    // The default alternative's binder (`_ k -> …` from `cnt k = …`) is the
+    // scrutinee.
+    let mut rest = match default {
+        Some(alt) => alt.binders.iter().rev().fold(alt.rhs.clone(), |body, b| {
+            core::Expr::Let(
+                Box::new(Bind::NonRec(
+                    b.clone(),
+                    Box::new(core::Expr::Var(scrutinee.clone(), span)),
+                )),
+                Box::new(body),
+                span,
+            )
+        }),
+        None => crate::pattern::make_pattern_error(span),
+    };
+    for (n, rhs) in tests.into_iter().rev() {
+        let scrut = core::Expr::Var(scrutinee.clone(), span);
+        let test = dictionary_literal_test(ctx, scrut, &scrutinee.ty, n, span)?;
+        rest = crate::pattern::make_if(test, rhs.clone(), rest, span);
+    }
+    Some(rest)
+}
+
+/// `scrut == fromInteger n` at the type variable `ty`, with `==` and
+/// `fromInteger` from the dictionaries in scope for it (BHC-BRIEF-0011): an
+/// integer literal pattern at a dictionary-passed type.
+pub(crate) fn dictionary_literal_test(
+    ctx: &mut LowerContext,
+    scrut: core::Expr,
+    ty: &Ty,
+    n: i128,
+    span: Span,
+) -> Option<core::Expr> {
+    if !bhc_types::integral_dicts_enabled() || !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let eq_dict = eq_dict_at_var(ctx, ty, span)?;
+    let num_dict = num_dict_at_var(ctx, ty, span)?;
+    let eq_fn = select_from_dict_expr(ctx, eq_dict, "Eq", "==", span)?;
+    let from_integer = select_num_method(ctx, num_dict, "fromInteger", span)?;
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let lit = core::Expr::Lit(core::Literal::Integer(n), integer, span);
+    Some(app(app(eq_fn, scrut), app(from_integer, lit)))
+}
+
+/// The `Eq` dictionary in scope for the type variable `ty`: its own, a
+/// registered subclass's, or inside the `Integral`/`Real` dictionary in
+/// scope for it (`Real`'s `Ord` field, whose first field is `Eq`'s).
+fn eq_dict_at_var(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let eq = Symbol::intern("Eq");
+    if let Some(d) = ctx.lookup_dict_for_var_exact(eq, ty) {
+        return Some(core::Expr::Var(d, span));
+    }
+    if let Some(d) = ctx.lookup_superclass_dict_for_var_exact(eq, ty, span) {
+        return Some(d);
+    }
+    let sel = |i: usize, d: core::Expr| {
+        let v = Var {
+            name: Symbol::intern(&format!("$sel_{i}")),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        };
+        core::Expr::App(Box::new(core::Expr::Var(v, span)), Box::new(d), span)
+    };
+    if let Some(real) = real_dict_at_var(ctx, ty, span) {
+        return Some(sel(0, sel(1, real)));
+    }
+    let sig_var = ctx.to_signature_vars_pub(ty);
+    if dict_is_other_sig_vars(ctx, eq, &sig_var) {
+        return None;
+    }
+    match ctx.lookup_dict_for(eq, &[sig_var]) {
+        Ok(Some(d)) => Some(core::Expr::Var(d, span)),
+        _ => None,
+    }
+}
+
+/// Whether `sig_var` is a variable of the enclosing signature and the
+/// `class` dictionary in scope is another one's: `b`'s `Integral` in
+/// `(Integral b, Fractional a) => b -> a -> a` is not `a`'s.
+fn dict_is_other_sig_vars(ctx: &LowerContext, class: Symbol, sig_var: &Ty) -> bool {
+    ctx.current_binding_sig().is_some_and(|sig| {
+        let in_sig =
+            |t: &Ty| matches!(t, Ty::Var(v) if sig.free_vars().iter().any(|w| w.id == v.id));
+        in_sig(sig_var)
+            && ctx.lookup_dict_args(class).is_some_and(|args| match args {
+                [a] => {
+                    let a = ctx.to_signature_vars_pub(a);
+                    in_sig(&a) && &a != sig_var
+                }
+                _ => false,
+            })
+    })
+}
+
+/// `$sel_0` applied `depth` times: a dictionary's first superclass field.
+fn first_fields(dict: core::Expr, depth: usize, span: Span) -> core::Expr {
+    (0..depth).fold(dict, |d, _| {
+        let sel = Var {
+            name: Symbol::intern("$sel_0"),
+            id: VarId::new(0),
+            ty: Ty::Error,
+            checked_ty: Ty::Error,
+        };
+        core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(d), span)
+    })
+}
+
+/// The `Real` dictionary in scope for the type variable `ty`: its own, or
+/// the first field of its `Integral` one.
+fn real_dict_at_var(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    if let Some(d) = class_dict_at_var(ctx, "Real", ty) {
+        return Some(core::Expr::Var(d, span));
+    }
+    class_dict_at_var(ctx, "Integral", ty).map(|d| first_fields(core::Expr::Var(d, span), 1, span))
+}
+
+/// `method` of `class` from the dictionary expression `dict`, bound first so
+/// the selection is from a variable.
+fn select_from_dict_expr(
+    ctx: &mut LowerContext,
+    dict: core::Expr,
+    class: &str,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let class = Symbol::intern(class);
+    match dict {
+        core::Expr::Var(v, _) => {
+            ctx.select_method_from_dict(&v, class, Symbol::intern(method), span)
+        }
+        other => {
+            let dv = ctx.fresh_var("$num_dict", Ty::Error, span);
+            let selected = ctx.select_method_from_dict(&dv, class, Symbol::intern(method), span)?;
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(other))),
+                Box::new(selected),
+                span,
+            ))
+        }
+    }
+}
+
+/// The builtin `name` typed `ty`, with no span (so no span-keyed retyping
+/// replaces its type).
+fn typed_builtin(name: &str, ty: Ty) -> core::Expr {
+    core::Expr::Var(
+        Var {
+            name: Symbol::intern(name),
+            id: VarId::new(0),
+            ty: ty.clone(),
+            checked_ty: ty,
+        },
+        Span::default(),
+    )
+}
+
+/// The conversion `from` (`fromInteger`/`fromRational`, of class `class`)
+/// at the target type `target` of `fromIntegral`/`realToFrac`: from its
+/// dictionary at a type variable, typed at a builtin number, or the
+/// instance's at another concrete type.
+fn conversion_at_target(
+    ctx: &mut LowerContext,
+    class: &str,
+    from: &str,
+    via: &Ty,
+    target: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if matches!(target, Ty::Var(_)) {
+        if class == "Num" {
+            let dict = num_dict_at_var(ctx, target, span)?;
+            return select_num_method(ctx, dict, from, span);
+        }
+        let dict = class_dict_at_var(ctx, class, target)?;
+        return ctx.select_method_from_dict(
+            &dict,
+            Symbol::intern(class),
+            Symbol::intern(from),
+            span,
+        );
+    }
+    if !has_concrete_head(target) || !target.free_vars().is_empty() {
+        return None;
+    }
+    if is_builtin_numeric_type(target) {
+        return Some(typed_builtin(from, Ty::fun(via.clone(), target.clone())));
+    }
+    ctx.resolve_method_at_concrete_type(Symbol::intern(from), Symbol::intern(class), target, span)
+}
+
+/// An `Integral` or `Real` method, or a Prelude function defined through
+/// them (`fromIntegral`, `realToFrac`, `even`, `odd`, `gcd`, `lcm`), at a
+/// type variable with an `Integral`/`Real` dictionary in scope
+/// (BHC-BRIEF-0011). The builtins compute on machine numbers, and `half ::
+/// Integral a => a -> a` at a user type divided a constructor's address.
+fn lower_integral_at_type_var(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if !bhc_types::integral_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(
+        bare,
+        "quot"
+            | "rem"
+            | "div"
+            | "mod"
+            | "quotRem"
+            | "divMod"
+            | "toInteger"
+            | "toRational"
+            | "fromIntegral"
+            | "realToFrac"
+            | "even"
+            | "odd"
+            | "gcd"
+            | "lcm"
+    ) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let at = fun_arg(&occ)?;
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    if matches!(bare, "toRational" | "realToFrac") {
+        let real = real_dict_at_var(ctx, &at, span)?;
+        let to_rational = select_from_dict_expr(ctx, real, "Real", "toRational", span)?;
+        if bare == "toRational" {
+            return Some(to_rational);
+        }
+        let target = fun_result(&occ)?;
+        let from =
+            conversion_at_target(ctx, "Fractional", "fromRational", &rational, &target, span)?;
+        let x = ctx.fresh_var("$int_x", at, span);
+        let body = app(from, app(to_rational, core::Expr::Var(x.clone(), span)));
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
+    let dict = class_dict_at_var(ctx, "Integral", &at)?;
+    let integral = Symbol::intern("Integral");
+    if !matches!(bare, "fromIntegral" | "even" | "odd" | "gcd" | "lcm") {
+        return ctx.select_method_from_dict(&dict, integral, Symbol::intern(bare), span);
+    }
+    let to_integer =
+        ctx.select_method_from_dict(&dict, integral, Symbol::intern("toInteger"), span)?;
+    let x = ctx.fresh_var("$int_x", at.clone(), span);
+    let on = |v: &Var| app(to_integer.clone(), core::Expr::Var(v.clone(), span));
+    match bare {
+        "fromIntegral" => {
+            let target = fun_result(&occ)?;
+            let from = conversion_at_target(ctx, "Num", "fromInteger", &integer, &target, span)?;
+            let body = app(from, on(&x));
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        "even" | "odd" => {
+            let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+            let body = app(typed_builtin(bare, Ty::fun(integer, bool_ty)), on(&x));
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
+        _ => {
+            // gcd/lcm through Integer, back with the type's `fromInteger`.
+            let num = first_fields(core::Expr::Var(dict.clone(), span), 2, span);
+            let from = select_num_method(ctx, num, "fromInteger", span)?;
+            let y = ctx.fresh_var("$int_y", at, span);
+            let op = typed_builtin(
+                bare,
+                Ty::fun(integer.clone(), Ty::fun(integer.clone(), integer)),
+            );
+            let body = app(from, app(app(op, on(&x)), on(&y)));
+            Some(core::Expr::Lam(
+                x,
+                Box::new(core::Expr::Lam(y, Box::new(body), span)),
+                span,
+            ))
+        }
+    }
+}
+
+/// The `Fractional` dictionary in scope for the type variable `ty`
+/// (BHC-BRIEF-0011): the one registered for it, or, for an unresolved
+/// variable, the one in scope.
+fn fractional_dict_at_var(ctx: &LowerContext, ty: &Ty) -> Option<Var> {
+    class_dict_at_var(ctx, "Fractional", ty)
+}
+
+/// The dictionary of the dictionary-passed numeric class `class` in scope
+/// for the type variable `ty` (BHC-BRIEF-0011): the one registered for it,
+/// or, for an unresolved variable, the one in scope.
+fn class_dict_at_var(ctx: &LowerContext, class: &str, ty: &Ty) -> Option<Var> {
+    if !bhc_types::numeric_class_dict_passed(class) || !matches!(ty, Ty::Var(_)) {
+        return None;
+    }
+    let frac = Symbol::intern(class);
+    if let Some(d) = ctx.lookup_dict_for_var_exact(frac, ty) {
+        return Some(d);
+    }
+    let sig_var = ctx.to_signature_vars_pub(ty);
+    let other_sig_var = ctx.current_binding_sig().is_some_and(|sig| {
+        let in_sig =
+            |t: &Ty| matches!(t, Ty::Var(v) if sig.free_vars().iter().any(|w| w.id == v.id));
+        in_sig(&sig_var)
+            && ctx.lookup_dict_args(frac).is_some_and(|args| match args {
+                [a] => {
+                    let a = ctx.to_signature_vars_pub(a);
+                    in_sig(&a) && a != sig_var
+                }
+                _ => false,
+            })
+    });
+    if other_sig_var {
+        return None;
+    }
+    match ctx.lookup_dict_for(frac, &[sig_var]) {
+        Ok(Some(d)) => Some(d),
+        _ => None,
+    }
+}
+
+/// A `Fractional` method at a type variable with a `Fractional` dictionary
+/// in scope (BHC-BRIEF-0011): selected from it. The builtin `/` divides
+/// machine doubles, and `avg :: Fractional a => [a] -> a` at a user type
+/// divided two constructors' addresses.
+fn lower_fractional_at_type_var(
+    ctx: &mut LowerContext,
+    name: Symbol,
+    span: Span,
+) -> Option<core::Expr> {
+    if !bhc_types::fractional_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(bare, "/" | "recip" | "fromRational" | "realToFrac") {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let at = match bare {
+        "fromRational" => fun_result(&occ)?,
+        // From a concrete source only, as `fromIntegral`.
+        "realToFrac"
+            if fun_arg(&occ).is_some_and(|t| has_concrete_head(&t) && t.free_vars().is_empty()) =>
+        {
+            fun_result(&occ)?
+        }
+        "realToFrac" => return None,
+        _ => fun_arg(&occ)?,
+    };
+    let dict = fractional_dict_at_var(ctx, &at)?;
+    if bare == "realToFrac" {
+        // realToFrac = fromRational . toRational
+        let from_rational = ctx.select_method_from_dict(
+            &dict,
+            Symbol::intern("Fractional"),
+            Symbol::intern("fromRational"),
+            span,
+        )?;
+        let rational = Ty::Con(TyCon::new(Symbol::intern("Rational"), Kind::Star));
+        let source = fun_arg(&occ).unwrap_or(Ty::Error);
+        let x = ctx.fresh_var("$frac_r", source.clone(), span);
+        let to_rational = core::Expr::Var(
+            Var {
+                name: Symbol::intern("toRational"),
+                id: VarId::new(0),
+                ty: Ty::fun(source.clone(), rational.clone()),
+                checked_ty: Ty::fun(source, rational),
+            },
+            // No span, as `toInteger` under `fromIntegral`.
+            Span::default(),
+        );
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let body = app(
+            from_rational,
+            app(to_rational, core::Expr::Var(x.clone(), span)),
+        );
+        return Some(core::Expr::Lam(x, Box::new(body), span));
+    }
+    ctx.select_method_from_dict(
+        &dict,
+        Symbol::intern("Fractional"),
+        Symbol::intern(bare),
+        span,
+    )
+}
+
+/// `method` of the `Num` dictionary `dict`, bound first so the selection is
+/// from a variable.
+fn select_num_method(
+    ctx: &mut LowerContext,
+    dict: core::Expr,
+    method: &str,
+    span: Span,
+) -> Option<core::Expr> {
+    let num = Symbol::intern("Num");
+    let dv = match dict {
+        core::Expr::Var(v, _) => v,
+        other => {
+            let dv = ctx.fresh_var("$num_dict", Ty::Error, span);
+            let selected = ctx.select_method_from_dict(&dv, num, Symbol::intern(method), span)?;
+            return Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(other))),
+                Box::new(selected),
+                span,
+            ));
+        }
+    };
+    ctx.select_method_from_dict(&dv, num, Symbol::intern(method), span)
+}
+
+/// A `Num` method (or `subtract`) at a type variable with a `Num` dictionary
+/// in scope (BHC-BRIEF-0011): selected from the dictionary. The type-directed
+/// operators assume a machine number, and multiplied a user `Num` type's
+/// values as raw words (`sq :: Num a => a -> a` at `V2`).
+fn lower_num_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::num_dicts_enabled() {
+        return None;
+    }
+    let bare = name.as_str().rsplit('.').next()?;
+    if !matches!(
+        bare,
+        "+" | "-"
+            | "*"
+            | "negate"
+            | "abs"
+            | "signum"
+            | "fromInteger"
+            | "subtract"
+            | "sum"
+            | "product"
+            | "fromIntegral"
+    ) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let at = match bare {
+        "fromInteger" => fun_result(&occ)?,
+        // From a concrete source only: `toInteger` at a variable (`k :: b`
+        // with a non-dictionary `Integral b`) is typed by the per-type
+        // copies, which an occurrence built here would not follow.
+        "fromIntegral"
+            if fun_arg(&occ).is_some_and(|t| has_concrete_head(&t) && t.free_vars().is_empty()) =>
+        {
+            fun_result(&occ)?
+        }
+        "fromIntegral" => return None,
+        // Over a list only: another `Foldable`'s keeps its own path.
+        "sum" | "product" if fun_arg(&occ).is_some_and(|t| is_list_ty(&t)) => fun_result(&occ)?,
+        "sum" | "product" => return None,
+        _ => fun_arg(&occ)?,
+    };
+    let dict = num_dict_at_var(ctx, &at, span)?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    match bare {
+        // A left fold of the dictionary's `+`/`*` from its `fromInteger
+        // 0`/`1`: the builtin `sum` adds machine numbers.
+        "sum" | "product" => {
+            let dv = ctx.fresh_var("$num_dict", Ty::Error, span);
+            let (op, unit) = if bare == "sum" { ("+", 0) } else { ("*", 1) };
+            let op =
+                ctx.select_method_from_dict(&dv, Symbol::intern("Num"), Symbol::intern(op), span)?;
+            let from_integer = ctx.select_method_from_dict(
+                &dv,
+                Symbol::intern("Num"),
+                Symbol::intern("fromInteger"),
+                span,
+            )?;
+            return Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(dict))),
+                Box::new(foldl_from(op, from_integer, unit, span)),
+                span,
+            ));
+        }
+        // fromIntegral = fromInteger . toInteger
+        "fromIntegral" => {
+            let from_integer = select_num_method(ctx, dict, "fromInteger", span)?;
+            let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+            let source = fun_arg(&occ).unwrap_or(Ty::Error);
+            // Typed, so a machine integer arrives as one. `toInteger` keeps
+            // no span: at `fromIntegral`'s, its type was later replaced by
+            // that occurrence's (`Int -> o`), and it passed the raw machine
+            // integer on as the `Integer`.
+            let x = ctx.fresh_var("$num_i", source.clone(), span);
+            let to_integer = core::Expr::Var(
+                Var {
+                    name: Symbol::intern("toInteger"),
+                    id: VarId::new(0),
+                    ty: Ty::fun(source.clone(), integer.clone()),
+                    checked_ty: Ty::fun(source, integer),
+                },
+                Span::default(),
+            );
+            let body = app(
+                from_integer,
+                app(to_integer, core::Expr::Var(x.clone(), span)),
+            );
+            return Some(core::Expr::Lam(x, Box::new(body), span));
+        }
+        _ => {}
+    }
+    if bare == "subtract" {
+        // subtract a b = b - a
+        let minus = select_num_method(ctx, dict, "-", span)?;
+        let a = ctx.fresh_var("$sub_a", Ty::Error, span);
+        let b = ctx.fresh_var("$sub_b", Ty::Error, span);
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let body = app(
+            app(minus, core::Expr::Var(b.clone(), span)),
+            core::Expr::Var(a.clone(), span),
+        );
+        return Some(core::Expr::Lam(
+            a,
+            Box::new(core::Expr::Lam(b, Box::new(body), span)),
+            span,
+        ));
+    }
+    select_num_method(ctx, dict, bare, span)
+}
+
+/// `(^)` whose base is a type variable with a `Num` dictionary
+/// (BHC-BRIEF-0011) or a type the program gives its own `Num` instance, at a
+/// builtin integral exponent: GHC's repeated squaring over that `Num`'s
+/// `*`. Codegen's `^` multiplies machine numbers, and `Poly [1, 2] ^ 3`
+/// multiplied two constructors' addresses.
+fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
+    if ctx.is_local_value_def(def_ref.def_id) {
+        return None;
+    }
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    if name
+        .as_str()
+        .strip_prefix("Prelude.")
+        .unwrap_or(name.as_str())
+        != "^"
+    {
+        return None;
+    }
+    let span = def_ref.span;
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(base, rest) = &occ else {
+        return None;
+    };
+    let Ty::Fun(exp, _) = rest.as_ref() else {
+        return None;
+    };
+    let exp = ctx.expand_type_aliases(exp);
+    let integral = matches!(&exp, Ty::Con(c) if matches!(c.name.as_str(),
+        "Int" | "Integer" | "Word" | "Int8" | "Int16" | "Int32" | "Int64"
+            | "Word8" | "Word16" | "Word32" | "Word64"));
+    if !integral {
+        return None;
+    }
+    let base = ctx.expand_type_aliases(base);
+    let (mul, from_integer) = if let Some(dict) = num_dict_at_var(ctx, &base, span) {
+        (
+            select_num_method(ctx, dict.clone(), "*", span)?,
+            select_num_method(ctx, dict, "fromInteger", span)?,
+        )
+    } else if has_concrete_head(&base) && !is_builtin_numeric_type(&base) {
+        (
+            user_num_method(ctx, &base, "*", span)?,
+            user_num_method(ctx, &base, "fromInteger", span)?,
+        )
+    } else {
+        return None;
+    };
+    Some(ghc_power(ctx, mul, from_integer, &exp, span))
+}
+
+/// `method` of the program's `Num` instance at the concrete type `t`: the
+/// instance's own definition, or, when its context takes a dictionary, the
+/// method of the instance's dictionary.
+fn user_num_method(ctx: &mut LowerContext, t: &Ty, method: &str, span: Span) -> Option<core::Expr> {
+    let num = Symbol::intern("Num");
+    let direct = {
+        let (inst, _) = ctx.class_registry().resolve_instance(num, t)?;
+        numeric_instance_callable(ctx, "Num", inst)
+            .then(|| inst.methods.get(&Symbol::intern(method)).copied())
+            .flatten()
+    };
+    if let Some(v) = direct.and_then(|id| ctx.lookup_var(id).cloned()) {
+        return Some(core::Expr::Var(v, span));
+    }
+    ctx.resolve_method_at_concrete_type(Symbol::intern(method), num, t, span)
+}
+
+/// GHC's `(^)` (`GHC.Real`) over `mul` and `fromInteger`, at the exponent
+/// type `exp`:
+///
+/// ```text
+/// \x0 y0 -> if y0 < 0 then error "Negative exponent"
+///           else if y0 == 0 then fromInteger 1 else f x0 y0
+///   where f x y | even y = f (x * x) (y `quot` 2)
+///               | y == 1 = x
+///               | otherwise = g (x * x) (y `quot` 2) x
+///         g x y z | even y = g (x * x) (y `quot` 2) z
+///                 | y == 1 = x * z
+///                 | otherwise = g (x * x) (y `quot` 2) (x * z)
+/// ```
+///
+/// The same multiplications in the same order, so a floating base rounds
+/// as GHC's does.
+fn ghc_power(
+    ctx: &mut LowerContext,
+    mul: core::Expr,
+    from_integer: core::Expr,
+    exp: &Ty,
+    span: Span,
+) -> core::Expr {
+    let boolean = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let builtin = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let lit = |n: i128| match exp {
+        Ty::Con(c) if c.name.as_str() == "Integer" => {
+            core::Expr::Lit(Literal::Integer(n), exp.clone(), span)
+        }
+        _ => core::Expr::Lit(Literal::Int(n as i64), exp.clone(), span),
+    };
+    let cmp = |op: &str, y: &Var, n: i128| {
+        app(
+            app(
+                builtin(
+                    op,
+                    Ty::fun(exp.clone(), Ty::fun(exp.clone(), boolean.clone())),
+                ),
+                core::Expr::Var(y.clone(), span),
+            ),
+            lit(n),
+        )
+    };
+    let even = |y: &Var| {
+        app(
+            builtin("even", Ty::fun(exp.clone(), boolean.clone())),
+            core::Expr::Var(y.clone(), span),
+        )
+    };
+    let half = |y: &Var| {
+        app(
+            app(
+                builtin(
+                    "quot",
+                    Ty::fun(exp.clone(), Ty::fun(exp.clone(), exp.clone())),
+                ),
+                core::Expr::Var(y.clone(), span),
+            ),
+            lit(2),
+        )
+    };
+    let times = |a: core::Expr, b: core::Expr| app(app(mul.clone(), a), b);
+    let v = |x: &Var| core::Expr::Var(x.clone(), span);
+
+    let f = ctx.fresh_var("$pow_f", Ty::Error, span);
+    let g = ctx.fresh_var("$pow_g", Ty::Error, span);
+    // f x y
+    let (fx, fy) = (
+        ctx.fresh_var("$pow_x", Ty::Error, span),
+        ctx.fresh_var("$pow_y", exp.clone(), span),
+    );
+    let f_body = make_if_expr(
+        even(&fy),
+        app(app(v(&f), times(v(&fx), v(&fx))), half(&fy)),
+        make_if_expr(
+            cmp("==", &fy, 1),
+            v(&fx),
+            app(app(app(v(&g), times(v(&fx), v(&fx))), half(&fy)), v(&fx)),
+            span,
+        ),
+        span,
+    );
+    let f_rhs = core::Expr::Lam(
+        fx,
+        Box::new(core::Expr::Lam(fy, Box::new(f_body), span)),
+        span,
+    );
+    // g x y z
+    let (gx, gy, gz) = (
+        ctx.fresh_var("$pow_x", Ty::Error, span),
+        ctx.fresh_var("$pow_y", exp.clone(), span),
+        ctx.fresh_var("$pow_z", Ty::Error, span),
+    );
+    let g_body = make_if_expr(
+        even(&gy),
+        app(app(app(v(&g), times(v(&gx), v(&gx))), half(&gy)), v(&gz)),
+        make_if_expr(
+            cmp("==", &gy, 1),
+            times(v(&gx), v(&gz)),
+            app(
+                app(app(v(&g), times(v(&gx), v(&gx))), half(&gy)),
+                times(v(&gx), v(&gz)),
+            ),
+            span,
+        ),
+        span,
+    );
+    let g_rhs = core::Expr::Lam(
+        gx,
+        Box::new(core::Expr::Lam(
+            gy,
+            Box::new(core::Expr::Lam(gz, Box::new(g_body), span)),
+            span,
+        )),
+        span,
+    );
+    // \x0 y0 -> …
+    let (x0, y0) = (
+        ctx.fresh_var("$pow_x0", Ty::Error, span),
+        ctx.fresh_var("$pow_y0", exp.clone(), span),
+    );
+    let one = app(
+        from_integer,
+        core::Expr::Lit(Literal::Integer(1), integer, span),
+    );
+    let negative = app(
+        builtin("error", Ty::Error),
+        core::Expr::Lit(
+            Literal::String(Symbol::intern("Negative exponent")),
+            Ty::Error,
+            span,
+        ),
+    );
+    let body = make_if_expr(
+        cmp("<", &y0, 0),
+        negative,
+        make_if_expr(
+            cmp("==", &y0, 0),
+            one,
+            app(app(v(&f), v(&x0)), v(&y0)),
+            span,
+        ),
+        span,
+    );
+    let body = core::Expr::Let(
+        Box::new(Bind::Rec(vec![(f, Box::new(f_rhs)), (g, Box::new(g_rhs))])),
+        Box::new(body),
+        span,
+    );
+    core::Expr::Lam(
+        x0,
+        Box::new(core::Expr::Lam(y0, Box::new(body), span)),
         span,
     )
 }

@@ -107,6 +107,8 @@ pub struct RuntimeIndices {
     pub read_all_idx: u32,
     /// Index of `show_string` (quotes/escapes a String). Backs `show`/`print` of a String.
     pub show_string_idx: u32,
+    /// Index of `show_char` (quotes/escapes a Char). Backs `show`/`print` of a Char.
+    pub show_char_idx: u32,
     /// Index of the mutable `exn_flag` global: the pending-exception flag for the
     /// eager-IO exception model. Set by `throwIO`/`error`/`readFile`, checked by
     /// effectful ops (which no-op while set), cleared by `catch`.
@@ -693,6 +695,7 @@ impl WasmModule {
         let read_all_idx = self.add_function(read_all_func);
         let show_string_func = wasi::generate_show_string(alloc_idx, heap_ptr_idx);
         let show_string_idx = self.add_function(show_string_func);
+        let show_char_idx = self.add_function(wasi::generate_show_char(alloc_idx));
 
         // Host-backed file IO (WASI path_open/fd_read/fd_write via a --dir
         // preopen). Built first so file_read/file_write can call them.
@@ -750,6 +753,7 @@ impl WasmModule {
             parse_int_idx,
             read_all_idx,
             show_string_idx,
+            show_char_idx,
             exn_flag_idx,
             file_write_idx,
             file_read_idx,

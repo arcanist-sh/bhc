@@ -1,0 +1,7 @@
+Just (7,"")
+Just (5,"")
+Just 70
+Just ("aaa","b")
+(Just (-42,""),Just (7,""))
+Just ("ab","c")
+Just ([1,2],"3")

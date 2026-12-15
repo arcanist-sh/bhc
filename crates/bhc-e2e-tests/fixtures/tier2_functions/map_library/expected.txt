@@ -1,0 +1,38 @@
+fromList [(1,"1a"),(2,"b"),(3,"c")]
+True
+fromList [(2,"b"),(3,"c")]
+fromList [(1,"aa"),(2,"bb"),(3,"cc")]
+fromList [(3,"c")]
+(2,"b")
+True
+fromList [(2,"b"),(3,"c")]
+1
+"1a2b3c"
+"abc"
+fromList [(1,"1ba")]
+fromList [(1,"1"),(2,"2"),(3,"3")]
+(Just "a",fromList [(1,"xa"),(2,"b"),(3,"c")])
+fromList [(1,"1na"),(2,"b"),(3,"c")]
+fromList [(1,"aa"),(2,"bb"),(3,"cc")]
+True
+fromList [1,2,3]
+Just 1
+("abc",fromList [(1,1),(2,1),(3,1)])
+(6,fromList [(1,"a"),(2,"b"),(3,"c")])
+(fromList [(1,"a")],fromList [(2,"b"),(3,"c")])
+fromList [(0,"a"),(1,"cb")]
+fromList [(1,"aa"),(3,"cc")]
+fromList [(1,"a"),(3,"c")]
+GT
+(fromList [(2,"b"),(3,"c")],fromList [(1,"a")])
+fromList [(1,"a"),(2,"b"),(3,"c"),(9,"z")]
+(fromList [(1,"a")],fromList [(2,"b"),(3,"c")])
+(fromList [(1,"a")],fromList [(3,"c")])
+(fromList [(1,"a")],fromList [(2,"b"),(3,"c")])
+(fromList [(1,"a")],Just "b",fromList [(3,"c")])
+fromList [(1,"a"),(2,"b")]
+fromList [(1,"a"),(2,"b")]
+[(3,"c"),(2,"b"),(1,"a")]
+fromList [(1,"aa"),(2,"bb"),(3,"cc")]
+fromList [(2,"b"),(3,"c")]
+(Just "a",fromList [(2,"b"),(3,"c")])

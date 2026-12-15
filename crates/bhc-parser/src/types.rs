@@ -70,21 +70,20 @@ impl<'src> Parser<'src> {
             }
 
             let mut constraints = vec![];
-            match self.try_parse_constraint() {
-                Ok(Some(c)) => constraints.push(c),
-                _ => {
-                    self.pos = saved_pos;
-                    return Ok(None);
-                }
-            }
-
-            while self.eat(&TokenKind::Comma) {
-                match self.try_parse_constraint() {
-                    Ok(Some(c)) => constraints.push(c),
-                    _ => {
-                        self.pos = saved_pos;
-                        return Ok(None);
+            loop {
+                if self.skip_quantified_constraint() {
+                    // Dropped; see `skip_quantified_constraint`.
+                } else {
+                    match self.try_parse_constraint() {
+                        Ok(Some(c)) => constraints.push(c),
+                        _ => {
+                            self.pos = saved_pos;
+                            return Ok(None);
+                        }
                     }
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
                 }
             }
 
@@ -113,6 +112,41 @@ impl<'src> Parser<'src> {
             self.pos = saved_pos;
             Ok(None)
         }
+    }
+
+    /// Skip a quantified constraint (`QuantifiedConstraints`), `forall a. Eq a
+    /// => GEq (t a)`, possibly parenthesized, up to the `,` or `)` that ends
+    /// it in its context; `false` (consuming nothing) when the next item is
+    /// not one. bhc does not reason with quantified constraints, so the item
+    /// is dropped: a class keeps its other superclasses and a function its
+    /// other constraints. transformers-compat's `class (forall a. Eq a => GEq
+    /// (t a)) => GEq1 t` did not parse.
+    pub(crate) fn skip_quantified_constraint(&mut self) -> bool {
+        let starts = self.check(&TokenKind::Forall)
+            || (self.check(&TokenKind::LParen)
+                && matches!(
+                    self.peek_nth(1).map(|t| &t.node.kind),
+                    Some(TokenKind::Forall)
+                ));
+        if !starts {
+            return false;
+        }
+        let mut depth = 0usize;
+        while let Some(kind) = self.current_kind() {
+            match kind {
+                TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    if depth == 0 {
+                        return true;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma if depth == 0 => return true,
+                _ => {}
+            }
+            self.advance();
+        }
+        true
     }
 
     /// Try to parse a type equality constraint, `a ~ T` or `f a ~ g b`: a
@@ -287,8 +321,17 @@ impl<'src> Parser<'src> {
                 Ok(Type::Var(TyVar { name: ident, span }, span))
             }
 
+            // A wildcard, `fromIntegral @_ @Int`: a type to infer. Each `_`
+            // is a variable of its own, named after its position.
+            TokenKind::Underscore => {
+                let span = tok.span;
+                self.advance();
+                let ident = Ident::from_str(&format!("_w{}", span.lo.0));
+                Ok(Type::Var(TyVar { name: ident, span }, span))
+            }
+
             TokenKind::ConId(sym) => {
-                let ident = Ident::new(*sym);
+                let ident = Ident::new(crate::renamed_type(None, *sym));
                 let span = tok.span;
                 self.advance();
                 Ok(Type::Con(ident, span))
@@ -299,7 +342,7 @@ impl<'src> Parser<'src> {
                     parts: vec![*qualifier],
                     span: tok.span,
                 };
-                let ident = Ident::new(*name);
+                let ident = Ident::new(crate::renamed_type(Some(*qualifier), *name));
                 let span = tok.span;
                 self.advance();
                 Ok(Type::QualCon(module_name, ident, span))
@@ -318,6 +361,14 @@ impl<'src> Parser<'src> {
                     while self.eat(&TokenKind::Comma) {
                         tys.push(self.parse_type()?);
                     }
+                }
+                // An unboxed sum type `(# a | b #)`.
+                if tys.len() == 1 && self.check(&TokenKind::Pipe) {
+                    while self.eat(&TokenKind::Pipe) {
+                        tys.push(self.parse_type()?);
+                    }
+                    let end = self.expect(&TokenKind::HashRParen)?;
+                    return Ok(crate::unboxed_sum::ty(tys, start.to(end.span)));
                 }
                 let end = self.expect(&TokenKind::HashRParen)?;
                 let span = start.to(end.span);
@@ -447,6 +498,13 @@ impl<'src> Parser<'src> {
 
         let first = self.parse_type()?;
 
+        // A kind signature, `(a :: k)` (binary's `instance Typeable a =>
+        // Binary (TypeRep (a :: k))`): parsed and dropped, as bhc infers
+        // kinds and does not check written ones.
+        if self.eat(&TokenKind::DoubleColon) {
+            let _kind = self.parse_type()?;
+        }
+
         if self.eat(&TokenKind::Comma) {
             // Tuple type
             let mut types = vec![first];
@@ -503,6 +561,43 @@ impl<'src> Parser<'src> {
                 TokenKind::Dot => {
                     self.advance();
                     break;
+                }
+                // A kinded binder `(m :: Type -> Type)` or an inferred one
+                // `{k}`: the variable, its kind skipped (kinds are not
+                // tracked).
+                TokenKind::LParen | TokenKind::LBrace => {
+                    let close = if tok.node.kind == TokenKind::LParen {
+                        TokenKind::RParen
+                    } else {
+                        TokenKind::RBrace
+                    };
+                    let saved = self.pos;
+                    self.advance();
+                    let Some(TokenKind::Ident(sym)) = self.current_kind().cloned() else {
+                        self.pos = saved;
+                        break;
+                    };
+                    let span = self.current_span();
+                    self.advance();
+                    let mut depth = 0usize;
+                    while let Some(kind) = self.current_kind().cloned() {
+                        if kind == close && depth == 0 {
+                            break;
+                        }
+                        match kind {
+                            TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                            TokenKind::RParen | TokenKind::RBrace => {
+                                depth = depth.saturating_sub(1)
+                            }
+                            _ => {}
+                        }
+                        self.advance();
+                    }
+                    self.expect(&close)?;
+                    vars.push(TyVar {
+                        name: Ident::new(sym),
+                        span,
+                    });
                 }
                 _ => break,
             }

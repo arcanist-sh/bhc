@@ -61,6 +61,7 @@ pub fn infer_pattern(ctx: &mut TyCtxt, pat: &Pat) -> Ty {
                     // Recorded so lowering can tell an `Integer` literal
                     // pattern (a bignum comparison) from an `Int` one (#57).
                     ctx.expr_types.insert(*span, ty.clone());
+                    ctx.literal_pattern_tys.push(ty.clone());
                     ty
                 }
                 Lit::Float(_) => {

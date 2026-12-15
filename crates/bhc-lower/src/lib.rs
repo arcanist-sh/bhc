@@ -52,12 +52,14 @@ mod resolve;
 mod th_expand;
 
 pub use context::{
-    ClassFunDep, DefKind, DefMap, InterfaceClassEntry, InterfaceConstructorEntry,
+    CapiStub, ClassFunDep, DefKind, DefMap, InterfaceClassEntry, InterfaceConstructorEntry,
     InterfaceInstanceEntry, LowerContext, Scope, ScopeId, BUILTIN_DEF_LIMIT,
 };
 pub use loader::{ConstructorInfo, LoadError, ModuleCache, ModuleExports};
-pub use lower::{lower_module, lower_module_with_cache, LowerConfig};
+pub use lower::{builtin_export_alias, lower_module, lower_module_with_cache, LowerConfig};
 
+use bhc_ast as ast;
+use bhc_intern::Symbol;
 use bhc_span::Span;
 use thiserror::Error;
 
@@ -411,6 +413,955 @@ impl std::fmt::Display for LowerWarning {
             }
         }
     }
+}
+/// GHC's comparison primops, which bhc's boxed approximation answers as an
+/// `Int`, and `build`/`augment` (`GHC.PrimOps`).
+const PRIM_COMPARISONS: &[&str] = &[
+    "plusWord#",
+    "minusWord#",
+    "timesWord#",
+    "quotWord#",
+    "remWord#",
+    "quotRemWord#",
+    "timesWord2#",
+    "plusWord2#",
+    "and#",
+    "or#",
+    "xor#",
+    "not#",
+    "andI#",
+    "orI#",
+    "xorI#",
+    "notI#",
+    "uncheckedShiftL#",
+    "uncheckedShiftRL#",
+    "uncheckedIShiftL#",
+    "uncheckedIShiftRA#",
+    "uncheckedIShiftRL#",
+    "int2Word#",
+    "word2Int#",
+    "narrow8Word#",
+    "narrow16Word#",
+    "narrow32Word#",
+    "narrow8Int#",
+    "narrow16Int#",
+    "narrow32Int#",
+    "popCnt#",
+    "popCnt8#",
+    "popCnt16#",
+    "popCnt32#",
+    "popCnt64#",
+    "clz#",
+    "clz8#",
+    "clz16#",
+    "clz32#",
+    "clz64#",
+    "ctz#",
+    "ctz8#",
+    "ctz16#",
+    "ctz32#",
+    "ctz64#",
+    "byteSwap#",
+    "byteSwap16#",
+    "byteSwap32#",
+    "byteSwap64#",
+    "addIntC#",
+    "subIntC#",
+    "mulIntMayOflo#",
+    "isTrue#",
+    "tagToEnum#",
+    "==#",
+    "/=#",
+    "<#",
+    "<=#",
+    ">#",
+    ">=#",
+    "==##",
+    "/=##",
+    "<##",
+    "<=##",
+    ">##",
+    ">=##",
+    "eqChar#",
+    "neChar#",
+    "ltChar#",
+    "leChar#",
+    "gtChar#",
+    "geChar#",
+    "eqWord#",
+    "neWord#",
+    "ltWord#",
+    "leWord#",
+    "gtWord#",
+    "geWord#",
+    "eqFloat#",
+    "neFloat#",
+    "ltFloat#",
+    "leFloat#",
+    "gtFloat#",
+    "geFloat#",
+    "eqAddr#",
+    "neAddr#",
+    "ltAddr#",
+    "leAddr#",
+    "gtAddr#",
+    "geAddr#",
+    "build",
+    "augment",
+];
+
+/// `GHC.PrimState`'s names: GHC's state-token primops under bhc's boxed
+/// approximation.
+const PRIM_STATE: &[&str] = &[
+    "State#",
+    "RealWorld",
+    "STRep",
+    "realWorld#",
+    "runRW#",
+    "ioFromState#",
+    "ioToState#",
+    "stFromState#",
+    "stToState#",
+    "seq#",
+    "touch#",
+    "keepAlive#",
+    "noDuplicate#",
+    "unsafeCoerce#",
+    "reallyUnsafePtrEquality#",
+    "Proxy#",
+    "proxy#",
+    "int2Word#",
+    "word2Int#",
+    "int2Double#",
+    "double2Int#",
+    "int2Float#",
+    "float2Int#",
+    "chr#",
+    "ord#",
+    "int8ToInt#",
+    "intToInt8#",
+    "int16ToInt#",
+    "intToInt16#",
+    "int32ToInt#",
+    "intToInt32#",
+    "int64ToInt#",
+    "intToInt64#",
+    "word8ToWord#",
+    "wordToWord8#",
+    "word16ToWord#",
+    "wordToWord16#",
+    "word32ToWord#",
+    "wordToWord32#",
+    "word64ToWord#",
+    "wordToWord64#",
+    "MutVar#",
+    "newMutVar#",
+    "readMutVar#",
+    "writeMutVar#",
+    "atomicModifyMutVar#",
+    "atomicModifyMutVar2#",
+    "atomicModifyMutVar_#",
+    "casMutVar#",
+    "sameMutVar#",
+    "MVar#",
+    "newMVar#",
+    "takeMVar#",
+    "putMVar#",
+    "readMVar#",
+    "tryTakeMVar#",
+    "tryPutMVar#",
+    "tryReadMVar#",
+    "isEmptyMVar#",
+    "sameMVar#",
+    "ByteArray#",
+    "MutableByteArray#",
+    "newByteArray#",
+    "newPinnedByteArray#",
+    "newAlignedPinnedByteArray#",
+    "sizeofByteArray#",
+    "sizeofMutableByteArray#",
+    "getSizeofMutableByteArray#",
+    "unsafeFreezeByteArray#",
+    "unsafeThawByteArray#",
+    "shrinkMutableByteArray#",
+    "resizeMutableByteArray#",
+    "byteArrayContents#",
+    "mutableByteArrayContents#",
+    "isByteArrayPinned#",
+    "isMutableByteArrayPinned#",
+    "copyByteArray#",
+    "copyMutableByteArray#",
+    "copyMutableByteArrayNonOverlapping#",
+    "copyByteArrayToAddr#",
+    "copyMutableByteArrayToAddr#",
+    "copyAddrToByteArray#",
+    "setByteArray#",
+    "compareByteArrays#",
+    "sameMutableByteArray#",
+    "casIntArray#",
+    "atomicReadIntArray#",
+    "atomicWriteIntArray#",
+    "fetchAddIntArray#",
+    "fetchSubIntArray#",
+    "fetchAndIntArray#",
+    "fetchNandIntArray#",
+    "fetchOrIntArray#",
+    "fetchXorIntArray#",
+    "indexIntArray#",
+    "readIntArray#",
+    "writeIntArray#",
+    "indexIntOffAddr#",
+    "readIntOffAddr#",
+    "writeIntOffAddr#",
+    "indexWordArray#",
+    "readWordArray#",
+    "writeWordArray#",
+    "indexWordOffAddr#",
+    "readWordOffAddr#",
+    "writeWordOffAddr#",
+    "indexInt8Array#",
+    "readInt8Array#",
+    "writeInt8Array#",
+    "indexInt8OffAddr#",
+    "readInt8OffAddr#",
+    "writeInt8OffAddr#",
+    "indexInt16Array#",
+    "readInt16Array#",
+    "writeInt16Array#",
+    "indexInt16OffAddr#",
+    "readInt16OffAddr#",
+    "writeInt16OffAddr#",
+    "indexInt32Array#",
+    "readInt32Array#",
+    "writeInt32Array#",
+    "indexInt32OffAddr#",
+    "readInt32OffAddr#",
+    "writeInt32OffAddr#",
+    "indexInt64Array#",
+    "readInt64Array#",
+    "writeInt64Array#",
+    "indexInt64OffAddr#",
+    "readInt64OffAddr#",
+    "writeInt64OffAddr#",
+    "indexWord8Array#",
+    "readWord8Array#",
+    "writeWord8Array#",
+    "indexWord8OffAddr#",
+    "readWord8OffAddr#",
+    "writeWord8OffAddr#",
+    "indexWord16Array#",
+    "readWord16Array#",
+    "writeWord16Array#",
+    "indexWord16OffAddr#",
+    "readWord16OffAddr#",
+    "writeWord16OffAddr#",
+    "indexWord32Array#",
+    "readWord32Array#",
+    "writeWord32Array#",
+    "indexWord32OffAddr#",
+    "readWord32OffAddr#",
+    "writeWord32OffAddr#",
+    "indexWord64Array#",
+    "readWord64Array#",
+    "writeWord64Array#",
+    "indexWord64OffAddr#",
+    "readWord64OffAddr#",
+    "writeWord64OffAddr#",
+    "indexFloatArray#",
+    "readFloatArray#",
+    "writeFloatArray#",
+    "indexFloatOffAddr#",
+    "readFloatOffAddr#",
+    "writeFloatOffAddr#",
+    "indexDoubleArray#",
+    "readDoubleArray#",
+    "writeDoubleArray#",
+    "indexDoubleOffAddr#",
+    "readDoubleOffAddr#",
+    "writeDoubleOffAddr#",
+    "indexCharArray#",
+    "readCharArray#",
+    "writeCharArray#",
+    "indexCharOffAddr#",
+    "readCharOffAddr#",
+    "writeCharOffAddr#",
+    "indexWideCharArray#",
+    "readWideCharArray#",
+    "writeWideCharArray#",
+    "indexWideCharOffAddr#",
+    "readWideCharOffAddr#",
+    "writeWideCharOffAddr#",
+    "indexAddrArray#",
+    "readAddrArray#",
+    "writeAddrArray#",
+    "indexAddrOffAddr#",
+    "readAddrOffAddr#",
+    "writeAddrOffAddr#",
+    "indexStablePtrArray#",
+    "readStablePtrArray#",
+    "writeStablePtrArray#",
+    "indexStablePtrOffAddr#",
+    "readStablePtrOffAddr#",
+    "writeStablePtrOffAddr#",
+    "indexWord8ArrayAsInt#",
+    "readWord8ArrayAsInt#",
+    "writeWord8ArrayAsInt#",
+    "indexWord8ArrayAsWord#",
+    "readWord8ArrayAsWord#",
+    "writeWord8ArrayAsWord#",
+    "indexWord8ArrayAsInt16#",
+    "readWord8ArrayAsInt16#",
+    "writeWord8ArrayAsInt16#",
+    "indexWord8ArrayAsInt32#",
+    "readWord8ArrayAsInt32#",
+    "writeWord8ArrayAsInt32#",
+    "indexWord8ArrayAsInt64#",
+    "readWord8ArrayAsInt64#",
+    "writeWord8ArrayAsInt64#",
+    "indexWord8ArrayAsWord16#",
+    "readWord8ArrayAsWord16#",
+    "writeWord8ArrayAsWord16#",
+    "indexWord8ArrayAsWord32#",
+    "readWord8ArrayAsWord32#",
+    "writeWord8ArrayAsWord32#",
+    "indexWord8ArrayAsWord64#",
+    "readWord8ArrayAsWord64#",
+    "writeWord8ArrayAsWord64#",
+    "indexWord8ArrayAsFloat#",
+    "readWord8ArrayAsFloat#",
+    "writeWord8ArrayAsFloat#",
+    "indexWord8ArrayAsDouble#",
+    "readWord8ArrayAsDouble#",
+    "writeWord8ArrayAsDouble#",
+    "indexWord8ArrayAsChar#",
+    "readWord8ArrayAsChar#",
+    "writeWord8ArrayAsChar#",
+    "indexWord8ArrayAsWideChar#",
+    "readWord8ArrayAsWideChar#",
+    "writeWord8ArrayAsWideChar#",
+    "indexWord8ArrayAsAddr#",
+    "readWord8ArrayAsAddr#",
+    "writeWord8ArrayAsAddr#",
+    "indexWord8ArrayAsStablePtr#",
+    "readWord8ArrayAsStablePtr#",
+    "writeWord8ArrayAsStablePtr#",
+    "nullAddr#",
+    "plusAddr#",
+    "minusAddr#",
+    "addr2Int#",
+    "int2Addr#",
+    "Array#",
+    "MutableArray#",
+    "SmallArray#",
+    "SmallMutableArray#",
+    "newArray#",
+    "readArray#",
+    "writeArray#",
+    "indexArray#",
+    "sizeofArray#",
+    "sizeofMutableArray#",
+    "unsafeFreezeArray#",
+    "unsafeThawArray#",
+    "freezeArray#",
+    "thawArray#",
+    "copyArray#",
+    "copyMutableArray#",
+    "cloneArray#",
+    "cloneMutableArray#",
+    "casArray#",
+    "sameMutableArray#",
+    "newSmallArray#",
+    "readSmallArray#",
+    "writeSmallArray#",
+    "indexSmallArray#",
+    "sizeofSmallArray#",
+    "sizeofSmallMutableArray#",
+    "getSizeofSmallMutableArray#",
+    "unsafeFreezeSmallArray#",
+    "unsafeThawSmallArray#",
+    "freezeSmallArray#",
+    "thawSmallArray#",
+    "copySmallArray#",
+    "copySmallMutableArray#",
+    "cloneSmallArray#",
+    "cloneSmallMutableArray#",
+    "casSmallArray#",
+    "shrinkSmallMutableArray#",
+    "resizeSmallMutableArray#",
+    "sameSmallMutableArray#",
+];
+
+/// The conversions bhc-lower uses for GHC's `IO`/`ST` constructors, which a
+/// companion import always brings (`is_view_helper`).
+const STATE_VIEW_HELPERS: &[&str] = &["ioFromState#", "ioToState#", "stFromState#", "stToState#"];
+
+/// The names `Data.ByteString.Short.View` gives a short-string import: the
+/// conversions bhc-lower uses for GHC's `SBS` constructor (always brought),
+/// bytestring's pointer copies, and the operations bhc has no strict
+/// builtin for.
+const SHORT_BYTESTRING_VIEW: &[&str] = &[
+    "sbsFromByteArray#",
+    "sbsToByteArray#",
+    "createFromPtr",
+    "copyToPtr",
+    "packCString",
+    "packCStringLen",
+    "useAsCString",
+    "useAsCStringLen",
+    "concat",
+    "splitAt",
+    "span",
+    "break",
+    "foldl",
+    "foldl'",
+    "foldl1",
+    "foldl1'",
+    "foldr",
+    "foldr'",
+    "foldr1",
+    "foldr1'",
+    "any",
+    "all",
+    "filter",
+    "partition",
+    "isInfixOf",
+    "intercalate",
+    "breakSubstring",
+    "stripPrefix",
+    "stripSuffix",
+    "elemIndex",
+    "elemIndices",
+    "findIndex",
+    "findIndices",
+    "count",
+    "find",
+    "dropWhile",
+    "dropWhileEnd",
+    "dropEnd",
+    "takeWhile",
+    "takeWhileEnd",
+    "takeEnd",
+    "spanEnd",
+    "breakEnd",
+    "split",
+    "splitWith",
+    "replicate",
+    "unfoldr",
+    "unfoldrN",
+    "uncons",
+    "unsnoc",
+    "indexMaybe",
+    "!?",
+    "isValidUtf8",
+];
+
+/// Whether `name` is a constructor conversion bhc-lower refers to by name
+/// (`state_view_con`), which a companion import brings whatever the import
+/// list says.
+fn is_view_helper(name: &str) -> bool {
+    STATE_VIEW_HELPERS.contains(&name)
+        || matches!(
+            name,
+            "sbsFromByteArray#"
+                | "sbsToByteArray#"
+                | "bsFromForeignPtr#"
+                | "bsToForeignPtr#"
+                | "bsFromPS#"
+                | "bsToPS#"
+                | "textFromArray#"
+                | "textToArray#"
+                | "integerFromIS#"
+                | "integerFromIP#"
+                | "integerFromIN#"
+                | "integerIS#"
+                | "integerIP#"
+                | "integerIN#"
+                | "threadIdFromId#"
+                | "threadIdToId#"
+        )
+}
+
+/// GHC.Conc.Fork's names: the forking primops and the conversions behind
+/// GHC.Conc's `ThreadId` constructor.
+const FORK_PRIMOPS: &[&str] = &[
+    "ThreadId#",
+    "fork#",
+    "forkOn#",
+    "threadIdFromId#",
+    "threadIdToId#",
+];
+
+/// Foreign.Marshal.Array's functions.
+const MARSHAL_ARRAY: &[&str] = &[
+    "mallocArray",
+    "mallocArray0",
+    "allocaArray",
+    "allocaArray0",
+    "reallocArray",
+    "reallocArray0",
+    "callocArray",
+    "callocArray0",
+    "peekArray",
+    "peekArray0",
+    "pokeArray",
+    "pokeArray0",
+    "newArray",
+    "newArray0",
+    "withArray",
+    "withArray0",
+    "withArrayLen",
+    "withArrayLen0",
+    "copyArray",
+    "moveArray",
+    "lengthArray0",
+    "advancePtr",
+];
+
+/// The bundled modules an import of a builtin module also brings in, for
+/// the names the builtin's table lacks: `(builtin, companion, its types)`.
+const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
+    (
+        "GHC.Exts",
+        "GHC.RuntimeRep",
+        &["RuntimeRep", "VecCount", "VecElem", "Levity"],
+    ),
+    ("GHC.Exts", "GHC.PrimOps", PRIM_COMPARISONS),
+    ("GHC.Exts", "GHC.PrimState", PRIM_STATE),
+    (
+        "GHC.Exts",
+        "GHC.IsList",
+        &["IsList", "Item", "fromList", "fromListN", "toList"],
+    ),
+    ("GHC.Base", "GHC.PrimState", PRIM_STATE),
+    ("GHC.Prim", "GHC.PrimState", PRIM_STATE),
+    ("GHC.Types", "GHC.PrimState", PRIM_STATE),
+    ("GHC.ST", "GHC.PrimState", STATE_VIEW_HELPERS),
+    (
+        "Data.ByteString.Short",
+        "Data.ByteString.Short.View",
+        SHORT_BYTESTRING_VIEW,
+    ),
+    (
+        "Data.ByteString.Internal",
+        "Data.ByteString.Internal.View",
+        &[
+            "bsFromForeignPtr#",
+            "bsToForeignPtr#",
+            "bsFromPS#",
+            "bsToPS#",
+        ],
+    ),
+    (
+        "Data.Text.Internal",
+        "Data.Text.Internal.View",
+        &["textFromArray#", "textToArray#"],
+    ),
+    (
+        "GHC.Num.Integer",
+        "GHC.Num.Integer.View",
+        &[
+            "integerFromIS#",
+            "integerFromIP#",
+            "integerFromIN#",
+            "integerIS#",
+            "integerIP#",
+            "integerIN#",
+        ],
+    ),
+    // `Proxy`, which `Data.Typeable` (and through it `Data.Data`)
+    // re-exports: Data.Proxy's, not the builtin table's stub.
+    ("Data.Typeable", "Data.Proxy", &["Proxy"]),
+    ("Data.Data", "Data.Proxy", &["Proxy"]),
+    (
+        "Data.Data",
+        "Data.Data.Rep",
+        &[
+            "DataType",
+            "DataRep",
+            "mkDataType",
+            "mkIntType",
+            "mkFloatType",
+            "mkCharType",
+            "mkNoRepType",
+            "dataTypeName",
+            "dataTypeRep",
+            "dataTypeConstrs",
+            "indexConstr",
+            "maxConstrIndex",
+            "isAlgType",
+            "isNorepType",
+            "Constr",
+            "ConstrRep",
+            "ConIndex",
+            "Fixity",
+            "mkConstr",
+            "mkConstrTag",
+            "constrType",
+            "constrRep",
+            "constrFields",
+            "constrFixity",
+            "constrIndex",
+            "showConstr",
+            "readConstr",
+            "gcast1",
+            "gcast2",
+        ],
+    ),
+    (
+        "Data.Semigroup",
+        "Data.Semigroup.Idempotent",
+        &["stimesIdempotent", "stimesIdempotentMonoid"],
+    ),
+    ("GHC.IO", "GHC.PrimState", STATE_VIEW_HELPERS),
+    ("GHC.Base", "GHC.PrimOps", PRIM_COMPARISONS),
+    ("GHC.Prim", "GHC.PrimOps", PRIM_COMPARISONS),
+    (
+        "Control.Monad",
+        "Control.Monad.Lift",
+        &["liftM3", "liftM4", "liftM5"],
+    ),
+    ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    ("Control.Exception", "Control.Exception.Assert", &["assert"]),
+    (
+        "Control.Exception",
+        "Control.Exception.Async",
+        &[
+            "BlockedIndefinitelyOnMVar",
+            "BlockedIndefinitelyOnSTM",
+            "asyncExceptionToException",
+            "asyncExceptionFromException",
+        ],
+    ),
+    ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
+    ("System.IO", "System.IO.Fix", &["fixIO"]),
+    ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
+    ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
+    ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
+    ("Data.Ord", "Data.Ord.Down", &["Down", "getDown"]),
+    (
+        "Control.Applicative",
+        "Control.Applicative.Wrapped",
+        &["WrappedMonad", "WrapMonad", "unwrapMonad"],
+    ),
+    (
+        "Data.Word",
+        "Data.Word.ByteSwap",
+        &["byteSwap16", "byteSwap32", "byteSwap64"],
+    ),
+    (
+        "GHC.Word",
+        "Data.Word.ByteSwap",
+        &["byteSwap16", "byteSwap32", "byteSwap64"],
+    ),
+    ("GHC.Exts", "Data.Ord.Down", &["Down", "getDown"]),
+    (
+        "GHC.Stack",
+        "GHC.Stack.SrcLoc",
+        &[
+            "SrcLoc",
+            "srcLocPackage",
+            "srcLocModule",
+            "srcLocFile",
+            "srcLocStartLine",
+            "srcLocStartCol",
+            "srcLocEndLine",
+            "srcLocEndCol",
+        ],
+    ),
+    (
+        "Control.Exception",
+        "Control.Exception.Catches",
+        &["Handler", "catches"],
+    ),
+    (
+        "Control.Applicative",
+        "Control.Applicative.ZipList",
+        &["ZipList", "getZipList"],
+    ),
+    (
+        "Control.Exception",
+        "Control.Exception.Masking",
+        &[
+            "MaskingState",
+            "Unmasked",
+            "MaskedInterruptible",
+            "MaskedUninterruptible",
+            "getMaskingState",
+        ],
+    ),
+    ("GHC.Conc", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Exts", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Base", "GHC.Conc.Fork", FORK_PRIMOPS),
+    ("GHC.Prim", "GHC.Conc.Fork", FORK_PRIMOPS),
+    (
+        "Data.Tuple",
+        "Data.Tuple.Solo",
+        &["Solo", "MkSolo", "getSolo"],
+    ),
+    ("Data.IntSet", "Data.IntSet.Folds", &["foldl", "foldl'"]),
+    (
+        "Data.Text.Lazy",
+        "Data.Text.Lazy.Chunks",
+        &["foldrChunks", "foldlChunks"],
+    ),
+    // System.IO's encodings beyond its builtin `utf8` (os-string imports
+    // `utf16le` from it).
+    (
+        "System.IO",
+        "GHC.IO.Encoding",
+        &["utf16le", "utf16be", "utf16", "utf8_bom", "mkTextEncoding"],
+    ),
+    // `Foreign` and `Foreign.Marshal` re-export Foreign.Marshal.Array.
+    ("Foreign", "Foreign.Marshal.Array", MARSHAL_ARRAY),
+    ("Foreign.Marshal", "Foreign.Marshal.Array", MARSHAL_ARRAY),
+    (
+        "Control.Exception.Base",
+        "Control.Exception.Assert",
+        &["assert"],
+    ),
+    (
+        "Control.DeepSeq",
+        "Control.DeepSeq.Lifted",
+        &["NFData1", "liftRnf", "rnf1", "NFData2", "liftRnf2", "rnf2"],
+    ),
+    (
+        "GHC.Read",
+        "GHC.Read.Prec",
+        &[
+            "readPrec",
+            "readListPrec",
+            "lexP",
+            "expectP",
+            "paren",
+            "parens",
+            "list",
+            "choose",
+            "readListDefault",
+            "readListPrecDefault",
+            "readNumber",
+            "readField",
+        ],
+    ),
+    (
+        "Text.Read",
+        "GHC.Read.Prec",
+        &[
+            "Lexeme",
+            "ReadPrec",
+            "Prec",
+            "readPrec",
+            "readListPrec",
+            "lexP",
+            "parens",
+            "readListDefault",
+            "readListPrecDefault",
+            "minPrec",
+            "lift",
+            "prec",
+            "step",
+            "reset",
+            "get",
+            "look",
+            "+++",
+            "<++",
+            "pfail",
+            "choice",
+            "readPrec_to_P",
+            "readP_to_Prec",
+            "readPrec_to_S",
+            "readS_to_Prec",
+        ],
+    ),
+    (
+        "GHC.Show",
+        "GHC.Show.Prec",
+        &[
+            "appPrec",
+            "appPrec1",
+            "showSpace",
+            "showCommaSpace",
+            "showList__",
+        ],
+    ),
+];
+
+/// Add, after each import of a builtin module with a companion, an import
+/// of the companion with the same qualification and alias and the import
+/// list restricted to the companion's names: `import GHC.Exts
+/// (RuntimeRep(..))` also imports `GHC.RuntimeRep (RuntimeRep(..))`.
+/// Closure IO model only (the companions are bundled source).
+///
+/// Run on every parsed module, before its imports are read, so dependency
+/// discovery, ordering and lowering all see the companion.
+pub fn add_companion_imports(module: &mut ast::Module) {
+    canonicalize_builtin_imports(module);
+    if !bhc_types::io_closure_mode() {
+        return;
+    }
+    let own_name = module.name.as_ref().map(ToString::to_string);
+    let mut added = Vec::new();
+    for import in &module.imports {
+        let name = import.module.to_string();
+        // A companion does not import itself (`Data.ByteString.Short.View`
+        // is written over `Data.ByteString.Short`).
+        for (_, companion, names) in COMPANION_IMPORTS
+            .iter()
+            .filter(|(b, c, _)| *b == name && own_name.as_deref() != Some(*c))
+        {
+            let keep = |item: &ast::Import| match item {
+                ast::Import::Type(ident, _, _) | ast::Import::Var(ident, _) => {
+                    names.contains(&ident.name.as_str())
+                }
+                ast::Import::Pattern(_, _) => false,
+            };
+            let spec = match &import.spec {
+                Some(ast::ImportSpec::Only(items)) => {
+                    let mut items: Vec<_> = items.iter().filter(|i| keep(i)).cloned().collect();
+                    // The constructor conversions, whatever is listed: `import
+                    // GHC.IO (IO (..))` uses them for `IO`.
+                    for helper in names.iter().filter(|n| is_view_helper(n)) {
+                        if !items.iter().any(
+                            |i| matches!(i, ast::Import::Var(id, _) if id.name.as_str() == *helper),
+                        ) {
+                            items.push(ast::Import::Var(
+                                bhc_intern::Ident::new(Symbol::intern(helper)),
+                                import.span,
+                            ));
+                        }
+                    }
+                    // `Read(..)` brings `readPrec` and `readListPrec`, methods in
+                    // base and the companion's functions here.
+                    for item in import.spec.iter().flat_map(|s| match s {
+                        ast::ImportSpec::Only(items) => items.as_slice(),
+                        ast::ImportSpec::Hiding(_) => &[],
+                    }) {
+                        let ast::Import::Type(ident, Some(children), span) = item else {
+                            continue;
+                        };
+                        if ident.name.as_str() != "Read" {
+                            continue;
+                        }
+                        for method in ["readPrec", "readListPrec"] {
+                            if names.contains(&method)
+                                && (children.is_empty()
+                                    || children.iter().any(|c| c.name.as_str() == method))
+                            {
+                                items.push(ast::Import::Var(
+                                    bhc_intern::Ident::new(Symbol::intern(method)),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                    if items.is_empty() {
+                        continue;
+                    }
+                    Some(ast::ImportSpec::Only(items))
+                }
+                Some(ast::ImportSpec::Hiding(items)) => Some(ast::ImportSpec::Hiding(
+                    items.iter().filter(|i| keep(i)).cloned().collect(),
+                )),
+                // Only this builtin's names when the companion serves several
+                // builtins (`Control.Monad.Lift`, `GHC.Read.Prec`); a type comes
+                // with its constructors.
+                None => Some(ast::ImportSpec::Only(
+                    names
+                        .iter()
+                        .map(|n| {
+                            let ident = bhc_intern::Ident::new(Symbol::intern(n));
+                            if n.starts_with(char::is_uppercase) {
+                                ast::Import::Type(ident, Some(Vec::new()), import.span)
+                            } else {
+                                ast::Import::Var(ident, import.span)
+                            }
+                        })
+                        .collect(),
+                )),
+            };
+            let span = import.module.span;
+            let companion_name = ast::ModuleName {
+                parts: companion.split('.').map(Symbol::intern).collect(),
+                span,
+            };
+            // The constructor conversions are referred to unqualified by
+            // bhc-lower, so a qualified import (`import qualified GHC.ST as
+            // GHCST`, for `GHCST.ST`) brings them unqualified as well.
+            if import.qualified && names.iter().any(|n| is_view_helper(n)) {
+                added.push(ast::ImportDecl {
+                    module: companion_name.clone(),
+                    qualified: false,
+                    alias: None,
+                    spec: Some(ast::ImportSpec::Only(
+                        names
+                            .iter()
+                            .filter(|n| is_view_helper(n))
+                            .map(|n| {
+                                ast::Import::Var(
+                                    bhc_intern::Ident::new(Symbol::intern(n)),
+                                    import.span,
+                                )
+                            })
+                            .collect(),
+                    )),
+                    span: import.span,
+                });
+            }
+            added.push(ast::ImportDecl {
+                module: companion_name,
+                qualified: import.qualified,
+                alias: Some(
+                    import
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| import.module.clone()),
+                ),
+                spec,
+                span: import.span,
+            });
+        }
+    }
+    module.imports.extend(added);
+}
+
+/// Builtin modules whose operations typeck and hir-to-core know by their
+/// full names (`Data.ByteString.Short.null`), so a re-export of one is
+/// that name, not the bare builtin of the same name (bhc-driver).
+pub const FULL_NAME_BUILTIN_MODULES: &[&str] = &["Data.ByteString.Short"];
+
+/// Builtin modules another module name stands for: bytestring's
+/// `Data.ByteString.Short.Internal` exports the short-string API that
+/// bhc's `Data.ByteString.Short` builtins implement (by their full names).
+const BUILTIN_MODULE_SYNONYMS: &[(&str, &str)] =
+    &[("Data.ByteString.Short.Internal", "Data.ByteString.Short")];
+
+/// Import each builtin module synonym as the module it stands for, keeping
+/// the qualifier the program wrote (`import qualified
+/// Data.ByteString.Short.Internal` still refers to
+/// `Data.ByteString.Short.Internal.length`).
+fn canonicalize_builtin_imports(module: &mut ast::Module) {
+    for import in &mut module.imports {
+        let name = import.module.to_string();
+        let Some((_, canonical)) = BUILTIN_MODULE_SYNONYMS.iter().find(|(s, _)| *s == name) else {
+            continue;
+        };
+        if import.alias.is_none() {
+            import.alias = Some(import.module.clone());
+        }
+        import.module = ast::ModuleName {
+            parts: canonical.split('.').map(Symbol::intern).collect(),
+            span: import.module.span,
+        };
+    }
+}
+
+/// Whether `name` of the builtin `module` comes from its bundled companion
+/// (see [`add_companion_imports`]) under the closure IO model.
+#[must_use]
+pub fn companion_provides(module: &str, name: &str) -> bool {
+    bhc_types::io_closure_mode()
+        && COMPANION_IMPORTS
+            .iter()
+            .any(|(builtin, _, names)| *builtin == module && names.contains(&name))
 }
 
 #[cfg(test)]

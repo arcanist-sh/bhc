@@ -277,6 +277,7 @@ dependencies = [
  "clap_complete",
  "insta",
  "pretty_assertions",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

@@ -42,6 +42,10 @@ pub struct ConstructorInfo {
     pub existential_dict_count: u32,
     /// Class names for existential dictionary fields (in order).
     pub existential_classes: Vec<Symbol>,
+    /// The constraints those dictionary fields are for, with the
+    /// declaration's type variables (`Exception e`), matched against a
+    /// construction's type to build the dictionaries.
+    pub existential_context: Vec<Constraint>,
     /// Declared field types, in positional order. Populated for imported
     /// constructors from their interface so a call site can recover a field's
     /// expected type (e.g. to pack an OverloadedStrings literal in a `Text`
@@ -76,6 +80,11 @@ pub struct LowerContext {
     /// Counter for generating fresh variable names.
     fresh_counter: u32,
 
+    /// The module's operator fixities (`infixr 5 :+:`), as the text table
+    /// `bhc_show_infix_operand` reads (`op prec` per line): `showsPrec d`
+    /// parenthesizes an infix constructor's text by them.
+    pub(crate) fixity_table: String,
+
     /// The data types and newtypes of this module that derive `Read`, by
     /// name: what `read` at one of them is described from
     /// ([`crate::read_desc`]).
@@ -98,6 +107,18 @@ pub struct LowerContext {
     /// call at a user-defined monad; never used to type a Core node. Empty
     /// unless threaded from `TypedModule::resolved_expr_types`.
     resolved_expr_types: crate::ExprTypeMap,
+    /// The type checker's `sig_var_origins` for this module
+    /// (`crate::set_sig_var_origins`).
+    pub(crate) sig_var_origins: FxHashMap<u32, u32>,
+    /// Imported class defaults with module-qualified Core names, by (class,
+    /// method) (`crate::set_imported_default_core_names`).
+    pub(crate) default_core_names: FxHashMap<(Symbol, Symbol), Symbol>,
+    /// While lowering a hand-written Show instance's `$instance_showt_T`
+    /// (BHC-BRIEF-0008): its `targs` parameter, and the position among the
+    /// head type's arguments of each head variable (by id).
+    pub(crate) show_targs: Option<(Var, FxHashMap<u32, usize>)>,
+    /// The module being lowered (the metadata of a derived `Rep`).
+    module_name: Symbol,
 
     /// The type of each pattern-bound variable, from the checker
     /// (`TypedModule::binder_types`). Read only to give a binder its
@@ -208,6 +229,10 @@ pub struct LowerContext {
     /// The class of the instance whose method bodies are being lowered
     /// (paired with `current_instance_type`).
     current_instance_class: Option<Symbol>,
+    /// The class whose default method body is being lowered: its own
+    /// dictionary's superclasses are the body's monad (`return` in a
+    /// `class Monad m => MonadState s m` default).
+    current_default_class: Option<Symbol>,
     /// The context constraints of the instance whose method is being lowered.
     /// Their dictionaries are registered untyped (see
     /// `lower_instance_method_with_constraints`); this keeps what each is for,
@@ -241,6 +266,10 @@ pub struct LowerContext {
     /// a library function must leave alone a program's own definition of the
     /// same name.
     local_value_defs: FxHashSet<DefId>,
+    /// The module's higher-rank constrained arguments by (owner, position),
+    /// and the variables bound from them (see `crate::rank_n`).
+    rank_n: FxHashMap<(DefId, usize), bhc_hir::RankNContext>,
+    rank_n_binders: FxHashMap<DefId, bhc_hir::RankNContext>,
 
     /// Head type constructors of instances that arrived through a module
     /// interface, keyed by class — `(Monad, ParsecT)` when compiling a module
@@ -257,6 +286,9 @@ pub struct LowerContext {
     /// (`MarkdownParser m a`); dictionary resolution expands them before
     /// matching against constructor-shaped occurrence types.
     type_aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
+    /// The synonyms a program declares, without [`APPROXIMATED_TYPES`]: the
+    /// ones deriving sees through.
+    declared_aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
     /// Depth of superclass-dispatched bind operand lowering (see
     /// `select_method_via_superclass` and expr.rs Case 3a').
     superclass_bind_depth: usize,
@@ -317,6 +349,7 @@ impl LowerContext {
     #[must_use]
     pub fn new() -> Self {
         let mut ctx = Self {
+            fixity_table: String::new(),
             // Fresh VarIds share one namespace with DefId-derived VarIds
             // (`VarId::new(def_id.index())`), the deriving context (50000+),
             // and RTS builtins (1_000_000+). Starting at 100 collided with
@@ -332,6 +365,10 @@ impl LowerContext {
             type_schemes: FxHashMap::default(),
             expr_types: FxHashMap::default(),
             resolved_expr_types: FxHashMap::default(),
+            sig_var_origins: FxHashMap::default(),
+            default_core_names: FxHashMap::default(),
+            show_targs: None,
+            module_name: Symbol::intern("Main"),
             binder_types: FxHashMap::default(),
             expected_arg_tys: FxHashMap::default(),
             method_level_active: FxHashSet::default(),
@@ -358,9 +395,13 @@ impl LowerContext {
             instance_alias_ty: None,
             local_method_defs: FxHashSet::default(),
             local_value_defs: FxHashSet::default(),
+            rank_n: FxHashMap::default(),
+            rank_n_binders: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
             type_aliases: FxHashMap::default(),
+            declared_aliases: FxHashMap::default(),
             current_instance_class: None,
+            current_default_class: None,
             current_instance_context: Vec::new(),
             instance_alias_span: None,
             superclass_bind_depth: 0,
@@ -378,6 +419,13 @@ impl LowerContext {
     /// Set the type schemes from the type checker.
     pub fn set_type_schemes(&mut self, schemes: TypeSchemeMap) {
         self.type_schemes = schemes;
+    }
+
+    /// Record a LOCAL binding's declared scheme, so its occurrences get
+    /// their dictionaries applied the way a top-level callee's do. The
+    /// scheme table is otherwise filled for top-level definitions only.
+    pub(crate) fn insert_local_scheme(&mut self, def_id: DefId, scheme: Scheme) {
+        self.type_schemes.insert(def_id, scheme);
     }
 
     /// Set the per-HIR-node inferred types from the type checker
@@ -426,6 +474,11 @@ impl LowerContext {
         self.expected_arg_tys.insert(span, ty);
     }
 
+    /// Drop the expected type recorded for `span`.
+    pub(crate) fn forget_expected_ty(&mut self, span: bhc_span::Span) {
+        self.expected_arg_tys.remove(&span);
+    }
+
     /// The caller's expected type for the expression at `span`, if one was
     /// pushed inward.
     #[must_use]
@@ -469,6 +522,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -483,6 +537,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -500,6 +555,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -514,6 +570,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -531,6 +588,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -545,6 +603,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -562,6 +621,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -576,6 +636,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -593,9 +654,42 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
+
+        // The lazy ByteString's constructors (DefIds 12231-12232): the
+        // runtime's lazy ByteString is `Empty` (tag 0) or `Chunk strict rest`
+        // (tag 1), exactly a data type's layout.
+        let strict_bs = Ty::Con(TyCon::new(Symbol::intern("ByteString"), Kind::Star));
+        let lazy_bs = Ty::Con(TyCon::new(Symbol::intern("LazyByteString"), Kind::Star));
+        for (id, name, tag, arity, field_types) in [
+            (12231, "Data.ByteString.Lazy.Internal.Empty", 0, 0, vec![]),
+            (
+                12232,
+                "Data.ByteString.Lazy.Internal.Chunk",
+                1,
+                2,
+                vec![strict_bs, lazy_bs],
+            ),
+        ] {
+            self.constructor_map.insert(
+                DefId::new(id),
+                ConstructorInfo {
+                    name: Symbol::intern(name),
+                    type_name: Symbol::intern("LazyByteString"),
+                    tag,
+                    arity,
+                    field_names: vec![],
+                    is_newtype: false,
+                    existential_dict_count: 0,
+                    existential_classes: vec![],
+                    existential_context: Vec::new(),
+                    field_types,
+                },
+            );
+        }
 
         // GHC.Generics representation constructors (DefIds 12410-12415)
         let sum_sym = Symbol::intern(":+:");
@@ -610,6 +704,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -624,6 +719,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -638,6 +734,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -652,6 +749,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -666,6 +764,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -680,6 +779,7 @@ impl LowerContext {
                 is_newtype: false,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
@@ -709,6 +809,21 @@ impl LowerContext {
                 name: Symbol::intern(name),
                 id: VarId::new(id),
                 ty: Ty::Error, // Types resolved during evaluation,
+                checked_ty: Ty::Error,
+            };
+            self.var_map.insert(def_id, var);
+        }
+
+        // The lazy ByteString's constructors (fixed DefIds 12231-12232).
+        for (id, name) in [
+            (12231, "Data.ByteString.Lazy.Internal.Empty"),
+            (12232, "Data.ByteString.Lazy.Internal.Chunk"),
+        ] {
+            let def_id = DefId::new(id);
+            let var = Var {
+                name: Symbol::intern(name),
+                id: VarId::new(id),
+                ty: Ty::Error,
                 checked_ty: Ty::Error,
             };
             self.var_map.insert(def_id, var);
@@ -972,7 +1087,15 @@ impl LowerContext {
         let eq_class = ClassInfo {
             name: Symbol::intern("Eq"),
             param_count: 1,
-            methods: vec![Symbol::intern("=="), Symbol::intern("/=")],
+            // With the descriptor (BHC-BRIEF-0011) under the closure IO model.
+            methods: if crate::dictionary::builtin_show_dicts_enabled() {
+                crate::dictionary::EQ_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect()
+            } else {
+                vec![Symbol::intern("=="), Symbol::intern("/=")]
+            },
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
@@ -987,15 +1110,22 @@ impl LowerContext {
         let ord_class = ClassInfo {
             name: Symbol::intern("Ord"),
             param_count: 1,
-            methods: vec![
-                Symbol::intern("compare"),
-                Symbol::intern("<"),
-                Symbol::intern("<="),
-                Symbol::intern(">"),
-                Symbol::intern(">="),
-                Symbol::intern("min"),
-                Symbol::intern("max"),
-            ],
+            methods: if crate::dictionary::builtin_show_dicts_enabled() {
+                crate::dictionary::ORD_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect()
+            } else {
+                vec![
+                    Symbol::intern("compare"),
+                    Symbol::intern("<"),
+                    Symbol::intern("<="),
+                    Symbol::intern(">"),
+                    Symbol::intern(">="),
+                    Symbol::intern("min"),
+                    Symbol::intern("max"),
+                ]
+            },
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Eq")],
             superclass_params: vec![],
@@ -1046,13 +1176,51 @@ impl LowerContext {
         };
         self.class_registry.register_class(fractional_class);
 
+        // === Register Real and Integral (BHC-BRIEF-0011) ===
+        // Only when they are dictionary-passed: their dictionaries are
+        // `(Num, Ord, toRational)` and `(Real, quot, …, toInteger)`;
+        // `Integral`'s `Enum` superclass has no field.
+        if bhc_types::integral_dicts_enabled() {
+            let class = |name: &str, methods: &[&str], superclasses: &[&str]| ClassInfo {
+                name: Symbol::intern(name),
+                param_count: 1,
+                methods: methods.iter().map(|m| Symbol::intern(m)).collect(),
+                method_types: FxHashMap::default(),
+                superclasses: superclasses.iter().map(|c| Symbol::intern(c)).collect(),
+                superclass_params: vec![],
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            };
+            self.class_registry.register_class(class(
+                "Real",
+                crate::dictionary::REAL_METHODS,
+                &["Num", "Ord"],
+            ));
+            self.class_registry.register_class(class(
+                "Integral",
+                crate::dictionary::INTEGRAL_METHODS,
+                &["Real"],
+            ));
+        }
+
         // === Register Show class ===
         // Methods: show
         // DefIds: show is 92
+        // Under the closure IO model a Show dictionary is descriptor-backed
+        // (BHC-BRIEF-0011): `showsPrec`, `show`, `showList` over a descriptor,
+        // which it carries as `$desc` for the dictionaries built from it.
+        let show_methods: Vec<Symbol> = if crate::dictionary::builtin_show_dicts_enabled() {
+            crate::dictionary::SHOW_DICT_METHODS
+                .iter()
+                .map(|m| Symbol::intern(m))
+                .collect()
+        } else {
+            vec![Symbol::intern("show")]
+        };
         let show_class = ClassInfo {
             name: Symbol::intern("Show"),
             param_count: 1,
-            methods: vec![Symbol::intern("show")],
+            methods: show_methods,
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
@@ -1060,6 +1228,26 @@ impl LowerContext {
             assoc_types: vec![],
         };
         self.class_registry.register_class(show_class);
+
+        // === Register Read class ===
+        // Under the closure IO model a `Read` constraint on a type variable
+        // is dictionary-passed (BHC-BRIEF-0011): the dictionary holds
+        // `readsPrec` at its type.
+        if crate::dictionary::builtin_show_dicts_enabled() {
+            self.class_registry.register_class(ClassInfo {
+                name: Symbol::intern("Read"),
+                param_count: 1,
+                methods: crate::dictionary::READ_DICT_METHODS
+                    .iter()
+                    .map(|m| Symbol::intern(m))
+                    .collect(),
+                method_types: FxHashMap::default(),
+                superclasses: vec![],
+                superclass_params: vec![],
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            });
+        }
 
         // === Register instances for Int ===
         let int_ty = make_ty("Int");
@@ -1121,7 +1309,11 @@ impl LowerContext {
                 (80, "fromInteger"),
             ],
         );
-        self.register_builtin_instance("Fractional", &float_ty, &[(21, "/"), (81, "fromRational")]);
+        self.register_builtin_instance(
+            "Fractional",
+            &float_ty,
+            &[(21, "/"), (81, "fromRational"), (21, "recip")],
+        );
         self.register_builtin_instance("Show", &float_ty, &[(92, "show")]);
 
         // === Register instances for Bool ===
@@ -1365,6 +1557,73 @@ impl LowerContext {
                 });
         }
 
+        // `Semigroup Builder` / `Monoid Builder`: `<>`, `mempty` and
+        // `mconcat` on bytestring's `Builder` lowered to a stub, so code
+        // that builds output with `Builder` (binary, aeson) did not compile.
+        {
+            let builder_ty = Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern("Builder"),
+                bhc_types::Kind::Star,
+            ));
+            let mut sg_methods = FxHashMap::default();
+            sg_methods.insert(Symbol::intern("<>"), DefId::new(790_019));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Semigroup"),
+                    instance_types: vec![builder_ty.clone()],
+                    methods: sg_methods,
+                    superclass_instances: Vec::new(),
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+            let mut mo_methods = FxHashMap::default();
+            mo_methods.insert(Symbol::intern("mempty"), DefId::new(790_020));
+            mo_methods.insert(Symbol::intern("mappend"), DefId::new(790_019));
+            mo_methods.insert(Symbol::intern("mconcat"), DefId::new(790_021));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Monoid"),
+                    instance_types: vec![builder_ty.clone()],
+                    methods: mo_methods,
+                    superclass_instances: vec![builder_ty],
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+        }
+
+        // `Semigroup`/`Monoid` of the strict `ByteString` and of
+        // `ShortByteString`: `<>` and `mempty` on either lowered to a stub
+        // (os-string's `(bInp, mempty)`).
+        for name in ["ByteString", "ShortByteString"] {
+            let ty = Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern(name),
+                bhc_types::Kind::Star,
+            ));
+            let mut sg_methods = FxHashMap::default();
+            sg_methods.insert(Symbol::intern("<>"), DefId::new(790_022));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Semigroup"),
+                    instance_types: vec![ty.clone()],
+                    methods: sg_methods,
+                    superclass_instances: Vec::new(),
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+            let mut mo_methods = FxHashMap::default();
+            mo_methods.insert(Symbol::intern("mempty"), DefId::new(790_023));
+            mo_methods.insert(Symbol::intern("mappend"), DefId::new(790_022));
+            self.class_registry
+                .register_instance(crate::dictionary::InstanceInfo {
+                    class: Symbol::intern("Monoid"),
+                    instance_types: vec![ty.clone()],
+                    methods: mo_methods,
+                    superclass_instances: vec![ty],
+                    assoc_type_impls: FxHashMap::default(),
+                    instance_constraints: Vec::new(),
+                });
+        }
+
         // `Semigroup ()` / `Monoid ()`. A writer of `()` — pandoc's
         // `AnnotatedTable` runs `RWS ([ColSpec], Int) () RowNumber` — combines
         // its output with `<>` and starts from `mempty` at `()`, and with no
@@ -1583,6 +1842,23 @@ impl LowerContext {
         };
         self.class_registry.register_class(monad_plus_class);
 
+        // === Register Storable class === (spec/BHC-BRIEF-0007)
+        // Dictionary-passed, so `getPtr :: Storable a => Int -> Get a`
+        // (binary) peeks at whatever type it is used at. A builtin type's
+        // dictionary is built from its layout (`storable_dict`); a user
+        // instance's as any class's.
+        let storable_class = ClassInfo {
+            name: Symbol::intern("Storable"),
+            param_count: 1,
+            methods: STORABLE_METHODS.iter().map(|m| Symbol::intern(m)).collect(),
+            method_types: FxHashMap::default(),
+            superclasses: vec![],
+            superclass_params: vec![],
+            defaults: FxHashMap::default(),
+            assoc_types: vec![],
+        };
+        self.class_registry.register_class(storable_class);
+
         // === Register MonadFail class ===
         // Method: fail. Superclass: Monad. Without it `fail` was no class's
         // method, so `Prelude.fail "…"` in a parsec parser never reached
@@ -1762,6 +2038,171 @@ impl LowerContext {
         self.class_registry.register_instance(instance_info);
     }
 
+    /// A descriptor-backed `Show` dictionary (BHC-BRIEF-0011) at a type that
+    /// is not a bare type variable: concrete, from its static descriptor, or
+    /// with type variables, from their in-scope dictionaries' descriptors.
+    /// `None` for another class, or when a variable's dictionary is missing.
+    fn show_desc_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if !crate::dictionary::is_desc_dict_class(constraint.class.as_str())
+            || !crate::dictionary::builtin_show_dicts_enabled()
+        {
+            return None;
+        }
+        let ty = constraint.args.first()?.clone();
+        // A bare variable: its dictionary in scope, or else the unknown
+        // type's. A Show dictionary must always be there: a caller that
+        // could not build one passed a null placeholder, and parsec's `eof`
+        // (`Show t =>`) crashed on it in pandoc.
+        if let Ty::Var(_) = ty {
+            let want = [self.to_signature_vars(&ty)];
+            if let Ok(Some(d)) = self.lookup_dict_for(constraint.class, &want) {
+                return Some(core::Expr::Var(d, span));
+            }
+            if self.lookup_dict(constraint.class).is_some() {
+                return None;
+            }
+            // `Eq a` from an `Ord a` in scope.
+            if constraint.class.as_str() == "Eq" {
+                if let Some(d) = self.dict_in_scope_or_via_superclass(constraint.class, span) {
+                    return Some(d);
+                }
+            }
+        }
+        let desc = self.type_desc_expr(&ty, span)?;
+        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+        crate::dictionary::desc_dict_expr(constraint.class.as_str(), desc, &mut fresh, span)
+    }
+
+    /// A `Read` dictionary (BHC-BRIEF-0011): for a bare variable, its
+    /// dictionary in scope; for any other type, `readsPrec` at the type.
+    /// `None` leaves a variable with some other `Read` dictionary in scope to
+    /// the general lookup.
+    fn read_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Read" || !crate::dictionary::builtin_show_dicts_enabled() {
+            return None;
+        }
+        let ty = constraint.args.first()?.clone();
+        if let Ty::Var(_) = ty {
+            let want = [self.to_signature_vars(&ty)];
+            if let Ok(Some(d)) = self.lookup_dict_for(constraint.class, &want) {
+                return Some(core::Expr::Var(d, span));
+            }
+        }
+        // A variable with no dictionary of its own, or a type the
+        // occurrence left unknown (`x <- step readPrec` in a `Read a =>`
+        // parser, whose `x` only a later constructor pins), reads by the
+        // dictionary in scope: the unknown type has no reader of its own.
+        if matches!(ty, Ty::Var(_) | Ty::Error) {
+            if let Some(d) = self.lookup_dict(constraint.class) {
+                return Some(core::Expr::Var(d.clone(), span));
+            }
+        }
+        let reads_prec = crate::expr::reads_prec_at(self, ty, span)?;
+        Some(crate::dictionary::read_dict_expr(reads_prec, span))
+    }
+
+    /// The descriptor of `ty` as a Core value: its static descriptor when it
+    /// has no type variables, else a template filled at run time from the
+    /// in-scope `Show` dictionaries' descriptors of its variables.
+    pub(crate) fn type_desc_expr(&mut self, ty: &Ty, span: Span) -> Option<core::Expr> {
+        let vars = ty.free_vars();
+        if vars.is_empty() {
+            return Some(crate::dictionary::type_desc_of(ty.clone(), span));
+        }
+        // More variables than the resolve primitives take, or no dictionary
+        // for one of them: the unknown type's descriptor stands in.
+        if vars.len() > 4 {
+            return Some(crate::dictionary::type_desc_of(Ty::Error, span));
+        }
+        let mut descs = Vec::new();
+        for v in &vars {
+            let want = [self.to_signature_vars(&Ty::Var(v.clone()))];
+            // Any of the descriptor-backed classes' dictionaries describes
+            // the variable.
+            let mut desc = None;
+            for class in ["Show", "Ord", "Eq"] {
+                let class = Symbol::intern(class);
+                let dict = match self.lookup_dict_for(class, &want) {
+                    Ok(Some(d)) => Some(d),
+                    _ => self.lookup_dict(class).cloned(),
+                };
+                if let Some(d) = dict {
+                    desc = self.select_method_from_dict(&d, class, Symbol::intern("$desc"), span);
+                    if desc.is_some() {
+                        break;
+                    }
+                }
+            }
+            descs.push(desc.unwrap_or_else(|| crate::dictionary::type_desc_of(Ty::Error, span)));
+        }
+        let marked = crate::dictionary::mark_vars(ty, &vars);
+        Some(crate::dictionary::desc_resolve(marked, descs, span))
+    }
+
+    /// The `Storable` dictionary of a builtin type: its methods, in
+    /// [`STORABLE_METHODS`] order, at the type's layout. `None` for another
+    /// class or a type without a builtin layout (a user instance is built as
+    /// any instance is).
+    fn storable_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Storable" {
+            return None;
+        }
+        let elem = constraint.args.first()?.clone();
+        let mut fields = Vec::new();
+        for method in STORABLE_METHODS {
+            fields.push(crate::expr::storable_method_at(self, method, &elem, span)?);
+        }
+        let tuple = core::Expr::Var(
+            Var {
+                name: Symbol::intern(&format!("({})", ",".repeat(fields.len() - 1))),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        Some(fields.into_iter().fold(tuple, |acc, f| {
+            core::Expr::App(Box::new(acc), Box::new(f), span)
+        }))
+    }
+
+    /// The `MonadFail IO` dictionary, `(Monad IO dictionary, fail)` with
+    /// `fail s = ioError (userError s)`, as `MonadFail IO` is. `None` for any
+    /// other constraint.
+    fn io_monad_fail_dict(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "MonadFail" {
+            return None;
+        }
+        let arg = constraint.args.first()?;
+        if !matches!(arg, Ty::Con(c) if c.name.as_str() == "IO") {
+            return None;
+        }
+        let monad = Constraint::new(Symbol::intern("Monad"), arg.clone(), span);
+        let monad_dict = self.resolve_dictionary(&monad, span)?;
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let message = self.fresh_var("$fail_msg", Ty::Error, span);
+        let fail = core::Expr::Lam(
+            message.clone(),
+            Box::new(app(
+                named("ioError"),
+                app(named("userError"), core::Expr::Var(message, span)),
+            )),
+            span,
+        );
+        Some(app(app(named("(,)"), monad_dict), fail))
+    }
+
     /// Register builtins using `DefIds` from the lowering pass.
     ///
     /// This replaces the hardcoded `DefIds` with the actual `DefIds` assigned
@@ -1842,6 +2283,16 @@ impl LowerContext {
             // 790_017–790_018: the builtin `Applicative []`.
             "Data.List.pure",
             "Data.List.ap",
+            // 790_019–790_021: the builtin `Semigroup Builder` /
+            // `Monoid Builder` (bytestring's `Builder`).
+            "Data.ByteString.Builder.append",
+            "Data.ByteString.Builder.empty",
+            "Data.ByteString.Builder.mconcat",
+            // 790_022–790_023: the builtin `Semigroup`/`Monoid` of the strict
+            // `ByteString` and of `ShortByteString` (a strict ByteString at
+            // run time); `mconcat` is the class default.
+            "Data.ByteString.append",
+            "Data.ByteString.empty",
         ]
         .iter()
         .enumerate()
@@ -1982,6 +2433,66 @@ impl LowerContext {
         bindings.extend(derived.bindings);
     }
 
+    /// Imported classes' default-signature constraints (BHC-BRIEF-0010),
+    /// rewritten into the parameters the registry knows the class by (or
+    /// recording these as its parameters when it knows none).
+    pub(crate) fn register_imported_default_constraints(
+        &mut self,
+        map: crate::ImportedDefaultConstraints,
+    ) {
+        for ((class, method), (params, constraints)) in map {
+            let known = self.class_registry.class_params.get(&class).cloned();
+            let constraints = match known {
+                Some(own) if own.len() == params.len() => {
+                    let mut s = bhc_types::Subst::new();
+                    for (p, q) in params.iter().zip(&own) {
+                        s.insert(p, Ty::Var(q.clone()));
+                    }
+                    constraints
+                        .iter()
+                        .map(|c| Constraint {
+                            args: c.args.iter().map(|a| s.apply(a)).collect(),
+                            ..c.clone()
+                        })
+                        .collect()
+                }
+                _ => {
+                    self.class_registry.class_params.insert(class, params);
+                    constraints
+                }
+            };
+            self.class_registry
+                .default_constraints
+                .entry((class, method))
+                .or_insert(constraints);
+        }
+    }
+
+    /// A derived `Generic` instance's `Rep` (BHC-BRIEF-0010), as typeck
+    /// gives it (`bhc_hir::generic_rep`), so a dictionary wanted at `Rep T`
+    /// can be resolved at the representation (`reduce_generic_rep`). Under
+    /// the closure IO model only, where GHC.Generics is real.
+    fn give_generic_rep(
+        &self,
+        derived: &mut crate::deriving::DerivedInstance,
+        type_name: Symbol,
+        cons: &[bhc_hir::ConDef],
+        is_newtype: bool,
+    ) {
+        if derived.instance.class.as_str() == "Generic" && bhc_types::io_closure_mode() {
+            derived.instance.assoc_type_impls.insert(
+                Symbol::intern("Rep"),
+                bhc_hir::generic_rep(self.module_name, type_name, cons, is_newtype),
+            );
+        }
+    }
+
+    /// `ty` with each `Rep T …` replaced by `T`'s generic representation
+    /// (`dictionary::reduce_generic_rep`).
+    pub(crate) fn reduce_generic_rep(&self, ty: &Ty) -> Ty {
+        crate::dictionary::reduce_generic_rep(&self.class_registry, ty)
+    }
+
     /// Register a HIR definition with a Core variable.
     ///
     /// The variable takes the type the checker gave the definition, where it
@@ -2009,6 +2520,14 @@ impl LowerContext {
     /// Register a data constructor with its metadata.
     pub fn register_constructor(&mut self, def_id: DefId, info: ConstructorInfo) {
         self.ambiguous_con_names = None;
+        if info.is_newtype && info.field_types.len() == 1 {
+            let field = self.expand_type_aliases(&info.field_types[0]);
+            if crate::dictionary::builtin_num_type(&field) {
+                self.class_registry
+                    .num_newtype_reps
+                    .insert(info.type_name, field);
+            }
+        }
         self.constructor_map.insert(def_id, info);
     }
 
@@ -2183,6 +2702,18 @@ impl LowerContext {
         let Some(info) = self.class_registry.lookup_class(holder) else {
             return false;
         };
+        // In the class's own default method, its dictionary IS the body's
+        // monad: `state f = get >>= … >> return a` of `class Monad m =>
+        // MonadState s m`. There is no signature to decide from, and the
+        // `return` stayed a bare builtin that returned its argument raw.
+        if self.current_default_class == Some(holder)
+            && info
+                .superclasses
+                .iter()
+                .any(|s| *s == needed || self.superclass_field_path(*s, needed, 0).is_some())
+        {
+            return true;
+        }
         // `needed` may be reached TRANSITIVELY — `return` is Applicative's
         // `pure`, two hops from a `Stream` dictionary — so find the DIRECT
         // superclass that leads to it and use that one's parameter.
@@ -2341,6 +2872,11 @@ impl LowerContext {
             Some(Ty::Con(c)) => c.name != occ_con.name,
             _ => false,
         }
+    }
+
+    /// [`Self::scope_dicts_for_construction`], for the rest of the crate.
+    pub(crate) fn scope_dicts_for_construction_pub(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
+        self.scope_dicts_for_construction()
     }
 
     /// The dictionaries currently in scope, with the constraint arguments each
@@ -2627,7 +3163,17 @@ impl LowerContext {
     /// `Ok(None)`: dictionaries of the class are in scope but none fits — the
     /// dictionary must be built from an instance instead. `Err(())`: none of
     /// the class is in scope at all.
+    ///
+    /// The wanted types are a body's copies of its signature's variables,
+    /// which are compared as the signature's own: in `instance (GSum arity a,
+    /// GSum arity b) => GSum arity (a :+: b)` (hashable) the `L1 x` branch's
+    /// `hashSum` at `a` otherwise tied with `b`'s dictionary and took it.
     pub(crate) fn lookup_dict_for(&self, class: Symbol, want: &[Ty]) -> Result<Option<Var>, ()> {
+        let want: Vec<Ty> = want.iter().map(|t| self.to_signature_vars(t)).collect();
+        self.lookup_dict_for_sig(class, &want)
+    }
+
+    fn lookup_dict_for_sig(&self, class: Symbol, want: &[Ty]) -> Result<Option<Var>, ()> {
         fn fits(a: &Ty, b: &Ty, score: &mut usize) -> bool {
             match (a, b) {
                 // A variable never equals an application it occurs in: inside
@@ -2647,6 +3193,17 @@ impl LowerContext {
                 // `PandocMonad m` parameter. Taking it ran the StateT-level
                 // helper on PandocIO's methods.
                 (Ty::Var(_), t) if transformer_headed(t) => false,
+                // The same variable is the best fit: inside `f :: (Ix i, Ix j)
+                // => …` both dictionaries fit an untyped match, and the tie
+                // went to the last registered, so `rangeSize` at `i` used
+                // `Ix j`'s (a segfault in `ixmap`). A different variable still
+                // fits: the wanted type may be an unresolved one.
+                (Ty::Var(x), Ty::Var(y)) => {
+                    if x.id == y.id {
+                        *score += 2;
+                    }
+                    true
+                }
                 (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Error, _) | (_, Ty::Error) => true,
                 (Ty::Con(x), Ty::Con(y)) => {
                     *score += 1;
@@ -2699,6 +3256,77 @@ impl LowerContext {
         Ok(best.map(|(_, v)| v.clone()))
     }
 
+    /// The in-scope `class` dictionary registered for exactly the type
+    /// variable `ty` (after mapping to the enclosing signature's variables).
+    /// Unlike `lookup_dict_for`, another variable's dictionary never fits:
+    /// inside `go :: (Integral a, Num b) => a -> b` the only `Num`
+    /// dictionary is `b`'s, and `a`'s arithmetic is not done with it.
+    pub(crate) fn lookup_dict_for_var_exact(&self, class: Symbol, ty: &Ty) -> Option<Var> {
+        let Ty::Var(want) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(c, args, _)| {
+                *c == class
+                    && matches!(args.as_slice(), [a] if matches!(
+                        self.to_signature_vars(a),
+                        Ty::Var(v) if v.id == want.id
+                    ))
+            })
+            .map(|(_, _, v)| v.clone())
+    }
+
+    /// A `class` dictionary for exactly the type variable `ty` taken through
+    /// the superclass fields of another in-scope dictionary for it: `Num a`
+    /// from `Fractional a`'s first field (BHC-BRIEF-0011). The shortest path
+    /// wins, innermost first.
+    pub(crate) fn lookup_superclass_dict_for_var_exact(
+        &self,
+        class: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let Ty::Var(want) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        let mut best: Option<(&Var, Vec<usize>)> = None;
+        for (have, args, var) in self
+            .dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+        {
+            if *have == class
+                || !matches!(args.as_slice(), [a] if matches!(
+                    self.to_signature_vars(a),
+                    Ty::Var(v) if v.id == want.id
+                ))
+            {
+                continue;
+            }
+            if let Some(path) = self.superclass_field_path(*have, class, 0) {
+                if !path.is_empty() && best.as_ref().is_none_or(|(_, b)| path.len() < b.len()) {
+                    best = Some((var, path));
+                }
+            }
+        }
+        let (var, path) = best?;
+        let mut cur = core::Expr::Var(var.clone(), span);
+        for idx in path {
+            let sel = Var {
+                name: Symbol::intern(&format!("$sel_{idx}")),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            cur = core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(cur), span);
+        }
+        Some(cur)
+    }
+
     /// The first argument of the enclosing instance's context constraint on
     /// `class_name`, when it is a type variable (`m` in `instance Monad m =>
     /// HasQuoteContext ParserState m`). Those dictionaries are registered
@@ -2729,6 +3357,112 @@ impl LowerContext {
     #[must_use]
     pub fn lookup_dict_ty(&self, class_name: Symbol) -> Option<&Ty> {
         self.lookup_dict_args(class_name).and_then(|a| a.first())
+    }
+
+    /// The in-scope dictionary for a method occurrence of `class_name`.
+    /// With one dictionary of the class in scope, that one; with several
+    /// (`f :: (Ix i, Ix j) => …`), the one whose recorded type fits the
+    /// class parameters read off the occurrence, as for a multi-parameter
+    /// class. [`Self::lookup_dict`] alone returned the last registered, so
+    /// `rangeSize` at `i` selected from `Ix j`'s dictionary.
+    pub(crate) fn lookup_dict_at_occurrence(
+        &self,
+        class_name: Symbol,
+        method_def: DefId,
+        span: Span,
+    ) -> Option<Var> {
+        let several = self
+            .dict_scope_all
+            .iter()
+            .flat_map(|scope| scope.iter())
+            .filter(|(c, _, _)| *c == class_name)
+            .nth(1)
+            .is_some();
+        if several {
+            if let Some(want) = self.class_params_from_occurrence_any(class_name, method_def, span)
+            {
+                let want: Vec<Ty> = want.iter().map(|t| self.to_signature_vars(t)).collect();
+                if let Ok(Some(var)) = self.lookup_dict_for(class_name, &want) {
+                    return Some(var);
+                }
+            }
+        }
+        self.lookup_dict(class_name).cloned()
+    }
+
+    /// The in-scope dictionary of `class_name` registered for exactly the
+    /// type variables the occurrence of `method_def` at `span` is at, when
+    /// several of that class are in scope. `None` when the occurrence is not
+    /// at bare type variables or no registered dictionary has them.
+    pub(crate) fn lookup_dict_exact_at_occurrence(
+        &self,
+        class_name: Symbol,
+        method_def: DefId,
+        span: Span,
+    ) -> Option<Var> {
+        let mut entries = self
+            .dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .filter(|(c, _, _)| *c == class_name);
+        entries.clone().nth(1)?;
+        let want: Vec<Ty> = self
+            .class_params_from_occurrence_any(class_name, method_def, span)?
+            .iter()
+            .map(|t| self.to_signature_vars(t))
+            .collect();
+        if want.is_empty() || !want.iter().all(|t| matches!(t, Ty::Var(_))) {
+            return None;
+        }
+        entries
+            .find(|(_, args, _)| {
+                args.len() == want.len()
+                    && args.iter().zip(&want).all(|(a, w)| match (a, w) {
+                        (Ty::Var(x), Ty::Var(y)) => x.id == y.id,
+                        _ => false,
+                    })
+            })
+            .map(|(_, _, var)| var.clone())
+    }
+
+    /// [`Self::to_signature_vars`] for other modules of the crate.
+    pub(crate) fn to_signature_vars_pub(&self, ty: &Ty) -> Ty {
+        self.to_signature_vars(ty)
+    }
+
+    /// `ty` with a body's copies of its signature's type variables replaced
+    /// by the signature's own (`sig_var_origins`).
+    fn to_signature_vars(&self, ty: &Ty) -> Ty {
+        match ty {
+            // Through copies of copies (a where-bound helper inside an
+            // instance method is checked against a copy of the method's
+            // copy), to the signature's own variable.
+            Ty::Var(v) => {
+                let mut id = v.id;
+                for _ in 0..16 {
+                    match self.sig_var_origins.get(&id) {
+                        Some(&next) if next != id => id = next,
+                        _ => break,
+                    }
+                }
+                Ty::Var(bhc_types::TyVar {
+                    id,
+                    kind: v.kind.clone(),
+                })
+            }
+            Ty::App(f, a) => Ty::App(
+                Box::new(self.to_signature_vars(f)),
+                Box::new(self.to_signature_vars(a)),
+            ),
+            Ty::Fun(a, r) => Ty::Fun(
+                Box::new(self.to_signature_vars(a)),
+                Box::new(self.to_signature_vars(r)),
+            ),
+            Ty::List(x) => Ty::List(Box::new(self.to_signature_vars(x))),
+            Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| self.to_signature_vars(x)).collect()),
+            other => other.clone(),
+        }
     }
 
     /// Look up a dictionary variable for a constraint class.
@@ -2821,6 +3555,43 @@ impl LowerContext {
         &mut self.class_registry
     }
 
+    /// The empty `Exception` dictionary, when the class as registered has no
+    /// methods or superclasses: nothing ever selects from it, so it is the
+    /// same at every type, including one not pinned yet (see
+    /// `resolve_dictionary`).
+    fn builtin_exception_dict(&self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if constraint.class.as_str() != "Exception" || constraint.args.len() != 1 {
+            return None;
+        }
+        let class = self.class_registry.lookup_class(constraint.class)?;
+        if !class.methods.is_empty() || !class.superclasses.is_empty() {
+            return None;
+        }
+        // At a known type, the type's exception handler tag: what
+        // `fromException` through the dictionary compares (`$from_exception_dyn`,
+        // HUnit's `catches` over existential `Handler`s). Otherwise `()`,
+        // which nothing selects from.
+        let ty = self.expand_type_aliases(&constraint.args[0]);
+        let tag = bhc_types::exception_type_tag(&ty);
+        if tag != 0 {
+            #[allow(clippy::cast_possible_wrap)]
+            return Some(core::Expr::Lit(
+                core::Literal::Int(tag as i64),
+                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                span,
+            ));
+        }
+        Some(core::Expr::Var(
+            Var {
+                name: Symbol::intern("()"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        ))
+    }
+
     /// Try to resolve a dictionary for a constraint.
     ///
     /// Resolution order:
@@ -2835,12 +3606,138 @@ impl LowerContext {
         constraint: &Constraint,
         span: Span,
     ) -> Option<core::Expr> {
+        // A constraint on a type family application, at what it reduces to:
+        // `C (Mut v)` with `v = Box` is looked up as `C MBox`.
+        let family_reduced;
+        let constraint = {
+            let args: Vec<Ty> = constraint
+                .args
+                .iter()
+                .map(crate::reduce_type_families)
+                .collect();
+            if args == constraint.args {
+                constraint
+            } else {
+                family_reduced = Constraint {
+                    args,
+                    ..constraint.clone()
+                };
+                &family_reduced
+            }
+        };
+        // `GDefault (Rep T)`: at T's representation (BHC-BRIEF-0010).
+        let reduced;
+        let constraint = if constraint.args.iter().any(mentions_generic_rep) {
+            reduced = Constraint {
+                args: constraint
+                    .args
+                    .iter()
+                    .map(|a| self.reduce_generic_rep(a))
+                    .collect(),
+                ..constraint.clone()
+            };
+            &reduced
+        } else {
+            constraint
+        };
+        // `Exception`: typeck knows base's own instances (`IOException`,
+        // `ErrorCall`, …), the registry does not, and without a dictionary a
+        // call to `thr :: Exception e => e -> IO a` lost its argument slot and
+        // never threw (#174). The class has no methods here, so its
+        // dictionary is the empty one a user instance gets.
+        if constraint.class.as_str() == "Typeable" {
+            if let Some(arg) = constraint.args.first() {
+                let scope = self.scope_dicts_for_construction();
+                let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
+                return crate::dictionary::typeable_rep(&arg, &scope, span)
+                    .map(|rep| rep.into_expr(span));
+            }
+        }
+        if let Some(dict) = self.builtin_exception_dict(constraint, span) {
+            return Some(dict);
+        }
         // The builtin value monads (`Maybe`, lists) have no instances to
         // build a monad-family dictionary from; it is written out instead.
         if crate::dictionary::monad_witness_enabled() {
             if let Some(dict) = crate::builtin_dicts::value_monad_dict(self, constraint, span) {
                 return Some(dict);
             }
+            if let Some(dict) = self.io_monad_fail_dict(constraint, span) {
+                return Some(dict);
+            }
+        }
+        if let Some(dict) = self.storable_dict(constraint, span) {
+            return Some(dict);
+        }
+        if matches!(constraint.class.as_str(), "Real" | "Integral")
+            && bhc_types::integral_dicts_enabled()
+        {
+            let real = constraint.class.as_str() == "Real";
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(|t| {
+                    if real {
+                        crate::dictionary::builtin_num_type(t)
+                    } else {
+                        crate::dictionary::builtin_integral_type(t)
+                    }
+                })
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                let dict = if real {
+                    crate::dictionary::builtin_real_dict(&t, &mut fresh, span)
+                } else {
+                    crate::dictionary::builtin_integral_dict(&t, &mut fresh, span)
+                };
+                if dict.is_some() {
+                    return dict;
+                }
+            }
+        }
+        if constraint.class.as_str() == "Fractional" && bhc_types::fractional_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(crate::dictionary::builtin_fractional_type)
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_fractional_dict(
+                    &t, &mut fresh, span,
+                ));
+            }
+        }
+        if constraint.class.as_str() == "Num" && crate::dictionary::num_dicts_enabled() {
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .filter(crate::dictionary::builtin_num_type)
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_num_dict(&t, &mut fresh, span));
+            }
+            // A newtype over a builtin number with a method-less (newtype-
+            // derived) instance — `CBool` from `Foreign.C.Types`, whose
+            // derived dictionary stays in that module — is that number at
+            // runtime, so its dictionary is the number's.
+            if let Some(t) = constraint
+                .args
+                .first()
+                .map(|t| self.expand_type_aliases(t))
+                .and_then(|t| self.class_registry.num_newtype_rep(&t))
+            {
+                let mut fresh = |n: &str, ty: Ty| self.fresh_var(n, ty, span);
+                return Some(crate::dictionary::builtin_num_dict(&t, &mut fresh, span));
+            }
+        }
+        if let Some(dict) = self.show_desc_dict(constraint, span) {
+            return Some(dict);
+        }
+        if let Some(dict) = self.read_dict(constraint, span) {
+            return Some(dict);
         }
         // 0. A fully concrete constraint names its instance directly. The
         // in-scope lookup below matches by CLASS alone and can hand back a
@@ -2990,8 +3887,12 @@ impl LowerContext {
         // holder: wanting `Monad m` with `MonadError e (t m)` and
         // `PandocMonad m` in scope, it could hand back `Monad (t m)`.
         if let [want] = constraint.args.as_slice() {
+            // In the enclosing signature's variables, which the dictionaries
+            // in scope are registered at (`sumSize :: Tagged a` inside
+            // `instance (GSum a, GSum b) => GSum (S2 a b)`).
+            let want = self.to_signature_vars(want);
             if let Some((holder, dict_var)) =
-                self.lookup_superclass_dict_for(constraint.class, want)
+                self.lookup_superclass_dict_for(constraint.class, &want)
             {
                 if let Some(superclass_expr) = crate::dictionary::select_superclass(
                     &dict_var,
@@ -3001,6 +3902,21 @@ impl LowerContext {
                     span,
                 ) {
                     return Some(superclass_expr);
+                }
+            }
+        }
+
+        // 1c. The same through several superclass levels: `Num a` inside
+        // `Integral a`'s `Real` field (BHC-BRIEF-0011), for a local such as
+        // `go` in `sumTo :: Integral a => a -> a` that takes `a`'s `Num`.
+        if bhc_types::integral_dicts_enabled() {
+            if let [want] = constraint.args.as_slice() {
+                if matches!(want, Ty::Var(_)) {
+                    if let Some(dict) =
+                        self.lookup_superclass_dict_for_var_exact(constraint.class, want, span)
+                    {
+                        return Some(dict);
+                    }
                 }
             }
         }
@@ -3140,6 +4056,59 @@ impl LowerContext {
             result = core::Expr::Let(Box::new(bind), Box::new(result), span);
         }
 
+        Some(result)
+    }
+
+    /// An instance's own definition of `method` at `ty`, applied to the
+    /// dictionaries of the instance's context: one per constraint its
+    /// methods take a dictionary for (the filter they were wrapped with), in
+    /// order. For a method that is not a slot of the class's dictionary
+    /// (`stimes` of bhc's one-method `Semigroup`), which no dictionary
+    /// selection reaches. `None` when there is no such instance or method.
+    pub fn instance_own_method(
+        &mut self,
+        class_name: Symbol,
+        method: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let ty = self.expand_type_aliases(ty);
+        let (inst, subst) = self.class_registry.resolve_instance(class_name, &ty)?;
+        let id = *inst.methods.get(&method)?;
+        let constraints: Vec<Constraint> = inst
+            .instance_constraints
+            .iter()
+            .filter(|c| {
+                self.class_registry
+                    .instance_context_needs_dict_param(inst.class, c.class)
+            })
+            .map(|c| Constraint {
+                class: c.class,
+                args: c.args.iter().map(|a| subst.apply(a)).collect(),
+                span,
+            })
+            .collect();
+        let mut result = core::Expr::Var(self.lookup_var(id)?.clone(), span);
+        if constraints.is_empty() {
+            return Some(result);
+        }
+        let mut dict_ctx =
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+        dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+        dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+        // A slot no dictionary can fill (`Bits Int`: a builtin class bhc
+        // lowers by type, not by dictionary) gets the null placeholder, as
+        // dictionary construction gives it; dropping it would shift every
+        // argument.
+        for constraint in &constraints {
+            let dict = dict_ctx
+                .get_dictionary(constraint, span)
+                .unwrap_or_else(|| null_dict_placeholder(constraint.class, &[], span));
+            result = core::Expr::App(Box::new(result), Box::new(dict), span);
+        }
+        for bind in dict_ctx.take_bindings().into_iter().rev() {
+            result = core::Expr::Let(Box::new(bind), Box::new(result), span);
+        }
         Some(result)
     }
 
@@ -3369,7 +4338,24 @@ impl LowerContext {
     /// never mention the class, mark a homonym.
     #[must_use]
     pub fn class_method_of_def(&self, def_id: DefId, method_name: Symbol) -> Option<Symbol> {
-        let class = self.is_class_method(method_name)?;
+        let mut class = self.is_class_method(method_name)?;
+        // Several classes declare the name (`lift`: transformers'
+        // `MonadTrans` and Template Haskell's `Lift`): the one the
+        // reference's own scheme is constrained by is its class.
+        if let Some(scheme) = self.lookup_scheme(def_id) {
+            if !scheme.constraints.iter().any(|c| c.class == class) {
+                if let Some(other) = self
+                    .class_registry
+                    .classes
+                    .iter()
+                    .filter(|(_, info)| info.methods.contains(&method_name))
+                    .map(|(name, _)| *name)
+                    .find(|name| scheme.constraints.iter().any(|c| c.class == *name))
+                {
+                    class = other;
+                }
+            }
+        }
         if self.local_method_defs.contains(&def_id) {
             return Some(class);
         }
@@ -3603,6 +4589,11 @@ impl LowerContext {
 
     /// Install the type-synonym definitions threaded from typeck.
     pub fn set_type_aliases(&mut self, aliases: FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>) {
+        self.declared_aliases = aliases
+            .iter()
+            .filter(|(name, _)| !APPROXIMATED_TYPES.contains(&name.as_str()))
+            .map(|(name, def)| (*name, def.clone()))
+            .collect();
         self.type_aliases = aliases;
     }
 
@@ -3611,6 +4602,32 @@ impl LowerContext {
     /// is replaced by the alias body with its parameters substituted.
     pub(crate) fn expand_type_aliases(&self, ty: &Ty) -> Ty {
         expand_aliases_in(&self.type_aliases, ty, 0, true)
+    }
+
+    /// `data_def` with the type synonyms in its fields expanded, for deriving:
+    /// a field written `Syn` (`type Syn = Uniq`) was shown and compared as a
+    /// type nothing is known of, an address. `String` stays as it is.
+    fn with_expanded_fields(&self, data_def: &bhc_hir::DataDef) -> bhc_hir::DataDef {
+        let mut def = data_def.clone();
+        for con in &mut def.cons {
+            self.expand_con_fields(&mut con.fields);
+        }
+        def
+    }
+
+    /// [`Self::with_expanded_fields`] for a newtype.
+    fn with_expanded_field(&self, newtype_def: &bhc_hir::NewtypeDef) -> bhc_hir::NewtypeDef {
+        let mut def = newtype_def.clone();
+        self.expand_con_fields(&mut def.con.fields);
+        def
+    }
+
+    fn expand_con_fields(&self, fields: &mut bhc_hir::ConFields) {
+        let expand = |t: &mut Ty| *t = expand_aliases_in(&self.declared_aliases, t, 0, false);
+        match fields {
+            bhc_hir::ConFields::Positional(tys) => tys.iter_mut().for_each(expand),
+            bhc_hir::ConFields::Named(fs) => fs.iter_mut().for_each(|f| expand(&mut f.ty)),
+        }
     }
 
     /// Whether the reference at `span` is a whole-body instance method alias.
@@ -3683,6 +4700,8 @@ impl LowerContext {
         self.is_user_class(c.class)
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             // Under the closure IO model the monad family is dictionary-passed
             // too (spec/BHC-BRIEF-0005): the transformers library's `lift ::
@@ -3920,14 +4939,25 @@ impl LowerContext {
 
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
         self.is_user_class(c.class)
+            || (crate::dictionary::is_desc_dict_class(c.class.as_str())
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (c.class.as_str() == "Read"
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
+            // A type's runtime representation, for `cast` (#185).
+            || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),
-                    "Monad" | "Applicative" | "MonadPlus" | "Alternative"
+                    "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
                 )
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (value_class_dicts_enabled()
                 && matches!(c.class.as_str(), "Semigroup" | "Monoid")
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
                 && matches!(c.args.first(), Some(Ty::Var(_))))
     }
 
@@ -3970,11 +5000,23 @@ impl LowerContext {
         {
             return None;
         }
-        let (last, init) = newtype_def.params.split_last()?;
         let field = match &newtype_def.con.fields {
             bhc_hir::ConFields::Positional(tys) => tys.first()?.clone(),
             bhc_hir::ConFields::Named(fields) => fields.first()?.ty.clone(),
         };
+        // A parameterless newtype over a builtin number (`newtype CBool =
+        // CBool Word8 deriving Num`) with dictionary-passed `Num`: the
+        // instance is the wrapped number's, or its dictionary was built from
+        // the method-less derived instance and `0 :: CBool` raised "No
+        // implementation for method 'fromInteger'".
+        if newtype_def.params.is_empty()
+            && clause.class.as_str() == "Num"
+            && crate::dictionary::num_dicts_enabled()
+            && crate::dictionary::builtin_num_type(&field)
+        {
+            return self.derive_instance_from_target(deriv_ctx, newtype_def, clause, field, &[]);
+        }
+        let (last, init) = newtype_def.params.split_last()?;
         let Ty::App(wrapped, arg) = field else {
             return None;
         };
@@ -4174,6 +5216,24 @@ impl LowerContext {
 
     /// Register a type class definition in the class registry.
     fn register_class_def(&mut self, class_def: &bhc_hir::ClassDef) {
+        // A default signature's own constraints (DefaultSignatures,
+        // BHC-BRIEF-0010): those other than the class's on its parameter.
+        for d in &class_def.defaults {
+            let Some(sig) = &d.sig else {
+                continue;
+            };
+            let own: Vec<Constraint> = sig
+                .constraints
+                .iter()
+                .filter(|c| c.class != class_def.name)
+                .cloned()
+                .collect();
+            if !own.is_empty() {
+                self.class_registry
+                    .default_constraints
+                    .insert((class_def.name, d.name), own);
+            }
+        }
         use crate::dictionary::AssocTypeInfo;
 
         let mut method_types = FxHashMap::default();
@@ -4259,6 +5319,22 @@ impl LowerContext {
                 let var = self.named_var(method_def.name, Ty::Error);
                 self.register_var(method_def.id, var);
             }
+        }
+        // A `Show` instance that defines `showsPrec` but not `show` gets
+        // GHC's default `show x = showsPrec 0 x ""` (BHC-BRIEF-0006): `print`
+        // dispatches to `show`, and found none (an empty line, or an address
+        // inside `Just`). The binding is emitted with the instance's methods
+        // (`lower_module`); its DefId is derived from `showsPrec`'s.
+        if let Some(show_def) = Self::default_show_def(instance_def) {
+            let enc = instance_def
+                .types
+                .iter()
+                .map(type_name_for_instance)
+                .collect::<Vec<_>>()
+                .join("_");
+            let var = self.named_var(Symbol::intern(&format!("$instance_show_{enc}")), Ty::Error);
+            self.register_var(show_def, var);
+            methods.insert(Symbol::intern("show"), show_def);
         }
 
         // If the class isn't registered — an EXTERNAL class like Data.Default's
@@ -4996,7 +6072,10 @@ impl LowerContext {
             let cs: Vec<Constraint> = instance
                 .instance_constraints
                 .iter()
-                .filter(|c| self.class_registry.constraint_needs_dict_param(c.class))
+                .filter(|c| {
+                    self.class_registry
+                        .instance_context_needs_dict_param(class_name, c.class)
+                })
                 .map(|c| {
                     Constraint::new_multi(
                         c.class,
@@ -5094,7 +6173,14 @@ impl LowerContext {
             for method in defaulted_names {
                 let def_id = DefId::new(next_default_id);
                 next_default_id += 1;
-                let var = self.named_var(*method, Ty::Error);
+                // A default named like a codegen builtin is the module-
+                // qualified extern (`Data.Bifunctor.first`), else the builtin.
+                let core = self
+                    .default_core_names
+                    .get(&(*class_name, *method))
+                    .copied()
+                    .unwrap_or(*method);
+                let var = self.named_var(core, Ty::Error);
                 self.register_var(def_id, var);
                 defaults.insert(*method, def_id);
             }
@@ -5296,6 +6382,12 @@ impl LowerContext {
                 .collect();
             let existential_dict_count = user_existential.len() as u32;
             let existential_classes = user_existential;
+            let existential_context: Vec<Constraint> = con
+                .existential_context
+                .iter()
+                .filter(|c| self.is_user_class(c.class))
+                .cloned()
+                .collect();
             // Arity includes dict fields for existential constructors
             let total_arity = arity + existential_dict_count;
             self.register_constructor(
@@ -5309,6 +6401,7 @@ impl LowerContext {
                     is_newtype: false,
                     existential_dict_count,
                     existential_classes,
+                    existential_context,
                     field_types: field_tys.clone(),
                 },
             );
@@ -5391,20 +6484,282 @@ impl LowerContext {
                 is_newtype: true,
                 existential_dict_count: 0,
                 existential_classes: vec![],
+                existential_context: Vec::new(),
                 field_types: Vec::new(),
             },
         );
     }
 
+    /// The DefId of the `show` a `Show` instance gets from its `showsPrec`,
+    /// when it defines `showsPrec` and not `show`.
+    fn default_show_def(instance_def: &bhc_hir::InstanceDef) -> Option<DefId> {
+        if instance_def.class.as_str() != "Show"
+            || instance_def
+                .methods
+                .iter()
+                .any(|m| m.name.as_str() == "show")
+        {
+            return None;
+        }
+        let shows_prec = instance_def
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == "showsPrec")?;
+        Some(DefId::new(970_000_000 + shows_prec.id.index()))
+    }
+
+    /// `show = \$d.. x -> showsPrec $d.. 0 x ""` for an instance with a
+    /// `showsPrec` and no `show`: the instance's dictionary parameters (one
+    /// per context constraint, as every method of the instance takes them)
+    /// are passed through to `showsPrec`.
+    fn default_show_binding(
+        &mut self,
+        instance_def: &bhc_hir::InstanceDef,
+        dict_params: usize,
+    ) -> Option<Bind> {
+        let show_def = Self::default_show_def(instance_def)?;
+        let show_var = self.lookup_var(show_def)?.clone();
+        let shows_prec = instance_def
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == "showsPrec")?;
+        let shows_prec_var = self.lookup_var(shows_prec.id)?.clone();
+        let span = shows_prec.span;
+        let dicts: Vec<Var> = (0..dict_params)
+            .map(|i| self.fresh_var(&format!("$dshow{i}"), Ty::Error, span))
+            .collect();
+        let x = self.fresh_var("$show_x", Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        let mut call = core::Expr::Var(shows_prec_var, span);
+        for d in &dicts {
+            call = app(call, core::Expr::Var(d.clone(), span));
+        }
+        call = app(
+            call,
+            core::Expr::Lit(core::Literal::Int(0), Ty::Error, span),
+        );
+        call = app(call, core::Expr::Var(x.clone(), span));
+        let nil = core::Expr::Var(
+            Var {
+                name: Symbol::intern("[]"),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        call = app(call, nil);
+        let mut body = core::Expr::Lam(x, Box::new(call), span);
+        for d in dicts.into_iter().rev() {
+            body = core::Expr::Lam(d, Box::new(body), span);
+        }
+        Some(Bind::NonRec(show_var, Box::new(body)))
+    }
+
+    /// `$instance_showt_T = \targs x -> …` for a hand-written `Show` instance
+    /// over a parameterized type (BHC-BRIEF-0008): the instance's show (its
+    /// `show`, or `showsPrec 0 x ""`) lowered a second time with `targs` in
+    /// scope, so a `show`/`showsPrec` of a value whose type mentions the
+    /// head's variables shows it through their descriptors
+    /// (`lower_show_with_targs`). Codegen dispatches `print` at known type
+    /// arguments to it, as to a derived `$derived_showt_T`. `None` for any
+    /// other instance.
+    ///
+    /// Likewise `$instance_eqt_T = \targs a b -> …` from an `Eq` instance's
+    /// `==`, and `$instance_comparet_T` from an `Ord` instance's `compare`
+    /// (BHC-BRIEF-0009): their `==`/`/=`/`compare` at the head's variables
+    /// compare through `targs`, and codegen's descriptor for `T` carries
+    /// them, so the RTS reaches them from `C "ab" == C "ab"`.
+    fn instance_targs_binding(
+        &mut self,
+        instance_def: &bhc_hir::InstanceDef,
+    ) -> LowerResult<Option<Bind>> {
+        let class = instance_def.class.as_str();
+        if !matches!(class, "Show" | "Eq" | "Ord") || instance_def.types.len() != 1 {
+            return Ok(None);
+        }
+        // The head's arguments, by position; only variable ones are marked.
+        let mut args = Vec::new();
+        let mut head = &instance_def.types[0];
+        while let Ty::App(f, a) = head {
+            args.push(a.as_ref());
+            head = f.as_ref();
+        }
+        args.reverse();
+        if !matches!(head, Ty::Con(_)) {
+            return Ok(None);
+        }
+        let positions: FxHashMap<u32, usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                Ty::Var(v) => Some((v.id, i)),
+                _ => None,
+            })
+            .collect();
+        if positions.is_empty() {
+            return Ok(None);
+        }
+        let wanted: &[&str] = match class {
+            "Show" => &["show", "showsPrec"],
+            "Eq" => &["=="],
+            _ => &["compare"],
+        };
+        let method = wanted
+            .iter()
+            .find_map(|w| instance_def.methods.iter().find(|m| m.name.as_str() == *w));
+        let Some(method) = method else {
+            return Ok(None);
+        };
+        let span = method.span;
+        let enc = type_name_for_instance(&instance_def.types[0]);
+        let targs = self.fresh_var("$targs", Ty::Error, span);
+        let outer = self.show_targs.replace((targs.clone(), positions));
+        let lowered = self.lower_value_def(method);
+        self.show_targs = outer;
+        let Some(Bind::NonRec(_, body)) = lowered? else {
+            return Ok(None);
+        };
+        let x = self.fresh_var("$show_x", Ty::Error, span);
+        let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+        if class != "Show" {
+            // `\targs a b -> method a b`
+            let y = self.fresh_var("$cmp_y", Ty::Error, span);
+            let call = app(
+                app(*body, core::Expr::Var(x.clone(), span)),
+                core::Expr::Var(y.clone(), span),
+            );
+            let kind = if class == "Eq" { "eqt" } else { "comparet" };
+            let var = self.named_var(
+                Symbol::intern(&format!("$instance_{kind}_{enc}")),
+                Ty::Error,
+            );
+            let lam = core::Expr::Lam(
+                targs,
+                Box::new(core::Expr::Lam(
+                    x,
+                    Box::new(core::Expr::Lam(y, Box::new(call), span)),
+                    span,
+                )),
+                span,
+            );
+            return Ok(Some(Bind::NonRec(var, Box::new(lam))));
+        }
+        let call = if method.name.as_str() == "show" {
+            app(*body, core::Expr::Var(x.clone(), span))
+        } else {
+            let nil = core::Expr::Var(
+                Var {
+                    name: Symbol::intern("[]"),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            );
+            app(
+                app(
+                    app(
+                        *body,
+                        core::Expr::Lit(core::Literal::Int(0), Ty::Error, span),
+                    ),
+                    core::Expr::Var(x.clone(), span),
+                ),
+                nil,
+            )
+        };
+        let showt_var =
+            self.named_var(Symbol::intern(&format!("$instance_showt_{enc}")), Ty::Error);
+        let showt = core::Expr::Lam(
+            targs,
+            Box::new(core::Expr::Lam(x, Box::new(call), span)),
+            span,
+        );
+        Ok(Some(Bind::NonRec(showt_var, Box::new(showt))))
+    }
+
+    /// The higher-rank constrained argument `arg` of `owner`, if recorded.
+    pub(crate) fn rank_n_context(
+        &self,
+        owner: DefId,
+        arg: usize,
+    ) -> Option<&bhc_hir::RankNContext> {
+        self.rank_n.get(&(owner, arg))
+    }
+
+    /// The record for a variable bound from a higher-rank constrained
+    /// argument, if `def_id` is one.
+    pub(crate) fn rank_n_binder(&self, def_id: DefId) -> Option<bhc_hir::RankNContext> {
+        self.rank_n_binders.get(&def_id).cloned()
+    }
+
+    /// The dictionary for `constraint`, from its instance or the
+    /// dictionaries in scope, with any bindings its construction needs.
+    pub(crate) fn build_dictionary(
+        &mut self,
+        constraint: &Constraint,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let constraint = Constraint::new_multi(
+            constraint.class,
+            constraint
+                .args
+                .iter()
+                .map(|a| self.expand_type_aliases(a))
+                .collect(),
+            span,
+        );
+        let mut dict_ctx =
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+        dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+        dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+        let mut dict = dict_ctx.get_dictionary(&constraint, span)?;
+        for bind in dict_ctx.take_bindings().into_iter().rev() {
+            dict = core::Expr::Let(Box::new(bind), Box::new(dict), span);
+        }
+        Some(dict)
+    }
+
     /// Whether `def_id` is a top-level value the module being lowered defines.
+    /// Whether `def_id` is a variable bound inside an expression (a `let`/
+    /// `where` binding, a lambda or `case` binder): the checker gives every
+    /// such binder a type in `binder_types`, and no builtin one.
+    pub(crate) fn is_local_binder(&self, def_id: DefId) -> bool {
+        self.binder_types.contains_key(&def_id)
+    }
     pub(crate) fn is_local_value_def(&self, def_id: DefId) -> bool {
         self.local_value_defs.contains(&def_id)
     }
 
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
+        self.module_name = module.name;
+        // A synonym this module itself declares is one, whatever its name;
+        // a data type of a synonym's name is not.
+        for item in &module.items {
+            match item {
+                Item::TypeAlias(alias) => {
+                    self.declared_aliases
+                        .insert(alias.name, (alias.params.clone(), alias.ty.clone()));
+                }
+                Item::Data(d) => {
+                    self.declared_aliases.remove(&d.name);
+                }
+                Item::Newtype(n) => {
+                    self.declared_aliases.remove(&n.name);
+                }
+                _ => {}
+            }
+        }
+        crate::pattern::set_pattern_error_module(module.name);
         // Propagate extension flags
         self.generalized_newtype_deriving = module.generalized_newtype_deriving;
+        self.rank_n = module
+            .rank_n_contexts
+            .iter()
+            .map(|rc| ((rc.owner, rc.arg), rc.clone()))
+            .collect();
+        self.rank_n_binders = crate::rank_n::collect_binders(module, &self.rank_n);
 
         // First pass: collect all top-level definitions and create Core variables
         // We use named_var here to preserve the original names for external visibility
@@ -5483,6 +6838,20 @@ impl LowerContext {
         // Second pass: lower all items
         let mut bindings = Vec::new();
         let mut deriv_ctx = DerivingContext::new();
+        let fixities: FxHashMap<Symbol, u8> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fixity(f) => Some(f),
+                _ => None,
+            })
+            .flat_map(|f| f.ops.iter().map(move |op| (*op, f.precedence)))
+            .collect();
+        self.fixity_table = fixities
+            .iter()
+            .map(|(op, prec)| format!("{} {}\n", op.as_str(), prec))
+            .collect();
+        deriv_ctx.set_fixities(fixities);
 
         // Pre-scan which data types derive Eq/Ord (stock-style) so a derived
         // comparison can recurse into a field of a sibling user ADT via that
@@ -5535,6 +6904,22 @@ impl LowerContext {
                         self.read_shapes.insert(newtype_def.name, shape);
                     }
                 }
+                // A data family instance's constructors are registered as a
+                // data type's, under the family's name: unregistered, a
+                // nullary one used as a value (`k = HashArgs0`, hashable) was
+                // an unknown variable.
+                Item::DataFamilyInst(inst) => {
+                    let as_data = bhc_hir::DataDef {
+                        id: inst.cons.first().map_or(DefId::new(0), |c| c.id),
+                        name: inst.family_name,
+                        params: Vec::new(),
+                        cons: inst.cons.clone(),
+                        is_gadt: false,
+                        deriving: Vec::new(),
+                        span: inst.span,
+                    };
+                    self.register_data_constructors(&as_data);
+                }
                 _ => {}
             }
         }
@@ -5560,7 +6945,10 @@ impl LowerContext {
                                 match &clause.strategy {
                                     bhc_hir::DerivingStrategy::Stock
                                     | bhc_hir::DerivingStrategy::Default => deriv_ctx
-                                        .derive_for_data(data_def, class_name)
+                                        .derive_for_data(
+                                            &self.with_expanded_fields(data_def),
+                                            class_name,
+                                        )
                                         .or_else(|| {
                                             self.try_derive_any_class(
                                                 data_def.name,
@@ -5586,21 +6974,30 @@ impl LowerContext {
                                         }),
                                     bhc_hir::DerivingStrategy::Newtype => {
                                         // Newtype strategy on a data type: fall back to stock
-                                        deriv_ctx.derive_for_data(data_def, class_name).or_else(
-                                            || {
+                                        deriv_ctx
+                                            .derive_for_data(
+                                                &self.with_expanded_fields(data_def),
+                                                class_name,
+                                            )
+                                            .or_else(|| {
                                                 self.try_derive_any_class(
                                                     data_def.name,
                                                     &data_def.params,
                                                     class_name,
                                                     data_def.span,
                                                 )
-                                            },
-                                        )
+                                            })
                                     }
                                 }
                             })
                             .collect();
-                        for derived in derived_instances {
+                        for mut derived in derived_instances {
+                            self.give_generic_rep(
+                                &mut derived,
+                                data_def.name,
+                                &data_def.cons,
+                                false,
+                            );
                             self.register_derived_instance(derived, &mut bindings);
                         }
                     }
@@ -5639,7 +7036,10 @@ impl LowerContext {
                                     bhc_hir::DerivingStrategy::Stock => {
                                         // Stock: use built-in newtype derivation
                                         deriv_ctx
-                                            .derive_for_newtype(newtype_def, class_name)
+                                            .derive_for_newtype(
+                                                &self.with_expanded_field(newtype_def),
+                                                class_name,
+                                            )
                                             .or_else(|| {
                                                 self.try_derive_any_class(
                                                     newtype_def.name,
@@ -5685,7 +7085,10 @@ impl LowerContext {
                                     bhc_hir::DerivingStrategy::Default => {
                                         // Default heuristic: try stock first, then anyclass
                                         deriv_ctx
-                                            .derive_for_newtype(newtype_def, class_name)
+                                            .derive_for_newtype(
+                                                &self.with_expanded_field(newtype_def),
+                                                class_name,
+                                            )
                                             .or_else(|| {
                                                 self.try_derive_any_class(
                                                     newtype_def.name,
@@ -5698,7 +7101,13 @@ impl LowerContext {
                                 }
                             })
                             .collect();
-                        for derived in derived_instances {
+                        for mut derived in derived_instances {
+                            self.give_generic_rep(
+                                &mut derived,
+                                newtype_def.name,
+                                std::slice::from_ref(&newtype_def.con),
+                                true,
+                            );
                             self.register_derived_instance(derived, &mut bindings);
                         }
                     }
@@ -5733,7 +7142,10 @@ impl LowerContext {
                     let inst_constraints: Vec<Constraint> =
                         crate::dictionary::with_functor_from_traversable(&instance_def.constraints)
                             .into_iter()
-                            .filter(|c| self.class_registry.constraint_needs_dict_param(c.class))
+                            .filter(|c| {
+                                self.class_registry
+                                    .instance_context_needs_dict_param(instance_def.class, c.class)
+                            })
                             .collect();
 
                     // Lower instance method bodies to Core bindings.
@@ -5784,9 +7196,11 @@ impl LowerContext {
                         }
                         // A hand-written `foldMap` takes its `Monoid m` the same
                         // way (typeck checks it at `Monoid m => …`, #183);
-                        // `lower_user_fold_map` passes it at every use.
-                        if bhc_types::io_closure_mode()
-                            && instance_def.class.as_str() == "Foldable"
+                        // `lower_user_fold_map` passes it at every use, under
+                        // either IO model (`Monoid` is always dictionary-passed;
+                        // gating this on the closure model left the eager
+                        // model's method one argument short of its callers).
+                        if instance_def.class.as_str() == "Foldable"
                             && method_def.name.as_str() == "foldMap"
                         {
                             method_level.push(Constraint::new(
@@ -5852,6 +7266,16 @@ impl LowerContext {
                             bindings.push(bind);
                         }
                     }
+                    if let Some(bind) =
+                        self.default_show_binding(instance_def, inst_constraints.len())
+                    {
+                        bindings.push(bind);
+                    }
+                    if inst_constraints.is_empty() {
+                        if let Some(bind) = self.instance_targs_binding(instance_def)? {
+                            bindings.push(bind);
+                        }
+                    }
                     self.current_instance_type = prev_instance_type;
                     self.current_instance_types = prev_instance_types;
                     self.current_instance_class = prev_instance_class;
@@ -5860,11 +7284,38 @@ impl LowerContext {
                     // Fixity declarations are only used during parsing
                 }
                 Item::Foreign(foreign) => {
-                    // Use the var pre-registered in the first pass
-                    let var = self.lookup_var(foreign.id).cloned().unwrap_or_else(|| {
+                    // The Haskell name is a wrapper around the C call, so the
+                    // import is an ordinary top-level function: another
+                    // module that imports it (primitive's `setWordArray#`
+                    // from Data.Primitive.Internal.Operations) links against
+                    // the wrapper. The C call itself is `$ffi$<name>`.
+                    let wrapper = self.lookup_var(foreign.id).cloned().unwrap_or_else(|| {
                         let ty = foreign.ty.ty.clone();
                         self.named_var(foreign.name, ty)
                     });
+                    let ty = foreign.ty.ty.clone();
+                    let var = self.named_var(
+                        Symbol::intern(&format!("$ffi${}", foreign.name.as_str())),
+                        ty.clone(),
+                    );
+                    let mut params = Vec::new();
+                    let mut cur = &ty;
+                    while let Ty::Fun(arg, rest) = cur {
+                        params.push(self.fresh_var("$ffi_arg", arg.as_ref().clone(), foreign.span));
+                        cur = rest.as_ref();
+                    }
+                    let mut body = core::Expr::Var(var.clone(), foreign.span);
+                    for p in &params {
+                        body = core::Expr::App(
+                            Box::new(body),
+                            Box::new(core::Expr::Var(p.clone(), foreign.span)),
+                            foreign.span,
+                        );
+                    }
+                    for p in params.into_iter().rev() {
+                        body = core::Expr::Lam(p, Box::new(body), foreign.span);
+                    }
+                    bindings.push(Bind::NonRec(wrapper, Box::new(body)));
 
                     // Map calling convention
                     let convention = match foreign.convention {
@@ -5900,8 +7351,12 @@ impl LowerContext {
                     for other_item in &module.items {
                         match other_item {
                             Item::Data(data_def) if data_def.name == type_name => {
-                                if let Some(derived) =
-                                    deriv_ctx.derive_for_data(data_def, class_name).or_else(|| {
+                                if let Some(derived) = deriv_ctx
+                                    .derive_for_data(
+                                        &self.with_expanded_fields(data_def),
+                                        class_name,
+                                    )
+                                    .or_else(|| {
                                         self.try_derive_any_class(
                                             data_def.name,
                                             &data_def.params,
@@ -5917,7 +7372,10 @@ impl LowerContext {
                             }
                             Item::Newtype(newtype_def) if newtype_def.name == type_name => {
                                 if let Some(derived) = deriv_ctx
-                                    .derive_for_newtype(newtype_def, class_name)
+                                    .derive_for_newtype(
+                                        &self.with_expanded_field(newtype_def),
+                                        class_name,
+                                    )
                                     .or_else(|| {
                                         self.try_derive_any_class(
                                             newtype_def.name,
@@ -6361,11 +7819,19 @@ impl LowerContext {
         // head falls through to the enclosing instance.
         let own_class = self.current_instance_class;
         for ((class_name, dict_var), c) in dict_vars.iter().zip(inst_constraints) {
+            // Several constraints of one class (`instance (SumSize a, SumSize
+            // b) => …`) are told apart only by their types: registered
+            // untyped, `sumSize :: Tagged a` took `b`'s, the last one.
+            let several_of_class = inst_constraints
+                .iter()
+                .filter(|o| o.class == *class_name)
+                .nth(1)
+                .is_some();
             // Not the Functor/Applicative/Monad family: their instance bodies
             // (`fmap f (R g) = R (fmap f . g)`) use the inner dictionary at
             // occurrences typeck leaves unrecorded, which a typed entry would
             // refuse.
-            if Some(*class_name) == own_class
+            if (Some(*class_name) == own_class || several_of_class)
                 && !c.args.is_empty()
                 && !self.is_monad_family_class(*class_name)
             {
@@ -6927,20 +8393,45 @@ impl LowerContext {
             .map(|c| (c.class, self.make_dict_var(c)))
             .collect();
 
+        // A default signature's own constraints (`(Generic a, GDefault
+        // (Rep a)) =>`), after the method's: dictionary construction applies
+        // them in this order (`default_constraints`).
+        let signature_level: Vec<(Constraint, Var)> = self
+            .class_registry
+            .default_constraints
+            .get(&(class_def.name, default_def.name))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let var = self.make_dict_var(&c);
+                (c, var)
+            })
+            .collect();
+
         // Push dictionary scope and register the class dictionary
         self.push_dict_scope();
         self.register_dict(class_def.name, dict_var.clone());
         for (class, var) in &method_level {
             self.register_dict(*class, var.clone());
         }
+        for (c, var) in &signature_level {
+            self.register_dict_at(c.class, c.args.clone(), var.clone());
+        }
 
         // Compile the default method body (now with class dictionary in scope)
-        let mut body = self.compile_equations(default_def)?;
+        let prev_default_class = self.current_default_class.replace(class_def.name);
+        let body = self.compile_equations(default_def);
+        self.current_default_class = prev_default_class;
+        let mut body = body?;
 
         // Pop the dictionary scope
         self.pop_dict_scope();
 
         // Wrap body in dictionary lambdas: class dictionary outermost.
+        for (_, var) in signature_level.into_iter().rev() {
+            body = core::Expr::Lam(var, Box::new(body), default_def.span);
+        }
         for (_, var) in method_level.into_iter().rev() {
             body = core::Expr::Lam(var, Box::new(body), default_def.span);
         }
@@ -6949,11 +8440,16 @@ impl LowerContext {
         Ok(Some(Bind::NonRec(var, Box::new(body))))
     }
 
+    /// The class whose default method body is being lowered, if any.
+    pub fn current_default_class(&self) -> Option<Symbol> {
+        self.current_default_class
+    }
+
     /// Create a dictionary variable for a type class constraint.
     ///
     /// The naming convention is `$d<ClassName>` to avoid conflicts with
     /// user-defined variables.
-    fn make_dict_var(&mut self, constraint: &bhc_types::Constraint) -> Var {
+    pub(crate) fn make_dict_var(&mut self, constraint: &bhc_types::Constraint) -> Var {
         let dict_name = format!("$d{}", constraint.class.as_str());
         self.fresh_var(&dict_name, Ty::Error, constraint.span)
     }
@@ -7698,6 +9194,30 @@ fn ty_compatible(inst: &Ty, want: &Ty) -> bool {
 /// head of an application spine naming an alias with enough arguments is
 /// replaced by the alias body with its parameters substituted. With
 /// `expand_string`, the language's own `String` becomes `[Char]` too.
+/// The names the type checker registers as synonyms without a declaration
+/// (`bhc-typeck`'s `lib.rs`): a library's, or an approximation (`Seq a` as a
+/// list). As a field's type one of these may as well be a data type of its
+/// own, here or in an imported module, so deriving leaves it.
+const APPROXIMATED_TYPES: &[&str] = &[
+    "Attr",
+    "Attribute",
+    "CString",
+    "CStringLen",
+    "ColSpec",
+    "Html",
+    "Markup",
+    "NonEmpty",
+    "Parsec",
+    "ReadS",
+    "Seq",
+    "ShowS",
+    "SourceLine",
+    "String",
+    "SyntaxMap",
+    "Target",
+    "Token",
+];
+
 fn expand_aliases_in(
     aliases: &FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
     ty: &Ty,
@@ -7894,6 +9414,28 @@ pub(crate) fn canonical_list_spelling(ty: &Ty) -> Ty {
         Ty::Tuple(es) => Ty::Tuple(es.iter().map(canonical_list_spelling).collect()),
         Ty::Forall(vs, b) => Ty::Forall(vs.clone(), Box::new(canonical_list_spelling(b))),
         other => other.clone(),
+    }
+}
+/// The methods of `Storable`, in its dictionary's order.
+pub(crate) const STORABLE_METHODS: &[&str] = &[
+    "sizeOf",
+    "alignment",
+    "peekElemOff",
+    "pokeElemOff",
+    "peekByteOff",
+    "pokeByteOff",
+    "peek",
+    "poke",
+];
+
+/// Whether `ty` mentions GHC.Generics' `Rep` (as a type constructor).
+fn mentions_generic_rep(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(c) => c.name.as_str() == "Rep",
+        Ty::App(f, a) | Ty::Fun(f, a) => mentions_generic_rep(f) || mentions_generic_rep(a),
+        Ty::List(x) => mentions_generic_rep(x),
+        Ty::Tuple(xs) => xs.iter().any(mentions_generic_rep),
+        _ => false,
     }
 }
 

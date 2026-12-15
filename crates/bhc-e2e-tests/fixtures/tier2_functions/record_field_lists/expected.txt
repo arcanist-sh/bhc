@@ -1,0 +1,4 @@
+Locale {days = ["Mon"], dateFmt = "%d", timeFmt = "%H", zoneFmt = "%Z"}
+("%H","%Z")
+origin@(1,2)
+(P {px = 3, py = 4, label = "q"},Unit)

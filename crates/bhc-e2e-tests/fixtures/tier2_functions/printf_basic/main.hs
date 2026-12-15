@@ -11,3 +11,5 @@ main = do
   putStrLn s
   printf "no args\n"
   mapM_ (\(n, v) -> printf "%-4s %6.1f\n" n v) [("a", 1.25 :: Double), ("bb", 10.0)]
+  printf "%x %o %X\n" (255 :: Int) (8 :: Int) (255 :: Int)
+  printf "%5o|%-4x|%04X\n" (64 :: Int) (10 :: Int) (171 :: Int)

@@ -100,6 +100,9 @@ pub struct Parser<'src> {
     src: &'src str,
     /// Current recursion depth (expressions, types, patterns).
     depth: usize,
+    /// Top-level declarations a declaration brings with it (a record
+    /// pattern synonym's field selectors), emitted after it.
+    pending_top_decls: Vec<bhc_ast::Decl>,
     /// Module-declared operator fixities (`infixl 1 \`op\``, `infix 0 ~~>`),
     /// collected in a token pre-scan so declarations work regardless of where
     /// they appear relative to the operator's uses.
@@ -110,6 +113,9 @@ pub struct Parser<'src> {
     /// VirtualRBrace later, at the dedent; those are consumed as leftovers
     /// rather than read as the end of an enclosing block.
     pub(crate) phantom_rbraces: usize,
+    /// The `default m :: …` signatures of the class body being parsed
+    /// (DefaultSignatures), taken into its `ClassDecl`.
+    pub(crate) default_sigs: Vec<bhc_ast::Decl>,
 }
 
 /// Maximum nesting depth for expressions, types, and patterns.
@@ -132,8 +138,10 @@ impl<'src> Parser<'src> {
             file_id,
             src,
             depth: 0,
+            pending_top_decls: Vec::new(),
             declared_fixities,
             phantom_rbraces: 0,
+            default_sigs: Vec::new(),
         }
     }
 
@@ -339,6 +347,16 @@ impl<'src> Parser<'src> {
     /// Consume leftover VirtualRBraces of blocks closed early (see
     /// `phantom_rbraces`). Being nested inside the current block, their
     /// closers arrive before its own.
+    /// After `(#`: the pipes before an unboxed sum's element, which also
+    /// tells a sum (`(# | x #)`) from a tuple.
+    pub(crate) fn eat_sum_pipes(&mut self) -> usize {
+        let mut n = 0;
+        while self.eat(&TokenKind::Pipe) {
+            n += 1;
+        }
+        n
+    }
+
     pub(crate) fn skip_phantom_rbraces(&mut self) {
         while self.phantom_rbraces > 0 && self.check(&TokenKind::VirtualRBrace) {
             self.advance();
@@ -522,6 +540,94 @@ impl<'src> Parser<'src> {
     }
 }
 
+/// Names a module bhc provides re-exports from a module bhc bundles as
+/// Haskell source: `(module, source module, names)`. The provided module
+/// has no source to re-export from, so an import that lists one of these
+/// names also imports it from the source module.
+const LIBRARY_REEXPORTS: &[(&str, &str, &[&str])] = &[(
+    "Control.Applicative",
+    "Data.Functor.Const",
+    &["Const", "getConst"],
+)];
+
+/// For `import Control.Applicative (Const (..))`, add
+/// `import Data.Functor.Const (Const (..))` with the same qualification and
+/// alias (see [`LIBRARY_REEXPORTS`]). Only an import list that names the
+/// re-exported names gets one: an open import would bring `Const` into
+/// every module that imports `Control.Applicative`.
+fn add_library_reexport_imports(module: &mut Module) {
+    let mut extra = Vec::new();
+    for import in &module.imports {
+        let name = import
+            .module
+            .parts
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        for (provided, source, names) in LIBRARY_REEXPORTS {
+            if name != *provided {
+                continue;
+            }
+            let Some(bhc_ast::ImportSpec::Only(items)) = &import.spec else {
+                continue;
+            };
+            let listed: Vec<bhc_ast::Import> = items
+                .iter()
+                .filter(|item| {
+                    let ident = match item {
+                        bhc_ast::Import::Var(i, _)
+                        | bhc_ast::Import::Type(i, _, _)
+                        | bhc_ast::Import::Pattern(i, _) => i,
+                    };
+                    names.contains(&ident.name.as_str())
+                })
+                .cloned()
+                .collect();
+            if listed.is_empty() {
+                continue;
+            }
+            extra.push(bhc_ast::ImportDecl {
+                module: bhc_ast::ModuleName {
+                    parts: source.split('.').map(bhc_intern::Symbol::intern).collect(),
+                    span: import.module.span,
+                },
+                qualified: import.qualified,
+                alias: import.alias.clone(),
+                spec: Some(bhc_ast::ImportSpec::Only(listed)),
+                span: import.span,
+            });
+        }
+    }
+    module.imports.extend(extra);
+}
+
+/// Type references to rename, by qualifier (none when bare) and name.
+pub type TypeRenames =
+    std::collections::HashMap<(Option<bhc_intern::Symbol>, bhc_intern::Symbol), bhc_intern::Symbol>;
+
+thread_local! {
+    static TYPE_RENAMES: std::cell::RefCell<TypeRenames> =
+        std::cell::RefCell::new(TypeRenames::new());
+}
+
+/// Run `f` (a parse) with the type references in `renames` built under their
+/// new names (spec/BHC-BRIEF-0012).
+pub fn with_type_renames<T>(renames: TypeRenames, f: impl FnOnce() -> T) -> T {
+    let before = TYPE_RENAMES.with(|r| r.replace(renames));
+    let out = f();
+    TYPE_RENAMES.with(|r| r.replace(before));
+    out
+}
+
+/// The name a type reference is built under.
+pub(crate) fn renamed_type(
+    qualifier: Option<bhc_intern::Symbol>,
+    name: bhc_intern::Symbol,
+) -> bhc_intern::Symbol {
+    TYPE_RENAMES.with(|r| r.borrow().get(&(qualifier, name)).copied().unwrap_or(name))
+}
+
 /// Parse a module from source code.
 pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnostic>) {
     let mut parser = Parser::new(src, file_id);
@@ -536,7 +642,10 @@ pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnost
             eprintln!("{line}:{col} {:?}", tok.node.kind);
         }
     }
-    let module = parser.parse_module();
+    let module = parser.parse_module().map(|mut m| {
+        add_library_reexport_imports(&mut m);
+        m
+    });
     let diagnostics = parser.take_diagnostics();
 
     match module {
@@ -958,6 +1067,9 @@ mod tests {
             "m c = do\n  if c\n     then do\n       pure 1\n       else pure 2\n",
             // a case guard at the column of the previous guard's do statements
             "n v = case v of\n  x\n    | x > 5 -> do\n    pure 1\n    | otherwise -> pure 2\n",
+            // a multi-way if in a guard, followed by the enclosing guard's
+            // next alternative (os-string's `breakSubstring`)
+            "{-# LANGUAGE MultiWayIf #-}\nw x\n  | x > 0 =\n      if | x > 5 -> 1\n         | otherwise -> 2\n  | otherwise\n  = 3\n",
             // Haddock comment inside a type signature
             "q ::\n  -- | the argument\n  Int ->\n  -- | the result\n  Int\nq = id\n",
             // qualified class names in an instance context and head
@@ -2217,5 +2329,63 @@ bar = 2"#;
             }
             _ => panic!("Expected TypeAlias"),
         }
+    }
+}
+
+/// An unboxed sum alternative or type, read as nested `Either`s (bhc has no
+/// unboxed representation, as for unboxed tuples, #36): alternative `alt`
+/// of `arity` is `Left x` at 0 and `Right` of the rest's after, so `(# |
+/// x #)` is `Right x` and `(# a | b | c #)` is `Either a (Either b c)`.
+pub(crate) mod unboxed_sum {
+    use bhc_ast::{Expr, Pat, Type};
+    use bhc_intern::Ident;
+    use bhc_span::Span;
+
+    /// The constructors wrapping alternative `alt` of `arity`, outermost
+    /// first.
+    fn wrappers(alt: usize, arity: usize) -> Vec<&'static str> {
+        let mut out = vec!["Right"; alt];
+        if alt + 1 < arity {
+            out.push("Left");
+        }
+        out
+    }
+
+    /// The expression for alternative `alt` of `arity` holding `e`.
+    pub(crate) fn expr(alt: usize, arity: usize, e: Expr, span: Span) -> Expr {
+        wrappers(alt, arity)
+            .into_iter()
+            .rev()
+            .fold(e, |inner, con| {
+                Expr::App(
+                    Box::new(Expr::Con(Ident::from_str(con), span)),
+                    Box::new(inner),
+                    span,
+                )
+            })
+    }
+
+    /// The pattern for alternative `alt` of `arity` matching `p`.
+    pub(crate) fn pat(alt: usize, arity: usize, p: Pat, span: Span) -> Pat {
+        wrappers(alt, arity)
+            .into_iter()
+            .rev()
+            .fold(p, |inner, con| {
+                Pat::Con(Ident::from_str(con), vec![inner], span)
+            })
+    }
+
+    /// The type of a sum of `tys` (at least two).
+    pub(crate) fn ty(mut tys: Vec<Type>, span: Span) -> Type {
+        let mut acc = tys.pop().expect("an unboxed sum has alternatives");
+        while let Some(t) = tys.pop() {
+            let either = Type::Con(Ident::from_str("Either"), span);
+            acc = Type::App(
+                Box::new(Type::App(Box::new(either), Box::new(t), span)),
+                Box::new(acc),
+                span,
+            );
+        }
+        acc
     }
 }

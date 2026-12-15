@@ -19,8 +19,11 @@ mod context;
 pub mod deriving;
 pub mod dictionary;
 mod expr;
+mod list_library;
 mod pattern;
+mod rank_n;
 mod read_desc;
+mod text_library;
 
 use bhc_core::CoreModule;
 use bhc_hir::{DefId, Module as HirModule};
@@ -46,6 +49,12 @@ pub struct DefInfo {
 
 /// Map from `DefId` to definition information.
 pub type DefMap = IndexMap<DefId, DefInfo>;
+
+/// Every builtin definition has a DefId below this; the first user or
+/// imported definition is allocated at it. Mirrors
+/// `bhc_lower::BUILTIN_DEF_LIMIT` (this crate does not depend on bhc-lower;
+/// a bhc-driver test holds the two equal).
+pub const BUILTIN_DEF_LIMIT: usize = 12323;
 
 /// Map from `DefId` to type scheme (from type checker).
 pub type TypeSchemeMap = FxHashMap<DefId, Scheme>;
@@ -90,6 +99,177 @@ pub type LowerResult<T> = Result<T, LowerError>;
 thread_local! {
     static IMPORTED_CLASS_FUNDEPS: std::cell::RefCell<dictionary::ClassFunDeps> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+thread_local! {
+    static SIG_VAR_ORIGINS: std::cell::RefCell<rustc_hash::FxHashMap<u32, u32>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// The next module's `TypedModule::sig_var_origins` (a body's copy of its
+/// signature's type variables, by id, to the signature's own), consumed by
+/// [`lower_module_with_imports`]. Choosing among several dictionaries of one
+/// class (`(Ix i, Ix j) =>`) compares a body occurrence's type, which is in
+/// the copy's variables, with the dictionaries', which are the signature's.
+pub fn set_sig_var_origins(origins: rustc_hash::FxHashMap<u32, u32>) {
+    SIG_VAR_ORIGINS.with(|o| *o.borrow_mut() = origins);
+}
+
+thread_local! {
+    static TYPE_FAMILY_EQUATIONS: std::cell::RefCell<Vec<(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The next module's type family equations (`TypedModule::type_family_equations`),
+/// read while resolving dictionaries: a constraint on a family application
+/// (`C (Mut v)` at `v = Box`) is looked up at what the family reduces to.
+pub fn set_type_family_equations(
+    eqns: Vec<(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
+) {
+    TYPE_FAMILY_EQUATIONS.with(|e| *e.borrow_mut() = eqns);
+}
+
+/// `ty` with each saturated type family application reduced, innermost
+/// first, by the equations [`set_type_family_equations`] recorded. Bounded,
+/// so a family that does not terminate leaves the rest unreduced.
+pub(crate) fn reduce_type_families(ty: &bhc_types::Ty) -> bhc_types::Ty {
+    TYPE_FAMILY_EQUATIONS.with(|e| {
+        let eqns = e.borrow();
+        if eqns.is_empty() {
+            ty.clone()
+        } else {
+            reduce_with(ty, &eqns, 16)
+        }
+    })
+}
+
+fn reduce_with(
+    ty: &bhc_types::Ty,
+    eqns: &[(bhc_intern::Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)],
+    fuel: u32,
+) -> bhc_types::Ty {
+    use bhc_types::Ty;
+    let ty = match ty {
+        Ty::App(f, a) => Ty::App(
+            Box::new(reduce_with(f, eqns, fuel)),
+            Box::new(reduce_with(a, eqns, fuel)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(reduce_with(a, eqns, fuel)),
+            Box::new(reduce_with(r, eqns, fuel)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(reduce_with(e, eqns, fuel))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| reduce_with(t, eqns, fuel)).collect()),
+        other => other.clone(),
+    };
+    if fuel == 0 {
+        return ty;
+    }
+    let mut head = &ty;
+    let mut args = Vec::new();
+    while let Ty::App(f, a) = head {
+        args.push(a.as_ref());
+        head = f.as_ref();
+    }
+    args.reverse();
+    let Ty::Con(con) = head else { return ty };
+    for (name, pats, rhs) in eqns {
+        if *name != con.name || pats.len() != args.len() {
+            continue;
+        }
+        let mut binds: rustc_hash::FxHashMap<u32, Ty> = rustc_hash::FxHashMap::default();
+        if pats
+            .iter()
+            .zip(&args)
+            .all(|(p, a)| match_pattern(p, a, &mut binds))
+        {
+            return reduce_with(&substitute(rhs, &binds), eqns, fuel - 1);
+        }
+    }
+    ty
+}
+
+/// First-order match of an equation's argument pattern against a type,
+/// binding the pattern's variables consistently.
+pub(crate) fn match_pattern(
+    pat: &bhc_types::Ty,
+    ty: &bhc_types::Ty,
+    binds: &mut rustc_hash::FxHashMap<u32, bhc_types::Ty>,
+) -> bool {
+    use bhc_types::Ty;
+    match (pat, ty) {
+        (Ty::Var(v), _) => match binds.get(&v.id) {
+            Some(bound) => bound == ty,
+            None => {
+                binds.insert(v.id, ty.clone());
+                true
+            }
+        },
+        (Ty::Con(a), Ty::Con(b)) => a.name == b.name,
+        (Ty::App(f1, a1), Ty::App(f2, a2)) | (Ty::Fun(f1, a1), Ty::Fun(f2, a2)) => {
+            match_pattern(f1, f2, binds) && match_pattern(a1, a2, binds)
+        }
+        (Ty::List(a), Ty::List(b)) => match_pattern(a, b, binds),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| match_pattern(x, y, binds))
+        }
+        _ => pat == ty,
+    }
+}
+
+pub(crate) fn substitute(
+    ty: &bhc_types::Ty,
+    binds: &rustc_hash::FxHashMap<u32, bhc_types::Ty>,
+) -> bhc_types::Ty {
+    use bhc_types::Ty;
+    match ty {
+        Ty::Var(v) => binds.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(substitute(f, binds)),
+            Box::new(substitute(a, binds)),
+        ),
+        Ty::Fun(a, r) => Ty::Fun(
+            Box::new(substitute(a, binds)),
+            Box::new(substitute(r, binds)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(substitute(e, binds))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| substitute(t, binds)).collect()),
+        other => other.clone(),
+    }
+}
+
+thread_local! {
+    static IMPORTED_DEFAULT_CONSTRAINTS: std::cell::RefCell<ImportedDefaultConstraints> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// Imported classes' default-signature constraints, by (class, method), with
+/// the class parameters they are written in.
+pub type ImportedDefaultConstraints = rustc_hash::FxHashMap<
+    (bhc_intern::Symbol, bhc_intern::Symbol),
+    (Vec<bhc_types::TyVar>, Vec<bhc_types::Constraint>),
+>;
+
+/// The next module's imported default-signature constraints (DefaultSignatures,
+/// BHC-BRIEF-0010), consumed by [`lower_module_with_imports`]: an instance of
+/// an imported class that uses a default supplies them.
+pub fn set_imported_default_constraints(map: ImportedDefaultConstraints) {
+    IMPORTED_DEFAULT_CONSTRAINTS.with(|m| *m.borrow_mut() = map);
+}
+
+thread_local! {
+    static IMPORTED_DEFAULT_CORE_NAMES: std::cell::RefCell<
+        rustc_hash::FxHashMap<(bhc_intern::Symbol, bhc_intern::Symbol), bhc_intern::Symbol>,
+    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// The next module's imported class defaults that have module-qualified Core
+/// names, by (class, method) (bhc-lower's `interface_default_core_names`),
+/// consumed by [`lower_module_with_imports`].
+pub fn set_imported_default_core_names(
+    map: rustc_hash::FxHashMap<(bhc_intern::Symbol, bhc_intern::Symbol), bhc_intern::Symbol>,
+) {
+    IMPORTED_DEFAULT_CORE_NAMES.with(|m| *m.borrow_mut() = map);
 }
 
 thread_local! {
@@ -228,6 +408,7 @@ pub fn lower_module_with_imports(
     if let Some(binders) = binder_types {
         ctx.set_binder_types(binders.clone());
     }
+    ctx.sig_var_origins = SIG_VAR_ORIGINS.with(|o| std::mem::take(&mut *o.borrow_mut()));
     ctx.class_registry_mut()
         .fundeps
         .extend(IMPORTED_CLASS_FUNDEPS.with(|f| f.borrow().clone()));
@@ -248,9 +429,14 @@ pub fn lower_module_with_imports(
 
     // AFTER register_lowered_builtins — it clears var_map, which would wipe
     // the synthetic $instance_* method vars registered here.
+    ctx.default_core_names =
+        IMPORTED_DEFAULT_CORE_NAMES.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if let Some((classes, instances)) = imported_instances {
         ctx.register_imported_instances(classes, instances);
     }
+    let imported_defaults =
+        IMPORTED_DEFAULT_CONSTRAINTS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    ctx.register_imported_default_constraints(imported_defaults);
 
     // If we have type schemes from the type checker, use them
     if let Some(schemes) = type_schemes {
@@ -353,6 +539,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         let result = lower_module(&module);
@@ -449,6 +636,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Set up type schemes
@@ -638,6 +826,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Lower the module
@@ -796,6 +985,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Set up type schemes
@@ -985,6 +1175,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Register the myEq method as a variable
@@ -1288,6 +1479,7 @@ mod tests {
             strict_data: false,
             overloaded_lists: false,
             shadowed_type_names: Vec::new(),
+            rank_n_contexts: Vec::new(),
         };
 
         // Lower the module
@@ -1341,14 +1533,16 @@ mod tests {
 
     #[test]
     fn test_superclass_dictionary_extraction() {
-        // Test that when we have an Ord dictionary in scope but need an Eq dictionary,
-        // we can extract Eq from Ord (since Ord has Eq as a superclass).
+        // Test that when we have a Monoid dictionary in scope but need a
+        // Semigroup dictionary, we extract Semigroup from Monoid (its
+        // superclass).
         //
         // Scenario:
-        // foo :: Ord a => a -> a -> Bool
-        // foo x y = x == y   -- needs Eq, but we only have Ord
+        // foo :: Monoid a => a -> a -> a
+        // foo x y = x <> y   -- needs Semigroup, but we only have Monoid
         //
-        // The (==) call should get its dictionary by extracting Eq from Ord.
+        // (Eq/Ord at a type variable no longer go this way: they are
+        // descriptor-backed dictionaries, `show_desc_dict`.)
 
         use bhc_types::{Constraint, Kind, TyVar};
 
@@ -1358,33 +1552,34 @@ mod tests {
         let a_var = TyVar::new(0, Kind::Star);
         let a_ty = Ty::Var(a_var.clone());
 
-        // Create an Ord dictionary variable (simulating what happens when lowering
-        // a function with Ord constraint)
-        let ord_dict_var = ctx.fresh_var("$dOrd", Ty::Error, Span::default());
+        // A Monoid dictionary variable, as when lowering a function with a
+        // Monoid constraint
+        let monoid_dict_var = ctx.fresh_var("$dMonoid", Ty::Error, Span::default());
 
-        // Push a dictionary scope and register the Ord dictionary
+        // Push a dictionary scope and register the Monoid dictionary
         ctx.push_dict_scope();
-        ctx.register_dict(Symbol::intern("Ord"), ord_dict_var.clone());
+        ctx.register_dict(Symbol::intern("Monoid"), monoid_dict_var.clone());
 
-        // Now try to resolve an Eq constraint - this should extract from Ord
-        let eq_constraint = Constraint::new(Symbol::intern("Eq"), a_ty.clone(), Span::default());
+        // Now try to resolve a Semigroup constraint - this should extract from Monoid
+        let semigroup_constraint =
+            Constraint::new(Symbol::intern("Semigroup"), a_ty.clone(), Span::default());
 
-        let result = ctx.resolve_dictionary(&eq_constraint, Span::default());
+        let result = ctx.resolve_dictionary(&semigroup_constraint, Span::default());
         assert!(
             result.is_some(),
-            "Should resolve Eq via superclass extraction from Ord"
+            "Should resolve Semigroup via superclass extraction from Monoid"
         );
 
-        // The result should be a selector expression that extracts Eq from Ord
+        // The result should be a selector expression that extracts Semigroup from Monoid
         // It should be an App (selector applied to dictionary)
         if let Some(expr) = result {
             match &expr {
                 bhc_core::Expr::App(_, arg, _) => {
-                    // The argument should reference our Ord dictionary
+                    // The argument should reference our Monoid dictionary
                     if let bhc_core::Expr::Var(var, _) = arg.as_ref() {
                         assert_eq!(
-                            var.name, ord_dict_var.name,
-                            "Should extract from the Ord dictionary"
+                            var.name, monoid_dict_var.name,
+                            "Should extract from the Monoid dictionary"
                         );
                     } else {
                         panic!("Expected Var as argument to selector, got {:?}", arg);
@@ -1397,17 +1592,17 @@ mod tests {
             }
         }
 
-        // Also verify that lookup_superclass_dict finds the Ord dictionary
-        let found = ctx.lookup_superclass_dict(Symbol::intern("Eq"));
+        // Also verify that lookup_superclass_dict finds the Monoid dictionary
+        let found = ctx.lookup_superclass_dict(Symbol::intern("Semigroup"));
         assert!(
             found.is_some(),
-            "lookup_superclass_dict should find Ord for Eq"
+            "lookup_superclass_dict should find Monoid for Semigroup"
         );
         let (class, dict) = found.unwrap();
-        assert_eq!(class, Symbol::intern("Ord"), "Should find Ord class");
+        assert_eq!(class, Symbol::intern("Monoid"), "Should find Monoid class");
         assert_eq!(
-            dict.name, ord_dict_var.name,
-            "Should return the Ord dictionary"
+            dict.name, monoid_dict_var.name,
+            "Should return the Monoid dictionary"
         );
 
         ctx.pop_dict_scope();
@@ -1431,16 +1626,17 @@ mod tests {
         ctx.register_dict(Symbol::intern("Num"), num_dict_var);
 
         // Try to resolve Eq - should fail since Num doesn't have Eq as superclass
-        let eq_constraint = Constraint::new(Symbol::intern("Eq"), a_ty, Span::default());
+        let semigroup_constraint =
+            Constraint::new(Symbol::intern("Semigroup"), a_ty, Span::default());
 
-        let result = ctx.resolve_dictionary(&eq_constraint, Span::default());
+        let result = ctx.resolve_dictionary(&semigroup_constraint, Span::default());
         // This should be None because:
         // - No direct Eq dictionary in scope
         // - Num doesn't have Eq as superclass
         // - Type variable means we can't construct from instance
         assert!(
             result.is_none(),
-            "Should not resolve Eq from Num (no superclass relation)"
+            "Should not resolve Semigroup from Num (no superclass relation)"
         );
 
         ctx.pop_dict_scope();

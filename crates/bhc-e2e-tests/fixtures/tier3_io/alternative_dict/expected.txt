@@ -1,0 +1,10 @@
+Just 5
+[1,2]
+Just 'a'
+[]
+Just ('z',"ap")
+Nothing
+Just 'm'
+[1,2,3]
+Just ('b',"c")
+(Just True,Just ('y',"z"))

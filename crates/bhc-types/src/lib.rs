@@ -120,24 +120,24 @@ pub fn num_dicts_enabled() -> bool {
 }
 
 /// Whether a `Fractional` constraint on a type variable is
-/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, while it is brought
-/// up behind `BHC_FRAC_DICTS=1`.
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, unless
+/// `BHC_FRAC_DICTS=0` turns it off.
 #[must_use]
 pub fn fractional_dicts_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        num_dicts_enabled() && matches!(std::env::var("BHC_FRAC_DICTS").as_deref(), Ok("1"))
+        num_dicts_enabled() && !matches!(std::env::var("BHC_FRAC_DICTS").as_deref(), Ok("0"))
     })
 }
 
 /// Whether `Real` and `Integral` constraints on a type variable are
-/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, while they are
-/// brought up behind `BHC_INT_DICTS=1`.
+/// dictionary-passed (spec/BHC-BRIEF-0011): with `Num`'s, unless
+/// `BHC_INT_DICTS=0` turns them off.
 #[must_use]
 pub fn integral_dicts_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        num_dicts_enabled() && matches!(std::env::var("BHC_INT_DICTS").as_deref(), Ok("1"))
+        num_dicts_enabled() && !matches!(std::env::var("BHC_INT_DICTS").as_deref(), Ok("0"))
     })
 }
 

@@ -8,7 +8,7 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Added
 
-- `BHC_INT_DICTS=1` passes `Real` and `Integral` dictionaries, as in GHC
+- `Real` and `Integral` dictionaries are passed, as in GHC
   (spec/BHC-BRIEF-0011): an `Integral a =>` or `Real a =>` function takes
   `a`'s dictionary, and the class methods, `fromIntegral`, `realToFrac`,
   `toRational`, `even`, `odd`, `gcd` and `lcm` at `a` use it, as do the
@@ -19,8 +19,8 @@ All notable changes to BHC are recorded here. The format follows
   own dictionaries. `half :: Integral a => a -> a` and `digits`, `gcd`,
   `collatz` and the like work at a user type (they computed on its
   constructor's address). A user instance gets `Integral`'s class defaults
-  for the methods it leaves out. Off by default while it is brought up.
-- `BHC_FRAC_DICTS=1` passes `Fractional` dictionaries, as in GHC
+  for the methods it leaves out.
+- `Fractional` dictionaries are passed, as in GHC
   (spec/BHC-BRIEF-0011): a `Fractional a =>` function takes `a`'s
   dictionary, its `Num` dictionary first, and `/`, `recip`, `fromRational`,
   `realToFrac`, fractional literals and the `Num` methods at `a` use it, so
@@ -28,8 +28,7 @@ All notable changes to BHC are recorded here. The format follows
   constructors' addresses). A user instance defining only `/` or `recip`
   gets the other from the class default, and an instance with a context
   (`instance Fractional a => Fractional (V a)`) is used through its
-  dictionary, literals at its type too. Off by default while it is brought
-  up.
+  dictionary, literals at its type too.
 - `Data.Map`'s `lookupMin`, `lookupMax`, `findMin`, `findMax`,
   `deleteMin`, `deleteMax`, `minView`, `maxView`, `minViewWithKey`,
   `maxViewWithKey`, `partition`, `foldr'`, `elemAt`, `restrictKeys`,
@@ -339,6 +338,9 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Changed
 
+- `Fractional`, `Real` and `Integral` dictionaries are on by default under
+  the closure IO model, as `Num`'s are (spec/BHC-BRIEF-0011).
+  `BHC_FRAC_DICTS=0` and `BHC_INT_DICTS=0` turn them off.
 - A `Num a =>` function takes `a`'s `Num` dictionary, as in GHC, under the
   closure IO model (spec/BHC-BRIEF-0011): arithmetic at a type variable
   uses the caller's number type, also for user `Num` instances and

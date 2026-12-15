@@ -1,6 +1,6 @@
 # BHC-BRIEF-0011: Dictionaries for builtin classes at type variables
 
-**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28; `Num` 2026-12-12 (on by default 2026-12-14)
+**Status:** Accepted (2026-11-27); steps 1 (Show), 2 (Eq, Ord) and 3 (Alternative) implemented 2026-11-27, `Read` 2026-11-28; `Num` 2026-12-12 (on by default 2026-12-14); `Fractional` 2026-12-14 and `Real`/`Integral` 2026-12-15 (on by default 2026-12-15)
 **Follows:** BHC-BRIEF-0008 and -0009 (descriptor evidence for Show/Eq/Ord
 instances). This is option C of -0009, which that brief set aside.
 
@@ -261,10 +261,11 @@ With that, the whole suite passes with it on (native e2e 742 of 742, the
 pandoc chain 221 of 221, the HTML writer comparison 19 of 21 as without
 it), and it is the default since 2026-12-14.
 
-### `Fractional` dictionaries: behind `BHC_FRAC_DICTS=1` (2026-12-14)
+### `Fractional` dictionaries (2026-12-14; on by default 2026-12-15)
 
-`Fractional` is dictionary-passed at a type variable when `BHC_FRAC_DICTS=1`
-(with `Num`'s; `bhc_types::fractional_dicts_enabled`). The checker and the
+`Fractional` is dictionary-passed at a type variable with `Num`, unless
+`BHC_FRAC_DICTS=0` turns it off (`bhc_types::fractional_dicts_enabled`). It
+was brought up behind `BHC_FRAC_DICTS=1`. The checker and the
 lowering ask one question for both classes,
 `bhc_types::numeric_class_dict_passed`, wherever `Num` alone was named.
 
@@ -288,8 +289,8 @@ lowering ask one question for both classes,
   integral type at a `Num` variable go through the dictionary too (also
   with only `Num` dictionaries).
 
-Fixture `tier2_functions/fractional_dictionaries` (ignored unless run with
-the switch). With it on, native e2e passes 742 of 742, the pandoc chain 221
+Fixture `tier2_functions/fractional_dictionaries` (closure IO model only). On
+by default since 2026-12-15, together with `Real` and `Integral` (below). With it on, native e2e passes 742 of 742, the pandoc chain 221
 of 221 and the HTML writer comparison 19 of 21, as without it.
 
 Open: `realToFrac` from a type variable needs `Real`'s `toRational`, which
@@ -309,12 +310,12 @@ through its `toInteger`/`toRational`. Fixture
 `let`-bound `divMod` of one is still not dispatched, nor is `^` at a user
 `Num` type (both as before).
 
-### `Real` and `Integral` dictionaries: behind `BHC_INT_DICTS=1` (2026-12-15)
+### `Real` and `Integral` dictionaries (2026-12-15; on by default 2026-12-15)
 
-`Real` and `Integral` are dictionary-passed at a type variable when
-`BHC_INT_DICTS=1` (with `Num`'s; `bhc_types::integral_dicts_enabled`), through
-the same `numeric_class_dict_passed` question. The lowering registers the two
-classes only then.
+`Real` and `Integral` are dictionary-passed at a type variable with `Num`,
+unless `BHC_INT_DICTS=0` turns them off (`bhc_types::integral_dicts_enabled`),
+through the same `numeric_class_dict_passed` question. The lowering registers
+the two classes only then. They were brought up behind `BHC_INT_DICTS=1`.
 
 - A `Real` dictionary is its `Num` dictionary, its `Ord` dictionary, then
   `toRational`; an `Integral` dictionary is its `Real` dictionary, then
@@ -347,8 +348,7 @@ classes only then.
   dictionaries, and its pattern's variable gets an `Eq` constraint
   (`cnt 0 = 0` is `(Eq t, Num t, Num u) => t -> u`).
 
-Fixture `tier2_functions/integral_dictionaries` (ignored unless run with the
-switch). Native e2e passes 745 of 745 with both switches (the two switched
+Fixture `tier2_functions/integral_dictionaries` (closure IO model only). Native e2e passes 745 of 745 with both switches (the two switched
 fixtures included) and 743 of 743 with `BHC_INT_DICTS` alone; with both, the
 pandoc chain is 221 of 221, `MDV2` relinks and runs, and the HTML writer
 comparison is 19 of 21, as without them. With them `toF :: (Real r,
@@ -356,4 +356,10 @@ Fractional a) => r -> a` matches GHC.
 
 Open: `Enum` is not dictionary-passed (`[1 .. n]` at a user `Integral`
 type); `^`'s exponent at a user type; the eager IO model passes no numeric
-dictionaries. Next: turn `Fractional`, `Real` and `Integral` on by default.
+dictionaries.
+
+On by default since 2026-12-15, with `Fractional`'s: native e2e passes 745
+of 745 (the eager model, which passes no numeric dictionaries, as before),
+the pandoc chain 221 of 221 and the HTML writer comparison 19 of 21; with
+`BHC_FRAC_DICTS=0 BHC_INT_DICTS=0` the rest of the suite passes too (743 of
+743).

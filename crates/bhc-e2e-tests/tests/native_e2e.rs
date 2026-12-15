@@ -1531,17 +1531,23 @@ fn test_tier2_user_integral_instance_native() {
     run_native_test("tier2_functions/user_integral_instance", Profile::Default);
 }
 
-/// `Fractional` dictionaries (spec/BHC-BRIEF-0011). Run with
-/// `BHC_FRAC_DICTS=1 cargo test … -- --ignored` while that is off by default.
+/// `Fractional` dictionaries (spec/BHC-BRIEF-0011). Closure IO model only: the
+/// eager model passes no numeric dictionaries.
 #[test]
-#[ignore = "needs BHC_FRAC_DICTS=1 until it is the default"]
 fn test_tier2_fractional_dictionaries_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
     run_native_test("tier2_functions/fractional_dictionaries", Profile::Default);
 }
 
+/// `Real` and `Integral` dictionaries (spec/BHC-BRIEF-0011). Closure IO model only: the
+/// eager model passes no numeric dictionaries.
 #[test]
-#[ignore = "needs BHC_INT_DICTS=1 until it is the default"]
 fn test_tier2_integral_dictionaries_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
     run_native_test("tier2_functions/integral_dictionaries", Profile::Default);
 }
 

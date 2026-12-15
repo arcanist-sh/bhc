@@ -8664,7 +8664,8 @@ fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
         "Int", "Int8", "Int16", "Int32", "Int64", "Word", "Word8", "Word16", "Word32", "Word64",
         "Integer",
     ];
-    if !is_con(&fixed) && !(bare == "genericLength" && is_con(&["Double", "Float"])) {
+    let floating_length = bare == "genericLength" && is_con(&["Double", "Float"]);
+    if !(is_con(&fixed) || floating_length) {
         return None;
     }
     let (int_ty, integer_ty) = (

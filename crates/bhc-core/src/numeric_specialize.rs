@@ -290,13 +290,11 @@ fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     // An imported body is copied only when it uses a class-sensitive builtin
     // itself: copied because it merely CALLS one, stm's `newTVar` (whose
     // `newTVarWith` counts ids) was copied at `Integer` and the copy broke.
-    if !copy_needed(&image, &body, ctx)
-        || (is_imported && !uses_class_builtin(&body))
-        || (is_imported
-            && !is_numeric(&image)
-            && !uses_show(&body)
-            && !(is_machine_int(&image) && converts_from_variable(&body)))
-    {
+    let imported_worth_copying = uses_class_builtin(&body)
+        && (is_numeric(&image)
+            || uses_show(&body)
+            || (is_machine_int(&image) && converts_from_variable(&body)));
+    if !copy_needed(&image, &body, ctx) || (is_imported && !imported_worth_copying) {
         return None;
     }
     let key = (orig.id, format!("{image:?}"));

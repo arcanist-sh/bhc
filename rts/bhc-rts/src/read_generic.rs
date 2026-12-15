@@ -903,7 +903,7 @@ fn lex_token(chars: &[char]) -> Option<(String, usize)> {
 }
 
 /// `lex :: ReadS String`: `[(lexeme, rest)]`, or `[]` when no lexeme starts
-/// the string (see [`lex_token`]).
+/// the string (see `lex_token`).
 ///
 /// # Safety
 ///

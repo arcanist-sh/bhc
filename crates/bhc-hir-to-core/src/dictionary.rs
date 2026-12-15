@@ -324,7 +324,7 @@ pub(crate) const BUILTIN_CLASS_NAMES: &[&str] = &[
     "Default",
 ];
 
-/// Whether `name` is one of [`BUILTIN_CLASS_NAMES`]. Under the closure IO
+/// Whether `name` is one of `BUILTIN_CLASS_NAMES`. Under the closure IO
 /// model the mtl classes (`MonadState`, `MonadIO`, ...) are library classes and
 /// get ordinary dictionary passing (spec/BHC-BRIEF-0005).
 pub fn is_builtin_class_name(name: &str) -> bool {

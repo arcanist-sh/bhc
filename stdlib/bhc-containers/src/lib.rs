@@ -232,7 +232,7 @@ static COMPARED_KEYS: Mutex<Option<HashMap<i64, Comparator>>> = Mutex::new(None)
 static ANY_COMPARED: AtomicBool = AtomicBool::new(false);
 
 /// Set the comparator for the keys compiled code passes next with kind
-/// [`KIND_COMPARED`]: `cmp` is the RTS's `bhc_compare_with_targs`, `desc` the
+/// `KIND_COMPARED`: `cmp` is the RTS's `bhc_compare_with_targs`, `desc` the
 /// key type's descriptor. A map or set of keys ordered by more than their
 /// machine word (`Integer`, tuples, user types) was ordered by address, so
 /// equal keys did not meet and `toList` came out in allocation order.

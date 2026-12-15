@@ -3157,7 +3157,7 @@ pub struct ShowTypeDesc {
     pub child2: *const ShowTypeDesc,
     /// For a user type (tags 14 and 19), its equality: `fn(env, a, b) ->
     /// Bool` for tag 14, `fn(env, targs, a, b) -> Bool` for tag 19 (its
-    /// `$…_eqt_T`, BHC-BRIEF-0009). Null when not known; [`eq_any`] then
+    /// `$…_eqt_T`, BHC-BRIEF-0009). Null when not known; `eq_any` then
     /// compares the two words.
     pub eq_fn: *const (),
     /// Likewise its ordering, returning an `Ordering`. Null when not known.

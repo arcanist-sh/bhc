@@ -21,7 +21,9 @@ main = do
            `catch` (\(_ :: Boom) -> return "wrong: Boom caught Bang"))
           `catch` (\(e :: Bang) -> return ("outer Bang " ++ show e))
   putStrLn r2
-  r3 <- ((evaluate (error "pure failure") >> return "none")
+  -- `throw (ErrorCall …)` rather than `error`: GHC 9.8's `error` adds its
+  -- call stack to the message, which bhc does not record.
+  r3 <- ((evaluate (throw (ErrorCall "pure failure")) >> return "none")
            `catch` (\(_ :: Boom) -> return "wrong: Boom caught ErrorCall"))
           `catch` (\(e :: ErrorCall) -> return ("ErrorCall " ++ show e))
   putStrLn r3
@@ -29,3 +31,4 @@ main = do
   putStrLn r4
   r5 <- try (throwIO (Bang 9))
   putStrLn (either (\(e :: Bang) -> "try Bang " ++ show e) (const "none") r5)
+  print (toException (Bang 5))

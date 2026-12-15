@@ -27,7 +27,7 @@ utf16 = mkUTF16 ErrorOnCodingFailure
 
 -- | UTF-16 (big-endian) with the given failure mode.
 mkUTF16 :: CodingFailureMode -> TextEncoding
-mkUTF16 cfm = (mkUTF16be cfm) {textEncodingName = "UTF-16" ++ codingFailureModeSuffix cfm}
+mkUTF16 cfm = (mkUTF16be cfm) {textEncodingName = "UTF-16"}
 
 -- | UTF-16LE, failing on invalid input.
 utf16le :: TextEncoding
@@ -35,7 +35,7 @@ utf16le = mkUTF16le ErrorOnCodingFailure
 
 -- | UTF-16LE with the given failure mode.
 mkUTF16le :: CodingFailureMode -> TextEncoding
-mkUTF16le = mkUTF16With "UTF-16LE" True
+mkUTF16le = mkUTF16With "UTF16-LE" True
 
 -- | UTF-16BE, failing on invalid input.
 utf16be :: TextEncoding
@@ -45,10 +45,13 @@ utf16be = mkUTF16be ErrorOnCodingFailure
 mkUTF16be :: CodingFailureMode -> TextEncoding
 mkUTF16be = mkUTF16With "UTF-16BE" False
 
+-- | A UTF-16 codec named @name@. As in GHC 9.8, no encoding's name carries
+-- its failure mode (@mkTextEncoding "UTF-16BE//IGNORE"@ is @UTF-16BE@), and
+-- little-endian UTF-16 is named @UTF16-LE@.
 mkUTF16With :: String -> Bool -> CodingFailureMode -> TextEncoding
 mkUTF16With name little cfm =
   TextEncoding
-    { textEncodingName = name ++ codingFailureModeSuffix cfm
+    { textEncodingName = name
     , mkTextDecoder = return (codec (decode16 little) (recoverDecode cfm))
     , mkTextEncoder = return (codec (encode16 little) (recoverEncode cfm))
     }

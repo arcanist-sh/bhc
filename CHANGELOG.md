@@ -349,6 +349,22 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A program's own exception shown through `SomeException` printed
+  `<<exception>>`: `catch … (\(e :: SomeException) -> … show e)` and
+  `print (toException (Bang 5))` now show the value (`Boom`, `Bang 5`), as
+  GHC does, and so does the message of an uncaught one.
+- A text encoding's name carried its failure mode: `show` of the file-system
+  encoding was `UTF-8//ROUNDTRIP` and of `mkTextEncoding "UTF-16BE//IGNORE"`
+  `UTF-16BE//IGNORE`. As in GHC 9.8 they are `UTF-8` and `UTF-16BE`, and
+  `utf16le` is `UTF16-LE`.
+- A function without a signature lost its numeric constraint: `k x y = 1`
+  was typed `a -> b -> c` rather than `Num c => a -> b -> c`, so `k () ()
+  + 0.5` printed `0.5`, `k () () :: Integer` crashed, and `putStrLn (k 1
+  2)` was accepted. A use of a function with a `Num`, `Fractional`, `Real`
+  or `Integral` constraint now asks for it at the use site, where it is
+  defaulted (`print (k True ())`) or rejected (`No instance for Num
+  [Char]`), and a binding with no arguments (`let v = k () ()`) is not
+  generalized over a numeric variable (the monomorphism restriction).
 - A user `Integral` or `Real` instance's methods were not used at its type:
   `toInteger (M 7)`, `` M 47 `div` M 10 ``, `fromIntegral (M 42) :: Double`
   and `even (M 4)` ran the builtins on the constructor (`toInteger (M 7)`

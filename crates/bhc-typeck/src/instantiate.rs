@@ -50,7 +50,14 @@ pub fn instantiate(ctx: &mut TyCtxt, scheme: &Scheme) -> Ty {
     // Builtin class constraints (Show, Eq, Monad, MonadState, etc.) are
     // handled by codegen and don't need dict-passing infrastructure.
     for constraint in &scheme.constraints {
-        if ctx.is_user_defined_class(constraint.class) {
+        // A dictionary-passed numeric class is a wanted constraint at the use
+        // site like a user class's: without it the use site's variable was
+        // never defaulted (`print (k True ())` for `k x y = 1` passed no
+        // `Num` dictionary and printed an address), and `putStrLn (k 1 2)`
+        // was not rejected.
+        if ctx.is_user_defined_class(constraint.class)
+            || bhc_types::numeric_class_dict_passed(constraint.class.as_str())
+        {
             let substituted_args: Vec<Ty> = constraint
                 .args
                 .iter()

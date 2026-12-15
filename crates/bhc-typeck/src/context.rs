@@ -208,6 +208,12 @@ pub struct TyCtxt {
     /// defaulted: `let h x = x + 1` defaulted to `Int` there left `h`'s Core
     /// binder at `Int -> Int` though it is used at `Integer` (#57).
     pub(crate) local_generalized_vars: rustc_hash::FxHashSet<TyVar>,
+    /// The quantified variables of the unsigned top-level FUNCTION being
+    /// generalized: their class constraints go into its scheme. Skipping
+    /// their defaulting but dropping the constraint (#187) gave `k x y = 1`
+    /// the scheme `a -> b -> c`, with no dictionary for `Num c`, so `k () ()
+    /// + 0.5` printed `0.5` and `k () () :: Integer` crashed.
+    function_generalized_vars: rustc_hash::FxHashSet<TyVar>,
     /// See [`crate::TypedModule::sig_var_origins`].
     pub(crate) sig_var_origins: rustc_hash::FxHashMap<u32, u32>,
     /// The type variables of the signature being checked (their ids under
@@ -432,6 +438,7 @@ impl TyCtxt {
             env: TypeEnv::new(),
             generalizing: Vec::new(),
             local_generalized_vars: rustc_hash::FxHashSet::default(),
+            function_generalized_vars: rustc_hash::FxHashSet::default(),
             sig_var_origins: rustc_hash::FxHashMap::default(),
             rigid_vars: rustc_hash::FxHashSet::default(),
             diag: DiagnosticHandler::new(),
@@ -1127,6 +1134,14 @@ impl TyCtxt {
                     }
                 }
                 if let Ty::Var(ref v) = args[0] {
+                    if self.function_generalized_vars.contains(v) {
+                        unsolved.push(Constraint::new_multi(
+                            constraint.class,
+                            args,
+                            constraint.span,
+                        ));
+                        continue;
+                    }
                     if self.local_generalized_vars.contains(v) {
                         continue;
                     }
@@ -1552,8 +1567,15 @@ impl TyCtxt {
                     ("Enum", "Int8") | ("Enum", "Int16") | ("Enum", "Int32") | ("Enum", "Int64") |
                     ("Bounded", "Word") | ("Bounded", "Word8") | ("Bounded", "Word16") | ("Bounded", "Word32") | ("Bounded", "Word64") |
                     ("Bounded", "Int8") | ("Bounded", "Int16") | ("Bounded", "Int32") | ("Bounded", "Int64") |
+                    // Real instances, as in base. A use site asks for them
+                    // (`half (7 :: Int)` under `Integral a =>` asks for
+                    // `Integral Int`, and `Real` through it) since the
+                    // dictionary-passed numeric classes are wanted there.
+                    ("Real", "Int") | ("Real", "Integer") | ("Real", "Float") | ("Real", "Double") |
+                    ("Real", "Word") | ("Real", "Word8") | ("Real", "Word16") | ("Real", "Word32") | ("Real", "Word64") |
+                    ("Real", "Int8") | ("Real", "Int16") | ("Real", "Int32") | ("Real", "Int64") |
                     // Integral instances
-                    ("Integral", "Integer") |
+                    ("Integral", "Int") | ("Integral", "Integer") |
                     ("Integral", "Word") | ("Integral", "Word8") | ("Integral", "Word16") | ("Integral", "Word32") | ("Integral", "Word64") |
                     ("Integral", "Int8") | ("Integral", "Int16") | ("Integral", "Int32") | ("Integral", "Int64")
                 )
@@ -12173,9 +12195,12 @@ impl TyCtxt {
             // then is not quantified and is defaulted.
             let resolved = self.subst.apply_resolved(&inferred_ty);
             let candidates = self.generalize(&resolved).vars;
-            self.local_generalized_vars.extend(candidates);
+            self.local_generalized_vars
+                .extend(candidates.iter().cloned());
+            self.function_generalized_vars = candidates.into_iter().collect();
         }
         let unsolved = self.solve_constraints_partition(constraint_start);
+        self.function_generalized_vars.clear();
         self.rigid_vars = outer_rigid;
         for (sig_id, copy) in &sig_instance {
             for ty in [copy.clone(), self.subst.apply_resolved(copy)] {

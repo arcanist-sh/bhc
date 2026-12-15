@@ -489,6 +489,17 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                             &binding.rhs,
                             Expr::Lam(_, _, lam_span) if *lam_span == binding.span
                         );
+                        // The monomorphism restriction: a binding with no
+                        // arguments is not generalized over a variable a
+                        // dictionary-passed numeric class constrains. `let v =
+                        // k () ()` (`k x y = 1`) was `forall t. t`, its `Num t`
+                        // was dropped, and `print (v * 2)` passed no
+                        // dictionary and printed an address.
+                        if binding.sig.is_none() && !has_arguments {
+                            let mut fixed = Vec::new();
+                            numeric_constrained_vars(ctx, &mut fixed);
+                            scheme.vars.retain(|v| !fixed.iter().any(|a| a.id == v.id));
+                        }
                         if binding.sig.is_none() && has_arguments {
                             abstract_local_num_constraints(
                                 ctx,

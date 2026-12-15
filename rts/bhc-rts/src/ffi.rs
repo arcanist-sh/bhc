@@ -4634,6 +4634,25 @@ pub extern "C" fn bhc_from_exception(exc: *mut u8, type_tag: i64) -> *mut u8 {
 /// Pointer to the allocated SomeException struct.
 #[no_mangle]
 pub extern "C" fn bhc_make_some_exception(type_tag: i64, payload: *mut u8) -> *mut u8 {
+    make_exception(type_tag, payload, ptr::null())
+}
+
+/// [`bhc_make_some_exception`] for a value of a program's own exception type,
+/// with the show descriptor of its type (null when its `Show` cannot be
+/// called from the RTS). `show` of the `SomeException`, `displayException`
+/// and the message of an uncaught one then show the value, as GHC's do; they
+/// printed `<<exception>>`.
+#[no_mangle]
+pub extern "C" fn bhc_make_user_exception(
+    type_tag: i64,
+    payload: *mut u8,
+    desc: *const ShowTypeDesc,
+) -> *mut u8 {
+    make_exception(type_tag, payload, desc)
+}
+
+/// An exception object, registered in [`exception_objects`] with `desc`.
+fn make_exception(type_tag: i64, payload: *mut u8, desc: *const ShowTypeDesc) -> *mut u8 {
     // An exception is laid out as a one-field constructor whose tag is its
     // type tag.
     // SAFETY: the payload is the caller's to vouch for.
@@ -4641,17 +4660,19 @@ pub extern "C" fn bhc_make_some_exception(type_tag: i64, payload: *mut u8) -> *m
     exception_objects()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(exc as usize);
+        .insert(exc as usize, desc as usize);
     exc
 }
 
-/// Every exception object [`bhc_make_some_exception`] built. A heap object is
-/// never freed (the allocator does not collect), so an address in the set
-/// stays an exception object.
-fn exception_objects() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static OBJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+/// Every exception object [`bhc_make_some_exception`] built, with the address
+/// of its value's show descriptor (0 when there is none). A heap object is
+/// never freed (the allocator does not collect), so an address in the map
+/// stays an exception object. A thrown value that is not one of these (a
+/// raw value from `throw`) is not in it, so its layout is never guessed at.
+fn exception_objects() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static OBJECTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
-    OBJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    OBJECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// The exception object to throw for `value` when the thrower's type is not
@@ -4663,7 +4684,7 @@ pub extern "C" fn bhc_exception_from_value(value: *mut u8) -> *mut u8 {
     let known = exception_objects()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&(value as usize));
+        .contains_key(&(value as usize));
     if known {
         value
     } else {
@@ -4760,7 +4781,21 @@ pub extern "C" fn bhc_show_exception(exc: *mut u8) -> *mut u8 {
                     .to_string()
             }
         }
-        _ => "<<exception>>".to_string(),
+        _ => {
+            let desc = exception_objects()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(exc as usize))
+                .copied()
+                .unwrap_or(0) as *const ShowTypeDesc;
+            if desc.is_null() {
+                "<<exception>>".to_string()
+            } else {
+                // SAFETY: `desc` is the descriptor compiled code built for
+                // the type of the value it wrapped in this object.
+                unsafe { show_any(bhc_force(payload), &*desc) }
+            }
+        }
     };
 
     CString::new(msg)

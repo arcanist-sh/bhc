@@ -18516,9 +18516,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         is_object: bool,
         thrown_ty: Option<&Ty>,
     ) -> CodegenResult<PointerValue<'ctx>> {
-        let user_tag = thrown_ty
-            .and_then(user_exception_tag)
-            .or_else(|| user_exception_tag(&expr.ty()));
+        // The type whose tag the exception gets: the thrower's, else the
+        // expression's.
+        let user_ty = thrown_ty
+            .filter(|t| user_exception_tag(t).is_some())
+            .cloned()
+            .or_else(|| Some(expr.ty()).filter(|t| user_exception_tag(t).is_some()));
+        let user_tag = user_ty.as_ref().and_then(user_exception_tag);
         let value = self
             .lower_expr(expr)?
             .ok_or_else(|| CodegenError::Internal("throw: exception has no value".to_string()))?;
@@ -18552,13 +18556,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .ok_or_else(|| CodegenError::Internal("exception from value: void".to_string()))?;
             return self.value_to_ptr(exc);
         }
+        if let (Some(tag), Some(ty)) = (user_tag, user_ty.as_ref()) {
+            let exc = self.make_user_exception(tag, value_ptr, ty)?;
+            return self.value_to_ptr(exc);
+        }
         let make_exc_fn = *self.functions.get(&VarId::new(1000700)).ok_or_else(|| {
             CodegenError::Internal("bhc_make_some_exception not declared".to_string())
         })?;
-        let tag_val = self
-            .llvm_context()
-            .i64_type()
-            .const_int(user_tag.unwrap_or(0), false);
+        let tag_val = self.llvm_context().i64_type().const_int(0, false);
         let some_exc = self
             .builder()
             .build_call(make_exc_fn, &[tag_val.into(), value_ptr.into()], "some_exc")
@@ -19217,6 +19222,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Self::exception_tag_of_ty(ty) != 0
     }
 
+    /// Whether `show` or `print` of `expr` (the builtin being lowered) shows
+    /// an RTS exception object: its argument type says so, or `expr` is an
+    /// application of `toException`, whose result type is often not recorded
+    /// on the application (`print (toException (Bang 5))` printed an address).
+    fn shows_as_exception(&self, expr: &Expr) -> bool {
+        if matches!(&self.current_builtin_ty, Ty::Fun(a, _) if Self::is_exception_object_ty(a)) {
+            return true;
+        }
+        let mut head = Self::peel_expr(expr);
+        while let Expr::App(f, _, _) = head {
+            head = Self::peel_expr(f);
+        }
+        matches!(head, Expr::Var(v, _) if v.name.as_str() == "toException")
+    }
+
     /// Infer the exception type tag from the handler expression's parameter type.
     ///
     /// Returns 0 (catch-all) for most cases, 1 for IOException, 2 for ErrorCall.
@@ -19245,6 +19265,75 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// The exception object for `value` of a program's own exception type
+    /// `ty` (tag `tag`), carrying the show descriptor of `ty` when its `Show`
+    /// can be called from the RTS, so that `show` of the `SomeException` and
+    /// an uncaught exception's message show the value (`Boom`), as GHC does.
+    fn make_user_exception(
+        &mut self,
+        tag: u64,
+        value: PointerValue<'ctx>,
+        ty: &Ty,
+    ) -> CodegenResult<BasicValueEnum<'ctx>> {
+        let ptr_type = self.type_mapper().ptr_type();
+        let desc = self
+            .exception_show_desc(ty)
+            .unwrap_or_else(|| ptr_type.const_null());
+        let i64_type = self.type_mapper().i64_type();
+        let make = self
+            .module
+            .llvm_module()
+            .get_function("bhc_make_user_exception")
+            .unwrap_or_else(|| {
+                self.module.llvm_module().add_function(
+                    "bhc_make_user_exception",
+                    ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false),
+                    None,
+                )
+            });
+        let tag_val = i64_type.const_int(tag, false);
+        self.builder()
+            .build_call(
+                make,
+                &[tag_val.into(), value.into(), desc.into()],
+                "user_exc",
+            )
+            .map_err(|e| CodegenError::Internal(format!("user exception: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("user exception: returned void".to_string()))
+    }
+
+    /// The show descriptor of a program's own exception type `ty`, when it
+    /// has a `Show` function the RTS can call: a closed type whose show takes
+    /// no dictionaries. `None` otherwise (the exception then shows as
+    /// `<<exception>>`, as before).
+    fn exception_show_desc(&mut self, ty: &Ty) -> Option<PointerValue<'ctx>> {
+        if !ty.free_vars().is_empty() {
+            return None;
+        }
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f;
+        }
+        let Ty::Con(con) = head else {
+            return None;
+        };
+        let (table, params) = if matches!(ty, Ty::App(..)) {
+            (&self.derived_showt_fns, 3)
+        } else {
+            (&self.derived_show_fns, 2)
+        };
+        let callable = table
+            .get(con.name.as_str())
+            .and_then(|id| self.functions.get(id))
+            .is_some_and(|f| f.count_params() == params);
+        if !callable {
+            return None;
+        }
+        self.try_build_adt_show_desc(&Self::ty_only_expr(ty.clone()))
+    }
+
     /// Lower `toException` - wrap a value in SomeException (tag 0).
     fn lower_builtin_to_exception(
         &mut self,
@@ -19266,9 +19355,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             Ty::Fun(a, _) => a.as_ref().clone(),
             _ => val_expr.ty(),
         };
-        let user_tag =
-            user_exception_tag(&thrown_ty).or_else(|| user_exception_tag(&val_expr.ty()));
-        let tag_val = i64_type.const_int(user_tag.unwrap_or(0), false);
+        let user_ty = Some(thrown_ty)
+            .filter(|t| user_exception_tag(t).is_some())
+            .or_else(|| Some(val_expr.ty()).filter(|t| user_exception_tag(t).is_some()));
+        if let Some(ty) = user_ty {
+            let tag = user_exception_tag(&ty).unwrap_or(0);
+            return self.make_user_exception(tag, val_ptr, &ty).map(Some);
+        }
+        let tag_val = i64_type.const_int(0, false);
 
         let result = self
             .builder()
@@ -20369,7 +20463,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         val_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        if matches!(&self.current_builtin_ty, Ty::Fun(a, _) if Self::is_exception_object_ty(a)) {
+        if self.shows_as_exception(val_expr) {
             let display = Var {
                 name: Symbol::intern("displayException"),
                 id: VarId::new(usize::MAX - 43),
@@ -34102,7 +34196,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     fn lower_builtin_show(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        if matches!(&self.current_builtin_ty, Ty::Fun(a, _) if Self::is_exception_object_ty(a)) {
+        if self.shows_as_exception(expr) {
             return self.lower_builtin_display_exception(expr);
         }
         // The type checker's resolved argument type, when hir-to-core recorded

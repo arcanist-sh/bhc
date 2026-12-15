@@ -27,7 +27,7 @@ utf8 = mkUTF8 ErrorOnCodingFailure
 mkUTF8 :: CodingFailureMode -> TextEncoding
 mkUTF8 cfm =
   TextEncoding
-    { textEncodingName = "UTF-8" ++ codingFailureModeSuffix cfm
+    { textEncodingName = "UTF-8"
     , mkTextDecoder = return (codec utf8Decode (recoverDecode cfm))
     , mkTextEncoder = return (codec utf8Encode (recoverEncode cfm))
     }
@@ -38,7 +38,7 @@ utf8_bom = mkUTF8_bom ErrorOnCodingFailure
 
 -- | 'utf8_bom' with the given failure mode.
 mkUTF8_bom :: CodingFailureMode -> TextEncoding
-mkUTF8_bom cfm = (mkUTF8 cfm) {textEncodingName = "UTF-8BOM" ++ codingFailureModeSuffix cfm}
+mkUTF8_bom cfm = (mkUTF8 cfm) {textEncodingName = "UTF-8BOM"}
 
 codec :: CodeBuffer from to -> (Buffer from -> Buffer to -> IO (Buffer from, Buffer to)) -> BufferCodec from to ()
 codec step rec =

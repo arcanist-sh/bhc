@@ -6,6 +6,8 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.35] - 2026-12-15
+
 ### Added
 
 - `Real` and `Integral` dictionaries are passed, as in GHC
@@ -2349,7 +2351,8 @@ extension can be enabled without crashing.
 Earlier releases are recorded as git tags; see the
 [releases page](https://github.com/arcanist-sh/bhc/releases).
 
-[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.34...HEAD
+[Unreleased]: https://github.com/arcanist-sh/bhc/compare/v0.2.35...HEAD
+[0.2.35]: https://github.com/arcanist-sh/bhc/compare/v0.2.34...v0.2.35
 [0.2.34]: https://github.com/arcanist-sh/bhc/compare/v0.2.33...v0.2.34
 [0.2.33]: https://github.com/arcanist-sh/bhc/compare/v0.2.32...v0.2.33
 [0.2.32]: https://github.com/arcanist-sh/bhc/compare/v0.2.31...v0.2.32

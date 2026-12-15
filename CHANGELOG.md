@@ -6,6 +6,33 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A call at a fixed-width type inside a function used at `Integer`
+  (`pairM (10 :: Word64)` in `drawn :: (Integral a, Monad m) => a -> m a`)
+  returned garbage: specializing the function at `Integer` retyped the
+  `Num Word64` dictionary's operations to the call's type, and its `+` ran
+  as `Integer`'s on machine words.
+- `Natural` literals were bare machine words: `print (5 :: Natural)`
+  crashed. They go through `Natural`'s `fromInteger`, and `Natural` has
+  base's `Real`, `Enum` and `Integral` instances (`div`, `quotRem`,
+  `toInteger`, `[3 .. 6]`, `succ`).
+- A hand-written `Enum` instance was never called: `succ (N 9)`,
+  `fromEnum (N 41)` and `[N 3 .. N 5]` ran the builtins on the constructor
+  and crashed. Its methods are used at its type, and `succ`/`pred` it leaves
+  out are `toEnum (fromEnum x ± 1)`.
+- `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
+  instance (`fromIntegral (5 :: Int) :: Natural`) returned the machine
+  number unconverted; they call the instance's `fromInteger`/`fromRational`.
+- An instance method written as a use of a function with a `Num` constraint
+  (random's `uniformRM = unsignedBitmaskWithRejectionRM` at `Word64`) was
+  rejected in 0.2.35 with `No instance for … Int`: the constraint's
+  variable was defaulted to `Int` before the method was matched with the
+  class's type. It is now matched first.
+- `print` of a `Float` returned by a polymorphic function (`print (idP
+  0.25)`, `print (twice 1.25)` with `twice :: Num a => a -> a`) printed the
+  bits of a `Double` as an integer.
+
 ## [0.2.35] - 2026-12-15
 
 ### Added

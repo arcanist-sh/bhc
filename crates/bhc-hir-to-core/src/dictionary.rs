@@ -760,6 +760,11 @@ pub struct DictContext<'a> {
     /// `PandocMonad`, which HAS Monad as a superclass. Without this the slot
     /// stayed a null placeholder and `runPT` read a field off it.
     scope_super_dicts: Vec<(Symbol, Vec<Ty>, Var, Vec<usize>)>,
+    /// The module's type synonyms, expanded in a requested constraint's
+    /// arguments: `MonadState StdGen (State StdGen)`, an instance context at
+    /// a type the checker left as written, matched no `StateT` instance, and
+    /// random's `StatefulGen (StateGenM g) m` dictionary got a null slot.
+    aliases: Option<&'a FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>>,
 }
 
 impl<'a> DictContext<'a> {
@@ -776,7 +781,19 @@ impl<'a> DictContext<'a> {
             depth: 0,
             scope_dicts: Vec::new(),
             scope_super_dicts: Vec::new(),
+            aliases: None,
         }
+    }
+
+    /// Expand the module's type synonyms in requested constraints (see
+    /// `aliases`).
+    #[must_use]
+    pub fn with_aliases(
+        mut self,
+        aliases: &'a FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
+    ) -> Self {
+        self.aliases = Some(aliases);
+        self
     }
 
     /// Create a new dictionary context with a variable map for name resolution.
@@ -792,6 +809,7 @@ impl<'a> DictContext<'a> {
             depth: 0,
             scope_dicts: Vec::new(),
             scope_super_dicts: Vec::new(),
+            aliases: None,
         }
     }
 
@@ -986,6 +1004,26 @@ impl<'a> DictContext<'a> {
     /// 2. Apply the substitution to get the superclass constraint `Eq Int`
     /// 3. Recursively construct the `Eq Int` dictionary
     pub fn get_dictionary(&mut self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
+        if let Some(aliases) = self.aliases.filter(|a| !a.is_empty()) {
+            let expanded: Vec<Ty> = constraint
+                .args
+                .iter()
+                .map(|t| crate::context::expand_aliases_in(aliases, t, 0, false))
+                .collect();
+            if expanded != constraint.args {
+                let mut constraint = constraint.clone();
+                constraint.args = expanded;
+                return self.get_dictionary_expanded(&constraint, span);
+            }
+        }
+        self.get_dictionary_expanded(constraint, span)
+    }
+
+    fn get_dictionary_expanded(
+        &mut self,
+        constraint: &Constraint,
+        span: Span,
+    ) -> Option<core::Expr> {
         // Need at least one type argument
         if constraint.args.is_empty() {
             return None;
@@ -1618,13 +1656,21 @@ impl<'a> DictContext<'a> {
             .any(|m| !instance.methods.contains_key(m) && class.defaults.contains_key(m));
 
         if needs_defaults {
-            // Phase 1: Build partial dict with null placeholders for defaults.
-            // These slots are never accessed at runtime because the final dict
-            // replaces them with applied default methods. Using an int literal 0
-            // (null pointer) avoids the codegen issue where `error` (noreturn)
-            // would terminate the basic block during tuple construction.
-            // If a default method calls another default, this will segfault —
-            // a known limitation of E.41.
+            // Built in rounds. Round 0 holds the instance's own methods, with
+            // null placeholders for the defaulted ones (an int literal 0: an
+            // `error` there would end the basic block mid-tuple). Each later
+            // round applies the defaults to the round before, so a default
+            // that calls another default (random's `randomRs` default calls
+            // `randomR`, itself defaulted for `Random Int`) finds it filled in
+            // rather than null, for chains up to `MAX_DEFAULT_ROUNDS` long.
+            // Plain non-recursive lets, which every backend lowers.
+            const MAX_DEFAULT_ROUNDS: usize = 4;
+            let defaulted = class
+                .methods
+                .iter()
+                .filter(|m| !instance.methods.contains_key(m) && class.defaults.contains_key(m))
+                .count();
+            let rounds = defaulted.clamp(1, MAX_DEFAULT_ROUNDS);
             let mut partial_fields = super_fields.clone();
             for method_name in &class.methods {
                 if let Some(&method_def_id) = instance.methods.get(method_name) {
@@ -1645,93 +1691,108 @@ impl<'a> DictContext<'a> {
                 }
             }
 
-            let partial_dict_var = self.fresh_var("$partial_dict", Ty::Error, span);
+            let mut partial_dict_var = self.fresh_var("$partial_dict", Ty::Error, span);
             self.dict_bindings.push(Bind::NonRec(
                 partial_dict_var.clone(),
                 Box::new(make_dict(partial_fields, span)),
             ));
 
-            // Phase 2: Build final dict with applied defaults
-            let mut final_fields = super_fields;
-            for method_name in &class.methods {
-                if let Some(&method_def_id) = instance.methods.get(method_name) {
-                    let method_ref = Self::at_instance_ty(
-                        self.method_reference(method_def_id, span),
-                        class,
-                        instance,
-                        *method_name,
-                        subst,
-                    );
-                    final_fields.push(apply_constraint_dicts(method_ref, &constraint_dicts, span));
-                } else if let Some(&default_def_id) = class.defaults.get(method_name) {
-                    // Apply the default function to the partial dict.
-                    // Default is `\$dClass -> body`, so `default partial_dict`
-                    // produces the method implementation.
-                    let default_ref = Self::at_instance_ty(
-                        self.method_reference(default_def_id, span),
-                        class,
-                        instance,
-                        *method_name,
-                        subst,
-                    );
-                    let mut applied = core::Expr::App(
-                        Box::new(default_ref),
-                        Box::new(core::Expr::Var(partial_dict_var.clone(), span)),
-                        span,
-                    );
-                    // A default signature's own constraints, at this
-                    // instance's type.
-                    let extra = self
-                        .registry
-                        .default_constraints
-                        .get(&(class.name, *method_name))
-                        .cloned()
-                        .unwrap_or_default();
-                    for c in extra {
-                        let args: Vec<Ty> = c
-                            .args
-                            .iter()
-                            .map(|a| {
-                                let at_instance = self.at_instance_args(class.name, instance, a);
-                                reduce_generic_rep(self.registry, &subst.apply(&at_instance))
-                            })
-                            .collect();
-                        // Unresolvable: the default is applied without it,
-                        // as before default signatures were kept.
-                        let Some(dict) =
-                            self.get_dictionary(&Constraint::new_multi(c.class, args, span), span)
-                        else {
-                            continue;
-                        };
-                        applied = core::Expr::App(Box::new(applied), Box::new(dict), span);
+            for round in 1..=rounds {
+                let is_final = round == rounds;
+                let mut final_fields = super_fields.clone();
+                for method_name in &class.methods {
+                    if let Some(&method_def_id) = instance.methods.get(method_name) {
+                        let method_ref = Self::at_instance_ty(
+                            self.method_reference(method_def_id, span),
+                            class,
+                            instance,
+                            *method_name,
+                            subst,
+                        );
+                        final_fields.push(apply_constraint_dicts(
+                            method_ref,
+                            &constraint_dicts,
+                            span,
+                        ));
+                    } else if let Some(&default_def_id) = class.defaults.get(method_name) {
+                        // Default is `\$dClass -> body`, so `default dict`
+                        // produces the method implementation.
+                        let default_ref = Self::at_instance_ty(
+                            self.method_reference(default_def_id, span),
+                            class,
+                            instance,
+                            *method_name,
+                            subst,
+                        );
+                        let mut applied = core::Expr::App(
+                            Box::new(default_ref),
+                            Box::new(core::Expr::Var(partial_dict_var.clone(), span)),
+                            span,
+                        );
+                        // A default signature's own constraints, at this
+                        // instance's type.
+                        let extra = self
+                            .registry
+                            .default_constraints
+                            .get(&(class.name, *method_name))
+                            .cloned()
+                            .unwrap_or_default();
+                        for c in extra {
+                            let args: Vec<Ty> = c
+                                .args
+                                .iter()
+                                .map(|a| {
+                                    let at_instance =
+                                        self.at_instance_args(class.name, instance, a);
+                                    reduce_generic_rep(self.registry, &subst.apply(&at_instance))
+                                })
+                                .collect();
+                            // Unresolvable: the default is applied without it,
+                            // as before default signatures were kept.
+                            let Some(dict) = self
+                                .get_dictionary(&Constraint::new_multi(c.class, args, span), span)
+                            else {
+                                continue;
+                            };
+                            applied = core::Expr::App(Box::new(applied), Box::new(dict), span);
+                        }
+                        final_fields.push(applied);
+                    } else if !is_final {
+                        final_fields.push(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+                    } else {
+                        let error_msg = format!(
+                            "No implementation for method '{}' in instance {} {}",
+                            method_name.as_str(),
+                            instance.class.as_str(),
+                            instance
+                                .instance_types
+                                .iter()
+                                .map(|t| format!("{t:?}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                        final_fields.push(missing_method_field(
+                            self,
+                            class.name,
+                            &final_fields[..class.superclasses.len()],
+                            &instance.methods,
+                            &constraint_dicts,
+                            *method_name,
+                            &error_msg,
+                            span,
+                        ));
                     }
-                    final_fields.push(applied);
-                } else {
-                    let error_msg = format!(
-                        "No implementation for method '{}' in instance {} {}",
-                        method_name.as_str(),
-                        instance.class.as_str(),
-                        instance
-                            .instance_types
-                            .iter()
-                            .map(|t| format!("{t:?}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
-                    final_fields.push(missing_method_field(
-                        self,
-                        class.name,
-                        &final_fields[..class.superclasses.len()],
-                        &instance.methods,
-                        &constraint_dicts,
-                        *method_name,
-                        &error_msg,
-                        span,
-                    ));
                 }
+                if is_final {
+                    return Some(make_dict(final_fields, span));
+                }
+                partial_dict_var = self.fresh_var("$partial_dict", Ty::Error, span);
+                self.dict_bindings.push(Bind::NonRec(
+                    partial_dict_var.clone(),
+                    Box::new(make_dict(final_fields, span)),
+                ));
             }
-
-            Some(make_dict(final_fields, span))
+            unreachable!("the final round returns")
         } else {
             // No defaults needed — straightforward dictionary construction
             let mut fields = super_fields;
@@ -2719,6 +2780,10 @@ pub(crate) fn builtin_num_dict(
         Symbol::intern("Integer"),
         bhc_types::Kind::Star,
     ));
+    // No source span: the operator is typed here, at `t`. With the call's
+    // span, numeric specialization gave it the checker's type of the call
+    // (`IO (Word64, Int)` for `pairM (10 :: Word64)` in a copy at
+    // `Integer`), and the `+` ran as `Integer`'s on machine words.
     let op = |name: &str, ty: Ty| {
         core::Expr::Var(
             Var {
@@ -2727,7 +2792,7 @@ pub(crate) fn builtin_num_dict(
                 ty,
                 checked_ty: Ty::Error,
             },
-            span,
+            Span::default(),
         )
     };
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
@@ -2819,6 +2884,10 @@ pub(crate) fn builtin_fractional_dict(
         Symbol::intern("Rational"),
         bhc_types::Kind::Star,
     ));
+    // No source span: the operator is typed here, at `t`. With the call's
+    // span, numeric specialization gave it the checker's type of the call
+    // (`IO (Word64, Int)` for `pairM (10 :: Word64)` in a copy at
+    // `Integer`), and the `+` ran as `Integer`'s on machine words.
     let op = |name: &str, ty: Ty| {
         core::Expr::Var(
             Var {
@@ -2827,7 +2896,7 @@ pub(crate) fn builtin_fractional_dict(
                 ty,
                 checked_ty: Ty::Error,
             },
-            span,
+            Span::default(),
         )
     };
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
@@ -2929,6 +2998,7 @@ fn builtin_typed_op(
     let params: Vec<(Var, Var)> = (0..arity)
         .map(|_| (fresh("$int_x", Ty::Error), fresh("$int_v", t.clone())))
         .collect();
+    // No source span, as in `builtin_num_dict`: typed here.
     let op = core::Expr::Var(
         Var {
             name: Symbol::intern(name),
@@ -2936,7 +3006,7 @@ fn builtin_typed_op(
             ty,
             checked_ty: Ty::Error,
         },
-        span,
+        Span::default(),
     );
     let mut body = params
         .iter()

@@ -50,3 +50,31 @@ instance Num Natural where
   abs n = n
   signum n = naturalFromInteger (signum (naturalToInteger n))
   fromInteger = naturalFromInteger
+
+instance Real Natural where
+  toRational n = toRational (naturalToInteger n)
+
+-- | Enumeration through 'Integer'. A descending 'enumFromThen' stops at
+-- zero, as in GHC.
+instance Enum Natural where
+  succ n = n + 1
+  pred n = n - 1
+  toEnum i = naturalFromInteger (toInteger i)
+  fromEnum n = fromInteger (naturalToInteger n)
+  enumFrom a = map naturalFromInteger [naturalToInteger a ..]
+  enumFromTo a b = map naturalFromInteger [naturalToInteger a .. naturalToInteger b]
+  enumFromThen a b
+    | b >= a = map naturalFromInteger [naturalToInteger a, naturalToInteger b ..]
+    | otherwise = enumFromThenTo a b 0
+  enumFromThenTo a b c =
+    map naturalFromInteger [naturalToInteger a, naturalToInteger b .. naturalToInteger c]
+
+-- | Division through 'Integer'; by zero it is 'Integer''s error.
+instance Integral Natural where
+  toInteger = naturalToInteger
+  quot a b = naturalFromInteger (quot (naturalToInteger a) (naturalToInteger b))
+  rem a b = naturalFromInteger (rem (naturalToInteger a) (naturalToInteger b))
+  div a b = naturalFromInteger (div (naturalToInteger a) (naturalToInteger b))
+  mod a b = naturalFromInteger (mod (naturalToInteger a) (naturalToInteger b))
+  quotRem a b = (quot a b, rem a b)
+  divMod a b = (div a b, mod a b)

@@ -4790,6 +4790,61 @@ fn test_tier3_local_literal_patterns_native() {
     run_native_test("tier3_io/local_literal_patterns", Profile::Default);
 }
 
+/// A `Float` through polymorphic functions, containers and class methods
+/// prints as a `Float`, not as the bits of a `Double`.
+#[test]
+fn test_tier3_float_through_polymorphism_native() {
+    run_native_test("tier3_io/float_through_polymorphism", Profile::Default);
+}
+
+/// An instance method written as a use of a function with a `Num`
+/// constraint (`inRange = ranged`, as random's `uniformRM =
+/// unsignedBitmaskWithRejectionRM`) has that variable at the instance's
+/// type: it was defaulted to `Int` and the instance rejected.
+#[test]
+fn test_tier3_instance_method_num_use_native() {
+    run_native_test("tier3_io/instance_method_num_use", Profile::Default);
+}
+
+/// A hand-written `Enum` instance's methods are used at its type: `succ (N
+/// 9)` and `[N 3 .. N 5]` ran the builtins on the constructor and crashed.
+#[test]
+fn test_tier2_user_enum_instance_native() {
+    run_native_test("tier2_functions/user_enum_instance", Profile::Default);
+}
+
+/// A call at `Word64` inside a function specialized at `Integer` passes a
+/// `Num Word64` dictionary whose operations stay `Word64`'s: specialization
+/// retyped them to the call's type and `+` ran as `Integer`'s.
+#[test]
+fn test_tier2_fixed_width_call_in_integral_copy_native() {
+    run_native_test(
+        "tier2_functions/fixed_width_call_in_integral_copy",
+        Profile::Default,
+    );
+}
+
+/// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
+/// instance call its `fromInteger`/`fromRational`.
+#[test]
+fn test_tier2_conversion_to_user_numeric_native() {
+    run_native_test(
+        "tier2_functions/conversion_to_user_numeric",
+        Profile::Default,
+    );
+}
+
+/// Closure IO model only (the eager model does not load `GHC.Num.Natural`):
+/// `Natural` literals, arithmetic and its `Real`/`Enum`/`Integral`
+/// instances. `print (5 :: Natural)` crashed.
+#[test]
+fn test_tier3_natural_instances_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/natural_instances", Profile::Default);
+}
+
 /// `(^)` at types the program gives its own `Num` instance (repeated
 /// squaring over the instance's `*`), `Num`'s class default for `(-)`,
 /// `fromInteger` at each builtin number, and `(^)` at `Double`/`Float`

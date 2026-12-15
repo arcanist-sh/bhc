@@ -2732,10 +2732,27 @@ impl LowerContext {
         else {
             return false;
         };
+        // An instance method's dictionaries are registered untyped (see
+        // `lower_instance_method_with_constraints`); the constraint they were
+        // made for still says what they are about. random's `instance
+        // UniformRange Double` takes `StatefulGen g m` from the method's own
+        // signature, and its `pure $! …` was the builtin, returning a raw
+        // Double where a `StateGenM` action belonged.
+        let from_context = || {
+            let mut of_class = self
+                .current_instance_context
+                .iter()
+                .filter(|c| c.class == holder);
+            match (of_class.next(), of_class.next()) {
+                (Some(c), None) => c.args.get(param).cloned(),
+                _ => None,
+            }
+        };
         let Some(constrained) = self
             .lookup_dict_args(holder)
             .and_then(|a| a.get(param))
             .cloned()
+            .or_else(from_context)
         else {
             return false;
         };
@@ -2771,6 +2788,7 @@ impl LowerContext {
             return false;
         };
         let sig_monad = head(result_of(sig));
+
         matches!(
             (head(&constrained), sig_monad),
             (Ty::Var(a), Ty::Var(b)) if a.id == b.id
@@ -3749,7 +3767,8 @@ impl LowerContext {
         // build the instance dictionary; fall through on failure.
         if !constraint.args.is_empty() && constraint.args.iter().all(|ty| !has_type_variables(ty)) {
             let mut dict_ctx =
-                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
             dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
             dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
             if let Some(dict_expr) = dict_ctx.get_dictionary(constraint, span) {
@@ -3805,7 +3824,8 @@ impl LowerContext {
                     Constraint::new(constraint.class, Ty::Con(tc.clone()), constraint.span);
                 if head_constraint.args != constraint.args {
                     let mut dict_ctx =
-                        DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+                        DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                            .with_aliases(&self.type_aliases);
                     dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
                     dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
                     // Resolution matches on the bare head, which throws away
@@ -3857,7 +3877,8 @@ impl LowerContext {
             && !bare_var_undetermined
         {
             let mut dict_ctx =
-                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
             dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
             dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
             if let Some(dict_expr) = dict_ctx.get_dictionary(constraint, span) {
@@ -3941,7 +3962,8 @@ impl LowerContext {
         if !constraint.args.is_empty() && constraint.args.iter().all(|ty| !has_type_variables(ty)) {
             // Create a DictContext with var_map so method_reference uses correct names
             let mut dict_ctx =
-                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
             dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
             dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
             let dict_expr = dict_ctx.get_dictionary(constraint, span)?;
@@ -3982,7 +4004,8 @@ impl LowerContext {
             && partially_concrete
         {
             let mut dict_ctx =
-                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
             dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
             dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
             if let Some(dict_expr) = dict_ctx.get_dictionary(constraint, span) {
@@ -4027,7 +4050,8 @@ impl LowerContext {
 
         // Construct the dictionary with var_map for correct method names
         let mut dict_ctx =
-            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                .with_aliases(&self.type_aliases);
         dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
         dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
         let dict_expr = dict_ctx.get_dictionary(&constraint, span)?;
@@ -4093,7 +4117,8 @@ impl LowerContext {
             return Some(result);
         }
         let mut dict_ctx =
-            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                .with_aliases(&self.type_aliases);
         dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
         dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
         // A slot no dictionary can fill (`Bits Int`: a builtin class bhc
@@ -4130,7 +4155,8 @@ impl LowerContext {
         let constraint = Constraint::new_multi(class_name, expanded, span);
 
         let mut dict_ctx =
-            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                .with_aliases(&self.type_aliases);
         dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
         dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
         let dict_expr = dict_ctx.get_dictionary(&constraint, span)?;
@@ -4983,6 +5009,23 @@ impl LowerContext {
         newtype_def: &bhc_hir::NewtypeDef,
         clause: &bhc_hir::DerivingClause,
     ) -> Option<DerivedInstance> {
+        let field = match &newtype_def.con.fields {
+            bhc_hir::ConFields::Positional(tys) => tys.first()?.clone(),
+            bhc_hir::ConFields::Named(fields) => fields.first()?.ty.clone(),
+        };
+        // A parameterless newtype deriving a user class (`newtype StdGen =
+        // StdGen SMGen deriving (RandomGen)` in random): the instance is the
+        // field type's, in either IO model (a user class is always
+        // dictionary-passed). It was derived empty, and every method raised
+        // "No implementation for method".
+        if newtype_def.params.is_empty()
+            && self.is_user_class(clause.class)
+            && !has_type_variables(&field)
+            && !clause.args.iter().any(has_type_variables)
+        {
+            let field = self.expand_type_aliases(&field);
+            return self.derive_instance_from_target(deriv_ctx, newtype_def, clause, field, &[]);
+        }
         if !bhc_types::io_closure_mode()
             || matches!(
                 clause.class.as_str(),
@@ -5000,10 +5043,6 @@ impl LowerContext {
         {
             return None;
         }
-        let field = match &newtype_def.con.fields {
-            bhc_hir::ConFields::Positional(tys) => tys.first()?.clone(),
-            bhc_hir::ConFields::Named(fields) => fields.first()?.ty.clone(),
-        };
         // A parameterless newtype over a builtin number (`newtype CBool =
         // CBool Word8 deriving Num`) with dictionary-passed `Num`: the
         // instance is the wrapped number's, or its dictionary was built from
@@ -5222,10 +5261,26 @@ impl LowerContext {
             let Some(sig) = &d.sig else {
                 continue;
             };
+            // Those the method's own signature carries as well (`RandomGen g`
+            // in random's `default randomR :: (RandomGen g, UniformRange a)
+            // => …`) are the method-level dictionaries a call passes; taken
+            // twice, the instance's dictionary put `UniformRange`'s where
+            // `RandomGen`'s goes and `randomR` returned an address.
+            let method_own: Vec<&Constraint> = class_def
+                .methods
+                .iter()
+                .find(|m| m.name == d.name)
+                .map(|m| m.ty.constraints.iter().collect())
+                .unwrap_or_default();
             let own: Vec<Constraint> = sig
                 .constraints
                 .iter()
                 .filter(|c| c.class != class_def.name)
+                .filter(|c| {
+                    !method_own
+                        .iter()
+                        .any(|m| m.class == c.class && m.args == c.args)
+                })
                 .cloned()
                 .collect();
             if !own.is_empty() {
@@ -6710,7 +6765,8 @@ impl LowerContext {
             span,
         );
         let mut dict_ctx =
-            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone());
+            DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                .with_aliases(&self.type_aliases);
         dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
         dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
         let mut dict = dict_ctx.get_dictionary(&constraint, span)?;
@@ -8394,8 +8450,8 @@ impl LowerContext {
             .collect();
 
         // A default signature's own constraints (`(Generic a, GDefault
-        // (Rep a)) =>`), after the method's: dictionary construction applies
-        // them in this order (`default_constraints`).
+        // (Rep a)) =>`), taken before the method's: dictionary construction
+        // applies them (`default_constraints`), a call passes the method's.
         let signature_level: Vec<(Constraint, Var)> = self
             .class_registry
             .default_constraints
@@ -8428,11 +8484,13 @@ impl LowerContext {
         // Pop the dictionary scope
         self.pop_dict_scope();
 
-        // Wrap body in dictionary lambdas: class dictionary outermost.
-        for (_, var) in signature_level.into_iter().rev() {
+        // Wrap body in dictionary lambdas: class dictionary outermost, then
+        // the default signature's (the instance's dictionary applies them
+        // when it is built), then the method's own (passed at each call).
+        for (_, var) in method_level.into_iter().rev() {
             body = core::Expr::Lam(var, Box::new(body), default_def.span);
         }
-        for (_, var) in method_level.into_iter().rev() {
+        for (_, var) in signature_level.into_iter().rev() {
             body = core::Expr::Lam(var, Box::new(body), default_def.span);
         }
         body = core::Expr::Lam(dict_var, Box::new(body), default_def.span);
@@ -9218,7 +9276,7 @@ const APPROXIMATED_TYPES: &[&str] = &[
     "Token",
 ];
 
-fn expand_aliases_in(
+pub(crate) fn expand_aliases_in(
     aliases: &FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Ty)>,
     ty: &Ty,
     depth: u32,

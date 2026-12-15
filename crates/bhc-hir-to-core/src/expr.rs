@@ -2009,29 +2009,35 @@ fn bound_at_type(ty: &Ty, is_max: bool, span: Span) -> Option<core::Expr> {
                 }),
         );
     }
+    // A type variable (`maxBound :: w` under `Bounded w`): the bound stays,
+    // typed by its occurrence, so that a copy of the binding at a concrete
+    // type (`numeric_specialize`) can make it the literal. Untyped, every
+    // copy answered `Int`'s bound.
+    if let Ty::Var(_) = ty {
+        let name = if is_max { "maxBound" } else { "minBound" };
+        return Some(core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty: ty.clone(),
+                checked_ty: Ty::Error,
+            },
+            span,
+        ));
+    }
     let Ty::Con(c) = ty else {
         return None;
     };
-    let lit = match c.name.as_str() {
-        "Int" | "Int64" => Literal::Int(if is_max { i64::MAX } else { i64::MIN }),
-        "Int32" => Literal::Int(i64::from(if is_max { i32::MAX } else { i32::MIN })),
-        "Int16" => Literal::Int(i64::from(if is_max { i16::MAX } else { i16::MIN })),
-        "Int8" => Literal::Int(i64::from(if is_max { i8::MAX } else { i8::MIN })),
-        // `Word`/`Word64`'s maximum is the all-ones word, which codegen
-        // shows, orders and converts unsigned.
-        "Word" | "Word64" => Literal::Int(if is_max { -1 } else { 0 }),
-        "Word32" => Literal::Int(if is_max { i64::from(u32::MAX) } else { 0 }),
-        "Word16" => Literal::Int(if is_max { i64::from(u16::MAX) } else { 0 }),
-        "Word8" => Literal::Int(if is_max { i64::from(u8::MAX) } else { 0 }),
-        "Char" => Literal::Char(if is_max { char::MAX } else { '\0' }),
-        _ => return None,
-    };
+    let lit = bhc_core::numeric_specialize::builtin_bound(c.name.as_str(), is_max)?;
     Some(core::Expr::Lit(lit, ty.clone(), span))
 }
 
 /// Whether `ty` is one of the numeric types code generation implements
 /// itself (the class registry lists their instances too, but their arithmetic
 /// is the builtins'), so a literal or `+` there is left to the backend.
+/// `Natural` is not one: base defines it as data (`NS`/`NB`) with a `Num`
+/// instance, and a literal left to the backend was a bare machine word
+/// (`print (5 :: Natural)` crashed).
 fn is_builtin_numeric_type(ty: &Ty) -> bool {
     let head = match ty {
         Ty::App(f, _) => f.as_ref(),
@@ -2054,7 +2060,6 @@ fn is_builtin_numeric_type(ty: &Ty) -> bool {
                 | "Int16"
                 | "Int32"
                 | "Int64"
-                | "Natural"
                 | "Rational"
                 | "Ratio"
                 | "CInt"
@@ -2123,6 +2128,11 @@ fn foldl_from(op: core::Expr, from_integer: core::Expr, unit: i128, span: Span) 
 ///
 /// `x - y` with no `-` in the instance is `x + negate y`, and `negate x` with
 /// no `negate` is `fromInteger 0 - x`, the class defaults.
+///
+/// `Enum` likewise: a hand-written instance's methods were never called, so
+/// `succ (N 9)` and `[N 3 .. N 5]` for `data N = N Integer` (and base's
+/// `Natural`) ran the builtins on the constructor and crashed. `succ`/`pred`
+/// an instance leaves out are `toEnum (fromEnum x ± 1)`.
 fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<core::Expr> {
     if ctx.is_local_value_def(def_ref.def_id) {
         return None;
@@ -2137,6 +2147,8 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
         "/" | "recip" | "fromRational" => "Fractional",
         "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" | "toInteger" => "Integral",
         "toRational" => "Real",
+        "succ" | "pred" | "toEnum" | "fromEnum" | "enumFrom" | "enumFromThen" | "enumFromTo"
+        | "enumFromThenTo" => "Enum",
         "fromIntegral" | "realToFrac" => {
             return lower_conversion_from_user_type(ctx, bare, def_ref.span)
         }
@@ -2152,7 +2164,9 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
     // application's span, and so its result's type: the class's type too.
     let (param, class_ty) = match &occurrence {
         Ty::Fun(param, result) => {
-            let class_ty = if bare.starts_with("from") || matches!(bare, "sum" | "product") {
+            let class_ty = if (bare.starts_with("from") && bare != "fromEnum")
+                || matches!(bare, "sum" | "product" | "toEnum")
+            {
                 result.as_ref().clone()
             } else {
                 param.as_ref().clone()
@@ -2164,6 +2178,11 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
             [t, _] => (t.clone(), t.clone()),
             _ => return None,
         },
+        // An arithmetic sequence's `enumFrom*` carries the whole `[x .. y]`'s
+        // span, and so its result's type: a list of the class's type.
+        Ty::List(elem) if bare.starts_with("enumFrom") => {
+            (elem.as_ref().clone(), elem.as_ref().clone())
+        }
         result
             if !matches!(
                 bare,
@@ -2212,6 +2231,17 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
                 )?;
                 return Some(foldl_from(op, from_integer, unit, span));
             }
+            return None;
+        }
+        // A derived `Enum` (only `$derived_fromEnum_<T>`/`$derived_toEnum_<T>`)
+        // keeps the builtins, which handle constructor tags on every backend:
+        // through the `succ` default, WASM showed `succ Red` as `1`.
+        if class == "Enum"
+            && inst.methods.values().any(|id| {
+                ctx.lookup_var(*id)
+                    .is_some_and(|v| v.name.as_str().starts_with("$derived_"))
+            })
+        {
             return None;
         }
         inst.methods.clone()
@@ -2297,6 +2327,27 @@ fn lower_user_numeric_method(ctx: &mut LowerContext, def_ref: &DefRef) -> Option
         "quot" | "rem" | "div" | "mod" | "quotRem" | "divMod" => {
             integral_default(ctx, &class_ty, bare, &method, span)
         }
+        "succ" | "pred" => {
+            let (to_enum, from_enum) = (method(ctx, "toEnum")?, method(ctx, "fromEnum")?);
+            let int = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+            let op = core::Expr::Var(
+                Var {
+                    name: Symbol::intern(if bare == "succ" { "+" } else { "-" }),
+                    id: VarId::new(0),
+                    ty: Ty::fun(int.clone(), Ty::fun(int.clone(), int.clone())),
+                    checked_ty: Ty::Error,
+                },
+                span,
+            );
+            let x = ctx.fresh_var("$enum_x", class_ty.clone(), span);
+            let index = app(
+                core::Expr::Var(from_enum, span),
+                core::Expr::Var(x.clone(), span),
+            );
+            let one = core::Expr::Lit(core::Literal::Int(1), int, span);
+            let body = app(core::Expr::Var(to_enum, span), app(app(op, index), one));
+            Some(core::Expr::Lam(x, Box::new(body), span))
+        }
         _ => None,
     }
 }
@@ -2371,12 +2422,78 @@ fn lower_integral_function_at_user_type(
     ))
 }
 
+/// The `fromInteger` (`fromRational`, for `realToFrac`) of `target`'s own
+/// `Num` (`Fractional`) instance, when `target` is a type with one.
+fn user_target_conversion(ctx: &mut LowerContext, bare: &str, target: &Ty) -> Option<Var> {
+    if !has_concrete_head(target) || is_builtin_numeric_type(target) {
+        return None;
+    }
+    let (class, from) = if bare == "fromIntegral" {
+        ("Num", "fromInteger")
+    } else {
+        ("Fractional", "fromRational")
+    };
+    let (inst, _) = ctx
+        .class_registry()
+        .resolve_instance(Symbol::intern(class), target)?;
+    if !numeric_instance_callable(ctx, class, inst) {
+        return None;
+    }
+    inst.methods
+        .get(&Symbol::intern(from))
+        .copied()
+        .and_then(|id| ctx.lookup_var(id).cloned())
+}
+
+/// `fromIntegral`/`realToFrac` from a builtin number to a type with its own
+/// `Num` (`Fractional`) instance: that instance's `fromInteger`
+/// (`fromRational`) of the builtin `toInteger` (`toRational`).
+fn lower_conversion_to_user_type(
+    ctx: &mut LowerContext,
+    bare: &str,
+    source: &Ty,
+    target: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if !is_builtin_numeric_type(source) {
+        return None;
+    }
+    let method = user_target_conversion(ctx, bare, target)?;
+    let (to, via) = if bare == "fromIntegral" {
+        ("toInteger", "Integer")
+    } else {
+        ("toRational", "Rational")
+    };
+    let via_ty = Ty::Con(TyCon::new(Symbol::intern(via), Kind::Star));
+    let to_builtin = core::Expr::Var(
+        Var {
+            name: Symbol::intern(to),
+            id: VarId::new(0),
+            ty: Ty::fun(source.clone(), via_ty.clone()),
+            checked_ty: Ty::fun(source.clone(), via_ty),
+        },
+        Span::default(),
+    );
+    let x = ctx.fresh_var("$conv_x", source.clone(), span);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let body = app(
+        core::Expr::Var(method, span),
+        app(to_builtin, core::Expr::Var(x.clone(), span)),
+    );
+    Some(core::Expr::Lam(x, Box::new(body), span))
+}
+
 /// `fromIntegral`/`realToFrac` from a type the program gives its own
 /// `Integral`/`Real` instance: `fromInteger . toInteger` (`fromRational .
 /// toRational`) with that instance's method. The builtins convert a machine
 /// number, and `fromIntegral (M 42) :: Double` read the constructor's
 /// address. The target's conversion is the builtin typed at it, or a
 /// dictionary's at a type variable.
+///
+/// From a builtin number to a type with its own `Num` (`Fractional`)
+/// instance, the conversion is that instance's `fromInteger`
+/// (`fromRational`) of the builtin `toInteger` (`toRational`):
+/// `fromIntegral (5 :: Int) :: Natural` returned the machine word as is.
 fn lower_conversion_from_user_type(
     ctx: &mut LowerContext,
     bare: &str,
@@ -2387,14 +2504,16 @@ fn lower_conversion_from_user_type(
         return None;
     };
     let source = ctx.expand_type_aliases(source);
-    if !has_concrete_head(&source) || is_builtin_numeric_type(&source) {
-        return None;
-    }
     let (class, to, from, via) = if bare == "fromIntegral" {
         ("Integral", "toInteger", "fromInteger", "Integer")
     } else {
         ("Real", "toRational", "fromRational", "Rational")
     };
+    let via_ty = Ty::Con(TyCon::new(Symbol::intern(via), Kind::Star));
+    let target = ctx.expand_type_aliases(target);
+    if !has_concrete_head(&source) || is_builtin_numeric_type(&source) {
+        return lower_conversion_to_user_type(ctx, bare, &source, &target, span);
+    }
     let (inst, _) = ctx
         .class_registry()
         .resolve_instance(Symbol::intern(class), &source)?;
@@ -2406,8 +2525,6 @@ fn lower_conversion_from_user_type(
         .get(&Symbol::intern(to))
         .copied()
         .and_then(|id| ctx.lookup_var(id).cloned())?;
-    let via_ty = Ty::Con(TyCon::new(Symbol::intern(via), Kind::Star));
-    let target = target.as_ref().clone();
     let convert = if let Some(dict) = if bare == "fromIntegral" {
         num_dict_at_var(ctx, &target, span)
     } else {
@@ -2435,7 +2552,7 @@ fn lower_conversion_from_user_type(
             Span::default(),
         )
     } else {
-        return None;
+        core::Expr::Var(user_target_conversion(ctx, bare, &target)?, span)
     };
     let x = ctx.fresh_var("$conv_x", source, span);
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
@@ -9204,9 +9321,38 @@ fn lower_bits_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
     let shift = matches!(bare, "shiftR" | "unsafeShiftR");
     let arg_ty = ctx.resolved_expr_ty_opt(span).and_then(|occ| match occ {
         Ty::Fun(..) | Ty::Forall(..) => fun_arg(&occ),
-        Ty::Con(_) if shift => Some(occ),
+        Ty::Con(_) | Ty::Var(_) if shift => Some(occ),
         _ => None,
     });
+    // A size query or right shift at a type variable (`finiteBitSize (0 ::
+    // a)` under `FiniteBits a`) stays a call, typed by its occurrence: a copy
+    // of the binding at a concrete type then knows the width (a `Word`'s
+    // shift is the logical one), and `numeric_specialize::
+    // resolve_width_queries` settles what is left.
+    if matches!(
+        bare,
+        "finiteBitSize"
+            | "bitSize"
+            | "isSigned"
+            | "shiftR"
+            | "unsafeShiftR"
+            | "countLeadingZeros"
+            | "countTrailingZeros"
+            | "popCount"
+    ) && matches!(&arg_ty, Some(Ty::Var(_)))
+    {
+        if let Some(occ) = ctx.resolved_expr_ty_opt(span) {
+            return Some(core::Expr::Var(
+                Var {
+                    name: Symbol::intern(bare),
+                    id: VarId::new(0),
+                    ty: occ,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            ));
+        }
+    }
     let unsigned = matches!(&arg_ty, Some(Ty::Con(c)) if c.name.as_str().starts_with("Word"));
     // `isSigned` by the type (a `Word` is unsigned; `Int`, its sized
     // variants and `Integer` are signed); `bitSizeMaybe` is the width of a
@@ -11730,6 +11876,42 @@ fn class_has_concrete_instance_at(ctx: &LowerContext, class: Symbol, ty: &Ty) ->
 /// Whether `class.method`'s declared type takes a first parameter whose head
 /// is NOT a type variable — so the argument's type cannot name the instance.
 /// `false` when the method's type is not recorded.
+/// Whether a class method's declared first parameter is a structure built
+/// around the class variable (`uniformRM :: (a, a) -> g -> m a`), so the
+/// argument's type is NOT the instance type: `uniformRM (0, 1)` at `Double`
+/// dispatched on `(Double, Double)` and ran the pair instance.
+fn first_param_wraps_class_var(
+    ctx: &LowerContext,
+    class: Symbol,
+    method: Symbol,
+    method_def: DefId,
+) -> bool {
+    // An imported class carries only an arrow skeleton; the checker's scheme
+    // of the method itself has the declared parameter types.
+    let first_param = |scheme: &bhc_types::Scheme| {
+        let mut ty = &scheme.ty;
+        while let Ty::Forall(_, body) = ty {
+            ty = body;
+        }
+        match ty {
+            Ty::Fun(first, _) if !matches!(first.as_ref(), Ty::Error) => {
+                Some(first.as_ref().clone())
+            }
+            _ => None,
+        }
+    };
+    let Some(first) = ctx
+        .class_registry()
+        .lookup_class(class)
+        .and_then(|c| c.method_types.get(&method))
+        .and_then(first_param)
+        .or_else(|| ctx.lookup_scheme(method_def).and_then(first_param))
+    else {
+        return false;
+    };
+    matches!(first, Ty::Tuple(_) | Ty::List(_) | Ty::App(..)) && !first.free_vars().is_empty()
+}
+
 fn first_param_is_concrete(ctx: &LowerContext, class: Symbol, method: Symbol) -> bool {
     let Some(scheme) = ctx
         .class_registry()
@@ -13312,7 +13494,14 @@ fn lower_app(
                         // dictionary of another monad.
                         let is_result_determined =
                             matches!(method_name.as_str(), "pure" | "return")
-                                || first_param_is_concrete(ctx, class_name, method_name);
+                                || first_param_is_concrete(ctx, class_name, method_name)
+                                || (method_name.as_str() != "mconcat"
+                                    && first_param_wraps_class_var(
+                                        ctx,
+                                        class_name,
+                                        method_name,
+                                        def_ref.def_id,
+                                    ));
                         let inferred = if is_result_determined {
                             None
                         } else {

@@ -1,0 +1,5 @@
+Cents 42
+Cents 8
+Frac (1 % 2)
+Frac (1 % 4)
+(5.0,1.5)

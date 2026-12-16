@@ -730,6 +730,13 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Float"), Kind::Star));
                 return Ok(core::Expr::Lit(Literal::Float(*n as f64), ty, span));
             }
+            // At a narrow fixed-width type the value wraps to its width, as
+            // GHC's `fromInteger` does: `300 :: Word8` printed `300`, not
+            // `44`, and `200 :: Int8` printed `200`, not `-56`.
+            Some(narrow) if narrow_literal_value(narrow, *n).is_some() => {
+                let wrapped = narrow_literal_value(narrow, *n).unwrap_or_default();
+                return Ok(core::Expr::Lit(Literal::Int(wrapped), Ty::Error, span));
+            }
             // At `Rational`: `n % 1`. A bare machine int in a `[Rational]`
             // reached `bhc_rational_compare` as a null pointer (#163).
             Some("Rational") => return Ok(rational_literal(*n, span)),
@@ -895,6 +902,21 @@ fn ty_head_is_text(ty: &Ty) -> bool {
 }
 
 /// Lower a literal to Core.
+/// An integer literal's value at a narrow fixed-width type, wrapped to the
+/// type's width as GHC's `fromInteger` does (`300 :: Word8` is `44`, `200 ::
+/// Int8` is `-56`). `None` for any other type.
+pub(crate) fn narrow_literal_value(type_name: &str, n: i128) -> Option<i64> {
+    Some(match type_name {
+        "Word8" => i64::from(n as u8),
+        "Word16" => i64::from(n as u16),
+        "Word32" => i64::from(n as u32),
+        "Int8" => i64::from(n as i8),
+        "Int16" => i64::from(n as i16),
+        "Int32" => i64::from(n as i32),
+        _ => return None,
+    })
+}
+
 fn lower_lit(lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = match lit {
         Lit::Int(n) => Literal::Int(*n as i64),

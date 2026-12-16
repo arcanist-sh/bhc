@@ -8,6 +8,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- An integer literal out of a narrow type's range wraps to its width, as in
+  GHC: `300 :: Word8` printed `300` instead of `44`, `200 :: Int8` printed
+  `200` instead of `-56`, and the pattern `f 300` at `Word8` never matched
+  `44`.
 - A function with no signature that uses `/` or `recip` keeps its
   `Fractional` constraint: `avg xs = sum xs / fromIntegral (length xs)`
   printed `2` for `avg [1,2,3,4]`, `half x = x / 2` printed `half 5` as a

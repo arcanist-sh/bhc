@@ -4842,6 +4842,13 @@ fn test_tier2_inferred_fractional_native() {
     run_native_test("tier2_functions/inferred_fractional", Profile::Default);
 }
 
+/// Integer literals (and literal patterns) out of a narrow type's range wrap
+/// to its width: `300 :: Word8` is `44`.
+#[test]
+fn test_tier2_narrow_literal_wrap_native() {
+    run_native_test("tier2_functions/narrow_literal_wrap", Profile::Default);
+}
+
 /// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
 /// instance call its `fromInteger`/`fromRational`.
 #[test]

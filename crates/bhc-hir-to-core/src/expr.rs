@@ -10655,6 +10655,26 @@ fn foldable_list(
     container: core::Expr,
     span: Span,
 ) -> Option<core::Expr> {
+    // `Foldable ((,) a)`: the pair's second component is its one element.
+    // Through the list builtins `elem 2 (1, 2)` was `False` and
+    // `maximum (3, 9)` read the pair as a cons cell and crashed.
+    if let Some(elem_ty) = pair_second(container_ty) {
+        let elem_ty = elem_ty.clone();
+        let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+        let second = app(nullary_var("snd", span), container);
+        let list_ty = Ty::List(Box::new(elem_ty.clone()));
+        let nil = core::Expr::Var(
+            Var {
+                name: Symbol::intern("[]"),
+                id: VarId::new(0),
+                ty: crate::context::canonical_list_spelling(&list_ty),
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        let list = app(app(nullary_var(":", span), second), nil);
+        return Some(typed_list(ctx, &elem_ty, list, span));
+    }
     // The instance is keyed at the constructor (`Foldable Tree`).
     let Ty::App(foldable_ty, elem_ty) = container_ty else {
         return None;
@@ -10888,6 +10908,29 @@ fn lower_foldable_consumer(
     }
     // `fmap f m` over a `Map`/`IntMap` maps its values: the generic `fmap`
     // walked the tree as a list and segfaulted.
+    // `fmap f (a, b)` is `(a, f b)`: the generic `fmap` walked the pair as a
+    // list and crashed.
+    if let ("fmap" | "<$>", 2) = (bare, args.len()) {
+        if call_arg_ty(ctx, head_ref, args, 1).is_some_and(|t| pair_second(&t).is_some()) {
+            let f = lower_expr(ctx, args[0])?;
+            let pair = lower_expr(ctx, args[1])?;
+            let p = ctx.fresh_var("$fmap_pair", Ty::Error, span);
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            let pv = || core::Expr::Var(p.clone(), span);
+            let body = app(
+                app(
+                    nullary_var("(,)", span),
+                    app(nullary_var("fst", span), pv()),
+                ),
+                app(f, app(nullary_var("snd", span), pv())),
+            );
+            return Ok(Some(app(
+                core::Expr::Lam(p.clone(), Box::new(body), span),
+                pair,
+            )));
+        }
+    }
     if let ("fmap" | "<$>", 2) = (bare, args.len()) {
         let map_fn = match call_arg_ty(ctx, head_ref, args, 1) {
             Some(Ty::App(f, _)) => match applied_head_name(&f).map(|n| n.as_str()) {
@@ -11068,6 +11111,18 @@ fn lower_user_foldr(
     args: &[&hir::Expr],
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    let pair_ty = call_arg_ty(ctx, head_ref, args, 2).filter(|t| pair_second(t).is_some());
+    if let Some(pair_ty) = pair_ty {
+        // `foldr f z (a, b)` is `f b z`, through the pair's one-element list.
+        let container = lower_expr(ctx, args[2])?;
+        let Some(list) = foldable_list(ctx, &pair_ty, container, span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        return Ok(Some(app(app(app(nullary_var("foldr", span), f), z), list)));
+    }
     let Some(Ty::App(con_ty, _)) = call_arg_ty(ctx, head_ref, args, 2) else {
         return Ok(None);
     };
@@ -11133,7 +11188,26 @@ fn lower_user_foldr(
 
 /// Whether `ty` is `T a` for a `T` that is not the list type, so a
 /// `Foldable` consumer goes through [`foldable_list`].
+/// A pair's second component type, for `Foldable ((,) a)`/`Functor ((,) a)`:
+/// the pair is spelled `(a, b)` or, applied, `(,) a b`.
+fn pair_second(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Tuple(parts) if parts.len() == 2 => Some(&parts[1]),
+        Ty::App(f, b) => match f.as_ref() {
+            Ty::App(con, _) if matches!(con.as_ref(), Ty::Con(tc) if tc.name.as_str() == "(,)") => {
+                Some(b.as_ref())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_foldable_non_list(ty: &Ty) -> bool {
+    // `Foldable ((,) a)`: a pair holds its second component.
+    if pair_second(ty).is_some() {
+        return true;
+    }
     let Ty::App(f, _) = ty else {
         return false;
     };
@@ -11552,6 +11626,11 @@ fn lower_monadic_traversal_spine_inner(
     // own `Traversable` and are left to it.
     let mut foldable_cty = None;
     if let Some(cty) = container_ty {
+        // `mapM_ print (k, v)` runs the action on `v` only: through the list
+        // builtin the closure model printed nothing.
+        if pair_second(&cty).is_some() && !collect && !elems {
+            foldable_cty = Some(cty.clone());
+        }
         let mut head = &cty;
         while let Ty::App(f, _) = head {
             head = f.as_ref();

@@ -8,6 +8,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `Foldable` and `Functor` on pairs act on the second component, as in GHC:
+  `elem 2 (1, 2)` was `False`, `sum ((), 5)` was `0`, `maximum (3, 9)`
+  crashed, `mapM_ print (k, v)` printed nothing and `fmap` over a pair
+  segfaulted.
 - A call at a fixed-width type inside a function used at `Integer`
   (`pairM (10 :: Word64)` in `drawn :: (Integral a, Monad m) => a -> m a`)
   returned garbage: specializing the function at `Integer` retyped the

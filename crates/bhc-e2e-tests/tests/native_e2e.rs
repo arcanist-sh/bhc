@@ -4824,6 +4824,13 @@ fn test_tier2_fixed_width_call_in_integral_copy_native() {
     );
 }
 
+/// `Foldable`/`Functor` on pairs act on the second component; the list
+/// builtins walked the pair as a cons cell.
+#[test]
+fn test_tier2_foldable_pair_native() {
+    run_native_test("tier2_functions/foldable_pair", Profile::Default);
+}
+
 /// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
 /// instance call its `fromInteger`/`fromRational`.
 #[test]

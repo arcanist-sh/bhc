@@ -8,6 +8,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A function with no signature that uses `/` or `recip` keeps its
+  `Fractional` constraint: `avg xs = sum xs / fromIntegral (length xs)`
+  printed `2` for `avg [1,2,3,4]`, `half x = x / 2` printed `half 5` as a
+  Double's bits, and `recipPlus x = recip x + 1` crashed (closure IO model).
 - `Foldable` and `Functor` on pairs act on the second component, as in GHC:
   `elem 2 (1, 2)` was `False`, `sum ((), 5)` was `0`, `maximum (3, 9)`
   crashed, `mapM_ print (k, v)` printed nothing and `fmap` over a pair

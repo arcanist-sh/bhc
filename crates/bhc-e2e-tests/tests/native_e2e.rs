@@ -4831,6 +4831,17 @@ fn test_tier2_foldable_pair_native() {
     run_native_test("tier2_functions/foldable_pair", Profile::Default);
 }
 
+/// Closure IO model only (the eager model has no `Fractional` dictionaries):
+/// a function with no signature using `/` or `recip` keeps its `Fractional`
+/// constraint, so `avg [1,2,3,4]` is `2.5`, not `2`.
+#[test]
+fn test_tier2_inferred_fractional_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/inferred_fractional", Profile::Default);
+}
+
 /// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
 /// instance call its `fromInteger`/`fromRational`.
 #[test]

@@ -1021,6 +1021,8 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
         &["liftM3", "liftM4", "liftM5"],
     ),
     ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    ("Data.Bits", "Data.Bits.Sized", &["toIntegralSized"]),
+    ("GHC.IORef", "GHC.IORef.Atomic", &["atomicModifyIORef2Lazy"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
     (
         "Control.Exception",

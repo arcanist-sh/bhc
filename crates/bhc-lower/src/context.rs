@@ -313,6 +313,13 @@ pub struct LowerContext {
     /// checker so synonyms like `type RowHead = [Cell]` expand across
     /// module boundaries instead of unifying as opaque constructors.
     pub interface_type_aliases: Vec<(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)>,
+    /// Type synonyms of every module compiled before this one in a
+    /// whole-program build, imported or not. Only dictionary resolution in
+    /// HIR->Core sees them (merged under the synonyms in scope): an imported
+    /// signature can name a synonym from a module this one does not import
+    /// (`runStateGen`'s `State g a`, from mtl via random), and the instance
+    /// for it is found only through its expansion (`StateT g Identity`).
+    pub transitive_type_aliases: Vec<(Symbol, Vec<bhc_types::TyVar>, bhc_types::Ty)>,
     /// Values loaded from `.bhi` interfaces with a known definition arity:
     /// (bare name, defining module, Core lambda count). The driver turns
     /// these into module-qualified extern declarations so cross-module
@@ -493,6 +500,7 @@ impl LowerContext {
             defs: IndexMap::default(),
             stub_constructors: FxHashSet::default(),
             interface_type_aliases: Vec::new(),
+            transitive_type_aliases: Vec::new(),
             interface_symbols: Vec::new(),
             interface_value_modules: FxHashMap::default(),
             imported_value_origins: FxHashMap::default(),

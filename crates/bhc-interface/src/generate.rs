@@ -229,6 +229,12 @@ pub fn generate_interface(
                 // applied to the rest — pandoc's `Future` was invisible to
                 // importing modules, so `liftA2 (<>)` in its `Semigroup`
                 // instance had no `>>=` to build from.
+                record_parameterless_user_class_instances(
+                    &mut iface,
+                    nt,
+                    ast,
+                    imported_class_methods,
+                );
                 if bhc_types::io_closure_mode() {
                     record_newtype_derived_instances(&mut iface, nt, ast, imported_class_methods);
                 } else if !nt.params.is_empty() {
@@ -352,6 +358,11 @@ pub fn generate_interface(
                                         })
                                         .flatten()
                                         .filter(|c| c.class != *class_name)
+                                        // The method's own constraints are
+                                        // passed at the call, not by the
+                                        // instance (see hir-to-core's
+                                        // `register_class_def`).
+                                        .filter(|c| !method_own_context(&sig.ty).contains(c))
                                         .collect(),
                                 }
                             }))
@@ -1152,6 +1163,94 @@ fn record_newtype_derived_instances(
         iface.add_instance(ExportedInstance {
             class: class.to_string(),
             types,
+            constraints: Vec::new(),
+            methods,
+            assoc_types: Vec::new(),
+        });
+    }
+}
+
+/// A parameterless newtype's derived instances of user classes (`newtype
+/// StdGen = StdGen SMGen deriving (RandomGen)`): HIR->Core builds each from
+/// the wrapped type's dictionary, in either IO model, and emits its methods
+/// as `$instance_{method}_{Type}`. An importer that does not see the
+/// instance leaves its method calls unresolved.
+fn record_parameterless_user_class_instances(
+    iface: &mut ModuleInterface,
+    nt: &bhc_ast::NewtypeDecl,
+    ast: &AstModule,
+    imported_class_methods: &HashMap<String, Vec<String>>,
+) {
+    if !nt.params.is_empty() {
+        return;
+    }
+    // Classes derived some other way (stock, through the wrapped number, or
+    // the monad and monoid classes HIR->Core handles itself).
+    const NOT_USER: &[&str] = &[
+        "Eq",
+        "Ord",
+        "Show",
+        "Read",
+        "Enum",
+        "Bounded",
+        "Ix",
+        "Generic",
+        "NFData",
+        "Foldable",
+        "Traversable",
+        "Typeable",
+        "Data",
+        "Num",
+        "Real",
+        "Integral",
+        "Fractional",
+        "Floating",
+        "RealFrac",
+        "RealFloat",
+        "Bits",
+        "FiniteBits",
+        "Functor",
+        "Applicative",
+        "Monad",
+        "Alternative",
+        "MonadPlus",
+        "MonadFail",
+        "MonadIO",
+        "Semigroup",
+        "Monoid",
+        "IsString",
+        "Storable",
+        "PrintfArg",
+    ];
+    for clause in &nt.deriving {
+        let class = clause.class.name.as_str();
+        if !clause.args.is_empty() || NOT_USER.contains(&class) {
+            continue;
+        }
+        let local = ast.decls.iter().find_map(|d| match d {
+            bhc_ast::Decl::ClassDecl(c) if c.name.name.as_str() == class => Some(
+                c.methods
+                    .iter()
+                    .filter_map(|m| match m {
+                        bhc_ast::Decl::TypeSig(sig) => Some(
+                            sig.names
+                                .iter()
+                                .map(|n| n.name.as_str().to_string())
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        });
+        let Some(methods) = local.or_else(|| imported_class_methods.get(class).cloned()) else {
+            continue;
+        };
+        iface.add_instance(ExportedInstance {
+            class: class.to_string(),
+            types: vec![Type::Con(nt.name.name.as_str().to_string())],
             constraints: Vec::new(),
             methods,
             assoc_types: Vec::new(),

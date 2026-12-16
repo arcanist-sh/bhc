@@ -305,6 +305,11 @@ pub struct TyCtxt {
     /// class's, specialised by the checker, not ones the program wrote, so
     /// they are not held to [`Self::check_signature_variables_rigid`].
     checking_instance_methods: bool,
+    /// The type an instance method checked without a signature must have
+    /// (the class's method type at the instance, its variables fresh): set
+    /// by the instance checker, taken by [`Self::check_value_def`], and
+    /// unified with the body's type before its constraints are solved.
+    instance_method_hint: Option<Ty>,
     /// While an instance's methods are checked: this instance's copies of
     /// the head variables its context gives a dictionary-passed `Num`
     /// (`instance Num a => Num (Poly a)`, BHC-BRIEF-0011). They stay rigid
@@ -463,6 +468,7 @@ impl TyCtxt {
             reported_instance_methods: rustc_hash::FxHashSet::default(),
             saw_error_expr: false,
             checking_instance_methods: false,
+            instance_method_hint: None,
             instance_num_context: Vec::new(),
             deferred_family_eqs: None,
             dict_constraint_args: Vec::new(),
@@ -11167,7 +11173,13 @@ impl TyCtxt {
                             }
                         }
                     }
-                    None => self.check_value_def(method),
+                    None => {
+                        self.instance_method_hint = self
+                            .instance_method_expected_type(instance, method)
+                            .map(|(ty, _)| ty);
+                        self.check_value_def(method);
+                        self.instance_method_hint = None;
+                    }
                 }
                 self.guide_instance_method_type(instance, method);
             } else if let Some(scheme) = self.traversable_method_scheme(instance, method.name) {
@@ -11551,19 +11563,19 @@ impl TyCtxt {
         })
     }
 
-    fn guide_instance_method_type(&mut self, instance: &InstanceDef, method: &ValueDef) {
-        let Some(class) = self.env.lookup_class(instance.class).cloned() else {
-            return;
-        };
-        let Some(method_scheme) = class.methods.get(&method.name).cloned() else {
-            return;
-        };
+    /// The class's type for `method` at `instance`, with fresh copies of the
+    /// head's variables (returned too, by the head variable they copy) and
+    /// of the method's own. `None` when the class or method is unknown.
+    fn instance_method_expected_type(
+        &mut self,
+        instance: &InstanceDef,
+        method: &ValueDef,
+    ) -> Option<(Ty, Subst)> {
+        let class = self.env.lookup_class(instance.class).cloned()?;
+        let method_scheme = class.methods.get(&method.name).cloned()?;
         if class.params.len() != instance.types.len() {
-            return;
+            return None;
         }
-        let Some(inferred) = self.def_schemes.get(&method.id).map(|s| s.ty.clone()) else {
-            return;
-        };
         // The instance head's type variables are this instance's own: fresh
         // copies, not the HIR variables themselves. Every instance that
         // writes `a` shares one such variable, so `mempty = S 0` in `instance
@@ -11589,7 +11601,16 @@ impl TyCtxt {
                 subst.insert(v, fresh);
             }
         }
-        let expected = subst.apply(&method_scheme.ty);
+        Some((subst.apply(&method_scheme.ty), own))
+    }
+
+    fn guide_instance_method_type(&mut self, instance: &InstanceDef, method: &ValueDef) {
+        let Some(inferred) = self.def_schemes.get(&method.id).map(|s| s.ty.clone()) else {
+            return;
+        };
+        let Some((expected, own)) = self.instance_method_expected_type(instance, method) else {
+            return;
+        };
         let saved = self.diag.take_diagnostics();
         self.unify(&expected, &inferred, method.span);
         // The body was inferred with its own variables, now unified with
@@ -12036,6 +12057,8 @@ impl TyCtxt {
     }
 
     fn check_value_def(&mut self, value_def: &ValueDef) {
+        // Taken first: a definition checked inside this one is not the method.
+        let method_hint = self.instance_method_hint.take();
         // Save constraint count for per-binding scoping
         let constraint_start = self.constraints.len();
         let errors_at_start = self.diag.error_count();
@@ -12122,6 +12145,20 @@ impl TyCtxt {
         let errors_before = self.diag.error_count();
         if let Some(declared) = &declared_ty {
             self.unify(declared, &inferred_ty, value_def.span);
+        }
+        // An instance method checked bare has the class's type at the
+        // instance: unified before its constraints are solved, so a `Num`
+        // variable of a function it uses is the instance's type, not
+        // defaulted. `uniformRM = unsignedBitmaskWithRejectionRM` at
+        // `Word64` (random) had it defaulted to `Int`. A mismatch is not
+        // reported here: `guide_instance_method_type` reports it (E0045).
+        if let Some(hint) = &method_hint {
+            let earlier = self.diag.take_diagnostics();
+            self.unify(hint, &inferred_ty, value_def.span);
+            let _ = self.diag.take_diagnostics();
+            for d in earlier {
+                self.diag.emit(d);
+            }
         }
         let deferred = std::mem::replace(&mut self.deferred_family_eqs, outer_deferred);
         for (t1, t2, span) in deferred.into_iter().flatten() {
@@ -13083,8 +13120,8 @@ fn show_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
 
 /// The declared type of a builtin `Semigroup`/`Monoid` method at a
 /// single-parameter instance's type, or `None` for any other method or class.
-/// The type of a `Num` or `Fractional` method in a hand-written instance at
-/// a single type `t`: every one is fixed by `t`.
+/// The type of a `Num`, `Fractional`, `Real`, `Integral` or `Enum` method in
+/// a hand-written instance at a single type `t`: every one is fixed by `t`.
 fn numeric_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
     if instance.types.len() != 1 {
         return None;
@@ -13107,6 +13144,20 @@ fn numeric_method_shape(instance: &InstanceDef, method: Symbol) -> Option<Ty> {
             fun(t.clone(), Ty::Tuple(vec![t.clone(), t])),
         )),
         ("Integral", "toInteger") => Some(fun(t, con("Integer"))),
+        // `Enum` as well: unchecked, `fromEnum (N n) = fromInteger n` had no
+        // type on its `fromInteger` and returned the `Integer`'s pointer as
+        // the `Int`.
+        ("Enum", "succ" | "pred") => Some(fun(t.clone(), t)),
+        ("Enum", "toEnum") => Some(fun(con("Int"), t)),
+        ("Enum", "fromEnum") => Some(fun(t, con("Int"))),
+        ("Enum", "enumFrom") => Some(fun(t.clone(), Ty::List(Box::new(t)))),
+        ("Enum", "enumFromThen" | "enumFromTo") => {
+            Some(fun(t.clone(), fun(t.clone(), Ty::List(Box::new(t)))))
+        }
+        ("Enum", "enumFromThenTo") => Some(fun(
+            t.clone(),
+            fun(t.clone(), fun(t.clone(), Ty::List(Box::new(t)))),
+        )),
         _ => None,
     }
 }

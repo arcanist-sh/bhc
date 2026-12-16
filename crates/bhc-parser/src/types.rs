@@ -71,8 +71,9 @@ impl<'src> Parser<'src> {
 
             let mut constraints = vec![];
             loop {
-                if self.skip_quantified_constraint() {
-                    // Dropped; see `skip_quantified_constraint`.
+                if self.skip_quantified_constraint() || self.skip_type_operator_constraint() {
+                    // Dropped; see `skip_quantified_constraint` and
+                    // `skip_type_operator_constraint`.
                 } else {
                     match self.try_parse_constraint() {
                         Ok(Some(c)) => constraints.push(c),
@@ -147,6 +148,30 @@ impl<'src> Parser<'src> {
             self.advance();
         }
         true
+    }
+
+    /// Skip a constraint whose head is a type operator other than `~`, such
+    /// as GHC.TypeLits' `1 <= SeedSize g` (random's `class (KnownNat (SeedSize
+    /// g), 1 <= SeedSize g, Typeable g) => SeedGen g`), up to the `,`, `)` or
+    /// `=>` that ends it; `false` (consuming nothing) when the next item is
+    /// not one. bhc does not reason with type-level comparisons, so, like a
+    /// quantified constraint, it is dropped.
+    pub(crate) fn skip_type_operator_constraint(&mut self) -> bool {
+        let saved = self.pos;
+        if !self.is_atype_start() {
+            return false;
+        }
+        let parsed = self.parse_infix_type();
+        let is_operator =
+            matches!(&parsed, Ok(Type::InfixOp(_, op, _, _)) if op.name.as_str() != "~");
+        let ends = self.check(&TokenKind::Comma)
+            || self.check(&TokenKind::RParen)
+            || self.check(&TokenKind::FatArrow);
+        if is_operator && ends {
+            return true;
+        }
+        self.pos = saved;
+        false
     }
 
     /// Try to parse a type equality constraint, `a ~ T` or `f a ~ g b`: a
@@ -252,8 +277,21 @@ impl<'src> Parser<'src> {
     fn parse_infix_type(&mut self) -> ParseResult<Type> {
         let lhs = self.parse_app_type()?;
 
-        // Check for ConOperator (constructor operator like :+:, :*:, :|)
-        if let Some(TokenKind::ConOperator(sym)) = self.current_kind().cloned() {
+        // A constructor operator (`:+:`, `:*:`, `:|`), or with TypeOperators a
+        // symbol operator: GHC.TypeLits' `<=`, `+`, `-`, `^` (`1 <= SeedSize
+        // g` in random's class contexts). `*` is the kind of types, `.`
+        // ends a `forall`, `!` marks a strict field and `@` a type
+        // application, so those are never infix here.
+        let op = match self.current_kind() {
+            Some(TokenKind::ConOperator(sym)) => Some(*sym),
+            Some(TokenKind::Operator(sym))
+                if !matches!(sym.as_str(), "*" | "." | "!" | "@" | "'") =>
+            {
+                Some(*sym)
+            }
+            _ => None,
+        };
+        if let Some(sym) = op {
             let op = Ident::new(sym);
             self.advance();
             // Right-associative: recurse into parse_infix_type for RHS

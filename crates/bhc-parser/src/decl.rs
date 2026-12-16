@@ -3094,7 +3094,7 @@ impl<'src> Parser<'src> {
                 // - Type (just a type, might be part of equality)
                 // A quantified constraint is skipped (see
                 // `skip_quantified_constraint`).
-                if !self.skip_quantified_constraint() {
+                if !self.skip_quantified_constraint() && !self.skip_type_operator_constraint() {
                     let constraint = self.parse_constraint_item(start_span)?;
                     if let Some(c) = constraint {
                         constraints.push(c);
@@ -3103,7 +3103,7 @@ impl<'src> Parser<'src> {
 
                 // Parse more constraints
                 while self.eat(&TokenKind::Comma) {
-                    if self.skip_quantified_constraint() {
+                    if self.skip_quantified_constraint() || self.skip_type_operator_constraint() {
                         continue;
                     }
                     let c_start = self.current_span();

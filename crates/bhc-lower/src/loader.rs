@@ -1284,6 +1284,9 @@ pub fn register_imported_names(
         || module_name == "Data.Void"
         // liftM3.. and liftA3, stubs in the builtin tables.
         || module_name == "Control.Monad.Lift"
+        // toIntegralSized, which the Data.Bits table lacks.
+        || module_name == "Data.Bits.Sized"
+        || module_name == "GHC.IORef.Atomic"
         // readPrec, a stub in the GHC.Read and Text.Read tables.
         || module_name == "GHC.Read.Prec"
         // Data.Data's representations, Data.Proxy's `Proxy`.

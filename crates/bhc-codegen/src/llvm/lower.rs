@@ -590,6 +590,11 @@ pub struct Lowering<'ctx, 'm> {
     /// refers back to it is a recursive knot and is passed lazily through a
     /// closure call (see `lower_closure_call`).
     current_top_fn: Option<VarId>,
+    /// The local recursive `let`/`where` functions whose bodies are being
+    /// lowered (innermost last). A call back into one of them, passed as an
+    /// argument, is a recursive knot like one into `current_top_fn`:
+    /// `go s = s `cons` go (s + 1)` in a `where` ran `go` without end.
+    local_rec_fns: Vec<VarId>,
     /// The binding being lowered is a derived instance method
     /// (`$derived_foldr_Tree`). Its recursive calls never tie a parser knot,
     /// and its generated variables are typed `Error`, so the knot rule could
@@ -691,6 +696,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             lazy_depth: 0,
             memo_caf_ids: FxHashSet::default(),
             current_top_fn: None,
+            local_rec_fns: Vec::new(),
             current_top_is_derived: false,
             lazy_force_result: false,
             integer_vars: FxHashSet::default(),
@@ -765,6 +771,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             lazy_depth: 0,
             memo_caf_ids: FxHashSet::default(),
             current_top_fn: None,
+            local_rec_fns: Vec::new(),
             current_top_is_derived: false,
             lazy_force_result: false,
             integer_vars: FxHashSet::default(),
@@ -6488,19 +6495,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 inkwell::types::BasicTypeEnum::FloatType(float_ty),
             ) => {
                 let bits = self.scalar_from_word(p, "coerce_ptr_to_bits")?;
-                // For f32, truncate to i32 first, then bit_cast
+                // A `Float` word holds a double's bits (`float_from_word_bits`):
+                // its low half read as an `f32` was `0.0`, as a `Float`
+                // returned by a polymorphic function's copy and merged with a
+                // branch's own `f32` (`if l == h then l else g l h`).
                 let float_val = if float_ty == tm.f32_type() {
-                    let bits32 = self
-                        .builder()
-                        .build_int_truncate(bits, tm.i32_type(), "truncate_bits_f32")
-                        .map_err(|e| {
-                            CodegenError::Internal(format!("failed to truncate bits: {:?}", e))
-                        })?;
-                    self.builder()
-                        .build_bit_cast(bits32, float_ty, "coerce_to_f32")
-                        .map_err(|e| {
-                            CodegenError::Internal(format!("failed to coerce to f32: {:?}", e))
-                        })?
+                    self.float_from_word_bits(bits)?.into()
                 } else {
                     self.builder()
                         .build_bit_cast(bits, float_ty, "coerce_to_f64")
@@ -6592,6 +6592,22 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         CodegenError::Internal(format!("failed to cast float to word: {:?}", e))
                     })?;
                 Ok(bits)
+            }
+            // A float of the other width: a `Float` computed in single
+            // precision (`h + l`) meeting one held as a double in the other
+            // branch of an `if` (`if l > 2 then h + l else h` on a pair of
+            // `Float`s). The value is the same either way.
+            (BasicValueEnum::FloatValue(f), inkwell::types::BasicTypeEnum::FloatType(float_ty)) => {
+                let converted = if f.get_type() == tm.f32_type() {
+                    self.builder().build_float_ext(f, float_ty, "coerce_fpext")
+                } else {
+                    self.builder()
+                        .build_float_trunc(f, float_ty, "coerce_fptrunc")
+                };
+                let converted = converted.map_err(|e| {
+                    CodegenError::Internal(format!("failed to convert float width: {:?}", e))
+                })?;
+                Ok(converted.into())
             }
             _ => {
                 // Types don't match and we don't know how to coerce
@@ -20633,7 +20649,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 expr_ty.clone()
             };
             let span = bhc_span::Span::default();
-            let string_ty = Ty::List(Box::new(expr_ty.clone()));
+            // `show`'s result is a `String` (it was spelled `[expr_ty]`).
+            let string_ty = Ty::List(Box::new(Ty::Con(bhc_types::TyCon::new(
+                Symbol::intern("Char"),
+                bhc_types::Kind::Star,
+            ))));
             let show_var = Var {
                 name: Symbol::intern("show"),
                 id: VarId::new(usize::MAX - 31),
@@ -65987,6 +66007,27 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 PrimOp::Ge => FloatPredicate::OGE,
                 _ => return Err(CodegenError::Internal("invalid comparison op".to_string())),
             };
+            // A `Float` (`f32`) against one unboxed as a double (a word read
+            // without its type, as `random`'s `l == h` on a `Float` range
+            // was): compare both in double precision, which is exact for
+            // every `f32`. LLVM rejects operands of different widths.
+            let f64_ty = this.type_mapper().f64_type();
+            let (l, r) = if l.get_type() == r.get_type() {
+                (l, r)
+            } else {
+                let widen = |v: inkwell::values::FloatValue<'ctx>, name: &str| {
+                    if v.get_type() == f64_ty {
+                        Ok(v)
+                    } else {
+                        this.builder()
+                            .build_float_ext(v, f64_ty, name)
+                            .map_err(|e| {
+                                CodegenError::Internal(format!("failed to widen float: {:?}", e))
+                            })
+                    }
+                };
+                (widen(l, "fcmp_lhs_ext")?, widen(r, "fcmp_rhs_ext")?)
+            };
             let cmp = this
                 .builder()
                 .build_float_compare(pred, l, r, "fcmp")
@@ -67435,12 +67476,23 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // at `IO` its value is the action's result, which may be just as
             // raw (`cnt g (n - 1) >>= k` at `IO Int`, #65). Parser knots have
             // concrete types.
+            //
+            // A call into an enclosing local recursive function counts too,
+            // but only at a KNOWN, non-opaque result type: local binders are
+            // often typed `Error`, and one returning a raw `Int` must not get
+            // a thunk (#64).
+            let result_ty = Self::call_result_ty(arg_expr);
             let recursive_knot = !Self::is_trivial_expr(arg_expr)
-                && !Self::knot_type_is_opaque(&Self::call_result_ty(arg_expr))
+                && !Self::knot_type_is_opaque(&result_ty)
                 && !self.current_top_is_derived
-                && self
+                && (self
                     .current_top_fn
-                    .is_some_and(|id| Self::expr_calls_var(arg_expr, id));
+                    .is_some_and(|id| Self::expr_calls_var(arg_expr, id))
+                    || (!matches!(result_ty, Ty::Error)
+                        && self
+                            .local_rec_fns
+                            .iter()
+                            .any(|id| Self::expr_calls_var(arg_expr, *id))));
             if recursive_knot || self.arg_should_thunk(arg_expr) {
                 self.lazy_force_result = recursive_knot;
                 if let Some(thunk) = self.lower_lazy(arg_expr)? {
@@ -68089,9 +68141,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // whole group's vars so each body can bind its SIBLINGS to
                 // closures built in its own frame (mutual recursion).
                 let group_vars: Vec<Var> = bindings.iter().map(|(v, _)| v.clone()).collect();
+                let depth = self.local_rec_fns.len();
+                self.local_rec_fns.extend(group_vars.iter().map(|v| v.id));
                 for (var, expr) in bindings {
-                    self.lower_recursive_function_with_captures(var, expr, &captured, &group_vars)?;
+                    let lowered = self.lower_recursive_function_with_captures(
+                        var,
+                        expr,
+                        &captured,
+                        &group_vars,
+                    );
+                    if lowered.is_err() {
+                        self.local_rec_fns.truncate(depth);
+                    }
+                    lowered?;
                 }
+                self.local_rec_fns.truncate(depth);
 
                 // Restore insertion point
                 if let Some(block) = current_block {

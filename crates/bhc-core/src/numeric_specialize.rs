@@ -54,6 +54,7 @@ pub fn specialize_numeric(
     imported_types: &FxHashMap<String, std::sync::Arc<ModuleTypes>>,
 ) -> usize {
     if std::env::var_os("BHC_NO_NUMSPEC").is_some() {
+        resolve_width_queries(module);
         return 0;
     }
     let mut top: FxHashMap<VarId, (Var, Expr)> = FxHashMap::default();
@@ -84,6 +85,8 @@ pub fn specialize_numeric(
         sensitive_ids: FxHashSet::default(),
         sensitive_names: FxHashSet::default(),
         converting_ids: FxHashSet::default(),
+        width_ids: FxHashSet::default(),
+        width_names: FxHashSet::default(),
     };
     compute_sensitive(&mut ctx);
     let mut bindings = std::mem::take(&mut module.bindings);
@@ -100,7 +103,297 @@ pub fn specialize_numeric(
     let created = ctx.new_bindings.len();
     bindings.append(&mut ctx.new_bindings);
     module.bindings = bindings;
+    resolve_width_queries(module);
     created
+}
+
+/// `minBound`/`maxBound` at a builtin bounded type, as a literal.
+#[must_use]
+pub fn builtin_bound(ty_name: &str, is_max: bool) -> Option<Literal> {
+    Some(match ty_name {
+        "Int" | "Int64" => Literal::Int(if is_max { i64::MAX } else { i64::MIN }),
+        "Int32" => Literal::Int(i64::from(if is_max { i32::MAX } else { i32::MIN })),
+        "Int16" => Literal::Int(i64::from(if is_max { i16::MAX } else { i16::MIN })),
+        "Int8" => Literal::Int(i64::from(if is_max { i8::MAX } else { i8::MIN })),
+        // `Word`/`Word64`'s maximum is the all-ones word, which codegen
+        // shows, orders and converts unsigned.
+        "Word" | "Word64" => Literal::Int(if is_max { -1 } else { 0 }),
+        "Word32" => Literal::Int(if is_max { i64::from(u32::MAX) } else { 0 }),
+        "Word16" => Literal::Int(if is_max { i64::from(u16::MAX) } else { 0 }),
+        "Word8" => Literal::Int(if is_max { i64::from(u8::MAX) } else { 0 }),
+        "Char" => Literal::Char(if is_max { char::MAX } else { '\0' }),
+        _ => return None,
+    })
+}
+
+/// The size queries and bounds hir-to-core left as calls because their type
+/// was a variable (`finiteBitSize (0 :: a)`, `maxBound :: w`): in a copy at a
+/// fixed-width type the occurrence now has it, and the query is that width
+/// (`isSigned`: whether the type is not a `Word`), the bound that type's.
+/// Where a size query's type is still a variable, the 64-bit word, as
+/// hir-to-core takes an unknown operand; a bound is left to code generation.
+/// A right shift is the logical one at a `Word` type, else the builtin's; a
+/// bit count is over the type's width.
+fn resolve_width_queries(module: &mut CoreModule) {
+    fn width(ty: &Ty) -> Option<i64> {
+        match ty {
+            Ty::Con(c) => match c.name.as_str() {
+                "Int" | "Word" | "Int64" | "Word64" => Some(64),
+                "Int32" | "Word32" => Some(32),
+                "Int16" | "Word16" => Some(16),
+                "Int8" | "Word8" => Some(8),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn builtin(name: &str, span: Span) -> Expr {
+        Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    }
+    fn walk(e: &mut Expr) {
+        match e {
+            // A bound left typed at a variable, now at a builtin type.
+            Expr::Var(v, span)
+                if v.id.index() == 0 && matches!(v.name.as_str(), "maxBound" | "minBound") =>
+            {
+                if let Ty::Con(c) = &v.ty {
+                    let is_max = v.name.as_str() == "maxBound";
+                    if let Some(lit) = builtin_bound(c.name.as_str(), is_max) {
+                        *e = Expr::Lit(lit, v.ty.clone(), *span);
+                    }
+                }
+            }
+            Expr::Var(v, span)
+                if v.id.index() == 0
+                    && matches!(v.name.as_str(), "finiteBitSize" | "bitSize" | "isSigned") =>
+            {
+                let Ty::Fun(arg, _) = &v.ty else {
+                    return;
+                };
+                let arg = arg.as_ref().clone();
+                if !has_free_tyvar(&arg) && width(&arg).is_none() {
+                    // A concrete type that is not fixed-width: left as it was.
+                    return;
+                }
+                let span = *span;
+                let body = if v.name.as_str() == "isSigned" {
+                    let unsigned =
+                        matches!(&arg, Ty::Con(c) if c.name.as_str().starts_with("Word"));
+                    builtin(if unsigned { "False" } else { "True" }, span)
+                } else {
+                    Expr::Lit(Literal::Int(width(&arg).unwrap_or(64)), Ty::Error, span)
+                };
+                let x = Var::new(Symbol::intern("$bits_x"), fresh_var_id(), arg);
+                *e = Expr::Lam(x, Box::new(body), span);
+            }
+            // A right shift left typed at a variable: at an unsigned type
+            // the logical shift of the value masked to its width (as
+            // hir-to-core lowers one at a known `Word`); otherwise the
+            // builtin's arithmetic shift.
+            Expr::Var(v, span)
+                if v.id.index() == 0 && matches!(v.name.as_str(), "shiftR" | "unsafeShiftR") =>
+            {
+                // An infix occurrence can carry the application's type, for
+                // a shift the operand's (as in hir-to-core).
+                let arg = match &v.ty {
+                    Ty::Fun(arg, _) => arg.as_ref().clone(),
+                    other => other.clone(),
+                };
+                let span = *span;
+                let unsigned = matches!(&arg, Ty::Con(c) if c.name.as_str().starts_with("Word"));
+                let Some(bits) = width(&arg).filter(|_| unsigned) else {
+                    *e = builtin("shiftR", span);
+                    return;
+                };
+                let x = Var::new(Symbol::intern("$bits_x"), fresh_var_id(), arg);
+                let n = Var::new(Symbol::intern("$bits_n"), fresh_var_id(), Ty::Error);
+                let app = |f: Expr, a: Expr| Expr::App(Box::new(f), Box::new(a), span);
+                let xe = Expr::Var(x.clone(), span);
+                let masked = if bits == 64 {
+                    xe
+                } else {
+                    let mask = Expr::Lit(Literal::Int((1i64 << bits) - 1), Ty::Error, span);
+                    app(app(builtin(".&.", span), xe), mask)
+                };
+                let shifted = app(
+                    app(builtin("$lshr", span), masked),
+                    Expr::Var(n.clone(), span),
+                );
+                *e = Expr::Lam(x, Box::new(Expr::Lam(n, Box::new(shifted), span)), span);
+            }
+            // Bit counts left typed at a variable, over the operand's width
+            // (the 64-bit word where it is still a variable), as hir-to-core
+            // lowers them at a known type.
+            Expr::Var(v, span)
+                if v.id.index() == 0
+                    && matches!(
+                        v.name.as_str(),
+                        "countLeadingZeros" | "countTrailingZeros" | "popCount"
+                    ) =>
+            {
+                let Ty::Fun(arg, _) = &v.ty else {
+                    return;
+                };
+                let arg = arg.as_ref().clone();
+                if !has_free_tyvar(&arg) && width(&arg).is_none() {
+                    return;
+                }
+                let bits = width(&arg).unwrap_or(64);
+                let span = *span;
+                let app = |f: Expr, a: Expr| Expr::App(Box::new(f), Box::new(a), span);
+                let int = |n: i64| Expr::Lit(Literal::Int(n), Ty::Error, span);
+                let x = Var::new(Symbol::intern("$bits_x"), fresh_var_id(), arg);
+                let xe = Expr::Var(x.clone(), span);
+                let masked = if bits == 64 {
+                    xe.clone()
+                } else {
+                    app(
+                        app(builtin(".&.", span), xe.clone()),
+                        int((1i64 << bits) - 1),
+                    )
+                };
+                let body = match v.name.as_str() {
+                    "countLeadingZeros" => {
+                        let clz = app(builtin("$clz", span), masked);
+                        if bits == 64 {
+                            clz
+                        } else {
+                            app(app(builtin("-", span), clz), int(64 - bits))
+                        }
+                    }
+                    "countTrailingZeros" => {
+                        let operand = if bits == 64 {
+                            xe
+                        } else {
+                            app(app(builtin(".|.", span), xe), int(1i64 << bits))
+                        };
+                        app(builtin("$ctz", span), operand)
+                    }
+                    _ => app(builtin("$popcnt", span), masked),
+                };
+                *e = Expr::Lam(x, Box::new(body), span);
+            }
+            Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+            Expr::App(f, x, _) => {
+                walk(f);
+                walk(x);
+            }
+            Expr::TyApp(f, _, _)
+            | Expr::Lam(_, f, _)
+            | Expr::TyLam(_, f, _)
+            | Expr::Lazy(f, _)
+            | Expr::Cast(f, _, _)
+            | Expr::Tick(_, f, _) => walk(f),
+            Expr::Let(bind, body, _) => {
+                match bind.as_mut() {
+                    Bind::NonRec(_, r) => walk(r),
+                    Bind::Rec(bs) => {
+                        for (_, r) in bs {
+                            walk(r);
+                        }
+                    }
+                }
+                walk(body);
+            }
+            Expr::Case(sc, alts, _, _) => {
+                walk(sc);
+                for a in alts {
+                    walk(&mut a.rhs);
+                }
+            }
+        }
+    }
+    // The library's own spelling of a width query (random imports `Data.Bits`
+    // whole, and `finiteBitSize` resolves to a stub there): in a copy made
+    // from its body at a fixed-width type, it is the builtin's. Ids of this
+    // module's own bindings are left alone.
+    fn adopt_builtin_queries(e: &mut Expr, own: &FxHashSet<VarId>) {
+        match e {
+            Expr::Var(v, _)
+                if v.id.index() != 0
+                    && !own.contains(&v.id)
+                    && matches!(v.name.as_str(), "finiteBitSize" | "bitSize" | "isSigned") =>
+            {
+                if let Ty::Fun(arg, _) = &v.ty {
+                    if width(arg).is_some() {
+                        v.id = VarId::new(0);
+                    }
+                }
+            }
+            // Likewise a bound (`m = fromIntegral (maxBound :: w)` in random's
+            // `scaleFloating`, copied at `Word64` from another module, was
+            // Int's 2^63 and halved every generated Double's spread).
+            Expr::Var(v, _)
+                if v.id.index() != 0
+                    && !own.contains(&v.id)
+                    && matches!(v.name.as_str(), "maxBound" | "minBound") =>
+            {
+                if let Ty::Con(c) = &v.ty {
+                    if builtin_bound(c.name.as_str(), v.name.as_str() == "maxBound").is_some() {
+                        v.id = VarId::new(0);
+                    }
+                }
+            }
+            Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+            Expr::App(f, x, _) => {
+                adopt_builtin_queries(f, own);
+                adopt_builtin_queries(x, own);
+            }
+            Expr::TyApp(f, _, _)
+            | Expr::Lam(_, f, _)
+            | Expr::TyLam(_, f, _)
+            | Expr::Lazy(f, _)
+            | Expr::Cast(f, _, _)
+            | Expr::Tick(_, f, _) => adopt_builtin_queries(f, own),
+            Expr::Let(bind, body, _) => {
+                match bind.as_mut() {
+                    Bind::NonRec(_, r) => adopt_builtin_queries(r, own),
+                    Bind::Rec(bs) => {
+                        for (_, r) in bs {
+                            adopt_builtin_queries(r, own);
+                        }
+                    }
+                }
+                adopt_builtin_queries(body, own);
+            }
+            Expr::Case(sc, alts, _, _) => {
+                adopt_builtin_queries(sc, own);
+                for a in alts {
+                    adopt_builtin_queries(&mut a.rhs, own);
+                }
+            }
+        }
+    }
+    let own: FxHashSet<VarId> = module
+        .bindings
+        .iter()
+        .flat_map(|b| match b {
+            Bind::NonRec(v, _) => vec![v.id],
+            Bind::Rec(bs) => bs.iter().map(|(v, _)| v.id).collect(),
+        })
+        .collect();
+    for bind in &mut module.bindings {
+        match bind {
+            Bind::NonRec(_, e) => {
+                adopt_builtin_queries(e, &own);
+                walk(e);
+            }
+            Bind::Rec(bs) => {
+                for (_, e) in bs {
+                    adopt_builtin_queries(e, &own);
+                    walk(e);
+                }
+            }
+        }
+    }
 }
 
 /// What a module's checker recorded about its class-polymorphic bindings,
@@ -181,6 +474,12 @@ struct Ctx<'a> {
     /// Top-level bindings that convert from a type variable, or call one that
     /// does (see [`needs_conversion_copy`]).
     converting_ids: FxHashSet<VarId>,
+    /// Top-level and imported bindings that ask their type's width (a shift
+    /// or bit count, see [`uses_width`]), or call one that does: random's
+    /// `unsignedBitmaskWithRejectionRM` only calls the function whose mask
+    /// shifts, and was not copied at `Word16`.
+    width_ids: FxHashSet<VarId>,
+    width_names: FxHashSet<String>,
 }
 
 /// Redirect occurrences in `e`. `subst` is `Some` inside a copy being built:
@@ -190,10 +489,25 @@ fn redirect(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
     match e {
         Expr::Var(v, span) => {
             let occ = match subst {
+                // A type with HIR->Core's stand-in for an unknown value type
+                // (the operand of `<$>` is typed from the application's
+                // expected type, `m <unknown>`): the checker's type of the
+                // occurrence instead. random's `(b +) <$>
+                // unsignedBitmaskWithRejectionM uniformM r gen` was otherwise
+                // left calling the generic body from the `Word64` copy.
+                // The occurrence's leading dictionary parameters are kept: a
+                // copy is memoized by that type.
+                Some(s) if mentions_placeholder(&v.ty) => ctx
+                    .resolved
+                    .get(span)
+                    .map(|t| s.apply(&with_leading_dicts(&v.ty, t)))
+                    .or_else(|| Some(s.apply(&v.ty))),
                 Some(s) => Some(s.apply(&v.ty)),
                 None => ctx.resolved.get(span).cloned(),
             };
-            if let Some(occ) = occ.filter(|t| !has_free_tyvar(t)) {
+            if let Some(occ) = occ {
+                // A type still mentioning variables reaches only a binding of
+                // several variables, copied at the ones that are concrete.
                 if let Some(spec) = specialize_at(v, &occ, ctx) {
                     *e = Expr::Var(spec, *span);
                 }
@@ -229,6 +543,35 @@ fn redirect(e: &mut Expr, subst: Option<&Subst>, ctx: &mut Ctx) {
         }
         Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
     }
+}
+
+/// `checked`, behind as many untyped dictionary parameters as `occ` leads
+/// with (and `checked` lacks).
+fn with_leading_dicts(occ: &Ty, checked: &Ty) -> Ty {
+    fn count(mut t: &Ty) -> usize {
+        let mut n = 0;
+        while let Ty::Fun(p, r) = t {
+            if !matches!(p.as_ref(), Ty::Error) {
+                break;
+            }
+            n += 1;
+            t = r;
+        }
+        n
+    }
+    let mut out = checked.clone();
+    for _ in count(checked)..count(occ) {
+        out = Ty::Fun(Box::new(Ty::Error), Box::new(out));
+    }
+    out
+}
+
+/// Whether `ty` mentions a stand-in type variable of HIR->Core's (ids from
+/// `0xFFE0_0000`, far above the checker's).
+fn mentions_placeholder(ty: &Ty) -> bool {
+    let mut vars = Vec::new();
+    collect_tyvars(ty, &mut vars);
+    vars.iter().any(|v| v.id >= 0xFFE0_0000)
 }
 
 /// The specialized copy of `v`'s binding for the concrete occurrence type
@@ -274,6 +617,9 @@ fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
         return specialize_multi(&orig, &body, &vars, occ, is_imported, ctx);
     }
     let [tv] = vars.as_slice() else { return None };
+    if has_free_tyvar(occ) {
+        return None;
+    }
     let mut m = Subst::new();
     let (orig_ty, occ) = (expand_string(&orig.ty), expand_string(occ));
     if !(match_ty(&orig_ty, &occ, &mut m) || {
@@ -353,6 +699,7 @@ fn specialize_from_home(v: &Var, occ: &Ty, ctx: &mut Ctx) -> Option<Var> {
     ctx.memo.insert(key, spec.clone());
     let mut copy = substitute(&body, &subst);
     freshen_binders(&mut copy, &mut FxHashMap::default());
+    settle_local_annotations(&mut copy);
     propagate(&mut copy, &mut FxHashMap::default());
     type_literal_cases(
         &mut copy,
@@ -627,13 +974,24 @@ fn specialize_multi(
     if !match_ty(&expand_string(&orig.ty), &expand_string(occ), &mut m) {
         return None;
     }
-    let images: Vec<Ty> = vars
+    // A variable whose image is not concrete (`g` and `m` of
+    // `unsignedBitmaskWithRejectionM` called at `Word64` from random's
+    // `uniformRM`, where the generator stays polymorphic) keeps its
+    // dictionaries and stays a variable in the copy, which then suits every
+    // such caller.
+    // A list image may keep a variable element when it is what makes a
+    // producer's knot lazy (`has_producer_knot`).
+    let knot = has_producer_knot(body);
+    let partial: Vec<Option<Ty>> = vars
         .iter()
-        .map(|v| m.get(v).cloned())
-        .collect::<Option<_>>()?;
-    if images.iter().any(has_free_tyvar)
-        || !images.iter().any(|image| copy_needed(image, body, ctx))
-    {
+        .map(|v| {
+            m.get(v)
+                .filter(|image| !has_free_tyvar(image) || (knot && matches!(image, Ty::List(_))))
+                .cloned()
+        })
+        .collect();
+    let images: Vec<Ty> = partial.iter().flatten().cloned().collect();
+    if images.is_empty() || !images.iter().any(|image| copy_needed(image, body, ctx)) {
         return None;
     }
     if is_imported
@@ -642,7 +1000,7 @@ fn specialize_multi(
     {
         return None;
     }
-    let key = (orig.id, format!("{images:?}"));
+    let key = (orig.id, format!("{partial:?}"));
     if let Some(spec) = ctx.memo.get(&key) {
         return Some(spec.clone());
     }
@@ -653,12 +1011,17 @@ fn specialize_multi(
     *count += 1;
 
     let mut subst = Subst::new();
-    for (v, image) in vars.iter().zip(&images) {
-        subst.insert(v, image.clone());
+    let concrete: Vec<(&TyVar, &Ty)> = vars
+        .iter()
+        .zip(&partial)
+        .filter_map(|(v, image)| image.as_ref().map(|image| (v, image)))
+        .collect();
+    for (v, image) in &concrete {
+        subst.insert(v, (*image).clone());
     }
     for (copy_id, sig_id) in ctx.sig_var_origins {
-        if let Some((v, image)) = vars.iter().zip(&images).find(|(v, _)| v.id == *sig_id) {
-            subst.insert(&TyVar::new(*copy_id, v.kind.clone()), image.clone());
+        if let Some((v, image)) = concrete.iter().find(|(v, _)| v.id == *sig_id) {
+            subst.insert(&TyVar::new(*copy_id, v.kind.clone()), (*image).clone());
         }
     }
     let mut retyped = body.clone();
@@ -670,6 +1033,7 @@ fn specialize_multi(
     ctx.memo.insert(key, spec.clone());
     let mut copy = substitute(&retyped, &subst);
     freshen_binders(&mut copy, &mut FxHashMap::default());
+    settle_local_annotations(&mut copy);
     propagate(&mut copy, &mut FxHashMap::default());
     type_literal_cases(
         &mut copy,
@@ -694,9 +1058,30 @@ fn specialize_multi(
 
 /// Give each variable occurrence in `e` its resolved type with `subst`
 /// applied, where that leaves no type variable.
+/// A name the compiler made up (`$dNum_12`, `$sel_0`, `$num_i_3`), not an
+/// operator (`$`, `$!`).
+fn is_compiler_made(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next() == Some('$')
+        && chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn retype_occurrences(e: &mut Expr, subst: &Subst, resolved: &FxHashMap<Span, Ty>) {
     match e {
-        Expr::Var(v, span) => {
+        // Not a compiler-made occurrence without a source span (hir-to-core's
+        // `typed_builtin`): the checker's type at the dummy span is some
+        // other expression's. `fromIntegral t :: Word32` at an `Integral a`
+        // became `fromInteger (toInteger t)` with `fromInteger` retyped to
+        // `Word32`, and the conversion handed the Integer on unconverted.
+        //
+        // Nor a compiler-made variable (`$num_i`, `$dIntegral`, `$sel_0`):
+        // it shares the span of the source occurrence it was made for, whose
+        // type is not its own. A generic `fromIntegral` became `\$num_i ->
+        // fromInteger (toInteger $num_i)` with `$num_i` retyped as the
+        // function, and random's `unbiasedWordMult32RM` crashed at `Word32`.
+        Expr::Var(v, span) if *span != Span::default() && !is_compiler_made(v.name.as_str()) => {
             if let Some(t) = resolved.get(span) {
                 let t = subst.apply(t);
                 if !has_free_tyvar(&t) {
@@ -704,6 +1089,7 @@ fn retype_occurrences(e: &mut Expr, subst: &Subst, resolved: &FxHashMap<Span, Ty
                 }
             }
         }
+        Expr::Var(..) => {}
         Expr::App(f, x, _) => {
             retype_occurrences(f, subst, resolved);
             retype_occurrences(x, subst, resolved);
@@ -740,6 +1126,56 @@ fn retype_occurrences(e: &mut Expr, subst: &Subst, resolved: &FxHashMap<Span, Ty
 /// copies of one body at different types must not share binders: the
 /// `Maybe Bool` copy of `s a = show a ++ "!"` showed its argument as the
 /// `Integer` copy's.
+/// In a copy, a local binding whose type has become concrete while the
+/// checker typed it with a variable of its own (`mask :: a` in a `where`,
+/// where bhc does not take `a` to be the enclosing signature's): that
+/// variable, in the binding's right-hand side, is the binding's type. Left a
+/// variable, `shiftR` in `mask = complement zeroBits `shiftR` n` was the
+/// arithmetic shift at `Word64`, and random's bitmask rejection never ended.
+fn settle_local_annotations(e: &mut Expr) {
+    match e {
+        Expr::Let(bind, body, _) => {
+            match bind.as_mut() {
+                Bind::NonRec(v, rhs) => settle_binding(v, rhs),
+                Bind::Rec(bs) => {
+                    for (v, rhs) in bs.iter_mut() {
+                        settle_binding(v, rhs);
+                    }
+                }
+            }
+            settle_local_annotations(body);
+        }
+        Expr::Var(..) | Expr::Lit(..) | Expr::Type(..) | Expr::Coercion(..) => {}
+        Expr::App(f, x, _) => {
+            settle_local_annotations(f);
+            settle_local_annotations(x);
+        }
+        Expr::TyApp(f, _, _)
+        | Expr::Lam(_, f, _)
+        | Expr::TyLam(_, f, _)
+        | Expr::Lazy(f, _)
+        | Expr::Cast(f, _, _)
+        | Expr::Tick(_, f, _) => settle_local_annotations(f),
+        Expr::Case(sc, alts, _, _) => {
+            settle_local_annotations(sc);
+            for a in alts {
+                settle_local_annotations(&mut a.rhs);
+            }
+        }
+    }
+}
+
+fn settle_binding(v: &Var, rhs: &mut Expr) {
+    if let Ty::Var(tv) = &v.checked_ty {
+        if !matches!(v.ty, Ty::Error) && !has_free_tyvar(&v.ty) {
+            let mut s = Subst::new();
+            s.insert(tv, v.ty.clone());
+            *rhs = substitute(rhs, &s);
+        }
+    }
+    settle_local_annotations(rhs);
+}
+
 fn freshen_binders(e: &mut Expr, map: &mut FxHashMap<VarId, VarId>) {
     fn bind(v: &mut Var, map: &mut FxHashMap<VarId, VarId>) {
         let id = fresh_var_id();
@@ -859,7 +1295,38 @@ fn with_dict_params(ty: Ty, value: &Expr) -> Ty {
 /// type (arithmetic, comparison, numeric conversion, `show`, …), or matches
 /// a numeric literal pattern (an `==` against the literal).
 fn uses_class_builtin(e: &Expr) -> bool {
-    matches_numeric_literal(e) || mentions_class_builtin(e)
+    matches_numeric_literal(e) || mentions_class_builtin(e) || uses_width(e)
+}
+
+/// Whether `e` uses a `Bits`/`FiniteBits` method whose result depends on the
+/// operand's width (`finiteBitSize (0 :: a)` under `FiniteBits a` was 64 at
+/// every type, `Word16` included: random's `GFinite` cardinalities). Those
+/// classes are not dictionary-passed, so such a body needs a copy at each
+/// machine-integer type, not only at the types whose representation differs.
+fn uses_width(e: &Expr) -> bool {
+    mentions(e, &|bare| {
+        matches!(
+            bare,
+            "finiteBitSize"
+                | "bitSize"
+                | "bitSizeMaybe"
+                | "isSigned"
+                | "countLeadingZeros"
+                | "countTrailingZeros"
+                | "popCount"
+                | "complement"
+                | "shiftR"
+                | "unsafeShiftR"
+                | "shiftL"
+                | "unsafeShiftL"
+                | "shift"
+                | "rotate"
+                | "rotateL"
+                | "rotateR"
+                | "testBit"
+                | "bit"
+        )
+    })
 }
 
 /// Whether a case in `e` has an integer literal alternative.
@@ -983,11 +1450,88 @@ fn uses_show(e: &Expr) -> bool {
 
 /// Whether a specialized copy at `image` is needed for a body.
 fn copy_needed(image: &Ty, body: &Expr, ctx: &Ctx) -> bool {
+    // A list is enough for the knot, whatever its element (`[a]` in a class
+    // default method that calls the producer).
+    if matches!(image, Ty::List(_)) && has_producer_knot(body) {
+        return true;
+    }
     !has_free_tyvar(image)
         && (uses_class_builtin(body) || calls_sensitive(body, ctx))
         && (needs_copy(image)
             || uses_show(body)
-            || (is_machine_int(image) && needs_conversion_copy(body, ctx)))
+            || (is_machine_int(image)
+                && (needs_conversion_copy(body, ctx) || needs_width(body, ctx))))
+}
+
+/// Whether `body` has a local recursive function that hands a call to
+/// itself to another function: `go g = x `cons` go g'` in random's
+/// `buildRandoms`. Generic, `go`'s result is a type variable, which codegen
+/// may not pass as a thunk (it could be a raw `Int`, #64), so the call ran
+/// eagerly and the list never ended. A copy at a list makes it a thunk.
+fn has_producer_knot(body: &Expr) -> bool {
+    fn calls(e: &Expr, id: VarId) -> bool {
+        match e {
+            Expr::App(f, a, _) => {
+                let mut head = f.as_ref();
+                while let Expr::App(g, _, _) | Expr::TyApp(g, _, _) = head {
+                    head = g;
+                }
+                matches!(head, Expr::Var(v, _) if v.id == id) || calls(f, id) || calls(a, id)
+            }
+            Expr::TyApp(e, _, _) | Expr::Cast(e, _, _) | Expr::Tick(_, e, _) => calls(e, id),
+            _ => false,
+        }
+    }
+    fn passes_self(e: &Expr, id: VarId) -> bool {
+        match e {
+            Expr::App(f, a, _) => calls(a, id) || passes_self(f, id) || passes_self(a, id),
+            Expr::Lam(_, b, _) | Expr::TyLam(_, b, _) => passes_self(b, id),
+            Expr::TyApp(e, _, _) | Expr::Cast(e, _, _) | Expr::Tick(_, e, _) => passes_self(e, id),
+            Expr::Let(bind, b, _) => {
+                let rhs_passes = match bind.as_ref() {
+                    Bind::NonRec(_, r) => passes_self(r, id),
+                    Bind::Rec(bs) => bs.iter().any(|(_, r)| passes_self(r, id)),
+                };
+                rhs_passes || passes_self(b, id)
+            }
+            Expr::Case(scrut, alts, _, _) => {
+                passes_self(scrut, id) || alts.iter().any(|alt| passes_self(&alt.rhs, id))
+            }
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr) -> bool {
+        match e {
+            Expr::Let(bind, b, _) => {
+                let here = match bind.as_ref() {
+                    Bind::Rec(bs) => bs
+                        .iter()
+                        .any(|(v, r)| matches!(r.as_ref(), Expr::Lam(..)) && passes_self(r, v.id)),
+                    Bind::NonRec(..) => false,
+                };
+                let rhs_walk = match bind.as_ref() {
+                    Bind::NonRec(_, r) => walk(r),
+                    Bind::Rec(bs) => bs.iter().any(|(_, r)| walk(r)),
+                };
+                here || rhs_walk || walk(b)
+            }
+            Expr::App(f, a, _) => walk(f) || walk(a),
+            Expr::Lam(_, b, _) | Expr::TyLam(_, b, _) => walk(b),
+            Expr::TyApp(e, _, _) | Expr::Cast(e, _, _) | Expr::Tick(_, e, _) => walk(e),
+            Expr::Case(scrut, alts, _, _) => walk(scrut) || alts.iter().any(|alt| walk(&alt.rhs)),
+            _ => false,
+        }
+    }
+    walk(body)
+}
+
+/// Whether `body` asks its type's width, or calls a binding that does.
+fn needs_width(body: &Expr, ctx: &Ctx) -> bool {
+    let mut found = uses_width(body);
+    visit_vars(body, &mut |v| {
+        found |= ctx.width_ids.contains(&v.id) || ctx.width_names.contains(v.name.as_str());
+    });
+    found
 }
 
 /// Whether `body` converts from its type variable, or calls a binding of this
@@ -1056,6 +1600,9 @@ fn compute_sensitive(ctx: &mut Ctx) {
         if uses_class_builtin(body) {
             ctx.sensitive_names.insert(name.clone());
         }
+        if uses_width(body) {
+            ctx.width_names.insert(name.clone());
+        }
     }
     let bodies: Vec<(VarId, Expr)> = ctx
         .top
@@ -1076,6 +1623,10 @@ fn compute_sensitive(ctx: &mut Ctx) {
         for (id, body) in &bodies {
             if !ctx.converting_ids.contains(id) && needs_conversion_copy(body, ctx) {
                 ctx.converting_ids.insert(*id);
+                changed = true;
+            }
+            if !ctx.width_ids.contains(id) && needs_width(body, ctx) {
+                ctx.width_ids.insert(*id);
                 changed = true;
             }
         }

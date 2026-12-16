@@ -1,0 +1,6 @@
+(N 10,N 8)
+(41,N 7)
+[N 3,N 4,N 5]
+(Level 3,Level 0,Level 2)
+[Level 1,Level 2,Level 3]
+[Level 0,Level 2,Level 4,Level 6]

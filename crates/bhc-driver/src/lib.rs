@@ -2087,6 +2087,25 @@ impl Compiler {
         bhc_hir_to_core::set_imported_default_core_names(
             lower_ctx.interface_default_core_names.clone(),
         );
+        // The synonyms in scope, then those of modules compiled earlier that
+        // are not shadowed by a synonym or a type declared here.
+        // (The context's definitions also hold builtin types, `State` among
+        // them, so only the module's own declarations count.)
+        let mut core_aliases = typed.type_aliases.clone();
+        let own_types: FxHashSet<Symbol> = hir
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                bhc_hir::Item::Data(d) => Some(d.name),
+                bhc_hir::Item::Newtype(n) => Some(n.name),
+                _ => None,
+            })
+            .collect();
+        for (name, params, body) in &lower_ctx.transitive_type_aliases {
+            if !core_aliases.contains_key(name) && !own_types.contains(name) {
+                core_aliases.insert(*name, (params.clone(), body.clone()));
+            }
+        }
         let mut core = bhc_hir_to_core::lower_module_with_imports(
             hir,
             Some(&def_map),
@@ -2095,7 +2114,7 @@ impl Compiler {
             Some(&typed.expr_types),
             Some(&typed.resolved_expr_types),
             imports,
-            Some(&typed.type_aliases),
+            Some(&core_aliases),
             Some(&typed.binder_types),
         )
         .map_err(CompileError::from)?;
@@ -4343,6 +4362,12 @@ impl Compiler {
         // ...`) expands here. Without it, `State s a` unified structurally with
         // `StateT Int Identity Int` and took `s := Identity`. Check mode
         // collects these itself (`check_unit_for_multimodule`).
+        let mut module_names: Vec<&String> = registry.modules.keys().collect();
+        module_names.sort();
+        for name in module_names {
+            ctx.transitive_type_aliases
+                .extend(registry.modules[name].type_aliases.iter().cloned());
+        }
         for import in &ast.imports {
             let name = import
                 .module
@@ -8888,6 +8913,7 @@ const TRANSFORMER_LIBRARY_MODULES: &[&str] = &[
     "Control.Monad.Trans.Writer.CPS",
     "Control.Monad.Trans.RWS.CPS",
     "Control.Monad.Trans.Select",
+    "Control.Monad.Cont",
 ];
 
 /// Library modules bundled into the compiler as Haskell source:
@@ -9061,6 +9087,10 @@ const TRANSFORMER_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Cont.hs"),
     ),
     (
+        "Control/Monad/Cont.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Cont.hs"),
+    ),
+    (
         "Control/Monad/Trans/Identity.hs",
         include_str!("../../../stdlib/bhc-transformers/hs/Control/Monad/Trans/Identity.hs"),
     ),
@@ -9209,6 +9239,8 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Type.Reflection",
     "Data.Void",
     "Control.Monad.Lift",
+    "Data.Bits.Sized",
+    "GHC.IORef.Atomic",
 ];
 
 /// The stm and ST libraries, bundled into the compiler as Haskell source:
@@ -9481,6 +9513,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Control/Monad/Lift.hs",
         include_str!("../../../stdlib/bhc-base/hs/Control/Monad/Lift.hs"),
+    ),
+    (
+        "Data/Bits/Sized.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bits/Sized.hs"),
+    ),
+    (
+        "GHC/IORef/Atomic.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/IORef/Atomic.hs"),
     ),
     (
         "Text/Read/Lex.hs",

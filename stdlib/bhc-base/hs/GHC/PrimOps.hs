@@ -142,11 +142,17 @@ gtAddr# a b = bit (a > b)
 geAddr# a b = bit (a >= b)
 
 -- | A list from its fold: @build g = g (:) []@ (no fusion in bhc).
-build :: (forall b. (a -> b -> b) -> b -> b) -> [a]
+--
+-- Rank-1, at the one type bhc uses it at: GHC's @forall b.@ left @b@
+-- abstract in the producer, so a recursive producer (random's
+-- @buildRandoms@) was compiled without knowing it builds a list, and its
+-- self-call in the tail ran eagerly, without end. Every producer the rank-2
+-- type accepts, this one accepts too.
+build :: ((a -> [a] -> [a]) -> [a] -> [a]) -> [a]
 build g = g (:) []
 
 -- | A list from its fold, in front of another: @augment g xs = g (:) xs@.
-augment :: (forall b. (a -> b -> b) -> b -> b) -> [a] -> [a]
+augment :: ((a -> [a] -> [a]) -> [a] -> [a]) -> [a] -> [a]
 augment g xs = g (:) xs
 
 -- ============================================================

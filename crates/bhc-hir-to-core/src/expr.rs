@@ -1477,6 +1477,32 @@ fn lower_fold_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core::Exp
     };
     // The Monoid is the container's element type, which the argument fixes
     // when the stub's loose result type does not (`[Acc] -> ?r`).
+    let container = ctx.expand_type_aliases(container);
+    let element = match &container {
+        Ty::List(m) => Some(m.as_ref().clone()),
+        t if pair_second(t).is_some() => pair_second(t).cloned(),
+        Ty::App(_, m) => Some(m.as_ref().clone()),
+        _ => None,
+    };
+    // Another `Foldable` (`fold (Just "abc")`, a Map, Set, pair or user
+    // instance) is folded through its element list ([`foldable_list`]).
+    if is_foldable_non_list(&container) {
+        let c = ctx.fresh_var("$fold_c", container.clone(), span);
+        let list = foldable_list(ctx, &container, core::Expr::Var(c.clone(), span), span)?;
+        let list_ty = Ty::List(Box::new(element.clone()?));
+        let fold_list = Ty::fun(list_ty, result.as_ref().clone());
+        let inner = lower_fold_via_monoid_at(ctx, &fold_list, span)?;
+        let body = core::Expr::App(Box::new(inner), Box::new(list), span);
+        return Some(core::Expr::Lam(c, Box::new(body), span));
+    }
+    lower_fold_via_monoid_at(ctx, &occ, span)
+}
+
+/// [`lower_fold_via_monoid`] at a list container, the occurrence type given.
+fn lower_fold_via_monoid_at(ctx: &mut LowerContext, occ: &Ty, span: Span) -> Option<core::Expr> {
+    let Ty::Fun(container, result) = occ else {
+        return None;
+    };
     let element = match ctx.expand_type_aliases(container) {
         Ty::List(m) => Some(m.as_ref().clone()),
         Ty::App(_, m) => Some(m.as_ref().clone()),
@@ -18253,12 +18279,11 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
         return None;
     }
     let name = ctx.lookup_var(def_ref.def_id)?.name;
-    if name
+    let op = name
         .as_str()
         .strip_prefix("Prelude.")
-        .unwrap_or(name.as_str())
-        != "^"
-    {
+        .unwrap_or(name.as_str());
+    if !matches!(op, "^" | "^^") {
         return None;
     }
     let span = def_ref.span;
@@ -18273,10 +18298,13 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
     let integral = matches!(&exp, Ty::Con(c) if matches!(c.name.as_str(),
         "Int" | "Integer" | "Word" | "Int8" | "Int16" | "Int32" | "Int64"
             | "Word8" | "Word16" | "Word32" | "Word64"));
+    let base = ctx.expand_type_aliases(base);
     if !integral {
+        return power_at_user_exponent(ctx, op, &base, &exp, span);
+    }
+    if op != "^" {
         return None;
     }
-    let base = ctx.expand_type_aliases(base);
     let (mul, from_integer) = if let Some(dict) = num_dict_at_var(ctx, &base, span) {
         (
             select_num_method(ctx, dict.clone(), "*", span)?,
@@ -18291,6 +18319,104 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
         return None;
     };
     Some(ghc_power(ctx, mul, from_integer, &exp, span))
+}
+
+/// `x ^ n` whose exponent has the program's own `Integral` instance (`3 ^ D
+/// 4` for `data D = D Integer`, base's `Natural`): `x ^ toInteger n`, the
+/// exponent converted by that instance. Codegen's `^` took the constructor
+/// for a machine word and crashed (a newtype exponent only worked at a
+/// builtin base, being its field at runtime).
+///
+/// `x ^^ n` at a builtin floating base likewise: codegen's `^^` at
+/// `fromInteger (toInteger n) :: Int`.
+fn power_at_user_exponent(
+    ctx: &mut LowerContext,
+    op: &str,
+    base: &Ty,
+    exp: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if !has_concrete_head(exp) || is_builtin_numeric_type(exp) {
+        return None;
+    }
+    if op == "^^" && !is_builtin_numeric_type(base) {
+        return None;
+    }
+    let integral = Symbol::intern("Integral");
+    let to_integer = {
+        let direct = ctx
+            .class_registry()
+            .resolve_instance(integral, exp)
+            .filter(|(inst, _)| numeric_instance_callable(ctx, "Integral", inst))
+            .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("toInteger")).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())
+            .map(|v| core::Expr::Var(v, span));
+        direct.or_else(|| {
+            ctx.resolve_method_at_concrete_type(Symbol::intern("toInteger"), integral, exp, span)
+        })?
+    };
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let builtin = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    if op == "^^" {
+        let int = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let x = ctx.fresh_var("$pow_base", base.clone(), span);
+        let n = ctx.fresh_var("$pow_exp", exp.clone(), span);
+        let as_int = app(
+            builtin("fromInteger", Ty::fun(integer.clone(), int.clone())),
+            app(to_integer, core::Expr::Var(n.clone(), span)),
+        );
+        let body = app(
+            app(
+                builtin("^^", Ty::fun(base.clone(), Ty::fun(int, base.clone()))),
+                core::Expr::Var(x.clone(), span),
+            ),
+            as_int,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(n, Box::new(body), span)),
+            span,
+        ));
+    }
+    let power = if let Some(dict) = num_dict_at_var(ctx, base, span) {
+        let mul = select_num_method(ctx, dict.clone(), "*", span)?;
+        let from_integer = select_num_method(ctx, dict, "fromInteger", span)?;
+        ghc_power(ctx, mul, from_integer, &integer, span)
+    } else if has_concrete_head(base) && !is_builtin_numeric_type(base) {
+        let mul = user_num_method(ctx, base, "*", span)?;
+        let from_integer = user_num_method(ctx, base, "fromInteger", span)?;
+        ghc_power(ctx, mul, from_integer, &integer, span)
+    } else if is_builtin_numeric_type(base) {
+        // The builtin `^`, typed at the `Integer` exponent codegen reads.
+        builtin(
+            "^",
+            Ty::fun(base.clone(), Ty::fun(integer.clone(), base.clone())),
+        )
+    } else {
+        return None;
+    };
+    let x = ctx.fresh_var("$pow_base", base.clone(), span);
+    let n = ctx.fresh_var("$pow_exp", exp.clone(), span);
+    let body = app(
+        app(power, core::Expr::Var(x.clone(), span)),
+        app(to_integer, core::Expr::Var(n.clone(), span)),
+    );
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(n, Box::new(body), span)),
+        span,
+    ))
 }
 
 /// `method` of the program's `Num` instance at the concrete type `t`: the

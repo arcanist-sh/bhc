@@ -8,6 +8,13 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `fold` works over any `Foldable`: it was typed `[m] -> m`, so
+  `fold (Just "abc")` and `fold` of a Map, Set, pair or user `Foldable`
+  were rejected as type errors.
+- `x ^ n` and `x ^^ n` whose exponent has the program's own `Integral`
+  instance (`3 ^ D 4` for `data D = D Integer`, or `Natural`) convert it
+  with its `toInteger`; the builtin read the constructor as a machine word
+  and crashed (closure IO model).
 - An integer literal out of a narrow type's range wraps to its width, as in
   GHC: `300 :: Word8` printed `300` instead of `44`, `200 :: Int8` printed
   `200` instead of `-56`, and the pattern `f 300` at `Word8` never matched

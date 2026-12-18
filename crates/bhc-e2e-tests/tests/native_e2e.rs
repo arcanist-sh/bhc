@@ -4849,6 +4849,24 @@ fn test_tier2_narrow_literal_wrap_native() {
     run_native_test("tier2_functions/narrow_literal_wrap", Profile::Default);
 }
 
+/// Closure IO model only (the eager model dispatches no user `Num`
+/// instances and loads no `Natural`): `x ^ n` and `x ^^ n` with an exponent
+/// of the program's own `Integral` type go through its `toInteger`.
+#[test]
+fn test_tier3_user_integral_exponent_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_integral_exponent", Profile::Default);
+}
+
+/// `fold` over any `Foldable` (Maybe, Either, Map, Set, pairs, user
+/// instances), not only lists.
+#[test]
+fn test_tier2_fold_any_foldable_native() {
+    run_native_test("tier2_functions/fold_any_foldable", Profile::Default);
+}
+
 /// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
 /// instance call its `fromInteger`/`fromRational`.
 #[test]

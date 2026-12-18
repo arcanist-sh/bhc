@@ -3359,10 +3359,13 @@ impl Builtins {
             }),
             // Data.Foldable (list-specialized versions)
             ("fold", {
-                // fold :: Monoid m => [m] -> m (list-specialized)
-                // Without type classes, use polymorphic version
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_a, Ty::Var(a.clone())))
+                // fold :: (Foldable t, Monoid m) => t m -> m. List-specialized,
+                // `fold (Just "abc")` and `fold` of a Map, Set or user
+                // `Foldable` were rejected ("expected `[]`, found `Maybe`").
+                let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let t = TyVar::new(BUILTIN_TYVAR_TRAV, star_to_star);
+                let t_m = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                Scheme::poly(vec![t, a.clone()], Ty::fun(t_m, Ty::Var(a.clone())))
             }),
             ("foldMap", {
                 // foldMap :: (Foldable t, Monoid m) => (a -> m) -> t a -> m

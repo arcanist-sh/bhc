@@ -4707,10 +4707,10 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), io_b),
                     )
                 }
-                // userError :: String -> IOError  (stub: String -> String)
+                // userError :: String -> IOError
                 "userError" => Scheme::mono(Ty::fun(
                     self.builtins.string_ty.clone(),
-                    self.builtins.string_ty.clone(),
+                    Ty::Con(TyCon::new(Symbol::intern("IOException"), Kind::Star)),
                 )),
                 // fail :: String -> m a  (stub: String -> IO a)
                 "fail" => {
@@ -6484,7 +6484,43 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Map.union" | "Data.Map.intersection" | "Data.Map.difference" => {
+                // The second map's values are of any type:
+                // difference, intersection :: Ord k => Map k a -> Map k b -> Map k a
+                // intersectionWith :: Ord k => (a -> b -> c) -> Map k a -> Map k b -> Map k c
+                "Data.Map.intersection" | "Data.Map.difference" | "Data.Map.intersectionWith" => {
+                    let k = TyVar::new_star(0xFFFF_0003);
+                    let c = TyVar::new_star(0xFFFF_0002);
+                    let map_con = TyCon::new(
+                        Symbol::intern("Map"),
+                        Kind::Arrow(
+                            Box::new(Kind::Star),
+                            Box::new(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                        ),
+                    );
+                    let map_of = |v: &TyVar| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con(map_con.clone())),
+                                Box::new(Ty::Var(k.clone())),
+                            )),
+                            Box::new(Ty::Var(v.clone())),
+                        )
+                    };
+                    let maps =
+                        |result: &TyVar| Ty::fun(map_of(&a), Ty::fun(map_of(&b), map_of(result)));
+                    if name == "Data.Map.intersectionWith" {
+                        let merge = Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
+                        );
+                        let ty = Ty::fun(merge, maps(&c));
+                        Scheme::poly(vec![a.clone(), b.clone(), c, k], ty)
+                    } else {
+                        let ty = maps(&a);
+                        Scheme::poly(vec![a.clone(), b.clone(), k], ty)
+                    }
+                }
+                "Data.Map.union" => {
                     // union :: Ord k => Map k v -> Map k v -> Map k v
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -7040,7 +7076,7 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Map.unionWith" | "Data.Map.intersectionWith" => {
+                "Data.Map.unionWith" => {
                     // unionWith :: Ord k => (v -> v -> v) -> Map k v -> Map k v -> Map k v
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -8829,38 +8865,33 @@ impl TyCtxt {
                 }
 
                 // Control.Category operations
-                "Control.Category.id" => {
-                    // cat a a (use a -> a as stub)
-                    Scheme::poly(
-                        vec![a.clone()],
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
-                    )
-                }
-                "Control.Category.<<<" | "Control.Category.." => {
-                    // (b -> c) -> (a -> b) -> (a -> c) (function composition)
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
-                            Ty::fun(
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(c.clone())),
-                            ),
-                        ),
-                    )
-                }
-                "Control.Category.>>>" => {
-                    // (a -> b) -> (b -> c) -> (a -> c) (forward composition)
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                            Ty::fun(
-                                Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(c.clone())),
-                            ),
-                        ),
-                    )
+                // At any category, not only functions (pandoc's ODT reader:
+                // `F.foldr (>>>) Cat.id` over `cat a a`s).
+                "Control.Category.id"
+                | "Control.Category.<<<"
+                | "Control.Category.."
+                | "Control.Category.>>>" => {
+                    let cat = TyVar::new(
+                        BUILTIN_TYVAR_M,
+                        Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::star_to_star())),
+                    );
+                    let arrow = |x: &TyVar, y: &TyVar| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Var(cat.clone())),
+                                Box::new(Ty::Var(x.clone())),
+                            )),
+                            Box::new(Ty::Var(y.clone())),
+                        )
+                    };
+                    let ty = match name {
+                        "Control.Category.id" => arrow(&a, &a),
+                        "Control.Category.>>>" => {
+                            Ty::fun(arrow(&a, &b), Ty::fun(arrow(&b, &c), arrow(&a, &c)))
+                        }
+                        _ => Ty::fun(arrow(&b, &c), Ty::fun(arrow(&a, &b), arrow(&a, &c))),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone(), c.clone(), cat.clone()], ty)
                 }
 
                 // Text.HTML.TagSoup.Entity operations
@@ -10359,6 +10390,9 @@ impl TyCtxt {
                         // `fromException` is asked at never reached codegen,
                         // which then answered `Just` for every type.
                         | "fromException"
+                        // `import Data.Foldable (asum)`, `import Control.Monad`.
+                        | "asum"
+                        | "msum"
                         // `ap`, at any monad (dlist's `(<*>) = Monad.ap`).
                         | "ap"
                         // `import Control.Applicative`: typed fresh, `p <|> q`
@@ -10519,6 +10553,24 @@ impl TyCtxt {
                 ),
             ),
         );
+        // `import Data.Ratio`: typed fresh, the result of `(1 % 2) / (1 % 3)`
+        // was an unknown type, which defaulted to `Double`.
+        let ratio = Scheme::poly(
+            vec![elem_a.clone()],
+            Ty::fun(
+                Ty::Var(elem_a.clone()),
+                Ty::fun(
+                    Ty::Var(elem_a.clone()),
+                    Ty::App(
+                        Box::new(Ty::Con(TyCon::new(
+                            Symbol::intern("Ratio"),
+                            Kind::star_to_star(),
+                        ))),
+                        Box::new(Ty::Var(elem_a.clone())),
+                    ),
+                ),
+            ),
+        );
         for def_info in defs.values() {
             if !matches!(def_info.kind, DefKind::Value)
                 || def_info.type_scheme.is_some()
@@ -10527,6 +10579,7 @@ impl TyCtxt {
                 continue;
             }
             match def_info.name.as_str() {
+                "%" => self.env.insert_global(def_info.id, ratio.clone()),
                 "filterM" => self.env.insert_global(def_info.id, filter_m.clone()),
                 "zipWithM" => self.env.insert_global(def_info.id, zip_with_m.clone()),
                 _ => {}
@@ -10566,6 +10619,12 @@ impl TyCtxt {
                         // an address and a list of numbers: the result was
                         // never a `String`.
                         | "showParen"
+                        // `import Control.Monad`: typed fresh, `return mzero` at
+                        // `m (f a)` did not say the `mzero` is `f`'s.
+                        | "mzero"
+                        | "mplus"
+                        | ">=>"
+                        | "<=<"
                 )
             {
                 continue;
@@ -10719,7 +10778,11 @@ impl TyCtxt {
         for d in defs.values() {
             by_name.entry(d.name.as_str()).or_insert(d.id);
         }
-        for (stub, builtin) in [("Data.Foldable.fold", "fold")] {
+        for (stub, builtin) in [
+            ("Data.Foldable.fold", "fold"),
+            ("Data.Foldable.asum", "asum"),
+            ("Data.Foldable.msum", "msum"),
+        ] {
             let Some(scheme) = by_name
                 .get(builtin)
                 .and_then(|id| self.env.lookup_global(*id))
@@ -11350,6 +11413,15 @@ impl TyCtxt {
             );
             let monoid = Constraint::new(Symbol::intern("Monoid"), mv, instance.span);
             return Some(Scheme::qualified(vec![m, a], vec![monoid], ty));
+        }
+        // `fold :: Monoid m => T m -> m` (dlist's `fold = mconcat . toList`).
+        if instance.class.as_str() == "Foldable" && method.as_str() == "fold" {
+            let m = self.fresh_ty_var_with_kind(Kind::Star);
+            let mv = Ty::Var(m.clone());
+            let container = Ty::App(Box::new(t), Box::new(mv.clone()));
+            let ty = Ty::Fun(Box::new(container), Box::new(mv.clone()));
+            let monoid = Constraint::new(Symbol::intern("Monoid"), mv, instance.span);
+            return Some(Scheme::qualified(vec![m], vec![monoid], ty));
         }
         if !crate::io_closure_mode()
             || instance.class.as_str() != "Traversable"

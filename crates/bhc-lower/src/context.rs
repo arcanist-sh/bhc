@@ -44,7 +44,9 @@ pub enum DefKind {
     Class,
     /// A type variable.
     TyVar,
-    /// A pattern variable.
+    /// A local variable: one a pattern binds, or the name of a `let` or
+    /// `where` binding. Never a builtin, whatever its name (a local `sum` or
+    /// `try` took the Prelude's type and constraints), and never exported.
     PatVar,
     /// A stub value (external package function not yet implemented).
     StubValue,
@@ -1541,7 +1543,9 @@ impl LowerContext {
         // The builtins that desugarings refer to, under names no source can
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
-        for name in ["show", "pure", "trace", "compare", "fmap", "<*>", "-"] {
+        for name in [
+            "show", "pure", "trace", "compare", "fmap", "<*>", ">>=", "-",
+        ] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }

@@ -1,5 +1,7 @@
 module Main where
 
+import Data.Ratio
+
 main :: IO ()
 main = do
   -- Construction and normalization
@@ -8,8 +10,8 @@ main = do
   -- Arithmetic
   putStrLn (show (1 % 3 + 1 % 6))
   putStrLn (show (1 % 2 - 1 % 3))
-  putStrLn (show (2 % 3 * 3 % 4))
-  putStrLn (show (1 % 2 / 1 % 3))
+  putStrLn (show ((2 % 3) * (3 % 4)))
+  putStrLn (show ((1 % 2) / (1 % 3)))
   -- Unary operations
   putStrLn (show (negate (1 % 3)))
   putStrLn (show (abs (negate (2 % 5))))

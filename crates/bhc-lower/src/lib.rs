@@ -917,8 +917,6 @@ const MARSHAL_ARRAY: &[&str] = &[
     "advancePtr",
 ];
 
-/// The bundled modules an import of a builtin module also brings in, for
-/// the names the builtin's table lacks: `(builtin, companion, its types)`.
 /// What the bundled `Data.Typeable.Rep` gives `Data.Typeable` and
 /// `Data.Data`.
 const TYPEABLE_REP: &[&str] = &[
@@ -934,6 +932,36 @@ const TYPEABLE_REP: &[&str] = &[
     "tyConName",
 ];
 
+/// The names of `Data.ByteString.Internal.Create`.
+const BYTESTRING_CREATE: &[&str] = &[
+    "mallocByteString",
+    "create",
+    "createUptoN",
+    "createAndTrim",
+    "createAndTrim'",
+    "unsafeCreate",
+    "unsafeCreateUptoN",
+    "toForeignPtr",
+    "toForeignPtr0",
+    "fromForeignPtr",
+    "fromForeignPtr0",
+    "w2c",
+    "c2w",
+    "isSpaceWord8",
+    "isSpaceChar8",
+];
+
+/// The names of `Control.Concurrent.Capabilities`.
+const CAPABILITIES: &[&str] = &[
+    "getNumCapabilities",
+    "setNumCapabilities",
+    "getNumProcessors",
+    "threadCapability",
+    "rtsSupportsBoundThreads",
+];
+
+/// The bundled modules an import of a builtin module also brings in, for
+/// the names the builtin's table lacks: `(builtin, companion, its names)`.
 const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "GHC.Exts",
@@ -1036,9 +1064,14 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "Control.Monad",
         "Control.Monad.Lift",
-        &["liftM3", "liftM4", "liftM5"],
+        &["liftM2", "liftM3", "liftM4", "liftM5", "mfilter", "<$!>"],
     ),
-    ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    (
+        "Control.Applicative",
+        "Control.Monad.Lift",
+        &["liftA3", "<**>"],
+    ),
+    ("Data.Functor", "Control.Monad.Lift", &["<&>", "$>", "<$!>"]),
     ("Data.Bits", "Data.Bits.Sized", &["toIntegralSized"]),
     ("GHC.IORef", "GHC.IORef.Atomic", &["atomicModifyIORef2Lazy"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
@@ -1055,6 +1088,17 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
     ("System.IO", "System.IO.Fix", &["fixIO"]),
     ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
+    (
+        "Control.Concurrent",
+        "Control.Concurrent.Capabilities",
+        CAPABILITIES,
+    ),
+    ("GHC.Conc", "Control.Concurrent.Capabilities", CAPABILITIES),
+    (
+        "Data.ByteString.Internal",
+        "Data.ByteString.Internal.Create",
+        BYTESTRING_CREATE,
+    ),
     ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
     ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
     ("Data.Ord", "Data.Ord.Down", &["Down", "getDown"]),

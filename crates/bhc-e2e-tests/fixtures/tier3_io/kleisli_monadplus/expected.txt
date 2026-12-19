@@ -1,0 +1,12 @@
+(Just 3,Nothing)
+(Nothing,[2,4,6])
+([4],Nothing)
+[0,1,1,2,1,2,2,3]
+'x'
+done
+(Just 'a',[1],Nothing)
+Just 1
+3
+6
+12
+24

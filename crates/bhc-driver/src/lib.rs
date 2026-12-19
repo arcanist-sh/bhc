@@ -606,6 +606,9 @@ pub struct Compiler {
     core_sidecars: std::sync::Mutex<FxHashMap<String, Vec<u8>>>,
     /// Renames of same-named types, by source path (see [`type_identity`]).
     type_renames: std::sync::Mutex<FxHashMap<Utf8PathBuf, type_identity::ModuleRenames>>,
+    /// The operator fixities each module parsed so far exports, for the
+    /// modules that import it.
+    module_fixities: Arc<std::sync::Mutex<FxHashMap<String, bhc_parser::fixity::Fixities>>>,
 }
 
 /// A class method's declared scheme restricted to its OWN constraints (the
@@ -707,6 +710,7 @@ impl Compiler {
             callbacks: Arc::new(NoopCallbacks),
             core_sidecars: std::sync::Mutex::new(FxHashMap::default()),
             type_renames: std::sync::Mutex::new(FxHashMap::default()),
+            module_fixities: Arc::default(),
         })
     }
 
@@ -870,13 +874,14 @@ impl Compiler {
                     .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                     .collect(),
             );
-            let iface = bhc_interface::generate::generate_interface(
+            let mut iface = bhc_interface::generate::generate_interface(
                 &module_name,
                 &ast,
                 &typed,
                 &class_params,
                 &lower_ctx.interface_class_method_names(),
             );
+            iface.fixities = self.exported_fixities(&module_name);
             let iface_path = bhc_interface::interface_path(hidir, &module_name);
             if let Some(parent) = iface_path.parent() {
                 std::fs::create_dir_all(parent.as_std_path()).map_err(|e| {
@@ -1567,6 +1572,35 @@ impl Compiler {
             .any(|line| line.contains("LANGUAGE") && line.contains("CPP"))
     }
 
+    /// The operator fixities of an imported module: as parsed earlier in this
+    /// compilation, else as its interface file records them.
+    fn fixity_resolver(&self) -> impl Fn(&str) -> Option<bhc_parser::fixity::Fixities> + 'static {
+        let known = Arc::clone(&self.module_fixities);
+        let (flat_dirs, packages) = self.collect_package_interfaces();
+        move |module| {
+            if let Some(fixities) = known.lock().ok()?.get(module) {
+                return Some(fixities.clone());
+            }
+            let path = resolve_interface_in(module, &flat_dirs, &packages)?;
+            let iface = bhc_interface::ModuleInterface::read_from_file(&path).ok()?;
+            let fixities = bhc_parser::fixity::Fixities::from_entries(&iface.fixities);
+            known
+                .lock()
+                .ok()?
+                .insert(module.to_string(), fixities.clone());
+            Some(fixities)
+        }
+    }
+
+    /// The fixities `module` exports, as an interface file stores them.
+    fn exported_fixities(&self, module: &str) -> Vec<(String, u8, char)> {
+        self.module_fixities
+            .lock()
+            .ok()
+            .and_then(|known| known.get(module).map(|f| f.to_entries()))
+            .unwrap_or_default()
+    }
+
     /// Parse a compilation unit into an AST.
     fn parse(&self, unit: &CompilationUnit, file_id: FileId) -> CompileResult<AstModule> {
         debug!(module = %unit.module_name, "parsing");
@@ -1593,9 +1627,12 @@ impl Compiler {
             .and_then(|r| r.get(&unit.path).cloned())
             .unwrap_or_default();
         let references = renames.references.iter().map(|(k, v)| (*k, *v)).collect();
-        let (mut maybe_module, diagnostics) = bhc_parser::with_type_renames(references, || {
-            bhc_parser::parse_module(&source, file_id)
-        });
+        let ((mut maybe_module, diagnostics), fixities) =
+            bhc_parser::fixity::with_imported_fixities(self.fixity_resolver(), || {
+                bhc_parser::with_type_renames(references, || {
+                    bhc_parser::parse_module(&source, file_id)
+                })
+            });
         if let Some(m) = maybe_module.as_mut() {
             type_identity::rename_heads(m, &renames);
             bhc_lower::add_companion_imports(m);
@@ -1614,6 +1651,9 @@ impl Compiler {
                         .join(".")
                 },
             );
+        if let Ok(mut known) = self.module_fixities.lock() {
+            known.insert(parsed_name.clone(), fixities);
+        }
         let module_flags = maybe_module
             .as_ref()
             .map(pragma_warning_flags)
@@ -6738,13 +6778,14 @@ impl Compiler {
                                 .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                                 .collect(),
                         );
-                        let iface = bhc_interface::generate::generate_interface(
+                        let mut iface = bhc_interface::generate::generate_interface(
                             mod_name,
                             &ast,
                             &typed,
                             &class_params,
                             &lower_ctx.interface_class_method_names(),
                         );
+                        iface.fixities = self.exported_fixities(mod_name);
                         let iface_path = bhc_interface::interface_path(hidir, mod_name);
                         if let Some(parent) = iface_path.parent() {
                             std::fs::create_dir_all(parent.as_std_path()).ok();
@@ -9259,6 +9300,13 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Bifoldable",
     "Data.Bifunctor",
     "Data.Ix",
+    "GHC.Arr",
+    "Data.Array.Base",
+    "System.Posix.Types",
+    "Control.Concurrent.Capabilities",
+    "Data.ByteString.Internal.Create",
+    "Data.Functor.Reverse",
+    "Control.Applicative.Backwards",
     "Data.Array",
     "Data.Array.IArray",
     "Data.Array.Unboxed",
@@ -9642,6 +9690,34 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/Ix.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Ix.hs"),
+    ),
+    (
+        "GHC/Arr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Arr.hs"),
+    ),
+    (
+        "Data/Array/Base.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Base.hs"),
+    ),
+    (
+        "System/Posix/Types.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/Posix/Types.hs"),
+    ),
+    (
+        "Control/Concurrent/Capabilities.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Concurrent/Capabilities.hs"),
+    ),
+    (
+        "Data/ByteString/Internal/Create.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/Create.hs"),
+    ),
+    (
+        "Data/Functor/Reverse.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Reverse.hs"),
+    ),
+    (
+        "Control/Applicative/Backwards.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Applicative/Backwards.hs"),
     ),
     (
         "Data/Array.hs",

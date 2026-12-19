@@ -3181,6 +3181,13 @@ pub extern "C" fn bhc_show_unit(_unit_ptr: *const u8) -> *mut c_char {
 ///      shown by `bhc_show_exception`, never parenthesized.
 ///   23=Adt whose hand-written `Show` instance defines only `show`: as 14,
 ///   but never parenthesized, as base's default `showsPrec` gives it
+///   24=a type constructor short of its last argument (`Maybe`, `Either e`):
+///      `child1` is the descriptor of the full type with a hole (tag 25) in
+///      that argument's place. Only ever a type argument.
+///   25=the hole of the enclosing tag 24.
+///   26=a type parameter applied to a type (`f a` in `Show (f a) => Show
+///      (Reverse f a)`): `child1` describes the constructor (tag 18 until
+///      filled) and `child2` the argument. `resolve_show_desc` applies it.
 #[repr(C)]
 pub struct ShowTypeDesc {
     /// Type tag (see table above).
@@ -3488,6 +3495,15 @@ unsafe fn show_either_recursive(
     }
 }
 
+/// What [`fill_show_desc`] puts in a descriptor.
+#[derive(Clone, Copy)]
+enum DescFill {
+    /// Type-argument placeholders (tag 18), from a null-terminated array.
+    Targs(*const *const ShowTypeDesc),
+    /// The hole of a partly applied type (tag 25).
+    Hole(*const ShowTypeDesc),
+}
+
 /// A copy of `desc` with every type-argument placeholder (tag 18) replaced by
 /// the descriptor in `targs` (a null-terminated array; null means none are
 /// known, and placeholders stay). Unchanged sub-descriptors are shared;
@@ -3496,14 +3512,63 @@ unsafe fn resolve_show_desc(
     desc: *const ShowTypeDesc,
     targs: *const *const ShowTypeDesc,
 ) -> *const ShowTypeDesc {
-    unsafe fn resolve_array(
+    if targs.is_null() {
+        return desc;
+    }
+    unsafe { fill_show_desc(desc, DescFill::Targs(targs)) }
+}
+
+/// The length of a null-terminated descriptor array (0 for null).
+unsafe fn desc_array_len(array: *const *const ShowTypeDesc) -> usize {
+    let mut n = 0;
+    unsafe {
+        while !array.is_null() && !(*array.add(n)).is_null() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The descriptor of a type constructor applied to one more argument.
+unsafe fn apply_show_desc(
+    constructor: *const ShowTypeDesc,
+    arg: *const ShowTypeDesc,
+) -> *const ShowTypeDesc {
+    unsafe {
+        let c = &*constructor;
+        let (tag, child1, child2) = match c.tag {
+            24 => return fill_show_desc(c.child1, DescFill::Hole(arg)),
+            19 => {
+                let args = c.child2 as *const *const ShowTypeDesc;
+                let mut all: Vec<*const ShowTypeDesc> =
+                    (0..desc_array_len(args)).map(|i| *args.add(i)).collect();
+                all.push(arg);
+                all.push(std::ptr::null());
+                let all = Box::leak(all.into_boxed_slice()).as_ptr();
+                (19, c.child1, all as *const ShowTypeDesc)
+            }
+            _ => (26, constructor, arg),
+        };
+        Box::leak(Box::new(ShowTypeDesc {
+            tag,
+            child1,
+            child2,
+            eq_fn: c.eq_fn,
+            cmp_fn: c.cmp_fn,
+        }))
+    }
+}
+
+/// A copy of `desc` with the placeholders `fill` names replaced.
+unsafe fn fill_show_desc(desc: *const ShowTypeDesc, fill: DescFill) -> *const ShowTypeDesc {
+    unsafe fn fill_array(
         array: *const *const ShowTypeDesc,
         len: usize,
-        targs: *const *const ShowTypeDesc,
+        fill: DescFill,
         terminate: bool,
     ) -> *const *const ShowTypeDesc {
         let mut out: Vec<*const ShowTypeDesc> = (0..len)
-            .map(|i| unsafe { resolve_show_desc(*array.add(i), targs) })
+            .map(|i| unsafe { fill_show_desc(*array.add(i), fill) })
             .collect();
         if terminate {
             out.push(std::ptr::null());
@@ -3511,42 +3576,58 @@ unsafe fn resolve_show_desc(
         Box::leak(out.into_boxed_slice()).as_ptr()
     }
     unsafe {
-        if desc.is_null() || targs.is_null() {
+        if desc.is_null() {
             return desc;
         }
         let d = &*desc;
         let (child1, child2) = match d.tag {
             18 => {
+                let DescFill::Targs(targs) = fill else {
+                    return desc;
+                };
                 let index = d.child1 as usize;
-                let mut n = 0;
-                while !(*targs.add(n)).is_null() {
-                    n += 1;
-                }
-                return if index < n { *targs.add(index) } else { desc };
+                return if index < desc_array_len(targs) {
+                    *targs.add(index)
+                } else {
+                    desc
+                };
             }
-            10 | 11 => (resolve_show_desc(d.child1, targs), d.child2),
+            25 => {
+                return match fill {
+                    DescFill::Hole(arg) => arg,
+                    DescFill::Targs(_) => desc,
+                }
+            }
+            // Its hole is its own, not the one being filled.
+            24 => match fill {
+                DescFill::Hole(_) => return desc,
+                DescFill::Targs(_) => (fill_show_desc(d.child1, fill), d.child2),
+            },
+            26 => {
+                return apply_show_desc(
+                    fill_show_desc(d.child1, fill),
+                    fill_show_desc(d.child2, fill),
+                )
+            }
+            10 | 11 | 16 | 17 => (fill_show_desc(d.child1, fill), d.child2),
             12 | 13 => (
-                resolve_show_desc(d.child1, targs),
-                resolve_show_desc(d.child2, targs),
+                fill_show_desc(d.child1, fill),
+                fill_show_desc(d.child2, fill),
             ),
             15 => {
                 let count = d.child2 as usize;
                 let comps = d.child1 as *const *const ShowTypeDesc;
                 (
-                    resolve_array(comps, count, targs, false) as *const ShowTypeDesc,
+                    fill_array(comps, count, fill, false) as *const ShowTypeDesc,
                     d.child2,
                 )
             }
-            16 | 17 => (resolve_show_desc(d.child1, targs), d.child2),
             19 => {
                 let args = d.child2 as *const *const ShowTypeDesc;
-                let mut n = 0;
-                while !args.is_null() && !(*args.add(n)).is_null() {
-                    n += 1;
-                }
+                let n = desc_array_len(args);
                 (
                     d.child1,
-                    resolve_array(args, n, targs, true) as *const ShowTypeDesc,
+                    fill_array(args, n, fill, true) as *const ShowTypeDesc,
                 )
             }
             _ => return desc,
@@ -4722,6 +4803,29 @@ pub extern "C" fn bhc_exception_from_value(value: *mut u8) -> *mut u8 {
         .contains_key(&(value as usize));
     if known {
         value
+    } else {
+        bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
+    }
+}
+
+/// `toException value` where the type is a variable, from its `Exception`
+/// dictionary: `value` itself when it already is an exception object, else
+/// `value` wrapped with its type's handler tag and show descriptor. A type
+/// with no tag (`type_tag` negative) is wrapped as an untyped exception.
+#[no_mangle]
+pub extern "C" fn bhc_to_exception(
+    type_tag: i64,
+    desc: *const ShowTypeDesc,
+    value: *mut u8,
+) -> *mut u8 {
+    let known = exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(value as usize));
+    if known {
+        value
+    } else if type_tag >= EXC_TAG_USER_BASE {
+        bhc_make_user_exception(type_tag, value, desc)
     } else {
         bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
     }

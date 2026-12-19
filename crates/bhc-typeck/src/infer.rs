@@ -314,6 +314,24 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             };
 
             for group in &group_order {
+                // Local functions that call each other are used at their
+                // signatures, which may be at another type than the one
+                // being checked: parser-combinators' `runPermEff ::
+                // Permutation m a -> m a` and `runBranchEff :: Branch m a ->
+                // m a` recur at `b -> a`.
+                if group.len() > 1 {
+                    for &i in group {
+                        let (Some(sig), [(name, def_id)]) =
+                            (&bindings[i].sig, binding_types[i].0.as_slice())
+                        else {
+                            continue;
+                        };
+                        if !sig.vars.is_empty() {
+                            ctx.env.insert_local(*name, sig.clone());
+                            ctx.env.insert_global(*def_id, sig.clone());
+                        }
+                    }
+                }
                 // Step 2: Check each binding's RHS and unify with pre-registered type
                 for &i in group {
                     let binding = &bindings[i];
@@ -480,7 +498,17 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                             // no dictionary: keep its monad and any variable
                             // a dictionary-passed class constrains, as a local
                             // function that does not escape keeps them.
-                            if all_references.iter().filter(|r| *r == def_id).count() <= 1 {
+                            // (Its own recursive calls are at its own type.)
+                            let total = all_references.iter().filter(|r| *r == def_id).count();
+                            let recursive = {
+                                let mut r = Vec::new();
+                                crate::binding_groups::collect_expr_references(
+                                    &binding.rhs,
+                                    &mut r,
+                                );
+                                r.iter().filter(|r| *r == def_id).count()
+                            };
+                            if total - recursive <= 1 {
                                 // Its monad too, as a local function that does
                                 // not escape keeps it (`fail` is typed with no
                                 // constraint, so only the applied head shows it).

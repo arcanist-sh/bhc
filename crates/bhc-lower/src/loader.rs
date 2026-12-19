@@ -1272,7 +1272,12 @@ pub fn register_imported_names(
         // own; the builtin table's array names were stubs.
         || matches!(
             module_name.as_str(),
-            "Data.Ix" | "Data.Array" | "Data.Array.IArray" | "Data.Array.Unboxed"
+            "Data.Ix"
+                | "Data.Array"
+                | "Data.Array.IArray"
+                | "Data.Array.Unboxed"
+                | "Data.Array.Base"
+                | "GHC.Arr"
         )
         // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
         // are its own; the builtin table's were placeholders.
@@ -1282,7 +1287,7 @@ pub fn register_imported_names(
         || module_name.starts_with("Type.Reflection")
         // Data.Void's `absurd` was a stub in the builtin table.
         || module_name == "Data.Void"
-        // liftM3.. and liftA3, stubs in the builtin tables.
+        // liftM2.., liftA3 and mfilter, stubs in the builtin tables.
         || module_name == "Control.Monad.Lift"
         // toIntegralSized, which the Data.Bits table lacks.
         || module_name == "Data.Bits.Sized"
@@ -1301,6 +1306,9 @@ pub fn register_imported_names(
         || module_name == "Data.Proxy"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
+        || module_name == "System.Posix.Types"
+        || module_name == "Data.ByteString.Internal.Create"
+        || module_name == "Control.Concurrent.Capabilities"
         || module_name == "Data.Tree"
         || module_name == "Data.Functor.Classes";
     let is_builtin_def =

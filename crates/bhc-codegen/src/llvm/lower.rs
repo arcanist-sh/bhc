@@ -9954,8 +9954,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // `decodeFloat`/`encodeFloat` at Double, or Float (`_single`):
             // the runtime's IEEE decode (`bhc_decode_float_*`,
             // `bhc_encode_float`); chosen by type in hir-to-core.
-            // `fromException` through an `Exception` dictionary, which is the
-            // type's handler tag (hir-to-core's `builtin_exception_dict`).
+            // `fromException` through an `Exception` dictionary, with the
+            // type's handler tag from it (hir-to-core's `exception_dict`).
             // Two `Typeable` representations (strings, hir-to-core's
             // `typeable_rep`) compared for `cast` (#185), by the runtime.
             "$typerep_eq" => {
@@ -9986,6 +9986,38 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .ok_or_else(|| CodegenError::Internal("typerep eq: no result".to_string()))?
                     .into_int_value();
                 self.allocate_bool_adt(tag, name)
+            }
+            // `$to_exception_dyn tag desc value`: `toException` through an
+            // `Exception` dictionary.
+            "$to_exception_dyn" => {
+                let mut lowered = Vec::with_capacity(3);
+                for arg in &args[..3] {
+                    lowered.push(self.lower_expr(arg)?.ok_or_else(|| {
+                        CodegenError::Internal("toException: no argument value".to_string())
+                    })?);
+                }
+                let tag = self.coerce_to_int(lowered[0])?;
+                let desc = self.value_to_ptr(lowered[1])?;
+                let value = self.value_to_ptr(lowered[2])?;
+                let f = match self.module.get_function("bhc_to_exception") {
+                    Some(f) => f,
+                    None => {
+                        let tm = self.type_mapper();
+                        let (ptr, int) = (tm.ptr_type(), tm.i64_type());
+                        self.module.add_function(
+                            "bhc_to_exception",
+                            ptr.fn_type(&[int.into(), ptr.into(), ptr.into()], false),
+                        )
+                    }
+                };
+                let exc = self
+                    .builder()
+                    .build_call(f, &[tag.into(), desc.into(), value.into()], "to_exc_dyn")
+                    .map_err(|e| CodegenError::Internal(format!("toException: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| CodegenError::Internal("toException: no result".to_string()))?;
+                Ok(Some(exc))
             }
             "$from_exception_dyn" => {
                 let tag = self
@@ -19345,17 +19377,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("toException: value has no value".to_string()))?;
         let val_ptr = self.value_to_ptr(val)?;
 
-        let make_exc_fn = self.functions.get(&VarId::new(1000700)).ok_or_else(|| {
-            CodegenError::Internal("bhc_make_some_exception not declared".to_string())
-        })?;
-
-        let i64_type = self.llvm_context().i64_type();
         // A program's own exception type keeps its tag, so a handler for
         // another type does not catch it.
         let thrown_ty = match &self.current_builtin_ty {
             Ty::Fun(a, _) => a.as_ref().clone(),
             _ => val_expr.ty(),
         };
+        // An `IOException`, `ErrorCall`, … already is an exception object;
+        // wrapped again, `fromException` at its own type answered `Nothing`.
+        if Self::is_exception_object_ty(&thrown_ty) {
+            return Ok(Some(val_ptr.into()));
+        }
         let user_ty = Some(thrown_ty)
             .filter(|t| user_exception_tag(t).is_some())
             .or_else(|| Some(val_expr.ty()).filter(|t| user_exception_tag(t).is_some()));
@@ -19363,12 +19395,22 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             let tag = user_exception_tag(&ty).unwrap_or(0);
             return self.make_user_exception(tag, val_ptr, &ty).map(Some);
         }
-        let tag_val = i64_type.const_int(0, false);
-
+        // Of a type not known here: the value itself when it is an exception
+        // object, else wrapped untagged (`bhc_exception_from_value`).
+        let wrap = match self.module.get_function("bhc_exception_from_value") {
+            Some(f) => f,
+            None => {
+                let ptr = self.type_mapper().ptr_type();
+                self.module.add_function(
+                    "bhc_exception_from_value",
+                    ptr.fn_type(&[ptr.into()], false),
+                )
+            }
+        };
         let result = self
             .builder()
-            .build_call(*make_exc_fn, &[tag_val.into(), val_ptr.into()], "to_exc")
-            .map_err(|e| CodegenError::Internal(format!("toException failed: {:?}", e)))?
+            .build_call(wrap, &[val_ptr.into()], "to_exc")
+            .map_err(|e| CodegenError::Internal(format!("toException failed: {e:?}")))?
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| CodegenError::Internal("toException: returned void".to_string()))?;
@@ -34874,6 +34916,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 return self.create_show_desc_global(18, Some(index), None);
             }
         }
+        // `f a` with `f` a type parameter (`Show (f a) => Show (Reverse f a)`):
+        // the constructor's descriptor applied by the RTS once it is known.
+        if let Ty::App(f, a) = expr.ty() {
+            if Self::is_targ_headed(&f) {
+                let f = self.build_type_arg_descriptor(&f);
+                let a = self.build_type_arg_descriptor(&a);
+                return self.create_show_desc_global(26, Some(f), Some(a));
+            }
+        }
         if let Some(desc) = self.try_build_container_show_desc(&expr.ty()) {
             return desc;
         }
@@ -34988,6 +35039,63 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether `ty` is a type parameter (`$targ<i>`), applied or not.
+    fn is_targ_headed(ty: &Ty) -> bool {
+        match ty {
+            Ty::App(f, _) => Self::is_targ_headed(f),
+            Ty::Con(c) => c.name.as_str().starts_with("$targ"),
+            _ => false,
+        }
+    }
+
+    /// The descriptor of a type argument, which may be a constructor still
+    /// short of its last argument (`Maybe` in `Reverse Maybe Int`).
+    fn build_type_arg_descriptor(&mut self, ty: &Ty) -> PointerValue<'ctx> {
+        let named =
+            |t: &Ty, names: &[&str]| matches!(t, Ty::Con(c) if names.contains(&c.name.as_str()));
+        let hole = |this: &mut Self| this.get_primitive_show_desc(25);
+        let full = match ty {
+            t if named(t, &["Maybe"]) => {
+                let h = hole(self);
+                Some(self.create_show_desc_global(11, Some(h), None))
+            }
+            t if named(t, &["[]", "List"]) => {
+                let h = hole(self);
+                Some(self.create_show_desc_global(10, Some(h), None))
+            }
+            Ty::App(f, a) if named(f, &["Either", "(,)"]) => {
+                let tag = if named(f, &["Either"]) { 13 } else { 12 };
+                let a = self.build_type_arg_descriptor(a);
+                let h = hole(self);
+                Some(self.create_show_desc_global(tag, Some(a), Some(h)))
+            }
+            _ => None,
+        };
+        if let Some(full) = full {
+            return self.create_show_desc_global(24, Some(full), None);
+        }
+        // A parameterized user type with no arguments yet: the RTS adds them.
+        if let Ty::Con(c) = ty {
+            let name = c.name.as_str();
+            let fn_of = |this: &Self, table: &FxHashMap<String, VarId>, params: u32| {
+                table
+                    .get(name)
+                    .and_then(|id| this.functions.get(id))
+                    .filter(|f| f.count_params() == params)
+                    .map(|f| f.as_global_value().as_pointer_value())
+            };
+            let showt = fn_of(self, &self.derived_showt_fns, 3);
+            let eqt = fn_of(self, &self.derived_eqt_fns, 4);
+            let comparet = fn_of(self, &self.derived_comparet_fns, 4);
+            if showt.is_some() || eqt.is_some() || comparet.is_some() {
+                let args = self.create_show_desc_array(&[]);
+                return self.create_desc_global(19, showt, Some(args), eqt, comparet);
+            }
+        }
+        self.descriptor_from_ty(ty)
+            .unwrap_or_else(|| self.get_primitive_show_desc(0))
+    }
+
     /// The key and (for a Map) value types of a `Map k v` / `Set a` /
     /// `IntMap a` / `IntSet`. A `None` key is `Int`.
     fn map_or_set_type_args(ty: &Ty) -> Option<(Option<Ty>, Option<Ty>)> {
@@ -35086,10 +35194,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             if showt.is_some() || eqt.is_some() || comparet.is_some() {
                 let descs: Vec<PointerValue<'ctx>> = ty_args
                     .iter()
-                    .map(|t| {
-                        self.descriptor_from_ty(t)
-                            .unwrap_or_else(|| self.get_primitive_show_desc(0))
-                    })
+                    .map(|t| self.build_type_arg_descriptor(t))
                     .collect();
                 let args = self.create_show_desc_array(&descs);
                 return Some(self.create_desc_global(19, showt, Some(args), eqt, comparet));
@@ -72568,6 +72673,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$mem_realloc" => Some(2),
         "$decode_float" | "$decode_float_single" => Some(1),
         "$from_exception_dyn" => Some(2),
+        "$to_exception_dyn" => Some(3),
         "$typerep_eq" => Some(2),
         "$encode_float" | "$encode_float_single" => Some(2),
         "$mem_peek" => Some(3),

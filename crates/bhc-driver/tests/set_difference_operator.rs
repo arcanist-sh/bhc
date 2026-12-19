@@ -4,7 +4,9 @@
 //! `(\\)` was schemed `[a] -> [a] -> [a]` (Data.List). A module importing it
 //! from `Data.Set` — e.g. `Text.Pandoc.Readers.JATS`'s
 //! `blocktags = S.fromList (..) \\ S.fromList canBeInline` — then failed with
-//! `expected [], found Set`. It is now `a -> a -> a`, shared by both.
+//! `expected [], found Set`. Each module's operator now has its own type:
+//! `Data.Set`'s is `Data.Set.difference`, and a qualified `L.\\` stays
+//! `Data.List`'s while the bare name is Set's.
 
 use bhc_driver::Compiler;
 use std::io::Write;
@@ -30,10 +32,11 @@ fn set_difference_and_list_difference() {
         "module M where\n",
         "import qualified Data.Set as S\n",
         "import Data.Set (Set, (\\\\))\n",
+        "import qualified Data.List as L\n",
         "import Data.Text (Text)\n",
         "setDiff :: [Text] -> [Text] -> Set Text\n",
         "setDiff xs ys = S.fromList xs \\\\ S.fromList ys\n",
         "listDiff :: [Int] -> [Int] -> [Int]\n",
-        "listDiff xs ys = xs \\\\ ys\n",
+        "listDiff xs ys = xs L.\\\\ ys\n",
     ));
 }

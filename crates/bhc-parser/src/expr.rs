@@ -127,7 +127,7 @@ impl<'src> Parser<'src> {
                 }
                 // Handle qualified operators like Seq.|> or M.\\
                 TokenKind::QualOperator(qual, sym) => {
-                    let (prec, assoc) = self.get_operator_info(sym.as_str());
+                    let (prec, assoc) = self.qualified_operator_info(qual.as_str(), sym.as_str());
                     if prec < min_prec {
                         break;
                     }
@@ -136,7 +136,7 @@ impl<'src> Parser<'src> {
                 }
                 // Handle qualified constructor operators like Seq.:> in expressions
                 TokenKind::QualConOperator(qual, sym) => {
-                    let (prec, assoc) = self.get_operator_info(sym.as_str());
+                    let (prec, assoc) = self.qualified_operator_info(qual.as_str(), sym.as_str());
                     if prec < min_prec {
                         break;
                     }
@@ -587,76 +587,53 @@ impl<'src> Parser<'src> {
 
     /// The fixity of the backtick operator starting at the current token
     /// (a `` ` ``): by the function's bare name (`E.div` is `div`).
-    fn backtick_operator_info(&self) -> (u8, Assoc) {
+    pub(crate) fn backtick_operator_info(&self) -> (u8, Assoc) {
         let name = match self.tokens.get(self.pos + 1).map(|t| &t.node.kind) {
             Some(TokenKind::Ident(sym) | TokenKind::ConId(sym)) => sym.as_str().to_string(),
-            Some(TokenKind::QualIdent(_, name)) => name.as_str().to_string(),
+            Some(TokenKind::QualIdent(qual, name) | TokenKind::QualConId(qual, name)) => {
+                format!("{}.{}", qual.as_str(), name.as_str())
+            }
             _ => return (9, Assoc::Left),
         };
-        if let Some(&(prec, assoc)) = self.declared_fixities.get(&name) {
-            return (prec, assoc);
+        self.backtick_info(&name)
+    }
+
+    /// The fixity of `name`, possibly qualified, written in backticks.
+    fn backtick_info(&self, name: &str) -> (u8, Assoc) {
+        let bare = unqualified(name);
+        if bare == name {
+            if let Some(&fixity) = self.declared_fixities.get(name) {
+                return fixity;
+            }
         }
-        self.get_operator_info(&format!("`{name}`"))
+        if let Some(&fixity) = self.imported_fixities.get(name) {
+            return fixity;
+        }
+        // `Main.op`, or a qualifier whose module is not known.
+        if let Some(&fixity) = self.declared_fixities.get(bare) {
+            return fixity;
+        }
+        default_operator_info(&format!("`{bare}`"))
+    }
+
+    /// The fixity of the operator `qualifier.op`.
+    pub(crate) fn qualified_operator_info(&self, qualifier: &str, op: &str) -> (u8, Assoc) {
+        self.imported_fixities
+            .get(&format!("{qualifier}.{op}"))
+            .copied()
+            .unwrap_or_else(|| self.get_operator_info(op))
     }
 
     /// Get operator precedence and associativity.
-    fn get_operator_info(&self, op: &str) -> (u8, Assoc) {
-        // Module-declared fixities win over the default table.
-        if let Some(&(prec, assoc)) = self.declared_fixities.get(op) {
-            return (prec, assoc);
-        }
-        // Default precedences
-        match op {
-            "." => (9, Assoc::Right),
-            "^" | "^^" | "**" => (8, Assoc::Right),
-            "*" | "/" | "`div`" | "`mod`" | "`quot`" | "`rem`" => (7, Assoc::Left),
-            // Data.Bits: `infixl 8 shift, rotate, shiftL, shiftR, rotateL,
-            // rotateR`, `infixl 6 xor`.
-            "`shift`" | "`rotate`" | "`shiftL`" | "`shiftR`" | "`rotateL`" | "`rotateR`"
-            | "`unsafeShiftL`" | "`unsafeShiftR`" => (8, Assoc::Left),
-            "`xor`" => (6, Assoc::Left),
-            // `infixr 0 seq`, `infixl 0 on` (Data.Function).
-            "`seq`" | "`deepseq`" => (0, Assoc::Right),
-            "`on`" => (0, Assoc::Left),
-            "+" | "-" => (6, Assoc::Left),
-            "<>" => (6, Assoc::Right),
-            // `:|` is `Data.List.NonEmpty`'s cons — `infixr 5`, like `:`. Without
-            // this it defaults to `infixl 9` and `x :| y : z` mis-parses as
-            // `(x :| y) : z`, forcing `y :: [a]` (e.g. `Num [Int]`).
-            ":" | "++" | ":|" => (5, Assoc::Right),
-            "==" | "/=" | "<" | "<=" | ">" | ">=" | "`elem`" | "`notElem`" => (4, Assoc::None),
-            "<$>" | "<*>" | "<*" | "*>" => (4, Assoc::Left),
-            "<$" => (4, Assoc::Left),
-            ">=>" | "<=<" => (1, Assoc::Right),
-            "<|>" => (3, Assoc::Left),
-            "&&" => (3, Assoc::Right),
-            // Control.Arrow: `infixr 3 ***, &&&` and `infixr 2 +++, |||`.
-            "***" | "&&&" => (3, Assoc::Right),
-            "+++" | "|||" => (2, Assoc::Right),
-            "||" => (2, Assoc::Right),
-            // Control.Category / Control.Arrow composition & lifting are all
-            // `infixr 1`: `>>>`, `<<<`, `^>>`, `>>^`, `<<^`, `^<<`. Without these
-            // they default to `infixl 9`, so e.g. `a >>^ f ^|||^ g` mis-groups as
-            // `(a >>^ f) ^|||^ g` and feeds `^|||^` an arrow where it wants a
-            // function (Text.Pandoc.Readers.ODT.Arrows.Utils).
-            ">>>" | "<<<" | "^>>" | ">>^" | "<<^" | "^<<" => (1, Assoc::Right),
-            // pandoc's ODT Fallible-arrow operators (Readers.ODT.Arrows.Utils
-            // declares these fixities, but fixity declarations don't propagate
-            // across modules yet): `infixr 2 >>%, ^|||, |||^, ^|||^`,
-            // `infixr 3 ^&&&, &&&^`, `infixr 1 >>? ..`.
-            ">>%" | "^|||" | "|||^" | "^|||^" => (2, Assoc::Right),
-            "^&&&" | "&&&^" => (3, Assoc::Right),
-            ">>?" | ">>?^" | ">>?^?" | "^>>?" | ">>?!" | ">>?%" | ">>?%?" => (1, Assoc::Right),
-            // Arrow notation's feed operators (`f -< e`): bind loosely so the
-            // whole RHS expression is the argument.
-            "-<" | "-<<" => (1, Assoc::Right),
-            ">>=" | ">>" => (1, Assoc::Left),
-            "=<<" => (1, Assoc::Right),
-            "$" | "$!" => (0, Assoc::Right),
-            _ => (9, Assoc::Left), // Default
-        }
+    pub(crate) fn get_operator_info(&self, op: &str) -> (u8, Assoc) {
+        // The module's own declarations, then the imported ones, then the
+        // table of the operators bhc provides itself.
+        self.declared_fixities
+            .get(op)
+            .or_else(|| self.imported_fixities.get(op))
+            .copied()
+            .unwrap_or_else(|| default_operator_info(op))
     }
-
     /// The position of a left section's operator: the token just before
     /// the `)` closing the parenthesis being parsed (the current token is
     /// its first content), when that is an operator with an operand before
@@ -892,7 +869,13 @@ impl<'src> Parser<'src> {
             // Otherwise, this is an infix expression - could be in parens or part of a tuple
             // Use proper precedence for the consumed operator so that lower-precedence
             // operators don't get absorbed into the RHS.
-            let (op_prec, op_assoc) = self.get_operator_info(op.name.as_str());
+            let (op_prec, op_assoc) = match unqualified(op.name.as_str()) {
+                bare if bare == op.name.as_str() => self.get_operator_info(bare),
+                bare => {
+                    let qualifier = &op.name.as_str()[..op.name.as_str().len() - bare.len() - 1];
+                    self.qualified_operator_info(qualifier, bare)
+                }
+            };
             let next_min_prec = match op_assoc {
                 Assoc::Left => op_prec + 1,
                 Assoc::Right => op_prec,
@@ -965,7 +948,7 @@ impl<'src> Parser<'src> {
             }
 
             // Parse RHS for full infix expression with proper precedence
-            let (bt_prec, bt_assoc) = self.get_operator_info(func.name.as_str());
+            let (bt_prec, bt_assoc) = self.backtick_info(func.name.as_str());
             let bt_next_min = match bt_assoc {
                 Assoc::Left => bt_prec + 1,
                 Assoc::Right => bt_prec,
@@ -2017,6 +2000,85 @@ fn section_body_span(span: Span) -> Span {
         Span::from_raw(span.lo.0 + 1, span.hi.0 - 1)
     } else {
         span
+    }
+}
+
+/// The name without its qualifier: `Seq.|>` is `|>`, `E.catch` is `catch`.
+pub(crate) fn unqualified(name: &str) -> &str {
+    let mut rest = name;
+    while let Some((module, tail)) = rest.split_once('.') {
+        if tail.is_empty() || !module.starts_with(|c: char| c.is_uppercase()) {
+            break;
+        }
+        rest = tail;
+    }
+    rest
+}
+
+/// The fixities of the operators bhc provides itself (base's and those of the
+/// libraries built in), a function in backticks written `` `div` ``.
+fn default_operator_info(op: &str) -> (u8, Assoc) {
+    match op {
+        "." => (9, Assoc::Right),
+        "^" | "^^" | "**" => (8, Assoc::Right),
+        "*" | "/" | "`div`" | "`mod`" | "`quot`" | "`rem`" => (7, Assoc::Left),
+        // Data.Bits: `infixl 8 shift, rotate, shiftL, shiftR, rotateL,
+        // rotateR`, `infixl 6 xor`.
+        "`shift`" | "`rotate`" | "`shiftL`" | "`shiftR`" | "`rotateL`" | "`rotateR`"
+        | "`unsafeShiftL`" | "`unsafeShiftR`" => (8, Assoc::Left),
+        "`xor`" => (6, Assoc::Left),
+        // `infixr 0 seq`, `infixl 0 on` (Data.Function).
+        "`seq`" | "`deepseq`" => (0, Assoc::Right),
+        "`on`" => (0, Assoc::Left),
+        // `infixl 7 .&.`, `infixl 6 .^.`, `infixl 5 .|.`, and the shifts.
+        ".&." => (7, Assoc::Left),
+        ".^." => (6, Assoc::Left),
+        ".|." => (5, Assoc::Left),
+        ".<<." | ".>>." | "!<<." | "!>>." => (8, Assoc::Left),
+        // Data.Ratio, Data.Complex, Data.List.
+        "%" => (7, Assoc::Left),
+        ":+" => (6, Assoc::None),
+        "\\\\" => (5, Assoc::None),
+        // Data.Sequence.
+        "<|" | ":<|" | "><" => (5, Assoc::Right),
+        "|>" | ":|>" => (5, Assoc::Left),
+        // Data.Functor, Data.Functor.Contravariant, Data.Function.
+        "$>" | "<$!>" | "<**>" | ">$<" | ">$" | "$<" | ">$$<" => (4, Assoc::Left),
+        "<&>" | "&" => (1, Assoc::Left),
+        // System.FilePath.
+        "</>" => (5, Assoc::Right),
+        "<.>" | "-<.>" => (7, Assoc::Right),
+        // Control.DeepSeq, Control.Parallel.
+        "$!!" | "`par`" | "`pseq`" => (0, Assoc::Right),
+        "+" | "-" => (6, Assoc::Left),
+        "<>" => (6, Assoc::Right),
+        // `:|` is `Data.List.NonEmpty`'s cons — `infixr 5`, like `:`. Without
+        // this it defaults to `infixl 9` and `x :| y : z` mis-parses as
+        // `(x :| y) : z`, forcing `y :: [a]` (e.g. `Num [Int]`).
+        ":" | "++" | ":|" => (5, Assoc::Right),
+        "==" | "/=" | "<" | "<=" | ">" | ">=" | "`elem`" | "`notElem`" => (4, Assoc::None),
+        "<$>" | "<*>" | "<*" | "*>" => (4, Assoc::Left),
+        "<$" => (4, Assoc::Left),
+        ">=>" | "<=<" => (1, Assoc::Right),
+        "<|>" => (3, Assoc::Left),
+        "&&" => (3, Assoc::Right),
+        // Control.Arrow: `infixr 3 ***, &&&` and `infixr 2 +++, |||`.
+        "***" | "&&&" => (3, Assoc::Right),
+        "+++" | "|||" => (2, Assoc::Right),
+        "||" => (2, Assoc::Right),
+        // Control.Category / Control.Arrow composition & lifting are all
+        // `infixr 1`: `>>>`, `<<<`, `^>>`, `>>^`, `<<^`, `^<<`. Without these
+        // they default to `infixl 9`, so e.g. `a >>^ f ^|||^ g` mis-groups as
+        // `(a >>^ f) ^|||^ g` and feeds `^|||^` an arrow where it wants a
+        // function (Text.Pandoc.Readers.ODT.Arrows.Utils).
+        ">>>" | "<<<" | "^>>" | ">>^" | "<<^" | "^<<" => (1, Assoc::Right),
+        // Arrow notation's feed operators (`f -< e`): bind loosely so the
+        // whole RHS expression is the argument.
+        "-<" | "-<<" => (1, Assoc::Right),
+        ">>=" | ">>" => (1, Assoc::Left),
+        "=<<" => (1, Assoc::Right),
+        "$" | "$!" => (0, Assoc::Right),
+        _ => (9, Assoc::Left), // Default
     }
 }
 

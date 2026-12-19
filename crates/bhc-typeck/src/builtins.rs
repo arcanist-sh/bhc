@@ -149,6 +149,59 @@ impl Default for Builtins {
 }
 
 impl Builtins {
+    /// `asum :: (Foldable t, Alternative f) => t (f a) -> f a`, and `msum`'s
+    /// type. The scheme carries no constraints: the evidence is found from
+    /// the occurrence's type (`lower_choice_over_container` in
+    /// hir-to-core), as for `guard`.
+    fn choice_scheme(&self) -> Scheme {
+        let constructor = || Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+        let t = TyVar::new(BUILTIN_TYVAR_M, constructor());
+        let f = TyVar::new(BUILTIN_TYVAR_F, constructor());
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let action = Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
+        let container = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(action.clone()));
+        Scheme::poly(vec![t, f, a], Ty::fun(container, action))
+    }
+
+    /// A scheme `forall m a. body`, the body given `m a` and `a`: `mzero` and
+    /// its like. The type must name `m`, or nothing says whose instance a use
+    /// takes (`return mzero` at `(Monad m, MonadPlus f) => m (f a)`).
+    fn monad_value_scheme(body: impl FnOnce(Ty, Ty) -> Ty) -> Scheme {
+        let m = TyVar::new(
+            BUILTIN_TYVAR_M,
+            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+        );
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+        let ty = body(m_a, Ty::Var(a.clone()));
+        Scheme::poly(vec![m, a], ty)
+    }
+
+    /// `(>=>) :: (a -> m b) -> (b -> m c) -> a -> m c`, or `(<=<)` with its
+    /// first two arguments swapped.
+    fn kleisli_scheme(swapped: bool) -> Scheme {
+        let m = TyVar::new(
+            BUILTIN_TYVAR_M,
+            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+        );
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let b = TyVar::new_star(BUILTIN_TYVAR_B);
+        let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+        let arrow = |from: &TyVar, to: &TyVar| {
+            Ty::fun(
+                Ty::Var(from.clone()),
+                Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(to.clone()))),
+            )
+        };
+        let (first, second) = if swapped {
+            (arrow(&b, &c), arrow(&a, &b))
+        } else {
+            (arrow(&a, &b), arrow(&b, &c))
+        };
+        let ty = Ty::fun(first, Ty::fun(second, arrow(&a, &c)));
+        Scheme::poly(vec![m, a, b, c], ty)
+    }
+
     /// Create the built-in types.
     #[must_use]
     pub fn new() -> Self {
@@ -862,14 +915,8 @@ impl Builtins {
             }),
             // Alternative operators (polymorphic for parser support)
             ("<|>", {
-                // (<|>) :: Alternative f => f a -> f a -> f a (polymorphic: a -> a -> a)
-                Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(
-                        Ty::Var(a.clone()),
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
-                    ),
-                )
+                // (<|>) :: Alternative f => f a -> f a -> f a
+                Self::monad_value_scheme(|f_a, _| Ty::fun(f_a.clone(), Ty::fun(f_a.clone(), f_a)))
             }),
             ("empty", {
                 // empty :: Alternative f => f a (polymorphic: a)
@@ -3420,26 +3467,8 @@ impl Builtins {
                 let list_bool = Ty::List(Box::new(self.bool_ty.clone()));
                 Scheme::mono(Ty::fun(list_bool, self.bool_ty.clone()))
             }),
-            ("asum", {
-                // asum :: (Foldable t, Alternative f) => t (f a) -> f a
-                // Specialized to list of Maybe: [Maybe a] -> Maybe a
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
-                );
-                let list_maybe = Ty::List(Box::new(maybe_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_maybe, maybe_a))
-            }),
-            ("msum", {
-                // msum :: (Foldable t, MonadPlus m) => t (m a) -> m a
-                // Same as asum for MonadPlus
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
-                );
-                let list_maybe = Ty::List(Box::new(maybe_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_maybe, maybe_a))
-            }),
+            ("asum", self.choice_scheme()),
+            ("msum", self.choice_scheme()),
             // Data.Traversable — registered via fixed DefIds 12000-12005 below
             // Common type constructors used as functions
             ("Just", {
@@ -3814,8 +3843,9 @@ impl Builtins {
                 )
             }),
             ("userError", {
-                // userError :: String -> IOException (modeled as String -> String)
-                Scheme::mono(Ty::fun(self.string_ty.clone(), self.string_ty.clone()))
+                // userError :: String -> IOError
+                let io_exception = TyCon::new(Symbol::intern("IOException"), Kind::Star);
+                Scheme::mono(Ty::fun(self.string_ty.clone(), Ty::Con(io_exception)))
             }),
             ("ioError", {
                 // ioError :: IOError -> IO a
@@ -6070,26 +6100,19 @@ impl Builtins {
                 vars.extend(args.iter().cloned());
                 Scheme::poly(vars, Ty::fun(f, rest))
             }),
-            (
-                "mzero",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("mzero", Self::monad_value_scheme(|m_a, _| m_a)),
             (
                 "mplus",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
+                Self::monad_value_scheme(|m_a, _| Ty::fun(m_a.clone(), Ty::fun(m_a.clone(), m_a))),
             ),
             (
                 "mfilter",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
+                Self::monad_value_scheme(|m_a, a| {
+                    Ty::fun(Ty::fun(a, self.bool_ty.clone()), Ty::fun(m_a.clone(), m_a))
+                }),
             ),
-            (
-                ">=>",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "<=<",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            (">=>", Self::kleisli_scheme(false)),
+            ("<=<", Self::kleisli_scheme(true)),
             // `liftA`/`liftA2`/`liftA3` had `forall a b. a` — a type that says
             // nothing, so their OPERANDS stayed unconstrained: in `liftA2 (<>)
             // one two` the `(<>)` had a variable type, no Semigroup dictionary

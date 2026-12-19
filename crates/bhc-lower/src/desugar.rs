@@ -16,115 +16,6 @@ use bhc_span::Span;
 use crate::context::{DefKind, LowerContext};
 use crate::resolve::bind_pattern;
 
-/// Desugar a function body that has where-clause bindings.
-/// Enters a scope, pre-binds where names, lowers the body, wraps in Let.
-fn desugar_body_with_wheres(
-    ctx: &mut LowerContext,
-    rhs: &ast::Rhs,
-    wheres: &[ast::Decl],
-    span: Span,
-    lower_expr: &impl Fn(&mut LowerContext, &ast::Expr) -> hir::Expr,
-    lower_pat: &impl Fn(&mut LowerContext, &ast::Pat) -> hir::Pat,
-) -> hir::Expr {
-    ctx.enter_scope();
-    // Pre-bind nested where names
-    for nested_decl in wheres {
-        if let ast::Decl::FunBind(nested_fb) = nested_decl {
-            if nested_fb.name.name.as_str() == "$patbind"
-                && nested_fb.clauses.len() == 1
-                && nested_fb.clauses[0].pats.len() == 1
-            {
-                bind_pattern(ctx, &nested_fb.clauses[0].pats[0]);
-            } else {
-                let nested_def_id = ctx.fresh_def_id();
-                ctx.define(
-                    nested_def_id,
-                    nested_fb.name.name,
-                    DefKind::Value,
-                    nested_fb.span,
-                );
-                ctx.bind_value(nested_fb.name.name, nested_def_id);
-            }
-        }
-    }
-    let rhs_expr = match rhs {
-        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-        ast::Rhs::Guarded(guards, _) => {
-            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-        }
-    };
-    // Lower nested where bindings
-    let nested_bindings: Vec<hir::Binding> = wheres
-        .iter()
-        .filter_map(|d| {
-            if let ast::Decl::FunBind(nested_fb) = d {
-                if nested_fb.name.name.as_str() == "$patbind"
-                    && nested_fb.clauses.len() == 1
-                    && nested_fb.clauses[0].pats.len() == 1
-                {
-                    let pat = lower_pat(ctx, &nested_fb.clauses[0].pats[0]);
-                    let nested_rhs = match &nested_fb.clauses[0].rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    };
-                    return Some(hir::Binding {
-                        pat,
-                        sig: None,
-                        rhs: nested_rhs,
-                        span: nested_fb.span,
-                    });
-                }
-                let nested_def_id = ctx
-                    .lookup_value(nested_fb.name.name)
-                    .expect("nested where binding should be bound");
-                if nested_fb.clauses.len() == 1 && nested_fb.clauses[0].pats.is_empty() {
-                    let nested_rhs = match &nested_fb.clauses[0].rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    };
-                    return Some(hir::Binding {
-                        pat: hir::Pat::Var(nested_fb.name.name, nested_def_id, nested_fb.span),
-                        sig: None,
-                        rhs: nested_rhs,
-                        span: nested_fb.span,
-                    });
-                }
-                // Single-clause with parameters: lower to lambda
-                if nested_fb.clauses.len() == 1 {
-                    let clause = &nested_fb.clauses[0];
-                    ctx.enter_scope();
-                    for p in &clause.pats {
-                        bind_pattern(ctx, p);
-                    }
-                    let pats: Vec<hir::Pat> =
-                        clause.pats.iter().map(|p| lower_pat(ctx, p)).collect();
-                    let body = match &clause.rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    };
-                    ctx.exit_scope();
-                    let lam = hir::Expr::Lam(pats, Box::new(body), nested_fb.span);
-                    return Some(hir::Binding {
-                        pat: hir::Pat::Var(nested_fb.name.name, nested_def_id, nested_fb.span),
-                        sig: None,
-                        rhs: lam,
-                        span: nested_fb.span,
-                    });
-                }
-            }
-            None
-        })
-        .collect();
-    ctx.exit_scope();
-    hir::Expr::Let(nested_bindings, Box::new(rhs_expr), span)
-}
-
 /// Desugar do-notation into monadic bind and sequence operations.
 ///
 /// ```haskell
@@ -213,7 +104,7 @@ fn desugar_do_stmts(
             ctx.enter_scope();
             pre_bind_let_decls(ctx, decls);
             let body = desugar_do_stmts(ctx, rest, span, lower_expr, lower_pat);
-            let result = desugar_let_decls(ctx, decls, body, *stmt_span, lower_expr, lower_pat);
+            let result = desugar_let_decls(ctx, decls, body, *stmt_span);
             ctx.exit_scope();
             result
         }
@@ -223,8 +114,6 @@ fn desugar_do_stmts(
 /// Pre-bind let declaration names into the current scope.
 /// This must be called before desugaring the body that uses these bindings.
 fn pre_bind_let_decls(ctx: &mut LowerContext, decls: &[ast::Decl]) {
-    use crate::context::DefKind;
-
     for decl in decls {
         if let ast::Decl::FunBind(fun_bind) = decl {
             // Handle pattern bindings: let (x, y) = expr
@@ -236,7 +125,7 @@ fn pre_bind_let_decls(ctx: &mut LowerContext, decls: &[ast::Decl]) {
             } else {
                 // Simple and function bindings: bind the function name
                 let def_id = ctx.fresh_def_id();
-                ctx.define(def_id, fun_bind.name.name, DefKind::Value, fun_bind.span);
+                ctx.define(def_id, fun_bind.name.name, DefKind::PatVar, fun_bind.span);
                 ctx.bind_value(fun_bind.name.name, def_id);
             }
         }
@@ -249,11 +138,7 @@ fn desugar_let_decls(
     decls: &[ast::Decl],
     body: hir::Expr,
     span: Span,
-    lower_expr: &impl Fn(&mut LowerContext, &ast::Expr) -> hir::Expr,
-    lower_pat: &impl Fn(&mut LowerContext, &ast::Pat) -> hir::Pat,
 ) -> hir::Expr {
-    use crate::context::DefKind;
-
     // First pass: bind all names (if not already bound by pre_bind_let_decls)
     for decl in decls {
         if let ast::Decl::FunBind(fun_bind) = decl {
@@ -265,152 +150,20 @@ fn desugar_let_decls(
                 // Pattern binding variables are already bound by pre_bind_let_decls
             } else if ctx.lookup_value(fun_bind.name.name).is_none() {
                 let def_id = ctx.fresh_def_id();
-                ctx.define(def_id, fun_bind.name.name, DefKind::Value, fun_bind.span);
+                ctx.define(def_id, fun_bind.name.name, DefKind::PatVar, fun_bind.span);
                 ctx.bind_value(fun_bind.name.name, def_id);
             }
         }
     }
 
-    // Second pass: create bindings
-    let mut bindings = Vec::new();
-
-    for decl in decls {
-        if let ast::Decl::FunBind(fun_bind) = decl {
-            // Pattern binding: let (x, y) = expr
-            if fun_bind.name.name.as_str() == "$patbind"
-                && fun_bind.clauses.len() == 1
-                && fun_bind.clauses[0].pats.len() == 1
-            {
-                let clause = &fun_bind.clauses[0];
-                let pat = lower_pat(ctx, &clause.pats[0]);
-                // Thread the pattern binding's own `where` clause (like the
-                // regular-binding branch below); otherwise a `let (a,b) = e
-                // where f = ...` drops `f`.
-                let rhs = if clause.wheres.is_empty() {
-                    match &clause.rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    }
-                } else {
-                    desugar_body_with_wheres(
-                        ctx,
-                        &clause.rhs,
-                        &clause.wheres,
-                        fun_bind.span,
-                        lower_expr,
-                        lower_pat,
-                    )
-                };
-
-                bindings.push(hir::Binding {
-                    pat,
-                    sig: None,
-                    rhs,
-                    span: fun_bind.span,
-                });
-            } else if fun_bind.clauses.len() == 1 && fun_bind.clauses[0].pats.is_empty() {
-                // Simple function binding becomes a pattern binding
-                let clause = &fun_bind.clauses[0];
-                let def_id = ctx
-                    .lookup_value(fun_bind.name.name)
-                    .expect("do-let binding should be bound");
-                let pat = hir::Pat::Var(fun_bind.name.name, def_id, fun_bind.span);
-                let rhs = if clause.wheres.is_empty() {
-                    match &clause.rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    }
-                } else {
-                    desugar_body_with_wheres(
-                        ctx,
-                        &clause.rhs,
-                        &clause.wheres,
-                        fun_bind.span,
-                        lower_expr,
-                        lower_pat,
-                    )
-                };
-
-                bindings.push(hir::Binding {
-                    pat,
-                    sig: None,
-                    rhs,
-                    span: fun_bind.span,
-                });
-            } else if fun_bind.clauses.len() > 1 && !fun_bind.clauses[0].pats.is_empty() {
-                // Several clauses: `let f 0 = a; f n = b` is `f = \_arg0 -> case
-                // _arg0 of { 0 -> a; n -> b }` (a tuple of the arguments for
-                // more than one). Only the first clause was lowered before, so
-                // every later one silently vanished.
-                let def_id = ctx
-                    .lookup_value(fun_bind.name.name)
-                    .expect("do-let binding should be bound");
-                let pat = hir::Pat::Var(fun_bind.name.name, def_id, fun_bind.span);
-                let lam = desugar_multi_clause_fun(ctx, fun_bind, span, lower_expr, lower_pat);
-                bindings.push(hir::Binding {
-                    pat,
-                    sig: None,
-                    rhs: lam,
-                    span: fun_bind.span,
-                });
-            } else {
-                // Function binding with parameters: let f x y = expr
-                let def_id = ctx
-                    .lookup_value(fun_bind.name.name)
-                    .expect("do-let binding should be bound");
-                let pat = hir::Pat::Var(fun_bind.name.name, def_id, fun_bind.span);
-
-                // Build lambda from parameters
-                let clause = &fun_bind.clauses[0];
-
-                // Enter a scope for the lambda parameters
-                ctx.enter_scope();
-
-                // Pre-bind all lambda parameter patterns
-                for p in &clause.pats {
-                    bind_pattern(ctx, p);
-                }
-
-                let rhs_body = if clause.wheres.is_empty() {
-                    match &clause.rhs {
-                        ast::Rhs::Simple(e, _) => lower_expr(ctx, e),
-                        ast::Rhs::Guarded(guards, _) => {
-                            desugar_guarded_rhs(ctx, guards, span, lower_expr, lower_pat)
-                        }
-                    }
-                } else {
-                    desugar_body_with_wheres(
-                        ctx,
-                        &clause.rhs,
-                        &clause.wheres,
-                        fun_bind.span,
-                        lower_expr,
-                        lower_pat,
-                    )
-                };
-
-                // Wrap in lambdas for each parameter
-                let mut rhs = rhs_body;
-                for p in clause.pats.iter().rev() {
-                    let lam_pat = lower_pat(ctx, p);
-                    rhs = hir::Expr::Lam(vec![lam_pat], Box::new(rhs), fun_bind.span);
-                }
-
-                ctx.exit_scope();
-
-                bindings.push(hir::Binding {
-                    pat,
-                    sig: None,
-                    rhs,
-                    span: fun_bind.span,
-                });
-            }
-        }
-    }
+    // Second pass: create bindings, as for `let … in` and `where`
+    let mut bindings: Vec<hir::Binding> = decls
+        .iter()
+        .filter_map(|decl| match decl {
+            ast::Decl::FunBind(fb) => crate::lower::lower_local_fun_bind(ctx, fb),
+            _ => None,
+        })
+        .collect();
 
     // A do-block `let`'s signatures, as for `let … in` and `where`: without
     // them `let l :: Int -> Double -> String; l n v = show v` typed `v` from
@@ -421,110 +174,6 @@ fn desugar_let_decls(
     } else {
         hir::Expr::Let(bindings, Box::new(body), span)
     }
-}
-
-/// A multi-clause local function as a lambda over fresh parameters whose body
-/// cases on them (on their tuple, for several). A clause's boolean guards
-/// stay on its alternative, so when they all fail the match resumes at the
-/// next clause.
-fn desugar_multi_clause_fun(
-    ctx: &mut LowerContext,
-    fun_bind: &ast::FunBind,
-    span: Span,
-    lower_expr: &impl Fn(&mut LowerContext, &ast::Expr) -> hir::Expr,
-    lower_pat: &impl Fn(&mut LowerContext, &ast::Pat) -> hir::Pat,
-) -> hir::Expr {
-    let arity = fun_bind.clauses[0].pats.len();
-    let fspan = fun_bind.span;
-    let mut params = Vec::with_capacity(arity);
-    for i in 0..arity {
-        let name = Symbol::intern(&format!("_arg{i}"));
-        let id = ctx.fresh_def_id();
-        ctx.define(id, name, DefKind::PatVar, fspan);
-        ctx.bind_value(name, id);
-        params.push((name, id));
-    }
-    let mut alts = Vec::with_capacity(fun_bind.clauses.len());
-    for clause in &fun_bind.clauses {
-        ctx.enter_scope();
-        for p in &clause.pats {
-            bind_pattern(ctx, p);
-        }
-        let pat = if clause.pats.len() == 1 {
-            lower_pat(ctx, &clause.pats[0])
-        } else {
-            let tuple_id = crate::lower::ensure_tuple_constructor(ctx, clause.pats.len(), fspan);
-            let tuple_ref = ctx.def_ref(tuple_id, fspan);
-            hir::Pat::Con(
-                tuple_ref,
-                clause.pats.iter().map(|p| lower_pat(ctx, p)).collect(),
-                fspan,
-            )
-        };
-        let (rhs, guards) = if !clause.wheres.is_empty() {
-            let body = desugar_body_with_wheres(
-                ctx,
-                &clause.rhs,
-                &clause.wheres,
-                fspan,
-                lower_expr,
-                lower_pat,
-            );
-            (body, Vec::new())
-        } else {
-            match &clause.rhs {
-                ast::Rhs::Simple(e, _) => (lower_expr(ctx, e), Vec::new()),
-                ast::Rhs::Guarded(grhss, _)
-                    if grhss.len() == 1
-                        && grhss[0]
-                            .guards
-                            .iter()
-                            .all(|g| matches!(g, ast::Guard::Expr(_, _))) =>
-                {
-                    let guards = grhss[0]
-                        .guards
-                        .iter()
-                        .filter_map(|g| match g {
-                            ast::Guard::Expr(e, sp) => Some(hir::Guard {
-                                cond: lower_expr(ctx, e),
-                                span: *sp,
-                            }),
-                            ast::Guard::Pattern(..) => None,
-                        })
-                        .collect();
-                    (lower_expr(ctx, &grhss[0].body), guards)
-                }
-                ast::Rhs::Guarded(grhss, _) => (
-                    desugar_guarded_rhs(ctx, grhss, span, lower_expr, lower_pat),
-                    Vec::new(),
-                ),
-            }
-        };
-        ctx.exit_scope();
-        alts.push(hir::CaseAlt {
-            pat,
-            guards,
-            rhs,
-            span: clause.span,
-        });
-    }
-    let param_ref = |id: hir::DefId| {
-        hir::Expr::Var(hir::DefRef {
-            def_id: id,
-            span: fspan,
-        })
-    };
-    let scrutinee = if params.len() == 1 {
-        param_ref(params[0].1)
-    } else {
-        hir::Expr::Tuple(params.iter().map(|(_, id)| param_ref(*id)).collect(), fspan)
-    };
-    let param_pats = params
-        .iter()
-        .map(|(name, id)| hir::Pat::Var(*name, *id, fspan))
-        .collect();
-    let case_expr = hir::Expr::Case(Box::new(scrutinee), alts, fspan);
-    hir::Expr::Lam(param_pats, Box::new(case_expr), fspan)
 }
 
 /// Desugar list comprehensions.
@@ -646,7 +295,7 @@ fn desugar_stmts_for_comp(
             ctx.enter_scope();
             pre_bind_let_decls(ctx, decls);
             let body = desugar_stmts_for_comp(ctx, expr, rest, span, lower_expr, lower_pat);
-            let result = desugar_let_decls(ctx, decls, body, *qual_span, lower_expr, lower_pat);
+            let result = desugar_let_decls(ctx, decls, body, *qual_span);
             ctx.exit_scope();
             result
         }

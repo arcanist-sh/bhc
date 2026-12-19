@@ -1,17 +1,36 @@
 -- |
 -- Module      : Control.Monad.Lift
--- Description : liftM3..liftM5 and liftA3, for Control.Monad and Control.Applicative
+-- Description : Functions of Control.Monad, Control.Applicative and Data.Functor
 -- License     : BSD-3-Clause
 --
--- The lifting functions of more than two arguments, as base defines them.
+-- The lifting functions of several arguments, 'mfilter' and the functor
+-- operators, as base defines them.
 -- An @import Control.Monad@ or @import Control.Applicative@ brings these in
 -- (the rest of those modules is builtin).
 module Control.Monad.Lift
-  ( liftM3
+  ( liftM2
+  , liftM3
   , liftM4
   , liftM5
   , liftA3
+  , mfilter
+  , (<&>)
+  , ($>)
+  , (<$!>)
+  , (<**>)
   ) where
+
+import Control.Monad (MonadPlus (..))
+
+infixl 1 <&>
+infixl 4 $>, <$!>, <**>
+
+-- | A function of two arguments lifted into a monad.
+liftM2 :: Monad m => (a1 -> a2 -> r) -> m a1 -> m a2 -> m r
+liftM2 f m1 m2 = do
+  x1 <- m1
+  x2 <- m2
+  return (f x1 x2)
 
 -- | A function of three arguments lifted into a monad.
 liftM3 :: Monad m => (a1 -> a2 -> a3 -> r) -> m a1 -> m a2 -> m a3 -> m r
@@ -45,3 +64,29 @@ liftM5 f m1 m2 m3 m4 m5 = do
 -- | A function of three arguments lifted into an applicative functor.
 liftA3 :: Applicative f => (a -> b -> c -> d) -> f a -> f b -> f c -> f d
 liftA3 f a b c = f <$> a <*> b <*> c
+
+-- | The results that satisfy the predicate; 'mzero' in place of one that
+-- does not.
+mfilter :: MonadPlus m => (a -> Bool) -> m a -> m a
+mfilter p ma = do
+  a <- ma
+  if p a then return a else mzero
+
+-- | 'fmap' with its arguments flipped.
+(<&>) :: Functor f => f a -> (a -> b) -> f b
+as <&> f = fmap f as
+
+-- | Replace every result with the value.
+($>) :: Functor f => f a -> b -> f b
+as $> b = fmap (\_ -> b) as
+
+-- | 'fmap' that evaluates the result of the function in the monad.
+(<$!>) :: Monad m => (a -> b) -> m a -> m b
+f <$!> m = do
+  x <- m
+  let z = f x
+  z `seq` return z
+
+-- | '<*>' with its arguments flipped; the effects keep their order.
+(<**>) :: Applicative f => f a -> f (a -> b) -> f b
+a <**> f = (\x g -> g x) <$> a <*> f

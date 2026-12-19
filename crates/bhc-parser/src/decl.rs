@@ -64,7 +64,9 @@ impl<'src> Parser<'src> {
         // Imports
         let mut imports = Vec::new();
         while self.check(&TokenKind::Import) {
-            imports.push(self.parse_import()?);
+            let import = self.parse_import()?;
+            crate::fixity::imported(&import, &mut self.imported_fixities);
+            imports.push(import);
             // Skip virtual semicolons between imports
             self.skip_virtual_tokens();
         }
@@ -882,6 +884,11 @@ impl<'src> Parser<'src> {
             // pattern, `TagOpen n as ~== TagOpen p ps = …`, or a top-level
             // pattern binding `Box x = …`.
             TokenKind::ConId(_) | TokenKind::QualConId(_, _) => self.parse_value_decl_with_doc(doc),
+            // `~(a, b) = …`, `[a, b] = …`, and infix definitions whose left
+            // operand is such a pattern (`~(x :| xs) >>= k = …`).
+            TokenKind::Tilde | TokenKind::Bang | TokenKind::LBracket => {
+                self.parse_value_decl_with_doc(doc)
+            }
             // Top-level Template Haskell declaration splice: `$(deriver ... ''T)`.
             TokenKind::Operator(sym) if sym.as_str() == "$" => self.parse_decl_splice(),
             _ => Err(ParseError::Unexpected {
@@ -1080,8 +1087,13 @@ impl<'src> Parser<'src> {
         }
 
         // A list pattern binding, `[x, y, z] = take 3 xs` (colour), or an
-        // infix definition whose left operand is a list pattern.
-        if self.check(&TokenKind::LBracket) {
+        // infix definition whose left operand is a list pattern. The same for
+        // bang and lazy patterns: `~p = …`, and `~(x :| xs) >>= k = …`
+        // (dlist).
+        if self.check(&TokenKind::LBracket)
+            || self.check(&TokenKind::Bang)
+            || self.check(&TokenKind::Tilde)
+        {
             let saved = self.pos;
             if let Ok(left_pat) = self.parse_pattern() {
                 if self.is_infix_var_op_start() {
@@ -1092,17 +1104,17 @@ impl<'src> Parser<'src> {
             return self.parse_pattern_binding(start);
         }
 
-        // Also handle bang patterns and lazy patterns at top level: !pat = ... or ~pat = ...
-        if self.check(&TokenKind::Bang) || self.check(&TokenKind::Tilde) {
-            return self.parse_pattern_binding(start);
-        }
-
         // A wildcard binding, `_ = e` (in a `let`, a `do` block's `let`, or a
         // `where`): evaluated for nothing, but a declaration all the same.
         if self.check(&TokenKind::Underscore)
             && matches!(
                 self.peek_nth(1).map(|t| &t.node.kind),
-                Some(TokenKind::Eq | TokenKind::Pipe)
+                Some(
+                    TokenKind::Eq
+                        | TokenKind::Pipe
+                        | TokenKind::ConOperator(_)
+                        | TokenKind::QualConOperator(_, _)
+                )
             )
         {
             return self.parse_pattern_binding(start);
@@ -1265,48 +1277,15 @@ impl<'src> Parser<'src> {
                 }));
             }
 
+            // `x :| xs = expr` is a pattern binding, not a function: go back
+            // to the name and parse the whole pattern.
+            if self.is_infix_con_op_start() {
+                self.pos -= 1;
+                return self.parse_pattern_binding(start);
+            }
+
             // Check for infix binding: `x `op` y = ...` or `x --> y = ...`
-            // BUT: if the operator is a constructor (starts with :), this is a pattern binding
-            // e.g., `cur :| visi = expr` is a pattern binding, not a function definition
-            let (actual_name, _is_infix) = if self.is_infix_con_op_start() {
-                // Constructor operator: this is actually a pattern binding like `x :| xs = expr`
-                // Rewind and parse as pattern binding
-                let pat_start = start;
-                // Build the infix pattern: name op pat
-                let left_pat = Pat::Var(name, start);
-                let op = self.parse_infix_op()?;
-                let right_pat = self.parse_pattern()?;
-                let pat_span = pat_start.to(right_pat.span());
-                let full_pat = Pat::Infix(Box::new(left_pat), op, Box::new(right_pat), pat_span);
-
-                // Parse `= expr`
-                self.expect(&TokenKind::Eq)?;
-                let expr = self.parse_expr()?;
-
-                // Parse optional where clause
-                let wheres = if self.eat(&TokenKind::Where) {
-                    self.parse_local_decls()?
-                } else {
-                    vec![]
-                };
-
-                let span = pat_start.to(self.tokens[self.pos.saturating_sub(1)].span);
-
-                // Represent as pattern binding with $patbind
-                let clause = Clause {
-                    pats: vec![full_pat],
-                    rhs: Rhs::Simple(expr, span),
-                    wheres,
-                    span,
-                };
-
-                return Ok(Decl::FunBind(FunBind {
-                    doc: doc.clone(),
-                    name: Ident::from_str("$patbind"),
-                    clauses: vec![clause],
-                    span,
-                }));
-            } else if self.is_infix_var_op_start() {
+            let (actual_name, _is_infix) = if self.is_infix_var_op_start() {
                 // Variable operator: this is an infix function binding like `x --> y = ...`
                 let first_pat = Pat::Var(name, start);
                 let op_name = self.parse_infix_op()?;
@@ -1669,7 +1648,14 @@ impl<'src> Parser<'src> {
     /// Check if the current token starts a constructor operator (starts with `:`)
     /// This indicates a pattern binding like `x :| xs = expr`
     fn is_infix_con_op_start(&self) -> bool {
-        matches!(self.current_kind(), Some(TokenKind::ConOperator(_)))
+        matches!(
+            self.current_kind(),
+            Some(TokenKind::ConOperator(_) | TokenKind::QualConOperator(_, _))
+        ) || (self.check(&TokenKind::Backtick)
+            && matches!(
+                self.peek_nth(1).map(|t| &t.node.kind),
+                Some(TokenKind::ConId(_) | TokenKind::QualConId(_, _))
+            ))
     }
 
     /// Check if the current token starts a variable operator (doesn't start with `:`)
@@ -2282,8 +2268,19 @@ impl<'src> Parser<'src> {
         let infix_save = self.pos;
         if self.is_atype_start() {
             let left = self.parse_applied_atypes()?;
-            if let Some(TokenKind::ConOperator(op)) = self.current_kind().cloned() {
-                self.advance();
+            // The operator may be a backticked name: ``Int `P` Int``.
+            let operator = match self.current_kind() {
+                Some(TokenKind::ConOperator(op)) => Some((*op, 1)),
+                Some(TokenKind::Backtick) => match self.peek_nth(1).map(|t| &t.node.kind) {
+                    Some(TokenKind::ConId(name)) => Some((*name, 3)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((op, tokens)) = operator {
+                for _ in 0..tokens {
+                    self.advance();
+                }
                 let right = self.parse_applied_atypes()?;
                 let span = start.to(self.tokens[self.pos.saturating_sub(1)].span);
                 return Ok(ConDecl {
@@ -3286,6 +3283,13 @@ impl<'src> Parser<'src> {
             self.advance(); // eat 'default'
             let decl = self.parse_value_decl()?;
             self.default_sigs.push(decl);
+        } else if matches!(
+            self.current().map(|t| &t.node.kind),
+            Some(TokenKind::Infix | TokenKind::Infixl | TokenKind::Infixr)
+        ) {
+            // A fixity declaration in a class body (logict's `infixl 5 >>-`)
+            // is in force as at the top level: `scan_fixities` has read it.
+            self.parse_fixity_decl()?;
         } else {
             let decl = self.parse_value_decl()?;
             methods.push(decl);

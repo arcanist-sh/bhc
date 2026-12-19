@@ -547,10 +547,14 @@ fn unify_family_application(ctx: &mut TyCtxt, fam_side: &Ty, other: &Ty, span: S
     if try_invert_type_family(ctx, &family, &other_head, span) {
         return true;
     }
-    // Stuck on open arguments: no structural decomposition.
-    fam_args
+    // Stuck on open arguments: no structural decomposition. Wait for them.
+    let stuck = fam_args
         .iter()
-        .any(|a| !ctx.apply_subst(a).free_vars().is_empty())
+        .any(|a| !ctx.apply_subst(a).free_vars().is_empty());
+    if stuck {
+        defer_family_equality(ctx, &family, &other_head, span);
+    }
+    stuck
 }
 
 /// Extract the type constructor name and arguments from a potential type family application.
@@ -721,6 +725,18 @@ fn unify_inner(ctx: &mut TyCtxt, t1: &Ty, t2: &Ty, span: Span) {
                 if is_address_type(c1.name.as_str()) && is_address_type(c2.name.as_str()))
                 && (matches!(ctx.apply_subst(a1), Ty::Tuple(ref v) if v.is_empty())
                     || matches!(ctx.apply_subst(a2), Ty::Tuple(ref v) if v.is_empty())) => {}
+
+        // `Rational` is `Ratio Integer`. Any other `Ratio` is accepted too:
+        // `numerator`'s builtin type is at `Rational`.
+        (Ty::Con(c), Ty::App(f, t)) | (Ty::App(f, t), Ty::Con(c))
+            if c.name.as_str() == "Rational"
+                && matches!(f.as_ref(), Ty::Con(r) if r.name.as_str() == "Ratio") =>
+        {
+            if matches!(ctx.apply_subst(t), Ty::Var(_)) {
+                let integer = ctx.builtins.integer_ty.clone();
+                unify_inner(ctx, t, &integer, span);
+            }
+        }
 
         // Type applications: unify both components
         (Ty::App(f1, a1), Ty::App(f2, a2)) => {

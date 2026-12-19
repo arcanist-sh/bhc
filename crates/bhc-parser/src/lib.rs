@@ -13,6 +13,7 @@ use thiserror::Error;
 
 mod decl;
 mod expr;
+pub mod fixity;
 mod pattern;
 mod types;
 
@@ -107,6 +108,9 @@ pub struct Parser<'src> {
     /// collected in a token pre-scan so declarations work regardless of where
     /// they appear relative to the operator's uses.
     pub(crate) declared_fixities: std::collections::HashMap<String, (u8, crate::expr::Assoc)>,
+    /// The fixities of imported operators, by the names the module can write
+    /// (`|+|`, `Ops.|+|`). See [`fixity`].
+    pub(crate) imported_fixities: std::collections::HashMap<String, (u8, crate::expr::Assoc)>,
     /// Implicit blocks the parser closed before the lexer did (the layout
     /// rule's parse-error(t) case: a `then`/`else`/`in`/`|` that cannot
     /// start a statement ends a `do` block). The lexer still emits each one's
@@ -140,6 +144,7 @@ impl<'src> Parser<'src> {
             depth: 0,
             pending_top_decls: Vec::new(),
             declared_fixities,
+            imported_fixities: std::collections::HashMap::new(),
             phantom_rbraces: 0,
             default_sigs: Vec::new(),
         }
@@ -541,49 +546,70 @@ impl<'src> Parser<'src> {
 }
 
 /// Names a module bhc provides re-exports from a module bhc bundles as
-/// Haskell source: `(module, source module, names)`. The provided module
-/// has no source to re-export from, so an import that lists one of these
-/// names also imports it from the source module.
-const LIBRARY_REEXPORTS: &[(&str, &str, &[&str])] = &[(
+/// Haskell source: `(module, source module, types, values)`, the types with
+/// their constructors. The provided module has no source to re-export from,
+/// so an import of it also imports the names from the source module.
+const LIBRARY_REEXPORTS: &[(&str, &str, &[&str], &[&str])] = &[(
     "Control.Applicative",
     "Data.Functor.Const",
-    &["Const", "getConst"],
+    &["Const"],
+    &["getConst"],
 )];
 
 /// For `import Control.Applicative (Const (..))`, add
 /// `import Data.Functor.Const (Const (..))` with the same qualification and
-/// alias (see [`LIBRARY_REEXPORTS`]). Only an import list that names the
-/// re-exported names gets one: an open import would bring `Const` into
-/// every module that imports `Control.Applicative`.
-fn add_library_reexport_imports(module: &mut Module) {
+/// alias (see [`LIBRARY_REEXPORTS`]). An import without a list gets one for
+/// the names the module mentions and does not define.
+fn add_library_reexport_imports(module: &mut Module, tokens: &[Spanned<Token>]) {
+    let defined = own_exports(module);
+    let mentioned = |name: &str| {
+        tokens.iter().any(|t| match &t.node.kind {
+            TokenKind::Ident(n)
+            | TokenKind::ConId(n)
+            | TokenKind::QualIdent(_, n)
+            | TokenKind::QualConId(_, n) => n.as_str() == name,
+            _ => false,
+        }) && !defined.iter().any(|e| export_name(e) == Some(name))
+    };
+    let item_name = |item: &bhc_ast::Import| match item {
+        bhc_ast::Import::Var(i, _)
+        | bhc_ast::Import::Type(i, _, _)
+        | bhc_ast::Import::Pattern(i, _) => i.name,
+    };
     let mut extra = Vec::new();
     for import in &module.imports {
-        let name = import
-            .module
-            .parts
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join(".");
-        for (provided, source, names) in LIBRARY_REEXPORTS {
+        let name = import.module.to_string();
+        for (provided, source, types, values) in LIBRARY_REEXPORTS {
             if name != *provided {
                 continue;
             }
-            let Some(bhc_ast::ImportSpec::Only(items)) = &import.spec else {
-                continue;
+            let reexported = |name: &str| types.contains(&name) || values.contains(&name);
+            let open = |hidden: &[bhc_ast::Import]| -> Vec<bhc_ast::Import> {
+                let wanted = |name: &&&str| {
+                    mentioned(name) && !hidden.iter().any(|h| item_name(h).as_str() == **name)
+                };
+                let ident = |name: &str| bhc_intern::Ident::from_str(name);
+                types
+                    .iter()
+                    .filter(wanted)
+                    .map(|t| bhc_ast::Import::Type(ident(t), Some(Vec::new()), import.span))
+                    .chain(
+                        values
+                            .iter()
+                            .filter(wanted)
+                            .map(|v| bhc_ast::Import::Var(ident(v), import.span)),
+                    )
+                    .collect()
             };
-            let listed: Vec<bhc_ast::Import> = items
-                .iter()
-                .filter(|item| {
-                    let ident = match item {
-                        bhc_ast::Import::Var(i, _)
-                        | bhc_ast::Import::Type(i, _, _)
-                        | bhc_ast::Import::Pattern(i, _) => i,
-                    };
-                    names.contains(&ident.name.as_str())
-                })
-                .cloned()
-                .collect();
+            let listed = match &import.spec {
+                Some(bhc_ast::ImportSpec::Only(items)) => items
+                    .iter()
+                    .filter(|item| reexported(item_name(item).as_str()))
+                    .cloned()
+                    .collect(),
+                Some(bhc_ast::ImportSpec::Hiding(items)) => open(items),
+                None => open(&[]),
+            };
             if listed.is_empty() {
                 continue;
             }
@@ -600,6 +626,77 @@ fn add_library_reexport_imports(module: &mut Module) {
         }
     }
     module.imports.extend(extra);
+}
+
+fn export_name(export: &bhc_ast::Export) -> Option<&str> {
+    match export {
+        bhc_ast::Export::Var(i, _)
+        | bhc_ast::Export::Type(i, _, _)
+        | bhc_ast::Export::Pattern(i, _) => Some(i.name.as_str()),
+        bhc_ast::Export::Module(..) => None,
+    }
+}
+
+/// An export item for everything the module declares at its top level.
+fn own_exports(module: &Module) -> Vec<bhc_ast::Export> {
+    use bhc_ast::{Decl, Export};
+    let mut exports: Vec<Export> = Vec::new();
+    let mut value = |ident: bhc_intern::Ident, span: Span| {
+        if !exports
+            .iter()
+            .any(|e| matches!(e, Export::Var(i, _) if i.name == ident.name))
+        {
+            exports.push(Export::Var(ident, span));
+        }
+    };
+    for decl in &module.decls {
+        match decl {
+            Decl::TypeSig(sig) => sig.names.iter().for_each(|n| value(*n, sig.span)),
+            Decl::FunBind(bind) if !bind.name.name.as_str().starts_with('$') => {
+                value(bind.name, bind.span);
+            }
+            Decl::Foreign(foreign) => value(foreign.name, foreign.span),
+            _ => {}
+        }
+    }
+    for decl in &module.decls {
+        let (name, children, span) = match decl {
+            Decl::DataDecl(d) => (d.name, Some(Vec::new()), d.span),
+            Decl::Newtype(d) => (d.name, Some(Vec::new()), d.span),
+            Decl::ClassDecl(d) => (d.name, Some(Vec::new()), d.span),
+            Decl::DataFamilyDecl(d) => (d.name, Some(Vec::new()), d.span),
+            Decl::TypeAlias(d) => (d.name, None, d.span),
+            Decl::TypeFamilyDecl(d) => (d.name, None, d.span),
+            Decl::PatternSynonym(d) => {
+                exports.push(Export::Pattern(d.name, d.span));
+                continue;
+            }
+            _ => continue,
+        };
+        exports.push(Export::Type(name, children, span));
+    }
+    exports
+}
+
+/// `module Ops (module Ops, …)` exports what `Ops` declares: replace the
+/// item with the declared names. Alone, it is an absent export list.
+fn expand_own_module_export(module: &mut Module) {
+    let (Some(name), Some(exports)) = (&module.name, &module.exports) else {
+        return;
+    };
+    let name = name.to_string();
+    let is_own =
+        |e: &bhc_ast::Export| matches!(e, bhc_ast::Export::Module(m, _) if m.to_string() == name);
+    if !exports.iter().any(is_own) {
+        return;
+    }
+    if exports.iter().all(is_own) {
+        module.exports = None;
+        return;
+    }
+    let own = own_exports(module);
+    let others = exports.iter().filter(|e| !is_own(e)).cloned();
+    module.exports = Some(own.into_iter().chain(others).collect());
 }
 
 /// Type references to rename, by qualifier (none when bare) and name.
@@ -643,7 +740,9 @@ pub fn parse_module(src: &str, file_id: FileId) -> (Option<Module>, Vec<Diagnost
         }
     }
     let module = parser.parse_module().map(|mut m| {
-        add_library_reexport_imports(&mut m);
+        fixity::record_exported(&m, &parser.declared_fixities, &parser.imported_fixities);
+        add_library_reexport_imports(&mut m, &parser.tokens);
+        expand_own_module_export(&mut m);
         m
     });
     let diagnostics = parser.take_diagnostics();
@@ -737,6 +836,39 @@ mod tests {
             Decl::DataDecl(d) => assert_eq!(d.params.len(), 2),
             other => panic!("expected data declaration, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn infix_constructor_pattern_bindings_and_declarations() {
+        let module = parse_module_ok(concat!(
+            "data P = Int `P` Int\n",
+            "a :| b = c\n",
+            "~(x :+ y) |> f = f x y\n",
+        ));
+        let bound = |i: usize| match &module.decls[i] {
+            Decl::FunBind(f) => f.name.name.as_str(),
+            other => panic!("expected a binding, got {other:?}"),
+        };
+        assert_eq!(bound(1), "$patbind", "`a :| b = c` binds a and b");
+        assert_eq!(bound(2), "|>");
+    }
+
+    #[test]
+    fn containers_difference_is_infixl_9() {
+        // Data.List's `\\` is `infix 5`, below `+`; Data.Map's is `infixl 9`.
+        let top = |import: &str| {
+            let module = parse_module_ok(&format!("import {import}\nx = a + b \\\\ c\n"));
+            format!("{:?}", module.decls[0])
+        };
+        assert_ne!(
+            strip_spans(&top("Data.List ((\\\\))")),
+            strip_spans(&top("Data.Map ((\\\\))"))
+        );
+    }
+
+    /// A debug rendering without its digits, which are the spans here.
+    fn strip_spans(debug: &str) -> String {
+        debug.chars().filter(|c| !c.is_ascii_digit()).collect()
     }
 
     #[test]

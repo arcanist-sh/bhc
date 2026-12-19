@@ -18,8 +18,67 @@ All notable changes to BHC are recorded here. The format follows
   GHC does (`Maybe [Bool]`, `(Int,[Char])`, `Int -> Int`, `Proxy * Int`),
   with `typeRepArgs`, `typeRepTyCon`, `splitTyConApp` and `tyConName`
   (closure IO model).
+- `Data.Functor.Reverse`, `Control.Applicative.Backwards`,
+  `System.Posix.Types`, `Data.Array.Base` and `GHC.Arr`; `create`,
+  `createAndTrim`, `mallocByteString` and `unsafeCreate` from
+  `Data.ByteString.Internal`; `getNumCapabilities` and relatives from
+  `Control.Concurrent`; `<&>`, `$>`, `<$!>` and `<**>` (closure IO model).
+
+### Changed
+
+- Interface files (`.bhi`) record operator fixities; their version is 6, so
+  modules compiled by an earlier bhc are compiled again.
 
 ### Fixed
+
+- A qualified `Data.List` name (`L.\\`, `L.insert`, `L.union`) is the list
+  function even when a container's function of that name is imported bare.
+- `Data.Map.difference`, `\\`, `intersection` and `intersectionWith` accept
+  maps whose values have different types.
+- Operators keep the fixity their module declares when another module uses
+  them, also from interface files and class bodies. An imported `infixr 4`
+  operator was read as `infixl 9`, and so were several of base's and
+  containers' own (`2 % 3 * 3 % 4`, Data.Map's `\\`).
+- A function constrained by `Functor f` alone got no dictionary, and its
+  `fmap` returned garbage at `Maybe` and at lists.
+- With two functors in one signature (`(Functor f, Monad m) =>`,
+  `(Monad m, MonadPlus f) =>`) a method could take the other one's
+  dictionary and crash.
+- A class default that is just a superclass method (`(>>-) = (>>=)`) and a
+  superclass reached through a user class at `Maybe` crashed.
+- A standalone type family in a class method's type is reduced when the
+  instances are checked; the instance was rejected before.
+- A local name that shadows a Prelude or library function (`try`, `lookup`)
+  is the local one; some uses ran the library function.
+- A top-level pattern binding sees its `where`.
+- A local function with several clauses was dropped and ran as a stub in the
+  `where` of a `case` alternative, and in a `where` inside a `do` block's
+  `let`. A clause with a `where`
+  whose guards all fail now falls through to the next clause.
+- `fromException`, `toException` and `cast` work from an `Exception e`
+  constraint, not only at a known type.
+- `genericTake`, `genericDrop`, `genericIndex`, `genericLength` and their
+  relatives work at any numeric type, `Integer` counts beyond 64 bits
+  included.
+- `asum`, `msum`, `mfilter`, `>=>`, `<=<` and `<|>` are typed over any
+  monad or `Alternative`, not one fixed container.
+- Arithmetic and conversions of a numeric newtype over another numeric
+  newtype wrap to the innermost type.
+- An instance context over an applied variable
+  (`Show (f a) => Show (Rv f a)`) gets its dictionary.
+- A copy of a function made at `Integer` called a helper at `Integer` too
+  where the source uses `Word64` (random's `uniformIntegralM`).
+- With Data.Ratio imported, `(1 % 2) / (1 % 3)` printed a meaningless
+  Double: `%` had no result type there.
+- `pure` and `return` passed as a value under `Alternative m`
+  (`maybe empty pure v`) returned garbage.
+- `>=>` and `<=<` can be passed as values.
+- Local functions with signatures that call each other at another type than
+  their own are accepted.
+- Parsing: bang, lazy and list patterns at the start of a
+  top-level definition or left of an infix one, pattern
+  bindings with an infix constructor, infix constructor declarations in
+  backticks, `module M (module M, …)`.
 
 - `f @g` inside an instance method, with ScopedTypeVariables, is the
   instance's own `g`. It was the variable every signature of the module

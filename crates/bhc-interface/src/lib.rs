@@ -39,7 +39,7 @@ use std::io::{Read, Write};
 use thiserror::Error;
 
 /// Current interface file format version.
-pub const INTERFACE_VERSION: u32 = 5;
+pub const INTERFACE_VERSION: u32 = 6;
 
 /// Magic bytes for interface files.
 pub const INTERFACE_MAGIC: &[u8; 4] = b"BHCI";
@@ -363,6 +363,10 @@ pub struct ModuleInterface {
     /// Exported `pattern` declarations, right-hand side included.
     #[serde(default)]
     pub pattern_synonyms: Vec<ExportedPatternSynonym>,
+    /// The fixities of exported operators: name, precedence, and `'l'`, `'r'`
+    /// or `'n'` for `infixl`, `infixr` and `infix`.
+    #[serde(default)]
+    pub fixities: Vec<(String, u8, char)>,
 }
 
 /// A pattern in the restricted shape a pattern synonym's right-hand side
@@ -435,6 +439,7 @@ impl ModuleInterface {
             instance_methods: Vec::new(),
             class_defaults: Vec::new(),
             pattern_synonyms: Vec::new(),
+            fixities: Vec::new(),
         }
     }
 

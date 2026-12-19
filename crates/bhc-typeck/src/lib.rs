@@ -965,6 +965,19 @@ pub fn type_check_module_with_imports(
         }
     }
 
+    // Register standalone type families, before the instances: registering
+    // an instance infers its method bodies, whose types may use a family.
+    for item in &hir.items {
+        if let bhc_hir::Item::TypeFamily(tf) = item {
+            ctx.register_type_family(tf);
+        }
+    }
+    for item in &hir.items {
+        if let bhc_hir::Item::TypeFamilyInst(inst) = item {
+            ctx.register_type_family_instance(inst);
+        }
+    }
+
     // Register type classes and instances
     for item in &hir.items {
         if let bhc_hir::Item::Class(class) = item {
@@ -975,18 +988,6 @@ pub fn type_check_module_with_imports(
     for item in &hir.items {
         if let bhc_hir::Item::Instance(instance) = item {
             ctx.register_instance(instance);
-        }
-    }
-
-    // Register standalone type families
-    for item in &hir.items {
-        if let bhc_hir::Item::TypeFamily(tf) = item {
-            ctx.register_type_family(tf);
-        }
-    }
-    for item in &hir.items {
-        if let bhc_hir::Item::TypeFamilyInst(inst) = item {
-            ctx.register_type_family_instance(inst);
         }
     }
 

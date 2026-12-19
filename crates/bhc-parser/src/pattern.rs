@@ -5,6 +5,7 @@ use bhc_intern::{Ident, Symbol};
 use bhc_lexer::TokenKind;
 use bhc_span::Span;
 
+use crate::expr::Assoc;
 use crate::{ParseError, ParseResult, Parser};
 
 impl<'src> Parser<'src> {
@@ -43,28 +44,24 @@ impl<'src> Parser<'src> {
 
     /// Parse an infix pattern like `x : xs` or `x :| xs`.
     fn parse_infix_pattern(&mut self) -> ParseResult<Pat> {
+        self.parse_infix_pattern_at(0)
+    }
+
+    /// The infix pattern whose operators bind at `min_prec` or tighter: the
+    /// constructors' fixities group it as they group an expression.
+    fn parse_infix_pattern_at(&mut self, min_prec: u8) -> ParseResult<Pat> {
         let mut pat = self.parse_app_pattern()?;
 
         while let Some(tok) = self.current() {
-            match &tok.node.kind {
+            let (op, (prec, assoc), tokens) = match &tok.node.kind {
                 // Constructor operators like `:`, `:|` are valid in infix patterns
-                TokenKind::ConOperator(sym) => {
-                    let op = Ident::new(*sym);
-                    self.advance();
-                    let rhs = self.parse_infix_pattern()?;
-                    let span = pat.span().to(rhs.span());
-                    pat = Pat::Infix(Box::new(pat), op, Box::new(rhs), span);
-                }
+                TokenKind::ConOperator(sym) => (*sym, self.get_operator_info(sym.as_str()), 1),
                 // Qualified constructor operators like `Seq.:>` in infix patterns
-                TokenKind::QualConOperator(qual, sym) => {
-                    let qualified_name =
-                        Symbol::intern(&format!("{}.{}", qual.as_str(), sym.as_str()));
-                    let op = Ident::new(qualified_name);
-                    self.advance();
-                    let rhs = self.parse_infix_pattern()?;
-                    let span = pat.span().to(rhs.span());
-                    pat = Pat::Infix(Box::new(pat), op, Box::new(rhs), span);
-                }
+                TokenKind::QualConOperator(qual, sym) => (
+                    Symbol::intern(&format!("{}.{}", qual.as_str(), sym.as_str())),
+                    self.qualified_operator_info(qual.as_str(), sym.as_str()),
+                    1,
+                ),
                 // A backticked constructor: ``p `Union` q`` (pretty's HughesPJ).
                 TokenKind::Backtick => {
                     let name = match self.peek_nth(1).map(|t| &t.node.kind) {
@@ -80,15 +77,22 @@ impl<'src> Parser<'src> {
                     ) {
                         break;
                     }
-                    self.advance();
-                    self.advance();
-                    self.advance();
-                    let rhs = self.parse_infix_pattern()?;
-                    let span = pat.span().to(rhs.span());
-                    pat = Pat::Infix(Box::new(pat), Ident::new(name), Box::new(rhs), span);
+                    (name, self.backtick_operator_info(), 3)
                 }
                 _ => break,
+            };
+            if prec < min_prec {
+                break;
             }
+            for _ in 0..tokens {
+                self.advance();
+            }
+            let rhs = self.parse_infix_pattern_at(match assoc {
+                Assoc::Right => prec,
+                Assoc::Left | Assoc::None => prec + 1,
+            })?;
+            let span = pat.span().to(rhs.span());
+            pat = Pat::Infix(Box::new(pat), Ident::new(op), Box::new(rhs), span);
         }
 
         Ok(pat)

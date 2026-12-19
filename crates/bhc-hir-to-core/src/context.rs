@@ -2539,15 +2539,21 @@ impl LowerContext {
     /// Register a data constructor with its metadata.
     pub fn register_constructor(&mut self, def_id: DefId, info: ConstructorInfo) {
         self.ambiguous_con_names = None;
-        if info.is_newtype && info.field_types.len() == 1 {
-            let field = self.expand_type_aliases(&info.field_types[0]);
-            if crate::dictionary::builtin_num_type(&field) {
-                self.class_registry
-                    .num_newtype_reps
-                    .insert(info.type_name, field);
-            }
+        if let (true, [field]) = (info.is_newtype, info.field_types.as_slice()) {
+            self.register_num_newtype_rep(info.type_name, field);
         }
         self.constructor_map.insert(def_id, info);
+    }
+
+    /// Record the number, or the parameterless type that may lead to one, a
+    /// newtype holds (`ClassRegistry::num_newtype_reps`).
+    fn register_num_newtype_rep(&mut self, type_name: Symbol, field: &Ty) {
+        let field = self.expand_type_aliases(field);
+        if matches!(field, Ty::Con(_)) {
+            self.class_registry
+                .num_newtype_reps
+                .insert(type_name, field);
+        }
     }
 
     /// Record an imported constructor's declared field types, keyed by name, so
@@ -2920,7 +2926,17 @@ impl LowerContext {
                 if out.iter().any(|(c, _, _)| c == class) {
                     continue; // innermost wins
                 }
-                let args = self.lookup_dict_args(*class).unwrap_or(&[]).to_vec();
+                // The arguments this dictionary was registered with: an
+                // existential pattern's has none, and the enclosing
+                // signature's of the same class are not its.
+                let args = self
+                    .dict_scope_all
+                    .iter()
+                    .flatten()
+                    .find(|(_, _, v)| v.id == var.id)
+                    .map(|(_, args, _)| args.clone())
+                    .or_else(|| self.lookup_dict_args(*class).map(<[Ty]>::to_vec))
+                    .unwrap_or_default();
                 out.push((*class, args, var.clone()));
             }
         }
@@ -3193,6 +3209,11 @@ impl LowerContext {
                     })
             })
         };
+        if let [ty] = want {
+            if let Some(dict) = self.dict_for_exact_var(class_name, ty, span) {
+                return Some(dict);
+            }
+        }
         if let Some(var) = self.lookup_dict(class_name) {
             if args_match(self.lookup_dict_args(class_name)) {
                 return Some(core::Expr::Var(var.clone(), span));
@@ -3227,6 +3248,33 @@ impl LowerContext {
             cur = core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(cur), span);
         }
         Some(cur)
+    }
+
+    /// The in-scope dictionary for `class_name` at this very type variable,
+    /// given or through a superclass: in `(Functor f, Monad m) => …` a
+    /// `Functor m` is the one inside `Monad m`, not `f`'s.
+    pub(crate) fn dict_for_exact_var(
+        &self,
+        class_name: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let Ty::Var(wanted) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(class, args, _)| {
+                *class == class_name
+                    && matches!(args.as_slice(), [a] if matches!(
+                        self.to_signature_vars(a),
+                        Ty::Var(v) if v.id == wanted.id
+                    ))
+            })
+            .map(|(_, _, var)| core::Expr::Var(var.clone(), span))
+            .or_else(|| self.lookup_superclass_dict_for_var_exact(class_name, ty, span))
     }
 
     /// Register a dictionary along with the constraint arguments it is for.
@@ -3373,6 +3421,48 @@ impl LowerContext {
                     ))
             })
             .map(|(_, _, v)| v.clone())
+    }
+
+    /// Whether a functor's dictionary in scope is a class's that has
+    /// `Applicative` further up: a user class (`(>>-) = (>>=)` as a default
+    /// method of `class Monad m => MonadLogic m`), or `Alternative` and
+    /// `MonadPlus` (`maybe empty pure v` under `Alternative m`). The paths by
+    /// class name look only for the method's own class and its usual
+    /// subclasses.
+    pub(crate) fn functor_var_of_subclass_in_scope(&self) -> bool {
+        let functor = Symbol::intern("Functor");
+        self.dict_scope_all
+            .iter()
+            .flatten()
+            .any(|(class, args, _)| {
+                args.len() == 1
+                    && (self.is_user_class(*class)
+                        || matches!(class.as_str(), "Alternative" | "MonadPlus"))
+                    && self.superclass_field_path(*class, functor, 0).is_some()
+            })
+    }
+
+    /// Whether the dictionaries in scope are for more than one functor type
+    /// variable: `(Monad m, Monad n) => …`, or `(Monad m, MonadPlus f) => …`.
+    /// Then a monad-family method must take the dictionary its own type names,
+    /// not the innermost one.
+    pub(crate) fn several_functor_vars_in_scope(&self) -> bool {
+        let functor = Symbol::intern("Functor");
+        let mut seen: Option<u32> = None;
+        for (class, args, _) in self.dict_scope_all.iter().flatten() {
+            let [arg] = args.as_slice() else { continue };
+            if self.superclass_field_path(*class, functor, 0).is_none() {
+                continue;
+            }
+            let Ty::Var(v) = self.to_signature_vars(arg) else {
+                continue;
+            };
+            match seen {
+                Some(id) if id != v.id => return true,
+                _ => seen = Some(v.id),
+            }
+        }
+        false
     }
 
     /// A `class` dictionary for exactly the type variable `ty` taken through
@@ -3651,41 +3741,42 @@ impl LowerContext {
         &mut self.class_registry
     }
 
-    /// The empty `Exception` dictionary, when the class as registered has no
-    /// methods or superclasses: nothing ever selects from it, so it is the
-    /// same at every type, including one not pinned yet (see
-    /// `resolve_dictionary`).
-    fn builtin_exception_dict(&self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
-        if constraint.class.as_str() != "Exception" || constraint.args.len() != 1 {
+    /// The builtin `Exception` class's dictionary at the constraint's type
+    /// ([`crate::dictionary::exception_dict`]): from scope at a variable that
+    /// has one there, else built, including at a type not pinned yet.
+    fn builtin_exception_dict(
+        &mut self,
+        constraint: &Constraint,
+        span: Span,
+    ) -> Option<core::Expr> {
+        if !crate::dictionary::is_builtin_exception_class(&self.class_registry, constraint) {
             return None;
         }
-        let class = self.class_registry.lookup_class(constraint.class)?;
-        if !class.methods.is_empty() || !class.superclasses.is_empty() {
-            return None;
+        let ty = self.to_signature_vars(&self.expand_type_aliases(&constraint.args[0]));
+        if matches!(ty, Ty::Var(_)) {
+            if let Some(dict) = self.lookup_dict_for_var_exact(constraint.class, &ty) {
+                return Some(core::Expr::Var(dict, span));
+            }
         }
-        // At a known type, the type's exception handler tag: what
-        // `fromException` through the dictionary compares (`$from_exception_dyn`,
-        // HUnit's `catches` over existential `Handler`s). Otherwise `()`,
-        // which nothing selects from.
-        let ty = self.expand_type_aliases(&constraint.args[0]);
-        let tag = bhc_types::exception_type_tag(&ty);
-        if tag != 0 {
-            #[allow(clippy::cast_possible_wrap)]
-            return Some(core::Expr::Lit(
-                core::Literal::Int(tag as i64),
-                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
-                span,
-            ));
-        }
-        Some(core::Expr::Var(
-            Var {
-                name: Symbol::intern("()"),
-                id: VarId::new(0),
-                ty: Ty::Error,
-                checked_ty: Ty::Error,
-            },
-            span,
-        ))
+        let show = Constraint::new(Symbol::intern("Show"), ty.clone(), span);
+        let show = self.show_desc_dict(&show, span);
+        let scope = self.typeable_scope(span);
+        Some(crate::dictionary::exception_dict(&ty, &scope, show, span))
+    }
+
+    /// The `Exception` dictionary in scope for the type variable `ty`: the
+    /// one registered at it, else one registered without a type (an
+    /// existential pattern's, `\(Handler h) -> …`).
+    pub(crate) fn exception_dict_for_var(&self, ty: &Ty) -> Option<Var> {
+        let exception = Symbol::intern("Exception");
+        self.lookup_dict_for_var_exact(exception, ty).or_else(|| {
+            self.dict_scope_all
+                .iter()
+                .rev()
+                .flat_map(|scope| scope.iter().rev())
+                .find(|(c, args, _)| *c == exception && args.is_empty())
+                .map(|(_, _, v)| v.clone())
+        })
     }
 
     /// Try to resolve a dictionary for a constraint.
@@ -3736,6 +3827,11 @@ impl LowerContext {
         } else {
             constraint
         };
+        if let [ty @ Ty::Var(_)] = constraint.args.as_slice() {
+            if let Some(dict) = self.dict_for_exact_var(constraint.class, ty, span) {
+                return Some(dict);
+            }
+        }
         // `Exception`: typeck knows base's own instances (`IOException`,
         // `ErrorCall`, …), the registry does not, and without a dictionary a
         // call to `thr :: Exception e => e -> IO a` lost its argument slot and
@@ -5063,7 +5159,7 @@ impl LowerContext {
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),
-                    "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
+                    "Functor" | "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
                 )
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (value_class_dicts_enabled()
@@ -5137,8 +5233,18 @@ impl LowerContext {
         if newtype_def.params.is_empty()
             && clause.class.as_str() == "Num"
             && crate::dictionary::num_dicts_enabled()
-            && crate::dictionary::builtin_num_type(&field)
+            && (crate::dictionary::builtin_num_type(&field)
+                // Over another number with an instance of its own, such as a
+                // newtype (`newtype Fd = Fd CInt deriving Num`).
+                || (!has_type_variables(&field)
+                    && self
+                        .class_registry
+                        .resolve_instance(clause.class, &self.expand_type_aliases(&field))
+                        .is_some()))
         {
+            self.class_registry
+                .derived_num_newtypes
+                .insert(newtype_def.name);
             return self.derive_instance_from_target(deriv_ctx, newtype_def, clause, field, &[]);
         }
         let (last, init) = newtype_def.params.split_last()?;
@@ -6629,6 +6735,9 @@ impl LowerContext {
             bhc_hir::ConFields::Positional(tys) => tys.clone(),
             bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
         };
+        if let [field] = field_tys.as_slice() {
+            self.register_num_newtype_rep(newtype_def.name, field);
+        }
         self.constructor_field_types
             .insert(newtype_def.con.name, field_tys);
         self.register_constructor(
@@ -7359,8 +7468,12 @@ impl LowerContext {
                         // either IO model (`Monoid` is always dictionary-passed;
                         // gating this on the closure model left the eager
                         // model's method one argument short of its callers).
+                        // `fold` takes it too, though nothing calls an
+                        // instance's own `fold` (`lower_fold_via_monoid`
+                        // folds its elements): its body needs a dictionary
+                        // to compile.
                         if instance_def.class.as_str() == "Foldable"
-                            && method_def.name.as_str() == "foldMap"
+                            && matches!(method_def.name.as_str(), "foldMap" | "fold")
                         {
                             method_level.push(Constraint::new(
                                 Symbol::intern("Monoid"),
@@ -8570,7 +8683,10 @@ impl LowerContext {
 
         // Push dictionary scope and register the class dictionary
         self.push_dict_scope();
-        self.register_dict(class_def.name, dict_var.clone());
+        // For the class's own parameters, so that a superclass method used bare
+        // (`(>>-) = (>>=)`) finds the dictionary its type names.
+        let params = class_def.params.iter().cloned().map(Ty::Var).collect();
+        self.register_dict_at(class_def.name, params, dict_var.clone());
         for (class, var) in &method_level {
             self.register_dict(*class, var.clone());
         }

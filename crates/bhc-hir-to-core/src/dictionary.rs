@@ -36,7 +36,7 @@ use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;
 use bhc_types::{Constraint, Kind, Scheme, Subst, Ty, TyCon, TyVar};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Information about an associated type in a class.
 #[derive(Clone, Debug)]
@@ -207,6 +207,9 @@ pub struct ClassRegistry {
     /// whose instance has no methods (newtype-derived in another module) is
     /// given the wrapped number's dictionary: the newtype is erased.
     pub num_newtype_reps: FxHashMap<Symbol, Ty>,
+    /// The newtypes of this module whose `Num` instance is derived: it has
+    /// methods here, which are still the wrapped number's.
+    pub derived_num_newtypes: FxHashSet<Symbol>,
     /// Instances indexed by (class name, instance type hash).
     /// Since we can't use Ty as a key directly, we use a list and linear search.
     pub instances: FxHashMap<Symbol, Vec<InstanceInfo>>,
@@ -390,17 +393,34 @@ impl ClassRegistry {
     }
 
     /// The builtin number `ty` is a newtype over (see `num_newtype_reps`),
-    /// when its `Num` instance has no methods of its own.
+    /// directly or through further newtypes (`newtype Fd = Fd CInt`), when
+    /// none of them has a `Num` instance with methods of its own.
     #[must_use]
     pub fn num_newtype_rep(&self, ty: &Ty) -> Option<Ty> {
-        let Ty::Con(tc) = ty else {
-            return None;
-        };
-        let rep = self.num_newtype_reps.get(&tc.name)?;
-        let own_methods = self
-            .resolve_instance(Symbol::intern("Num"), ty)
-            .is_some_and(|(inst, _)| !inst.methods.is_empty());
-        (!own_methods).then(|| rep.clone())
+        let mut current = ty.clone();
+        let mut seen: Vec<Symbol> = Vec::new();
+        loop {
+            let Ty::Con(tc) = &current else {
+                return None;
+            };
+            // `newtype T = T T` has no number in it.
+            if seen.contains(&tc.name) {
+                return None;
+            }
+            seen.push(tc.name);
+            let rep = self.num_newtype_reps.get(&tc.name)?.clone();
+            if !self.derived_num_newtypes.contains(&tc.name)
+                && self
+                    .resolve_instance(Symbol::intern("Num"), &current)
+                    .is_some_and(|(inst, _)| !inst.methods.is_empty())
+            {
+                return None;
+            }
+            if builtin_num_type(&rep) {
+                return Some(rep);
+            }
+            current = rep;
+        }
     }
 
     /// The parameter positions of `class` that its functional dependencies
@@ -1049,6 +1069,17 @@ impl<'a> DictContext<'a> {
         if constraint.class.as_str() == "KnownNat" {
             return known_nat_value(&constraint.args[0], &self.scope_dicts, span);
         }
+        if is_builtin_exception_class(self.registry, constraint)
+            && !matches!(constraint.args[0], Ty::Var(_))
+        {
+            let ty = constraint.args[0].clone();
+            let show = self.get_dictionary(
+                &Constraint::new(Symbol::intern("Show"), ty.clone(), span),
+                span,
+            );
+            let scope = typeable_scope_of_vars(&self.scope_dicts, span);
+            return Some(exception_dict(&ty, &scope, show, span));
+        }
         if let Some(dict) = self.generic_metadata_dict(constraint, span) {
             return Some(dict);
         }
@@ -1450,7 +1481,19 @@ impl<'a> DictContext<'a> {
                     let concrete_super_ty = subst.apply(super_ty);
                     let super_constraint =
                         Constraint::new(*superclass, concrete_super_ty.clone(), span);
-                    self.get_dictionary(&super_constraint, span).or_else(|| {
+                    let mut found = self.get_dictionary(&super_constraint, span);
+                    // `Monad Maybe` has no instance to build from: it is
+                    // written out (`class Monad m => C m` at `instance C
+                    // Maybe` had a null `Monad` slot).
+                    if found.is_none() && monad_witness_enabled() {
+                        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+                        found = crate::builtin_dicts::value_monad_dict_with(
+                            &mut fresh,
+                            &super_constraint,
+                            span,
+                        );
+                    }
+                    found.or_else(|| {
                         // A multi-parameter superclass is recorded at its LAST
                         // argument alone: `PandocMonad PandocIO`'s `MonadError
                         // PandocError m` slot asked for `MonadError PandocIO`,
@@ -1770,6 +1813,10 @@ impl<'a> DictContext<'a> {
                         final_fields.push(applied);
                     } else if !is_final {
                         final_fields.push(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+                    } else if let Some(e) =
+                        self.monad_plus_default(instance, subst, *method_name, span)
+                    {
+                        final_fields.push(e);
                     } else {
                         let error_msg = format!(
                             "No implementation for method '{}' in instance {} {}",
@@ -1817,6 +1864,9 @@ impl<'a> DictContext<'a> {
                         subst,
                     );
                     apply_constraint_dicts(method_ref, &constraint_dicts, span)
+                } else if let Some(e) = self.monad_plus_default(instance, subst, *method_name, span)
+                {
+                    e
                 } else {
                     let error_msg = format!(
                         "No implementation for method '{}' in instance {} {}",
@@ -1844,6 +1894,33 @@ impl<'a> DictContext<'a> {
             }
             Some(make_dict(fields, span))
         }
+    }
+
+    /// A method a `MonadPlus` instance leaves out (`instance MonadPlus P`):
+    /// base's defaults, `mzero = empty` and `mplus = (<|>)`, from the type's
+    /// `Alternative` dictionary.
+    fn monad_plus_default(
+        &mut self,
+        instance: &InstanceInfo,
+        subst: &Subst,
+        method: Symbol,
+        span: Span,
+    ) -> Option<core::Expr> {
+        if instance.class.as_str() != "MonadPlus" {
+            return None;
+        }
+        let name = match method.as_str() {
+            "mzero" => "empty",
+            "mplus" => "<|>",
+            _ => return None,
+        };
+        let class = Symbol::intern("Alternative");
+        let ty = subst.apply(instance.instance_types.first()?);
+        let dict = self.get_dictionary(&Constraint::new(class, ty, span), span)?;
+        let dict_var = self.fresh_var("$dictAlternative", Ty::Error, span);
+        self.dict_bindings
+            .push(Bind::NonRec(dict_var.clone(), Box::new(dict)));
+        select_method(&dict_var, class, Symbol::intern(name), self.registry, span)
     }
 
     /// Create a reference to a method implementation.
@@ -2635,7 +2712,7 @@ fn missing_method_field(
 /// Create a field selector expression for a tuple.
 ///
 /// This generates a case expression that extracts the field at the given index.
-fn make_field_selector(dict_var: &Var, field_index: usize, span: Span) -> core::Expr {
+pub(crate) fn make_field_selector(dict_var: &Var, field_index: usize, span: Span) -> core::Expr {
     // For now, create a simple selector function application
     // A more complete implementation would generate proper case expressions
     let selector_name = Symbol::intern(&format!("$sel_{field_index}"));
@@ -3647,16 +3724,19 @@ pub(crate) fn typeable_rep(
         }
         Ty::Var(v) => {
             let typeable = Symbol::intern("Typeable");
-            let mut candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
+            let candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
             let by_var = candidates
                 .clone()
                 .find(|(_, args, _)| matches!(args.first(), Some(Ty::Var(w)) if w.id == v.id));
             let (_, _, dict) = match by_var {
                 Some(found) => found,
-                // One `Typeable` dictionary recorded without its type: that one.
+                // One dictionary recorded without its type (an existential
+                // pattern's, `peel (Async e) = cast e`): that one. Those with
+                // a type are for other variables.
                 None => {
-                    let only = candidates.next()?;
-                    if candidates.next().is_some() || !only.1.is_empty() {
+                    let mut untyped = candidates.filter(|(_, args, _)| args.is_empty());
+                    let only = untyped.next()?;
+                    if untyped.next().is_some() {
                         return None;
                     }
                     only
@@ -3668,15 +3748,83 @@ pub(crate) fn typeable_rep(
     })
 }
 
+/// Whether `constraint` is on the builtin `Exception` class, whose
+/// dictionary is [`exception_dict`]'s: the class as registered has no
+/// methods or superclasses.
+pub(crate) fn is_builtin_exception_class(
+    registry: &ClassRegistry,
+    constraint: &Constraint,
+) -> bool {
+    constraint.class.as_str() == "Exception"
+        && constraint.args.len() == 1
+        && registry
+            .lookup_class(constraint.class)
+            .is_some_and(|c| c.methods.is_empty() && c.superclasses.is_empty())
+}
+
+/// The slot of an [`exception_dict`] that holds the type's representation.
+pub(crate) const EXCEPTION_DICT_TYPEREP: usize = 1;
+
+/// The slot of an [`exception_dict`] that holds the type's `Show` dictionary.
+pub(crate) const EXCEPTION_DICT_SHOW: usize = 2;
+
+/// The slot of a `Show` dictionary ([`show_dict_expr`]) that holds the
+/// type's descriptor.
+pub(crate) const SHOW_DICT_DESC: usize = 3;
+
+/// An `Exception` dictionary: the type's handler tag, which `fromException`
+/// through the dictionary compares (`$from_exception_dyn`, HUnit's `catches`
+/// over existential `Handler`s), and its `Typeable` evidence, the class's
+/// superclass in base (safe-exceptions' `asyncExceptionFromException`
+/// `cast`s what it unpacks), and the `Show` dictionary `show`, the other
+/// superclass (`show e` in `instance Show AsyncExceptionWrapper`).
+///
+/// A type without a tag gets one no exception carries: 0 would catch
+/// anything. A type not pinned yet gets a representation equal to no type's.
+pub(crate) fn exception_dict(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, core::Expr)],
+    show: Option<core::Expr>,
+    span: Span,
+) -> core::Expr {
+    #[allow(clippy::cast_possible_wrap)]
+    let tag = match bhc_types::exception_type_tag(ty) {
+        0 => -1,
+        tag => tag as i64,
+    };
+    let tag = core::Expr::Lit(
+        core::Literal::Int(tag),
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        span,
+    );
+    let rep = typeable_rep(ty, scope, span).unwrap_or_else(|| typerep_con("?"));
+    let show = show.unwrap_or(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+    make_dict(vec![tag, rep.into_expr(span), show], span)
+}
+
 /// [`typeable_rep`]'s scope from dictionary variables in scope.
 pub(crate) fn typeable_scope_of_vars(
     scope: &[(Symbol, Vec<Ty>, Var)],
     span: Span,
 ) -> Vec<(Symbol, Vec<Ty>, core::Expr)> {
-    scope
+    let mut evidence: Vec<_> = scope
         .iter()
         .map(|(c, args, v)| (*c, args.clone(), core::Expr::Var(v.clone(), span)))
-        .collect()
+        .collect();
+    // After the `Typeable` ones: an `Exception`'s.
+    evidence.extend(
+        scope
+            .iter()
+            .filter(|(c, _, _)| c.as_str() == "Exception")
+            .map(|(_, args, v)| {
+                (
+                    Symbol::intern("Typeable"),
+                    args.clone(),
+                    make_field_selector(v, EXCEPTION_DICT_TYPEREP, span),
+                )
+            }),
+    );
+    evidence
 }
 
 #[cfg(test)]

@@ -642,11 +642,11 @@ impl TypeEnv {
     }
 
     /// Whether any class declares, or any instance defines, an associated type
-    /// of this name. A type FAMILY reduces through its equations; it must never
+    /// of this name, or a standalone type family has it. A type FAMILY reduces through its equations; it must never
     /// be substituted like a synonym, even when a same-named synonym exists.
     #[must_use]
     pub fn is_assoc_type_name(&self, name: Symbol) -> bool {
-        if self.lookup_assoc_type(name).is_some() {
+        if self.lookup_assoc_type(name).is_some() || self.type_families.contains_key(&name) {
             return true;
         }
         self.instances.values().any(|instances| {
@@ -663,6 +663,9 @@ impl TypeEnv {
     pub fn assoc_type_arity(&self, name: Symbol) -> Option<usize> {
         if let Some((class, assoc)) = self.lookup_assoc_type(name) {
             return Some(class.params.len() + assoc.params.len());
+        }
+        if let Some(family) = self.type_families.get(&name) {
+            return Some(family.params.len());
         }
         self.instances.values().find_map(|instances| {
             instances.iter().find_map(|i| {

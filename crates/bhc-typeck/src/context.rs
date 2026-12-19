@@ -1139,15 +1139,23 @@ impl TyCtxt {
                         continue;
                     }
                 }
-                if let Ty::Var(ref v) = args[0] {
-                    if self.function_generalized_vars.contains(v) {
+                // Kept on the generalized variable as resolved: `x / 2 + 1`
+                // asked for `Fractional` at the `/`'s own variable, bound to
+                // the function's only later, and generalization keeps only
+                // constraints that mention a quantified variable, so
+                // `Fractional` was dropped and `r x = x / 2 + 1` ran its `/`
+                // at `Integer`.
+                if let Ty::Var(resolved) = self.subst.apply_resolved(&args[0]) {
+                    if self.function_generalized_vars.contains(&resolved) {
                         unsolved.push(Constraint::new_multi(
                             constraint.class,
-                            args,
+                            vec![Ty::Var(resolved)],
                             constraint.span,
                         ));
                         continue;
                     }
+                }
+                if let Ty::Var(ref v) = args[0] {
                     if self.local_generalized_vars.contains(v) {
                         continue;
                     }

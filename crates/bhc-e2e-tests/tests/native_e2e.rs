@@ -4824,6 +4824,49 @@ fn test_tier2_fixed_width_call_in_integral_copy_native() {
     );
 }
 
+/// `Foldable`/`Functor` on pairs act on the second component; the list
+/// builtins walked the pair as a cons cell.
+#[test]
+fn test_tier2_foldable_pair_native() {
+    run_native_test("tier2_functions/foldable_pair", Profile::Default);
+}
+
+/// Closure IO model only (the eager model has no `Fractional` dictionaries):
+/// a function with no signature using `/` or `recip` keeps its `Fractional`
+/// constraint, so `avg [1,2,3,4]` is `2.5`, not `2`.
+#[test]
+fn test_tier2_inferred_fractional_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/inferred_fractional", Profile::Default);
+}
+
+/// Integer literals (and literal patterns) out of a narrow type's range wrap
+/// to its width: `300 :: Word8` is `44`.
+#[test]
+fn test_tier2_narrow_literal_wrap_native() {
+    run_native_test("tier2_functions/narrow_literal_wrap", Profile::Default);
+}
+
+/// Closure IO model only (the eager model dispatches no user `Num`
+/// instances and loads no `Natural`): `x ^ n` and `x ^^ n` with an exponent
+/// of the program's own `Integral` type go through its `toInteger`.
+#[test]
+fn test_tier3_user_integral_exponent_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_integral_exponent", Profile::Default);
+}
+
+/// `fold` over any `Foldable` (Maybe, Either, Map, Set, pairs, user
+/// instances), not only lists.
+#[test]
+fn test_tier2_fold_any_foldable_native() {
+    run_native_test("tier2_functions/fold_any_foldable", Profile::Default);
+}
+
 /// `fromIntegral`/`realToFrac` into a type with its own `Num`/`Fractional`
 /// instance call its `fromInteger`/`fromRational`.
 #[test]

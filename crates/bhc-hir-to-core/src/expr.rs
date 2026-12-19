@@ -730,6 +730,13 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
                 let ty = Ty::Con(TyCon::new(Symbol::intern("Float"), Kind::Star));
                 return Ok(core::Expr::Lit(Literal::Float(*n as f64), ty, span));
             }
+            // At a narrow fixed-width type the value wraps to its width, as
+            // GHC's `fromInteger` does: `300 :: Word8` printed `300`, not
+            // `44`, and `200 :: Int8` printed `200`, not `-56`.
+            Some(narrow) if narrow_literal_value(narrow, *n).is_some() => {
+                let wrapped = narrow_literal_value(narrow, *n).unwrap_or_default();
+                return Ok(core::Expr::Lit(Literal::Int(wrapped), Ty::Error, span));
+            }
             // At `Rational`: `n % 1`. A bare machine int in a `[Rational]`
             // reached `bhc_rational_compare` as a null pointer (#163).
             Some("Rational") => return Ok(rational_literal(*n, span)),
@@ -895,6 +902,21 @@ fn ty_head_is_text(ty: &Ty) -> bool {
 }
 
 /// Lower a literal to Core.
+/// An integer literal's value at a narrow fixed-width type, wrapped to the
+/// type's width as GHC's `fromInteger` does (`300 :: Word8` is `44`, `200 ::
+/// Int8` is `-56`). `None` for any other type.
+pub(crate) fn narrow_literal_value(type_name: &str, n: i128) -> Option<i64> {
+    Some(match type_name {
+        "Word8" => i64::from(n as u8),
+        "Word16" => i64::from(n as u16),
+        "Word32" => i64::from(n as u32),
+        "Int8" => i64::from(n as i8),
+        "Int16" => i64::from(n as i16),
+        "Int32" => i64::from(n as i32),
+        _ => return None,
+    })
+}
+
 fn lower_lit(lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = match lit {
         Lit::Int(n) => Literal::Int(*n as i64),
@@ -1455,6 +1477,32 @@ fn lower_fold_via_monoid(ctx: &mut LowerContext, span: Span) -> Option<core::Exp
     };
     // The Monoid is the container's element type, which the argument fixes
     // when the stub's loose result type does not (`[Acc] -> ?r`).
+    let container = ctx.expand_type_aliases(container);
+    let element = match &container {
+        Ty::List(m) => Some(m.as_ref().clone()),
+        t if pair_second(t).is_some() => pair_second(t).cloned(),
+        Ty::App(_, m) => Some(m.as_ref().clone()),
+        _ => None,
+    };
+    // Another `Foldable` (`fold (Just "abc")`, a Map, Set, pair or user
+    // instance) is folded through its element list ([`foldable_list`]).
+    if is_foldable_non_list(&container) {
+        let c = ctx.fresh_var("$fold_c", container.clone(), span);
+        let list = foldable_list(ctx, &container, core::Expr::Var(c.clone(), span), span)?;
+        let list_ty = Ty::List(Box::new(element.clone()?));
+        let fold_list = Ty::fun(list_ty, result.as_ref().clone());
+        let inner = lower_fold_via_monoid_at(ctx, &fold_list, span)?;
+        let body = core::Expr::App(Box::new(inner), Box::new(list), span);
+        return Some(core::Expr::Lam(c, Box::new(body), span));
+    }
+    lower_fold_via_monoid_at(ctx, &occ, span)
+}
+
+/// [`lower_fold_via_monoid`] at a list container, the occurrence type given.
+fn lower_fold_via_monoid_at(ctx: &mut LowerContext, occ: &Ty, span: Span) -> Option<core::Expr> {
+    let Ty::Fun(container, result) = occ else {
+        return None;
+    };
     let element = match ctx.expand_type_aliases(container) {
         Ty::List(m) => Some(m.as_ref().clone()),
         Ty::App(_, m) => Some(m.as_ref().clone()),
@@ -10655,6 +10703,26 @@ fn foldable_list(
     container: core::Expr,
     span: Span,
 ) -> Option<core::Expr> {
+    // `Foldable ((,) a)`: the pair's second component is its one element.
+    // Through the list builtins `elem 2 (1, 2)` was `False` and
+    // `maximum (3, 9)` read the pair as a cons cell and crashed.
+    if let Some(elem_ty) = pair_second(container_ty) {
+        let elem_ty = elem_ty.clone();
+        let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+        let second = app(nullary_var("snd", span), container);
+        let list_ty = Ty::List(Box::new(elem_ty.clone()));
+        let nil = core::Expr::Var(
+            Var {
+                name: Symbol::intern("[]"),
+                id: VarId::new(0),
+                ty: crate::context::canonical_list_spelling(&list_ty),
+                checked_ty: Ty::Error,
+            },
+            span,
+        );
+        let list = app(app(nullary_var(":", span), second), nil);
+        return Some(typed_list(ctx, &elem_ty, list, span));
+    }
     // The instance is keyed at the constructor (`Foldable Tree`).
     let Ty::App(foldable_ty, elem_ty) = container_ty else {
         return None;
@@ -10888,6 +10956,29 @@ fn lower_foldable_consumer(
     }
     // `fmap f m` over a `Map`/`IntMap` maps its values: the generic `fmap`
     // walked the tree as a list and segfaulted.
+    // `fmap f (a, b)` is `(a, f b)`: the generic `fmap` walked the pair as a
+    // list and crashed.
+    if let ("fmap" | "<$>", 2) = (bare, args.len()) {
+        if call_arg_ty(ctx, head_ref, args, 1).is_some_and(|t| pair_second(&t).is_some()) {
+            let f = lower_expr(ctx, args[0])?;
+            let pair = lower_expr(ctx, args[1])?;
+            let p = ctx.fresh_var("$fmap_pair", Ty::Error, span);
+            let app =
+                |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+            let pv = || core::Expr::Var(p.clone(), span);
+            let body = app(
+                app(
+                    nullary_var("(,)", span),
+                    app(nullary_var("fst", span), pv()),
+                ),
+                app(f, app(nullary_var("snd", span), pv())),
+            );
+            return Ok(Some(app(
+                core::Expr::Lam(p.clone(), Box::new(body), span),
+                pair,
+            )));
+        }
+    }
     if let ("fmap" | "<$>", 2) = (bare, args.len()) {
         let map_fn = match call_arg_ty(ctx, head_ref, args, 1) {
             Some(Ty::App(f, _)) => match applied_head_name(&f).map(|n| n.as_str()) {
@@ -11068,6 +11159,18 @@ fn lower_user_foldr(
     args: &[&hir::Expr],
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
+    let pair_ty = call_arg_ty(ctx, head_ref, args, 2).filter(|t| pair_second(t).is_some());
+    if let Some(pair_ty) = pair_ty {
+        // `foldr f z (a, b)` is `f b z`, through the pair's one-element list.
+        let container = lower_expr(ctx, args[2])?;
+        let Some(list) = foldable_list(ctx, &pair_ty, container, span) else {
+            return Ok(None);
+        };
+        let f = lower_expr(ctx, args[0])?;
+        let z = lower_expr(ctx, args[1])?;
+        let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
+        return Ok(Some(app(app(app(nullary_var("foldr", span), f), z), list)));
+    }
     let Some(Ty::App(con_ty, _)) = call_arg_ty(ctx, head_ref, args, 2) else {
         return Ok(None);
     };
@@ -11133,7 +11236,26 @@ fn lower_user_foldr(
 
 /// Whether `ty` is `T a` for a `T` that is not the list type, so a
 /// `Foldable` consumer goes through [`foldable_list`].
+/// A pair's second component type, for `Foldable ((,) a)`/`Functor ((,) a)`:
+/// the pair is spelled `(a, b)` or, applied, `(,) a b`.
+fn pair_second(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Tuple(parts) if parts.len() == 2 => Some(&parts[1]),
+        Ty::App(f, b) => match f.as_ref() {
+            Ty::App(con, _) if matches!(con.as_ref(), Ty::Con(tc) if tc.name.as_str() == "(,)") => {
+                Some(b.as_ref())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_foldable_non_list(ty: &Ty) -> bool {
+    // `Foldable ((,) a)`: a pair holds its second component.
+    if pair_second(ty).is_some() {
+        return true;
+    }
     let Ty::App(f, _) = ty else {
         return false;
     };
@@ -11552,6 +11674,11 @@ fn lower_monadic_traversal_spine_inner(
     // own `Traversable` and are left to it.
     let mut foldable_cty = None;
     if let Some(cty) = container_ty {
+        // `mapM_ print (k, v)` runs the action on `v` only: through the list
+        // builtin the closure model printed nothing.
+        if pair_second(&cty).is_some() && !collect && !elems {
+            foldable_cty = Some(cty.clone());
+        }
         let mut head = &cty;
         while let Ty::App(f, _) = head {
             head = f.as_ref();
@@ -18152,12 +18279,11 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
         return None;
     }
     let name = ctx.lookup_var(def_ref.def_id)?.name;
-    if name
+    let op = name
         .as_str()
         .strip_prefix("Prelude.")
-        .unwrap_or(name.as_str())
-        != "^"
-    {
+        .unwrap_or(name.as_str());
+    if !matches!(op, "^" | "^^") {
         return None;
     }
     let span = def_ref.span;
@@ -18172,10 +18298,13 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
     let integral = matches!(&exp, Ty::Con(c) if matches!(c.name.as_str(),
         "Int" | "Integer" | "Word" | "Int8" | "Int16" | "Int32" | "Int64"
             | "Word8" | "Word16" | "Word32" | "Word64"));
+    let base = ctx.expand_type_aliases(base);
     if !integral {
+        return power_at_user_exponent(ctx, op, &base, &exp, span);
+    }
+    if op != "^" {
         return None;
     }
-    let base = ctx.expand_type_aliases(base);
     let (mul, from_integer) = if let Some(dict) = num_dict_at_var(ctx, &base, span) {
         (
             select_num_method(ctx, dict.clone(), "*", span)?,
@@ -18190,6 +18319,104 @@ fn lower_power_at_user_num(ctx: &mut LowerContext, def_ref: &DefRef) -> Option<c
         return None;
     };
     Some(ghc_power(ctx, mul, from_integer, &exp, span))
+}
+
+/// `x ^ n` whose exponent has the program's own `Integral` instance (`3 ^ D
+/// 4` for `data D = D Integer`, base's `Natural`): `x ^ toInteger n`, the
+/// exponent converted by that instance. Codegen's `^` took the constructor
+/// for a machine word and crashed (a newtype exponent only worked at a
+/// builtin base, being its field at runtime).
+///
+/// `x ^^ n` at a builtin floating base likewise: codegen's `^^` at
+/// `fromInteger (toInteger n) :: Int`.
+fn power_at_user_exponent(
+    ctx: &mut LowerContext,
+    op: &str,
+    base: &Ty,
+    exp: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    if !has_concrete_head(exp) || is_builtin_numeric_type(exp) {
+        return None;
+    }
+    if op == "^^" && !is_builtin_numeric_type(base) {
+        return None;
+    }
+    let integral = Symbol::intern("Integral");
+    let to_integer = {
+        let direct = ctx
+            .class_registry()
+            .resolve_instance(integral, exp)
+            .filter(|(inst, _)| numeric_instance_callable(ctx, "Integral", inst))
+            .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("toInteger")).copied())
+            .and_then(|id| ctx.lookup_var(id).cloned())
+            .map(|v| core::Expr::Var(v, span));
+        direct.or_else(|| {
+            ctx.resolve_method_at_concrete_type(Symbol::intern("toInteger"), integral, exp, span)
+        })?
+    };
+    let integer = Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star));
+    let builtin = |name: &str, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name: Symbol::intern(name),
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    if op == "^^" {
+        let int = Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star));
+        let x = ctx.fresh_var("$pow_base", base.clone(), span);
+        let n = ctx.fresh_var("$pow_exp", exp.clone(), span);
+        let as_int = app(
+            builtin("fromInteger", Ty::fun(integer.clone(), int.clone())),
+            app(to_integer, core::Expr::Var(n.clone(), span)),
+        );
+        let body = app(
+            app(
+                builtin("^^", Ty::fun(base.clone(), Ty::fun(int, base.clone()))),
+                core::Expr::Var(x.clone(), span),
+            ),
+            as_int,
+        );
+        return Some(core::Expr::Lam(
+            x,
+            Box::new(core::Expr::Lam(n, Box::new(body), span)),
+            span,
+        ));
+    }
+    let power = if let Some(dict) = num_dict_at_var(ctx, base, span) {
+        let mul = select_num_method(ctx, dict.clone(), "*", span)?;
+        let from_integer = select_num_method(ctx, dict, "fromInteger", span)?;
+        ghc_power(ctx, mul, from_integer, &integer, span)
+    } else if has_concrete_head(base) && !is_builtin_numeric_type(base) {
+        let mul = user_num_method(ctx, base, "*", span)?;
+        let from_integer = user_num_method(ctx, base, "fromInteger", span)?;
+        ghc_power(ctx, mul, from_integer, &integer, span)
+    } else if is_builtin_numeric_type(base) {
+        // The builtin `^`, typed at the `Integer` exponent codegen reads.
+        builtin(
+            "^",
+            Ty::fun(base.clone(), Ty::fun(integer.clone(), base.clone())),
+        )
+    } else {
+        return None;
+    };
+    let x = ctx.fresh_var("$pow_base", base.clone(), span);
+    let n = ctx.fresh_var("$pow_exp", exp.clone(), span);
+    let body = app(
+        app(power, core::Expr::Var(x.clone(), span)),
+        app(to_integer, core::Expr::Var(n.clone(), span)),
+    );
+    Some(core::Expr::Lam(
+        x,
+        Box::new(core::Expr::Lam(n, Box::new(body), span)),
+        span,
+    ))
 }
 
 /// `method` of the program's `Num` instance at the concrete type `t`: the

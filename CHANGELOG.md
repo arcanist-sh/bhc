@@ -8,6 +8,25 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `fold` works over any `Foldable`: it was typed `[m] -> m`, so
+  `fold (Just "abc")` and `fold` of a Map, Set, pair or user `Foldable`
+  were rejected as type errors.
+- `x ^ n` and `x ^^ n` whose exponent has the program's own `Integral`
+  instance (`3 ^ D 4` for `data D = D Integer`, or `Natural`) convert it
+  with its `toInteger`; the builtin read the constructor as a machine word
+  and crashed (closure IO model).
+- An integer literal out of a narrow type's range wraps to its width, as in
+  GHC: `300 :: Word8` printed `300` instead of `44`, `200 :: Int8` printed
+  `200` instead of `-56`, and the pattern `f 300` at `Word8` never matched
+  `44`.
+- A function with no signature that uses `/` or `recip` keeps its
+  `Fractional` constraint: `avg xs = sum xs / fromIntegral (length xs)`
+  printed `2` for `avg [1,2,3,4]`, `half x = x / 2` printed `half 5` as a
+  Double's bits, and `recipPlus x = recip x + 1` crashed (closure IO model).
+- `Foldable` and `Functor` on pairs act on the second component, as in GHC:
+  `elem 2 (1, 2)` was `False`, `sum ((), 5)` was `0`, `maximum (3, 9)`
+  crashed, `mapM_ print (k, v)` printed nothing and `fmap` over a pair
+  segfaulted.
 - A call at a fixed-width type inside a function used at `Integer`
   (`pairM (10 :: Word64)` in `drawn :: (Integral a, Monad m) => a -> m a`)
   returned garbage: specializing the function at `Integer` retyped the

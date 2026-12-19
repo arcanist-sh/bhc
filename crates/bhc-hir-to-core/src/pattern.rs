@@ -577,6 +577,12 @@ fn lit_pattern_to_core(ctx: &LowerContext, lit: &hir::Lit, span: Span) -> Litera
             Some(Ty::Con(c)) if matches!(c.name.as_str(), "Double" | "Float") => {
                 return Literal::Double(*n as f64)
             }
+            // `f 300 = ..` at `Word8` matches `44`, as GHC's `fromInteger`.
+            Some(Ty::Con(c)) => {
+                if let Some(wrapped) = crate::expr::narrow_literal_value(c.name.as_str(), *n) {
+                    return Literal::Int(wrapped);
+                }
+            }
             _ => {}
         }
     }

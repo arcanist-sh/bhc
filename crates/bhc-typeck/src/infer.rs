@@ -71,6 +71,19 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                         if matches!(class, "Fractional" | "Floating" | "RealFrac" | "RealFloat") {
                             ctx.fractional_operands.push(operand.as_ref().clone());
                         }
+                        // A wanted constraint, as a user class method's: the
+                        // builtin `/`'s scheme has none, so `avg xs = sum xs /
+                        // fromIntegral (length xs)` generalized to `[a] -> a`,
+                        // `avg [1,2,3,4]` defaulted to `Integer` and printed
+                        // `2`; `half x = x / 2` (`Num a`, from the literal)
+                        // printed `half 5` as a Double's bits.
+                        if class == "Fractional" && bhc_types::numeric_class_dict_passed(class) {
+                            ctx.emit_constraint_multi(
+                                Symbol::intern(class),
+                                vec![operand.as_ref().clone()],
+                                def_ref.span,
+                            );
+                        }
                         ctx.class_op_uses
                             .push((class, operand.as_ref().clone(), def_ref.span));
                     }

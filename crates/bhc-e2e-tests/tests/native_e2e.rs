@@ -5213,6 +5213,27 @@ fn test_tier3_typeable_cast_native() {
     run_native_test("tier3_io/typeable_cast", Profile::Default);
 }
 
+/// Closure IO model only (eager mode has no `Proxy`/`proxy#`): `natVal` and
+/// `natVal'` at literals, type families, `KnownNat` constraints and a
+/// `KnownNat` superclass over an associated type.
+#[test]
+fn test_tier3_known_nat_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/known_nat", Profile::Default);
+}
+
+/// Closure IO model only (eager mode has no `Proxy`): `typeOf` and `typeRep`
+/// render as GHC's `Show TypeRep`, with `Proxy`'s kind argument.
+#[test]
+fn test_tier3_typeable_rendering_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/typeable_rendering", Profile::Default);
+}
+
 /// Empty declarations in an explicit-brace class or instance body.
 #[test]
 fn test_tier2_brace_empty_decls_native() {

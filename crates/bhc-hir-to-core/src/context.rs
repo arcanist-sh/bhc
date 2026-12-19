@@ -1099,6 +1099,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1129,6 +1130,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Eq")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1152,6 +1154,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1171,6 +1174,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Num")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1188,6 +1192,7 @@ impl LowerContext {
                 method_types: FxHashMap::default(),
                 superclasses: superclasses.iter().map(|c| Symbol::intern(c)).collect(),
                 superclass_params: vec![],
+                superclass_args: Vec::new(),
                 defaults: FxHashMap::default(),
                 assoc_types: vec![],
             };
@@ -1224,6 +1229,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1244,6 +1250,7 @@ impl LowerContext {
                 method_types: FxHashMap::default(),
                 superclasses: vec![],
                 superclass_params: vec![],
+                superclass_args: Vec::new(),
                 defaults: FxHashMap::default(),
                 assoc_types: vec![],
             });
@@ -1399,6 +1406,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1425,6 +1433,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Functor")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1440,6 +1449,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Applicative")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1459,6 +1469,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Applicative")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1475,6 +1486,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1490,6 +1502,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Semigroup")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1508,6 +1521,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1837,6 +1851,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Monad")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1854,6 +1869,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1871,6 +1887,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Monad")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1907,6 +1924,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1922,6 +1940,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Monad")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -2892,11 +2911,6 @@ impl LowerContext {
         }
     }
 
-    /// [`Self::scope_dicts_for_construction`], for the rest of the crate.
-    pub(crate) fn scope_dicts_for_construction_pub(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
-        self.scope_dicts_for_construction()
-    }
-
     /// The dictionaries currently in scope, with the constraint arguments each
     /// is for, in the shape `DictContext` wants for filling superclass slots.
     fn scope_dicts_for_construction(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
@@ -2922,6 +2936,70 @@ impl LowerContext {
             }
         }
         out
+    }
+
+    /// The `Typeable` dictionaries in scope for
+    /// [`crate::dictionary::typeable_rep`]: those a binding is constrained by,
+    /// then those selected out of one as a superclass (`Typeable g` of
+    /// `class (…, Typeable g) => SeedGen g`).
+    pub(crate) fn typeable_scope(&self, span: Span) -> Vec<(Symbol, Vec<Ty>, core::Expr)> {
+        let mut scope =
+            crate::dictionary::typeable_scope_of_vars(&self.scope_dicts_for_construction(), span);
+        let typeable = Symbol::intern("Typeable");
+        for (class, args, base, path) in self.scope_super_dicts_for_construction() {
+            if class != typeable {
+                continue;
+            }
+            let mut expr = core::Expr::Var(base, span);
+            for idx in path {
+                let sel = Var {
+                    name: Symbol::intern(&format!("$sel_{idx}")),
+                    id: VarId::new(idx),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                };
+                expr = core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(expr), span);
+            }
+            scope.push((class, args, expr));
+        }
+        scope
+    }
+
+    /// The `KnownNat` dictionary for `ty` (in the signature's variables): the
+    /// number when `ty` is a literal, else one in scope, else the superclass
+    /// slot of a dictionary in scope whose class has `KnownNat` at `ty`
+    /// (`size :: Gen g => Int` with `class KnownNat (Size g) => Gen g`).
+    pub(crate) fn known_nat_dict(&self, ty: &Ty, span: Span) -> Option<core::Expr> {
+        let scope = self.scope_dicts_for_construction();
+        if let Some(e) = crate::dictionary::known_nat_value(ty, &scope, span) {
+            return Some(e);
+        }
+        let want = crate::reduce_type_families(ty);
+        for (class, args, var) in &scope {
+            let Some(info) = self.class_registry.lookup_class(*class) else {
+                continue;
+            };
+            for i in 0..info.superclasses.len() {
+                let Some(arg) = crate::dictionary::known_nat_superclass_arg(info, i, args) else {
+                    continue;
+                };
+                if crate::reduce_type_families(&arg) != want {
+                    continue;
+                }
+                let sel = Var {
+                    name: Symbol::intern(&format!("$sel_{i}")),
+                    id: VarId::new(i),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                };
+                return Some(core::Expr::App(
+                    Box::new(core::Expr::Var(sel, span)),
+                    Box::new(core::Expr::Var(var.clone(), span)),
+                    span,
+                ));
+            }
+        }
+        None
     }
 
     /// The dictionaries reachable from one in scope by SUPERCLASS selection,
@@ -3665,10 +3743,16 @@ impl LowerContext {
         // dictionary is the empty one a user instance gets.
         if constraint.class.as_str() == "Typeable" {
             if let Some(arg) = constraint.args.first() {
-                let scope = self.scope_dicts_for_construction();
+                let scope = self.typeable_scope(span);
                 let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
                 return crate::dictionary::typeable_rep(&arg, &scope, span)
                     .map(|rep| rep.into_expr(span));
+            }
+        }
+        if constraint.class.as_str() == "KnownNat" {
+            if let Some(arg) = constraint.args.first() {
+                let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
+                return self.known_nat_dict(&arg, span);
             }
         }
         if let Some(dict) = self.builtin_exception_dict(constraint, span) {
@@ -4974,6 +5058,8 @@ impl LowerContext {
             || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
             // A type's runtime representation, for `cast` (#185).
             || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
+            // The type-level number (`natVal`).
+            || (c.class.as_str() == "KnownNat" && !c.args.is_empty())
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),
@@ -5353,6 +5439,7 @@ impl LowerContext {
             method_types,
             superclasses: class_def.supers.clone(),
             superclass_params: class_def.super_params.clone(),
+            superclass_args: crate::dictionary::superclass_arg_templates(class_def),
             defaults,
             assoc_types,
         };
@@ -5414,6 +5501,7 @@ impl LowerContext {
                     method_types: FxHashMap::default(),
                     superclasses: Vec::new(),
                     superclass_params: vec![],
+                    superclass_args: Vec::new(),
                     defaults: FxHashMap::default(),
                     assoc_types: Vec::new(),
                 });
@@ -5446,30 +5534,36 @@ impl LowerContext {
         // Sources m Char` must offer `m` — not `Sources`. Falling back to the
         // first type when the mapping is unknown keeps single-parameter
         // classes working exactly as before.
-        let superclass_instances =
-            if let Some(class_info) = self.class_registry.lookup_class(instance_def.class) {
-                class_info
-                    .superclasses
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        class_info
-                            .superclass_params
-                            .get(i)
-                            .and_then(|params| params.first())
-                            .and_then(|&p| instance_types.get(p))
-                            .cloned()
-                            .unwrap_or_else(|| first_type.clone())
-                    })
-                    .collect()
-            } else {
-                // Builtin class not in registry — fall back to instance constraints
-                instance_def
-                    .constraints
-                    .iter()
-                    .map(|_| first_type.clone())
-                    .collect()
-            };
+        let superclass_instances = if let Some(class_info) =
+            self.class_registry.lookup_class(instance_def.class)
+        {
+            class_info
+                .superclasses
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if let Some(arg) =
+                        crate::dictionary::known_nat_superclass_arg(class_info, i, &instance_types)
+                    {
+                        return arg;
+                    }
+                    class_info
+                        .superclass_params
+                        .get(i)
+                        .and_then(|params| params.first())
+                        .and_then(|&p| instance_types.get(p))
+                        .cloned()
+                        .unwrap_or_else(|| first_type.clone())
+                })
+                .collect()
+        } else {
+            // Builtin class not in registry — fall back to instance constraints
+            instance_def
+                .constraints
+                .iter()
+                .map(|_| first_type.clone())
+                .collect()
+        };
 
         let instance_info = InstanceInfo {
             class: instance_def.class,
@@ -6268,6 +6362,7 @@ impl LowerContext {
                     // or it selects the wrong dictionary field.
                     superclasses: superclass_names.clone(),
                     superclass_params: superclass_param_indices.clone(),
+                    superclass_args: crate::imported_superclass_args(*class_name),
                     defaults,
                     assoc_types: Vec::new(),
                 });
@@ -6293,6 +6388,7 @@ impl LowerContext {
                         method_types: FxHashMap::default(),
                         superclasses: Vec::new(),
                         superclass_params: vec![],
+                        superclass_args: Vec::new(),
                         defaults: FxHashMap::default(),
                         assoc_types: Vec::new(),
                     });
@@ -6333,9 +6429,16 @@ impl LowerContext {
             let superclass_instances: Vec<Ty> =
                 match (types.first(), self.class_registry.lookup_class(*class)) {
                     (Some(first), Some(cls)) => (0..cls.superclasses.len())
-                        .map(|i| match cls.superclass_params.get(i).map(Vec::as_slice) {
-                            Some(&[j]) => types.get(j).unwrap_or(first).clone(),
-                            _ => first.clone(),
+                        .map(|i| {
+                            if let Some(arg) =
+                                crate::dictionary::known_nat_superclass_arg(cls, i, &types)
+                            {
+                                return arg;
+                            }
+                            match cls.superclass_params.get(i).map(Vec::as_slice) {
+                                Some(&[j]) => types.get(j).unwrap_or(first).clone(),
+                                _ => first.clone(),
+                            }
                         })
                         .collect(),
                     _ => Vec::new(),

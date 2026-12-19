@@ -11426,6 +11426,12 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         })
         .collect();
 
+    let super_args: Vec<Vec<bhc_types::Ty>> = class
+        .context
+        .iter()
+        .map(|c| c.args.iter().map(|t| lower_type(ctx, t)).collect())
+        .collect();
+
     // Extract method signatures
     let methods: Vec<hir::MethodSig> = class
         .methods
@@ -11508,6 +11514,7 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         fundeps,
         supers,
         super_params,
+        super_args,
         methods,
         defaults,
         assoc_types,

@@ -72,6 +72,10 @@ pub struct ClassInfo {
     /// the reason a multi-parameter one looked its monad superclass up at the
     /// stream type and found nothing.
     pub superclass_params: Vec<Vec<usize>>,
+    /// For each entry in `superclasses`, its argument types, with the class's
+    /// parameter `j` written `class_param_placeholder(j)`: `class KnownNat
+    /// (Size g) => Gen g` records `[[Size #0]]`. Empty when unknown.
+    pub superclass_args: Vec<Vec<Ty>>,
     /// Default method implementations (method name -> `DefId`).
     pub defaults: FxHashMap<Symbol, DefId>,
     /// Associated type declarations.
@@ -496,6 +500,10 @@ impl ClassRegistry {
         // `Typeable`: its dictionary is the type's runtime representation
         // ([`typeable_rep`]), which `cast` and `gcast1` compare (#185).
         if name == "Typeable" {
+            return true;
+        }
+        // `KnownNat`: its dictionary is the number ([`known_nat_value`]).
+        if name == "KnownNat" {
             return true;
         }
         if bhc_types::numeric_class_dict_passed(name) {
@@ -1035,8 +1043,11 @@ impl<'a> DictContext<'a> {
             return Some(core::Expr::Var(var.clone(), span));
         }
         if constraint.class.as_str() == "Typeable" {
-            return typeable_rep(&constraint.args[0], &self.scope_dicts, span)
-                .map(|rep| rep.into_expr(span));
+            let scope = typeable_scope_of_vars(&self.scope_dicts, span);
+            return typeable_rep(&constraint.args[0], &scope, span).map(|rep| rep.into_expr(span));
+        }
+        if constraint.class.as_str() == "KnownNat" {
+            return known_nat_value(&constraint.args[0], &self.scope_dicts, span);
         }
         if let Some(dict) = self.generic_metadata_dict(constraint, span) {
             return Some(dict);
@@ -3401,76 +3412,197 @@ fn eq_dict_fields(dv: &Var, fresh: &mut dyn FnMut(&str) -> Var, span: Span) -> c
     app(app(app(named_var("(,,)", span), eq), ne), v(dv))
 }
 
-/// A type's runtime representation, a `Typeable` dictionary (#185): an
-/// `Int` hash of its structure, a type constructor's being an FNV-1a hash of
-/// its bare name and an application's a mix of its function's and its
-/// argument's. Known at compile time for a type without variables; a type
-/// variable's comes from its `Typeable` dictionary in scope.
+/// A type's runtime representation, a `Typeable` dictionary (#185): its
+/// structure as a string, a type constructor by its bare name and an
+/// application `f x` as `{f x}` (`{[] Char}` for `String`). Equal types have
+/// equal strings, which `cast` compares (`$typerep_eq`), and the bundled
+/// `Data.Typeable` companion renders one as GHC shows a `TypeRep`. Known at
+/// compile time for a type without variables; a type variable's comes from
+/// its `Typeable` dictionary in scope.
 pub(crate) enum TypeRep {
     /// Known now.
-    Static(i64),
+    Static(String),
     /// Computed at run time.
     Dynamic(core::Expr),
 }
 
 impl TypeRep {
-    /// The representation as a Core `Int` expression.
+    /// The representation as a Core `String` expression.
     pub(crate) fn into_expr(self, span: Span) -> core::Expr {
         match self {
-            Self::Static(n) => int_lit(n, span),
+            Self::Static(s) => string_lit(&s, span),
             Self::Dynamic(e) => e,
         }
     }
 }
 
-/// The multiplier mixing a function's representation into an application's.
-pub(crate) const TYPEREP_MIX: i64 = 1_000_003;
-
-fn int_lit(n: i64, span: Span) -> core::Expr {
+fn string_lit(s: &str, span: Span) -> core::Expr {
     core::Expr::Lit(
-        core::Literal::Int(n),
-        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        core::Literal::String(Symbol::intern(s)),
+        Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star)),
         span,
     )
 }
 
 fn typerep_con(name: &str) -> TypeRep {
-    let name = name.rsplit('.').next().unwrap_or(name);
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in name.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    TypeRep::Static(i64::from(hash))
+    TypeRep::Static(name.rsplit('.').next().unwrap_or(name).to_string())
 }
 
 fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
     match (f, x) {
-        (TypeRep::Static(a), TypeRep::Static(b)) => {
-            TypeRep::Static(a.wrapping_mul(TYPEREP_MIX).wrapping_add(b))
-        }
+        (TypeRep::Static(a), TypeRep::Static(b)) => TypeRep::Static(format!("{{{a} {b}}}")),
         (f, x) => {
-            let var = |n: &str| {
-                core::Expr::Var(
+            let append = |l: core::Expr, r: core::Expr| {
+                let op = core::Expr::Var(
                     Var {
-                        name: Symbol::intern(n),
+                        name: Symbol::intern("++"),
                         id: VarId::new(0),
                         ty: Ty::Error,
                         checked_ty: Ty::Error,
                     },
                     span,
+                );
+                core::Expr::App(
+                    Box::new(core::Expr::App(Box::new(op), Box::new(l), span)),
+                    Box::new(r),
+                    span,
                 )
             };
-            let app =
-                |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
-            // `f * TYPEREP_MIX + x` on words (`$typerep_app`): the arithmetic
-            // builtins would be retyped by numeric specialization.
-            TypeRep::Dynamic(app(
-                app(var("$typerep_app"), f.into_expr(span)),
-                x.into_expr(span),
+            // `"{" ++ f ++ " " ++ x ++ "}"`.
+            let tail = append(
+                string_lit(" ", span),
+                append(x.into_expr(span), string_lit("}", span)),
+            );
+            TypeRep::Dynamic(append(
+                string_lit("{", span),
+                append(f.into_expr(span), tail),
             ))
         }
     }
+}
+
+/// The kind of `ty` as GHC writes it in a `TypeRep` (`*`, `* -> *`), when
+/// known (`(*->*)` without spaces, so it is one name in the encoding):
+/// `Proxy`'s kind argument, which GHC shows (`Proxy * Int`).
+fn kind_shown(ty: &Ty) -> Option<&'static str> {
+    let kind = match ty {
+        Ty::Var(v) => v.kind.clone(),
+        Ty::List(_) | Ty::Tuple(_) | Ty::Fun(_, _) => Kind::Star,
+        _ => {
+            let mut head = ty;
+            let mut args = 0usize;
+            while let Ty::App(f, _) = head {
+                head = f;
+                args += 1;
+            }
+            let Ty::Con(c) = head else { return None };
+            let mut k = c.kind.clone();
+            for _ in 0..args {
+                let Kind::Arrow(_, r) = k else { return None };
+                k = *r;
+            }
+            k
+        }
+    };
+    match kind {
+        Kind::Star => Some("*"),
+        Kind::Arrow(a, r) if *a == Kind::Star && *r == Kind::Star => Some("(*->*)"),
+        _ => None,
+    }
+}
+
+/// The stand-in for a class's parameter `j` in
+/// [`ClassInfo::superclass_args`].
+pub(crate) fn class_param_placeholder(j: usize) -> bhc_types::TyVar {
+    bhc_types::TyVar::new_star(u32::MAX - j as u32)
+}
+
+/// A class declaration's superclass arguments
+/// ([`ClassInfo::superclass_args`]), its parameters replaced by
+/// [`class_param_placeholder`]s.
+pub(crate) fn superclass_arg_templates(class_def: &bhc_hir::ClassDef) -> Vec<Vec<Ty>> {
+    superclass_arg_templates_of(&class_def.params, &class_def.super_args)
+}
+
+/// [`superclass_arg_templates`] from a class's parameters and its
+/// superclasses' argument types.
+pub(crate) fn superclass_arg_templates_of(
+    params: &[bhc_types::TyVar],
+    super_args: &[Vec<Ty>],
+) -> Vec<Vec<Ty>> {
+    let subst: FxHashMap<u32, Ty> = params
+        .iter()
+        .enumerate()
+        .map(|(j, p)| (p.id, Ty::Var(class_param_placeholder(j))))
+        .collect();
+    super_args
+        .iter()
+        .map(|args| args.iter().map(|t| replace_vars(t, &subst)).collect())
+        .collect()
+}
+
+/// The `i`th superclass's single argument of `class`, at the class's
+/// arguments `args`: `KnownNat (Size A)` for `Gen A`. Only for `KnownNat`,
+/// whose argument is commonly a type family of the parameter; other classes
+/// keep the parameter mapping ([`ClassInfo::superclass_params`]).
+pub(crate) fn known_nat_superclass_arg(class: &ClassInfo, i: usize, args: &[Ty]) -> Option<Ty> {
+    if class.superclasses.get(i)?.as_str() != "KnownNat" {
+        return None;
+    }
+    let [template] = class.superclass_args.get(i)?.as_slice() else {
+        return None;
+    };
+    let subst: FxHashMap<u32, Ty> = args
+        .iter()
+        .enumerate()
+        .map(|(j, a)| (class_param_placeholder(j).id, a.clone()))
+        .collect();
+    Some(replace_vars(template, &subst))
+}
+
+fn replace_vars(ty: &Ty, subst: &FxHashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Var(v) => subst.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(replace_vars(f, subst)),
+            Box::new(replace_vars(a, subst)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(replace_vars(a, subst)),
+            Box::new(replace_vars(b, subst)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(replace_vars(e, subst))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| replace_vars(t, subst)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A `KnownNat` dictionary: the type-level number itself, an `Integer`.
+/// A literal type (after reducing type families) is known now; any other
+/// type takes the `KnownNat` dictionary in `scope` recorded at that type.
+pub(crate) fn known_nat_value(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Option<core::Expr> {
+    let ty = crate::reduce_type_families(ty);
+    if let Ty::Nat(bhc_types::TyNat::Lit(n)) = ty {
+        return Some(core::Expr::Lit(
+            core::Literal::Integer(i128::from(n)),
+            Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star)),
+            span,
+        ));
+    }
+    let known_nat = Symbol::intern("KnownNat");
+    scope
+        .iter()
+        .find(|(class, args, _)| {
+            *class == known_nat
+                && args
+                    .first()
+                    .is_some_and(|a| crate::reduce_type_families(a) == ty)
+        })
+        .map(|(_, _, dict)| core::Expr::Var(dict.clone(), span))
 }
 
 /// The representation of `ty` ([`TypeRep`]), with the `Typeable`
@@ -3478,7 +3610,7 @@ fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
 /// none.
 pub(crate) fn typeable_rep(
     ty: &Ty,
-    scope: &[(Symbol, Vec<Ty>, Var)],
+    scope: &[(Symbol, Vec<Ty>, core::Expr)],
     span: Span,
 ) -> Option<TypeRep> {
     Some(match ty {
@@ -3486,11 +3618,16 @@ pub(crate) fn typeable_rep(
             "String" => typerep_app(typerep_con("[]"), typerep_con("Char"), span),
             name => typerep_con(name),
         },
-        Ty::App(f, x) => typerep_app(
-            typeable_rep(f, scope, span)?,
-            typeable_rep(x, scope, span)?,
-            span,
-        ),
+        Ty::App(f, x) => {
+            let mut head = typeable_rep(f, scope, span)?;
+            if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str().rsplit('.').next() == Some("Proxy"))
+            {
+                if let Some(kind) = kind_shown(x) {
+                    head = typerep_app(head, typerep_con(kind), span);
+                }
+            }
+            typerep_app(head, typeable_rep(x, scope, span)?, span)
+        }
         Ty::List(e) => typerep_app(typerep_con("[]"), typeable_rep(e, scope, span)?, span),
         Ty::Fun(a, b) => {
             let f = typerep_app(typerep_con("->"), typeable_rep(a, scope, span)?, span);
@@ -3525,10 +3662,21 @@ pub(crate) fn typeable_rep(
                     only
                 }
             };
-            TypeRep::Dynamic(core::Expr::Var(dict.clone(), span))
+            TypeRep::Dynamic(dict.clone())
         }
         _ => return None,
     })
+}
+
+/// [`typeable_rep`]'s scope from dictionary variables in scope.
+pub(crate) fn typeable_scope_of_vars(
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Vec<(Symbol, Vec<Ty>, core::Expr)> {
+    scope
+        .iter()
+        .map(|(c, args, v)| (*c, args.clone(), core::Expr::Var(v.clone(), span)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -3559,6 +3707,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3605,6 +3754,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3736,6 +3886,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![AssocTypeInfo {
                 name: Symbol::intern("Element"),
@@ -3803,6 +3954,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3874,6 +4026,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };

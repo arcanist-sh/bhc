@@ -111,6 +111,8 @@ pub enum Type {
     Tuple(Vec<Type>),
     /// List type.
     List(Box<Type>),
+    /// A type-level natural number (`16` in `type SeedSize SMGen = 16`).
+    Nat(u64),
 }
 
 impl Type {

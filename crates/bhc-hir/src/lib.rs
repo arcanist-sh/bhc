@@ -679,6 +679,10 @@ pub struct ClassDef {
     /// nothing. Empty when the mapping is unknown, which preserves the old
     /// first-type behaviour.
     pub super_params: Vec<Vec<usize>>,
+    /// For each entry in `supers`, its argument types, over this class's
+    /// `params`: `class KnownNat (Size g) => Gen g` records `[[Size g]]`.
+    #[serde(default)]
+    pub super_args: Vec<Vec<Ty>>,
     /// Method signatures.
     pub methods: Vec<MethodSig>,
     /// Default method implementations.
@@ -1108,6 +1112,7 @@ mod tests {
             }],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![],
             defaults: vec![],
             assoc_types: vec![],
@@ -1148,6 +1153,7 @@ mod tests {
             ],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![],
             defaults: vec![],
             assoc_types: vec![],

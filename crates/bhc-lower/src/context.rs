@@ -389,6 +389,11 @@ pub struct LowerContext {
     /// improve constraints on imported classes (`MonadState ?s (StateT Int
     /// IO)` gives `?s := Int`).
     pub interface_class_fundeps: FxHashMap<Symbol, Vec<ClassFunDep>>,
+    /// The superclass argument types of the classes in `interface_classes`,
+    /// with the class's parameters: `class KnownNat (Size g) => Gen g` gives
+    /// `([g], [[Size g]])`.
+    pub interface_superclass_args:
+        FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Vec<Vec<bhc_types::Ty>>)>,
     /// The own constraints of imported classes' default implementations
     /// (DefaultSignatures), by (class, method), with the class's parameter
     /// variables they are written in (BHC-BRIEF-0010).
@@ -517,6 +522,7 @@ impl LowerContext {
             capi_stubs: Vec::new(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
+            interface_superclass_args: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),
             errors: Vec::new(),
             warnings: Vec::new(),

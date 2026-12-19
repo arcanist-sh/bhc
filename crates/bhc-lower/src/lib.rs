@@ -919,6 +919,21 @@ const MARSHAL_ARRAY: &[&str] = &[
 
 /// The bundled modules an import of a builtin module also brings in, for
 /// the names the builtin's table lacks: `(builtin, companion, its types)`.
+/// What the bundled `Data.Typeable.Rep` gives `Data.Typeable` and
+/// `Data.Data`.
+const TYPEABLE_REP: &[&str] = &[
+    "TypeRep",
+    "typeOf",
+    "typeRep",
+    "showsTypeRep",
+    "typeRepArgs",
+    "typeRepTyCon",
+    "splitTyConApp",
+    "rnfTypeRep",
+    "TyCon",
+    "tyConName",
+];
+
 const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "GHC.Exts",
@@ -972,6 +987,9 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     // re-exports: Data.Proxy's, not the builtin table's stub.
     ("Data.Typeable", "Data.Proxy", &["Proxy"]),
     ("Data.Data", "Data.Proxy", &["Proxy"]),
+    // `TypeRep`, `typeOf`, `typeRep`, rendered as GHC shows them.
+    ("Data.Typeable", "Data.Typeable.Rep", TYPEABLE_REP),
+    ("Data.Data", "Data.Typeable.Rep", TYPEABLE_REP),
     (
         "Data.Data",
         "Data.Data.Rep",

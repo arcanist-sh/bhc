@@ -1291,6 +1291,8 @@ pub fn register_imported_names(
         || module_name == "GHC.Read.Prec"
         // Data.Data's representations, Data.Proxy's `Proxy`.
         || module_name == "Data.Data.Rep"
+        // Data.Typeable's `TypeRep`, `typeOf` and `typeRep`.
+        || module_name == "Data.Typeable.Rep"
         // IsList, a stub class in the GHC.Exts table.
         || module_name == "GHC.IsList"
         // The foreign-pointer modules: stubs in the builtin tables.

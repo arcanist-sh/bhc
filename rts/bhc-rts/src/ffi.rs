@@ -3028,6 +3028,41 @@ pub unsafe extern "C" fn bhc_string_eq_cstr(list_ptr: *const u8, pat: *const c_c
     i64::from(got == want)
 }
 
+/// Compare two Haskell `String`s (`cast`'s `Typeable` representations,
+/// hir-to-core's `typeable_rep`). Each is forced first and read as a `Char`
+/// list, or as a C string when it is not a list cell (see
+/// [`bhc_string_eq_cstr`]).
+///
+/// Returns 1 when the two are equal, 0 otherwise.
+///
+/// # Safety
+///
+/// Each pointer must be null, a `Char` list (or a thunk of one) or a
+/// NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_string_eq(a: *mut u8, b: *mut u8) -> i64 {
+    unsafe fn read(ptr: *mut u8) -> Option<String> {
+        unsafe {
+            let ptr = bhc_force(ptr);
+            if ptr.is_null() {
+                return Some(String::new());
+            }
+            match object::tag(ptr) {
+                0 => Some(String::new()),
+                1 => Some(read_char_list(ptr)),
+                _ => CStr::from_ptr(ptr as *const c_char)
+                    .to_str()
+                    .ok()
+                    .map(str::to_string),
+            }
+        }
+    }
+    match unsafe { (read(a), read(b)) } {
+        (Some(x), Some(y)) => i64::from(x == y),
+        _ => 0,
+    }
+}
+
 /// Show String - wraps a `[Char]` list in quotes: "\"hello\""
 #[no_mangle]
 pub extern "C" fn bhc_show_string(list_ptr: *const u8) -> *mut c_char {

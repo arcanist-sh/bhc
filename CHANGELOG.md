@@ -6,7 +6,33 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `natVal` and `natVal'` from `GHC.TypeLits`/`GHC.TypeNats`, through
+  `KnownNat` dictionaries: at a literal (`Proxy :: Proxy 42`), a type family
+  that reduces to one, a `KnownNat n` constraint, and a `KnownNat`
+  superclass over an associated type (`class KnownNat (SeedSize g) =>
+  SeedGen g`), also across modules compiled separately. `random`'s
+  `System.Random.Seed` builds and runs with hx.
+- `typeOf`, `typeRep` and `Show TypeRep` from `Data.Typeable`, rendered as
+  GHC does (`Maybe [Bool]`, `(Int,[Char])`, `Int -> Int`, `Proxy * Int`),
+  with `typeRepArgs`, `typeRepTyCon`, `splitTyConApp` and `tyConName`
+  (closure IO model).
+
 ### Fixed
+
+- `f @g` inside an instance method, with ScopedTypeVariables, is the
+  instance's own `g`. It was the variable every signature of the module
+  writing `g` shares; unifying it bound them all, so another function's
+  `typeOf (Proxy @g)` lost its `Typeable g` and `natVal` at `Size g` did
+  not reduce (random's `seedGenTypeName`, compiled module by module).
+- A type-level number in a module's interface (`type SeedSize SMGen = 16`)
+  was written as an unknown type, so an importing module could not reduce
+  the family.
+- An ambiguous function applied to type arguments (`size @A` for `size ::
+  forall g. Gen g => Int`) gets its dictionaries from them.
+- `cast` compares full type representations, not hashes of them, which
+  could collide and take two different types as equal.
 
 - `fold` works over any `Foldable`: it was typed `[m] -> m`, so
   `fold (Just "abc")` and `fold` of a Map, Set, pair or user `Foldable`

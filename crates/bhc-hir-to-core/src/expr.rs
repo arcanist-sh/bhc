@@ -3400,6 +3400,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         // A builtin only: neither a top-level definition of this module nor a
         // local binder (`where shift c = …` in a Caesar cipher was lowered
         // as Data.Bits' `shift`).
+        if let Some(e) = lower_typerep_primitive(ctx, name, def_ref.span) {
+            return Ok(e);
+        }
         if !ctx.is_local_value_def(def_ref.def_id) && !ctx.is_local_binder(def_ref.def_id) {
             if let Some(e) = lower_call_stack_builtin(name, def_ref.span) {
                 return Ok(e);
@@ -3442,6 +3445,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 return Ok(e);
             }
             if let Some(e) = lower_typeable_cast(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            if let Some(e) = lower_known_nat_val(ctx, name, def_ref.span) {
                 return Ok(e);
             }
             if let Some(e) = lower_from_exception_via_dict(ctx, name, def_ref.span) {
@@ -8906,6 +8912,69 @@ fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
     ))
 }
 
+/// The bundled `Data.Typeable.Rep`'s primitives: `typeRepOf# x` is the
+/// representation of `x`'s type and `typeRepProxy# p` that of the type the
+/// proxy is for ([`crate::dictionary::typeable_rep`]), each with the
+/// `Typeable` dictionaries in scope for its variables. `None`, leaving the
+/// definition (an error), when a variable has none.
+fn lower_typerep_primitive(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let bare = name
+        .as_str()
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(_, b)| b);
+    let proxy = match bare {
+        "typeRepOf#" => false,
+        "typeRepProxy#" => true,
+        _ => return None,
+    };
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(arg, _) = &occ else {
+        return None;
+    };
+    let ty = if proxy {
+        let Ty::App(_, inner) = arg.as_ref() else {
+            return None;
+        };
+        inner.as_ref().clone()
+    } else {
+        arg.as_ref().clone()
+    };
+    let ty = ctx.to_signature_vars_pub(&ctx.expand_type_aliases(&ty));
+    let scope = ctx.typeable_scope(span);
+    let rep = crate::dictionary::typeable_rep(&ty, &scope, span)?;
+    let x = ctx.fresh_var("$typerep_arg", Ty::Error, span);
+    Some(core::Expr::Lam(x, Box::new(rep.into_expr(span)), span))
+}
+
+/// `GHC.TypeLits`' `natVal` and `natVal'`: the type-level number of the
+/// proxy's type, as an `Integer`. A literal (after reducing type families,
+/// `natVal (Proxy @(Size A))`) is the number itself; any other type takes
+/// its `KnownNat` dictionary in scope, which is that number
+/// ([`LowerContext::known_nat_dict`]). `None`, leaving the stub, when
+/// neither is known.
+fn lower_known_nat_val(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    let (module, bare) = match name.as_str().rsplit_once('.') {
+        Some((m, b)) => (Some(m), b),
+        None => (None, name.as_str()),
+    };
+    if !matches!(bare, "natVal" | "natVal'")
+        || !module.is_none_or(|m| matches!(m, "GHC.TypeLits" | "GHC.TypeNats"))
+    {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let Ty::Fun(proxy, _) = &occ else {
+        return None;
+    };
+    let Ty::App(_, n) = proxy.as_ref() else {
+        return None;
+    };
+    let n = ctx.to_signature_vars_pub(&ctx.expand_type_aliases(n));
+    let value = ctx.known_nat_dict(&n, span)?;
+    let p = ctx.fresh_var("$natval_proxy", Ty::Error, span);
+    Some(core::Expr::Lam(p, Box::new(value), span))
+}
+
 /// `Data.Typeable`'s `cast`, `gcast`, `gcast1` and `gcast2` (#185): the
 /// value itself, in `Just`, when the two types the occurrence relates have
 /// the same representation (`Typeable` dictionaries,
@@ -8951,7 +9020,7 @@ fn lower_typeable_cast(ctx: &mut LowerContext, name: Symbol, span: Span) -> Opti
         "gcast1" => (under(from, 1)?, under(to, 1)?),
         _ => (under(from, 2)?, under(to, 2)?),
     };
-    let scope = ctx.scope_dicts_for_construction_pub();
+    let scope = ctx.typeable_scope(span);
     // In the signature's own variables, which its `Typeable` dictionaries
     // are registered at.
     let rep = |t: &Ty| {
@@ -15047,6 +15116,77 @@ fn existential_dicts_at(
     Some(dicts)
 }
 
+/// `f @T1 @T2 …` where `f`'s constraints mention a type variable its type
+/// does not (`seedSize :: forall g. SeedGen g => Int`, AllowAmbiguousTypes):
+/// only the type arguments say which dictionaries it takes, so they are
+/// resolved here, the scheme's variables bound in order. Without this,
+/// `size @A` had no dictionary to pass. `None` for any other application.
+fn lower_ambiguous_type_app(
+    ctx: &mut LowerContext,
+    expr: &hir::Expr,
+    ty: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let mut tys = vec![ty.clone()];
+    let mut head = expr;
+    while let Expr::TypeApp(inner, t, _) = head {
+        tys.push(t.clone());
+        head = inner.as_ref();
+    }
+    tys.reverse();
+    let Expr::Var(def_ref) = head else {
+        return None;
+    };
+    let name = ctx.lookup_var(def_ref.def_id)?.name;
+    if ctx.class_method_of_def(def_ref.def_id, name).is_some() {
+        return None;
+    }
+    let scheme = ctx.lookup_scheme(def_ref.def_id)?.clone();
+    let constraints: Vec<Constraint> = scheme
+        .constraints
+        .iter()
+        .filter(|c| ctx.constraint_is_dict_passed(c))
+        .cloned()
+        .collect();
+    if constraints.is_empty() || tys.len() > scheme.vars.len() {
+        return None;
+    }
+    // Only a variable the type does not mention makes the application
+    // decisive; the other call paths read the rest from the occurrence.
+    let in_type = scheme.ty.free_vars();
+    let ambiguous = constraints.iter().any(|c| {
+        c.args
+            .iter()
+            .any(|a| a.free_vars().iter().any(|v| !in_type.contains(v)))
+    });
+    if !ambiguous {
+        return None;
+    }
+    let mut subst = bhc_types::Subst::new();
+    for (v, t) in scheme.vars.iter().zip(&tys) {
+        subst.insert(v, ctx.expand_type_aliases(t));
+    }
+    let mut dicts = Vec::with_capacity(constraints.len());
+    for c in &constraints {
+        let args: Vec<Ty> = c.args.iter().map(|a| subst.apply(a)).collect();
+        if args
+            .iter()
+            .any(|a| a.free_vars().iter().any(|v| scheme.vars.contains(v)))
+        {
+            return None;
+        }
+        let args: Vec<Ty> = args.iter().map(|a| ctx.to_signature_vars_pub(a)).collect();
+        let constraint = Constraint::new_multi(c.class, args, span);
+        dicts.push(ctx.resolve_dictionary(&constraint, span)?);
+    }
+    let var = ctx.lookup_var(def_ref.def_id)?.clone();
+    let mut out = core::Expr::Var(var, def_ref.span);
+    for d in dicts {
+        out = core::Expr::App(Box::new(out), Box::new(d), span);
+    }
+    Some(out)
+}
+
 /// Lower a type application expression.
 ///
 /// Type applications like `f @Int` are used to instantiate polymorphic functions
@@ -15071,6 +15211,9 @@ fn lower_type_app(
     }
     if has_wildcard {
         return lower_expr(ctx, head);
+    }
+    if let Some(e) = lower_ambiguous_type_app(ctx, expr, ty, span) {
+        return Ok(e);
     }
     // Check if this is a type application to a class method
     if let Expr::Var(def_ref) = expr {

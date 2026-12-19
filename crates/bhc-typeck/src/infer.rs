@@ -816,6 +816,21 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 base = inner2.as_ref();
             }
             type_args.reverse();
+            // With ScopedTypeVariables a variable in `@g` is the enclosing
+            // binding's, as in an annotation. Taken raw, the `g` of `seedSize
+            // @g` in an instance method was the variable every `g` of the
+            // module shares: unified with the instance's own copy, it bound
+            // them all, and `typeOf (Proxy @g)` elsewhere lost its `Typeable
+            // g` (random's `seedGenTypeName`).
+            let scoped_args: Vec<Ty> = if ctx.scoped_type_variables {
+                type_args
+                    .iter()
+                    .map(|t| ctx.resolve_scoped_type_vars(t))
+                    .collect()
+            } else {
+                type_args.iter().map(|t| (*t).clone()).collect()
+            };
+            let type_args: Vec<&Ty> = scoped_args.iter().collect();
 
             // Look up the scheme for the base expression
             let scheme = match base {

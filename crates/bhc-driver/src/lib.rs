@@ -2072,6 +2072,7 @@ impl Compiler {
             }
         }
 
+        bhc_hir_to_core::set_imported_superclass_args(lower_ctx.interface_superclass_args.clone());
         bhc_hir_to_core::set_imported_class_fundeps(
             lower_ctx
                 .interface_class_fundeps
@@ -4747,6 +4748,7 @@ impl Compiler {
                 }
             }
             record_default_constraints(ctx, class, &mut converter);
+            record_superclass_args(ctx, class, &mut converter);
             let superclass_names: Vec<Symbol> = class
                 .superclasses
                 .iter()
@@ -5647,6 +5649,7 @@ impl Compiler {
                 .map(|m| Symbol::intern(&m.name))
                 .collect();
             record_default_constraints(ctx, class, &mut converter);
+            record_superclass_args(ctx, class, &mut converter);
             record_default_core_names(ctx, class_name, &defaulted_names, module_name);
             // See the flat-dir loader: instance heads split by this count.
             ctx.register_class_param_count(class_name, class.params.len().max(1));
@@ -8681,6 +8684,39 @@ fn parameterless_con_scheme(
 /// Record an imported class's default-signature constraints (BHC-BRIEF-0010)
 /// for hir-to-core, with the class's parameters converted by the same
 /// converter so the constraints are written in them.
+/// Record an imported class's superclass argument types
+/// (`LowerContext::interface_superclass_args`), for hir-to-core to find a
+/// `KnownNat (Size g)` superclass's argument.
+fn record_superclass_args(
+    ctx: &mut LowerContext,
+    class: &bhc_interface::ExportedClass,
+    converter: &mut bhc_interface::convert::TypeConverter,
+) {
+    if class.superclasses.is_empty() {
+        return;
+    }
+    let params: Vec<bhc_types::TyVar> = class
+        .params
+        .iter()
+        .filter_map(
+            |p| match converter.convert_type(&bhc_interface::Type::Var(p.clone())) {
+                bhc_types::Ty::Var(v) => Some(v),
+                _ => None,
+            },
+        )
+        .collect();
+    if params.len() != class.params.len() {
+        return;
+    }
+    let args = class
+        .superclasses
+        .iter()
+        .map(|c| c.args.iter().map(|t| converter.convert_type(t)).collect())
+        .collect();
+    ctx.interface_superclass_args
+        .insert(Symbol::intern(&class.name), (params, args));
+}
+
 fn record_default_constraints(
     ctx: &mut LowerContext,
     class: &bhc_interface::ExportedClass,
@@ -9165,6 +9201,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.PrimOps",
     "GHC.IsList",
     "Data.Data.Rep",
+    "Data.Typeable.Rep",
     "Data.Proxy",
     "Foreign.StablePtr",
     "GHC.PrimState",
@@ -9545,6 +9582,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/Data/Rep.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Data/Rep.hs"),
+    ),
+    (
+        "Data/Typeable/Rep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Typeable/Rep.hs"),
     ),
     (
         "Data/Proxy.hs",

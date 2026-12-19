@@ -97,6 +97,8 @@ pub enum LowerError {
 pub type LowerResult<T> = Result<T, LowerError>;
 
 thread_local! {
+    static IMPORTED_SUPERCLASS_ARGS: std::cell::RefCell<ImportedSuperclassArgs> =
+        std::cell::RefCell::new(ImportedSuperclassArgs::default());
     static IMPORTED_CLASS_FUNDEPS: std::cell::RefCell<dictionary::ClassFunDeps> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
@@ -289,6 +291,30 @@ pub(crate) fn record_lowering_warnings(warnings: Vec<bhc_diagnostics::Diagnostic
 /// were printed here as plain text with no location (#146).
 pub fn take_lowering_warnings() -> Vec<bhc_diagnostics::Diagnostic> {
     LOWERING_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
+/// The superclass argument types of imported classes, each with the class's
+/// parameters (see [`set_imported_superclass_args`]).
+pub type ImportedSuperclassArgs =
+    rustc_hash::FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, Vec<Vec<bhc_types::Ty>>)>;
+
+/// Record the superclass argument types of the classes the next module
+/// imports (from their interfaces): `class KnownNat (Size g) => Gen g`'s
+/// `Size g`, which an imported `Gen A` instance's superclass slot is filled
+/// at.
+pub fn set_imported_superclass_args(args: ImportedSuperclassArgs) {
+    IMPORTED_SUPERCLASS_ARGS.with(|f| *f.borrow_mut() = args);
+}
+
+/// [`set_imported_superclass_args`]' record for `class`, as
+/// [`dictionary::ClassInfo::superclass_args`] templates.
+pub(crate) fn imported_superclass_args(class: bhc_intern::Symbol) -> Vec<Vec<bhc_types::Ty>> {
+    IMPORTED_SUPERCLASS_ARGS.with(|f| {
+        f.borrow()
+            .get(&class)
+            .map(|(params, args)| dictionary::superclass_arg_templates_of(params, args))
+            .unwrap_or_default()
+    })
 }
 
 /// Record the functional dependencies of the classes the next module imports
@@ -600,6 +626,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myAdd"),
                 id: DefId::new(0),
@@ -708,6 +735,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![], // No superclasses
+            super_args: vec![],
             methods: vec![
                 bhc_hir::MethodSig {
                     name: Symbol::intern("myEq"),
@@ -945,6 +973,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myAdd"),
                 id: DefId::new(0),
@@ -1086,6 +1115,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myEq"),
                 id: DefId::new(0),
@@ -1400,6 +1430,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![
                 bhc_hir::MethodSig {
                     name: Symbol::intern("myEq"),

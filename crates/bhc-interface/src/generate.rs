@@ -915,6 +915,7 @@ fn ty_to_iface(ty: &TyckTy) -> Option<Type> {
         }
         TyckTy::List(e) => Type::List(Box::new(ty_to_iface(e)?)),
         TyckTy::Forall(_, t) => ty_to_iface(t)?,
+        TyckTy::Nat(bhc_types::TyNat::Lit(n)) => Type::Nat(*n),
         _ => return None,
     })
 }
@@ -999,7 +1000,7 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
                 .collect(),
         ),
         Type::List(e) => Type::List(Box::new(expand_synonyms(*e, aliases, depth + 1))),
-        Type::Var(_) => ty,
+        Type::Var(_) | Type::Nat(_) => ty,
     }
 }
 
@@ -1007,7 +1008,7 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
 fn subst_vars(ty: Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::Var(ref name) => subst.get(name).cloned().unwrap_or(ty),
-        Type::Con(_) => ty,
+        Type::Con(_) | Type::Nat(_) => ty,
         Type::App(f, x) => Type::App(
             Box::new(subst_vars(*f, subst)),
             Box::new(subst_vars(*x, subst)),
@@ -1354,9 +1355,8 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
             let app_l = Type::App(Box::new(op_con), Box::new(convert_ast_type(lhs)));
             Type::App(Box::new(app_l), Box::new(convert_ast_type(rhs)))
         }
-        bhc_ast::Type::PromotedList(_, _) | bhc_ast::Type::NatLit(_, _) => {
-            Type::Con("Unknown".to_string())
-        }
+        bhc_ast::Type::NatLit(n, _) => Type::Nat(*n),
+        bhc_ast::Type::PromotedList(_, _) => Type::Con("Unknown".to_string()),
     }
 }
 

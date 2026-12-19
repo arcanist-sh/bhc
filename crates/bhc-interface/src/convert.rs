@@ -105,6 +105,7 @@ impl TypeConverter {
                 let elem = self.convert_type(t);
                 Ty::List(Box::new(elem))
             }
+            IfaceType::Nat(n) => Ty::Nat(bhc_types::TyNat::Lit(*n)),
         }
     }
 

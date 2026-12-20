@@ -265,7 +265,13 @@ impl<'src> Parser<'src> {
         if self.eat(&TokenKind::Arrow) {
             // …and after the arrow, before the next argument.
             self.skip_doc_comments();
-            let rhs = self.parse_fun_type()?;
+            // `Int -> forall a. Show a => a -> String`: the `forall` takes
+            // the rest of the type, without parentheses of its own.
+            let rhs = if self.check(&TokenKind::Forall) {
+                self.parse_forall_type()?
+            } else {
+                self.parse_fun_type()?
+            };
             let span = lhs.span().to(rhs.span());
             Ok(Type::Fun(Box::new(lhs), Box::new(rhs), span))
         } else {

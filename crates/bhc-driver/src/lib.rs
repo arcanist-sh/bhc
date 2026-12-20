@@ -2150,7 +2150,22 @@ impl Compiler {
                     .entry(*def_id)
                     .or_insert_with(|| scheme.clone());
             } else if matches!(def_info.kind, bhc_lower::DefKind::Value) {
-                if let Some(scheme) = scheme_by_name.get(&def_info.name) {
+                // Nor does the Prelude's own function take the scheme of a class
+                // method that shares its name: with `import qualified
+                // Control.Category as Cat`, the plain `g . f` inside an
+                // `instance Cat.Category T` became the instance's own `.` and
+                // called itself forever.
+                let homonym = |scheme: &&&bhc_types::Scheme| {
+                    lower_ctx.is_prelude_binding(*def_id, def_info.name)
+                        && scheme
+                            .constraints
+                            .iter()
+                            .any(|c| !is_prelude_class(c.class.as_str()))
+                };
+                if let Some(scheme) = scheme_by_name
+                    .get(&def_info.name)
+                    .filter(|scheme| !homonym(scheme))
+                {
                     // Only fills defs typeck gave no scheme (locals always
                     // have one in `typed.def_schemes`, so `or_insert` keeps
                     // them authoritative).
@@ -10317,6 +10332,34 @@ fn installed_runtime_dirs() -> Vec<Utf8PathBuf> {
         .filter(|dir| dir.join("libbhc_rts.a").is_file())
         .filter_map(|dir| Utf8PathBuf::from_path_buf(dir).ok())
         .collect()
+}
+
+/// Whether `class` is one of the classes the Prelude exports (or a superclass
+/// or relative of one that its functions' types mention).
+fn is_prelude_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Eq" | "Ord"
+            | "Show"
+            | "Read"
+            | "Enum"
+            | "Bounded"
+            | "Num"
+            | "Real"
+            | "Integral"
+            | "Fractional"
+            | "Floating"
+            | "RealFrac"
+            | "RealFloat"
+            | "Functor"
+            | "Applicative"
+            | "Monad"
+            | "MonadFail"
+            | "Foldable"
+            | "Traversable"
+            | "Semigroup"
+            | "Monoid"
+    )
 }
 
 #[cfg(test)]

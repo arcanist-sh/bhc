@@ -1,0 +1,12 @@
+1
+2
+Node (Node Leaf 2 Leaf) 4 Leaf
+Just (Node (Node Leaf "1" Leaf) "2" Leaf)
+(Node (Node Leaf (10,1) Leaf) (11,2) Leaf,12)
+[Rose 1 [Rose 2 []],Rose 1 [Rose 12 []],Rose 11 [Rose 2 []],Rose 11 [Rose 12 []]]
+'a'
+'b'
+'c'
+Rose () [Rose () [],Rose () []]
+Just (Box {unBox = 'x'})
+Right (P 'k' (Just 3))

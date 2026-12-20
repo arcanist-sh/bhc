@@ -1473,6 +1473,23 @@ impl LowerContext {
         };
         self.class_registry.register_class(alternative_class);
 
+        // `traverse` reaches an instance through `lower_user_traversal`; the
+        // class is here for its dictionary's slots, whose superclasses give
+        // `fmap` and the folds under `Traversable t =>`.
+        if crate::dictionary::foldable_dicts_enabled() {
+            self.class_registry.register_class(ClassInfo {
+                name: Symbol::intern("Traversable"),
+                param_count: 1,
+                methods: vec![Symbol::intern("traverse")],
+                method_types: FxHashMap::default(),
+                superclasses: vec![Symbol::intern("Functor"), Symbol::intern("Foldable")],
+                superclass_params: vec![],
+                superclass_args: Vec::new(),
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            });
+        }
+
         // === Register Semigroup / Monoid classes ===
         // Dispatch resolves to named instance methods; `mconcat` with no
         // dedicated instance method is rewritten to `foldr mappend mempty`
@@ -3070,7 +3087,7 @@ impl LowerContext {
                     let single_param = self
                         .class_registry
                         .lookup_class(sup)
-                        .is_some_and(|c| c.param_count == 1);
+                        .map_or(sup.as_str() == "Foldable", |c| c.param_count == 1);
                     // A DIRECT multi-parameter superclass (`PandocMonad m`'s
                     // `MonadError PandocError m`) is offered too, recorded at
                     // the holder's own argument; consumers match it on their
@@ -3467,7 +3484,7 @@ impl LowerContext {
             .any(|(class, args, _)| {
                 args.len() == 1
                     && (self.is_user_class(*class)
-                        || matches!(class.as_str(), "Alternative" | "MonadPlus"))
+                        || matches!(class.as_str(), "Alternative" | "MonadPlus" | "Traversable"))
                     && self.superclass_field_path(*class, functor, 0).is_some()
             })
     }
@@ -3881,7 +3898,9 @@ impl LowerContext {
                 return self.known_nat_dict(&arg, span);
             }
         }
-        if constraint.class.as_str() == "Foldable" && crate::dictionary::foldable_dicts_enabled() {
+        if matches!(constraint.class.as_str(), "Foldable" | "Traversable")
+            && crate::dictionary::foldable_dicts_enabled()
+        {
             let ty = self.to_signature_vars(&self.expand_type_aliases(constraint.args.first()?));
             if matches!(ty, Ty::Var(_)) {
                 if let Some(var) = self.lookup_untyped_dict(constraint.class) {
@@ -7073,6 +7092,7 @@ impl LowerContext {
 
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
+        crate::dictionary::reset_fresh_dict_vars();
         self.module_name = module.name;
         // A synonym this module itself declares is one, whatever its name;
         // a data type of a synonym's name is not.
@@ -7525,16 +7545,32 @@ impl LowerContext {
                         // (typeck checks it at `Applicative f => …`); every
                         // traversal of the type passes it
                         // (`lower_user_traversal`, #66).
+                        // At the variable typeck checked it at: with the
+                        // `Functor` of the container in scope as well
+                        // (`instance Traversable f => Traversable (W f)`),
+                        // a placeholder left `W <$> traverse g x` mapping
+                        // through the container's.
                         if bhc_types::io_closure_mode()
                             && instance_def.class.as_str() == "Traversable"
                             && method_def.name.as_str() == "traverse"
                         {
-                            method_level.push(Constraint::new(
-                                Symbol::intern("Applicative"),
+                            let applicative = Symbol::intern("Applicative");
+                            let checked = self.lookup_scheme(method_def.id).and_then(|scheme| {
+                                scheme
+                                    .constraints
+                                    .iter()
+                                    .find(|c| c.class == applicative)
+                                    .and_then(|c| c.args.first().cloned())
+                            });
+                            let applicative_ty = checked.unwrap_or_else(|| {
                                 Ty::Var(bhc_types::TyVar::new(
                                     u32::MAX - 8,
                                     bhc_types::Kind::star_to_star(),
-                                )),
+                                ))
+                            });
+                            method_level.push(Constraint::new(
+                                applicative,
+                                applicative_ty,
                                 method_def.span,
                             ));
                         }
@@ -8184,6 +8220,7 @@ impl LowerContext {
         // ExceptT-over-StateT's bind. Typed, an occurrence at the instance
         // head falls through to the enclosing instance.
         let own_class = self.current_instance_class;
+        let traversable_instance = own_class.is_some_and(|c| c.as_str() == "Traversable");
         for (i, ((class_name, dict_var), c)) in dict_vars.iter().zip(inst_constraints).enumerate() {
             if method_level.contains(&i) {
                 self.register_method_dict(c, dict_var);
@@ -8200,10 +8237,17 @@ impl LowerContext {
             // Not the Functor/Applicative/Monad family: their instance bodies
             // (`fmap f (R g) = R (fmap f . g)`) use the inner dictionary at
             // occurrences typeck leaves unrecorded, which a typed entry would
-            // refuse.
-            if (Some(*class_name) == own_class || several_of_class)
+            // refuse. With two of one class (`instance (Functor f, Functor g)
+            // => Functor (Two f g)`) there is no choice: untyped, the last
+            // one answered for both, and `fmap` at `f` ran `g`'s.
+            // A `traverse` whose context has a functor (`instance Traversable
+            // f => Traversable (W f)`) runs in another, its own `Applicative`
+            // argument: `W <$> traverse g x` took the container's `fmap`.
+            // These bodies are checked, so their occurrences are recorded.
+            let two_functors = traversable_instance && inst_constraints.len() > 1;
+            if (Some(*class_name) == own_class || several_of_class || two_functors)
                 && !c.args.is_empty()
-                && !self.is_monad_family_class(*class_name)
+                && (two_functors || several_of_class || !self.is_monad_family_class(*class_name))
             {
                 self.register_dict_at(*class_name, c.args.clone(), dict_var.clone());
             } else {
@@ -9576,7 +9620,7 @@ fn builtin_constraint_is_dict_passed(c: &Constraint) -> bool {
             // The type-level number (`natVal`).
             || (c.class.as_str() == "KnownNat" && !c.args.is_empty())
             // The list of a container's elements.
-            || (c.class.as_str() == "Foldable"
+            || (matches!(c.class.as_str(), "Foldable" | "Traversable")
                 && crate::dictionary::foldable_dicts_enabled()
                 && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()

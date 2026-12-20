@@ -138,6 +138,10 @@ impl<'src> Parser<'src> {
         // Merge consecutive clauses of the same function
         let decls = self.merge_function_clauses(decls);
 
+        if self.uses_arrow_notation {
+            imports.extend(crate::arrow::imports(span));
+        }
+
         Ok(Module {
             doc,
             pragmas,

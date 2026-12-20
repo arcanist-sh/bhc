@@ -45,6 +45,7 @@
 #![warn(missing_docs)]
 
 mod context;
+mod derive_traversable;
 mod desugar;
 mod library_companions;
 pub mod loader;

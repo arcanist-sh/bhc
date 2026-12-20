@@ -11,6 +11,7 @@ use bhc_lexer::{Lexer, Token, TokenKind};
 use bhc_span::{FileId, Span, Spanned};
 use thiserror::Error;
 
+mod arrow;
 mod decl;
 mod expr;
 pub mod fixity;
@@ -104,6 +105,10 @@ pub struct Parser<'src> {
     /// Top-level declarations a declaration brings with it (a record
     /// pattern synonym's field selectors), emitted after it.
     pending_top_decls: Vec<bhc_ast::Decl>,
+    /// Whether the module has arrow notation, which needs imports of its own.
+    uses_arrow_notation: bool,
+    /// The spans given to nodes that arrow notation generated.
+    arrow_spans: std::collections::HashSet<(u32, u32)>,
     /// Module-declared operator fixities (`infixl 1 \`op\``, `infix 0 ~~>`),
     /// collected in a token pre-scan so declarations work regardless of where
     /// they appear relative to the operator's uses.
@@ -143,6 +148,8 @@ impl<'src> Parser<'src> {
             src,
             depth: 0,
             pending_top_decls: Vec::new(),
+            uses_arrow_notation: false,
+            arrow_spans: std::collections::HashSet::new(),
             declared_fixities,
             imported_fixities: std::collections::HashMap::new(),
             phantom_rbraces: 0,
@@ -800,7 +807,7 @@ pub fn parse_import_decl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bhc_ast::{Decl, ImportSpec, TypeFamilyKind};
+    use bhc_ast::{Decl, ImportSpec, Type, TypeFamilyKind};
 
     fn parse_expr_ok(src: &str) -> Expr {
         let (expr, diags) = parse_expr(src, FileId::new(0));
@@ -812,6 +819,29 @@ mod tests {
         let (module, diags) = parse_module(src, FileId::new(0));
         assert!(diags.is_empty(), "Parse errors: {:?}", diags);
         module.expect("Expected module")
+    }
+
+    #[test]
+    fn test_forall_after_arrow() {
+        let module = parse_module_ok("f :: Int -> forall a. Show a => a -> String\nf = g\n");
+        let Decl::TypeSig(sig) = &module.decls[0] else {
+            panic!("expected a signature");
+        };
+        assert!(
+            matches!(&sig.ty, Type::Fun(_, rest, _) if matches!(rest.as_ref(), Type::Forall(..)))
+        );
+    }
+
+    /// `proc` notation imports the combinators it is translated to under a
+    /// name no source can spell; other modules import nothing more.
+    #[test]
+    fn test_arrow_notation_imports() {
+        let header = "{-# LANGUAGE Arrows #-}\nmodule M where\n";
+        let plain = parse_module_ok(&format!("{header}f = g\n"));
+        assert!(plain.imports.is_empty());
+        let arrows = parse_module_ok(&format!("{header}f = proc x -> g -< (x, x)\n"));
+        assert!(!arrows.imports.is_empty());
+        assert!(arrows.imports.iter().all(|i| i.qualified));
     }
 
     #[test]

@@ -38,6 +38,11 @@ All notable changes to BHC are recorded here. The format follows
   `Data.Sequence`, `Data.Text`, `Data.ByteString` and their `Strict`, `Lazy`
   and `Char8` versions that were missing (over 600, counted per module), in
   Haskell; and `bool` from `Data.Bool` (closure IO model).
+- Arrow notation (`proc p -> cmd`) with `-<`, `-<<`, `do`, `let`, `if`,
+  `case` and operators between commands, over any arrow. `rec` blocks, banana
+  brackets and commands applied to arguments are refused (closure IO model).
+- `forall` after an arrow without parentheses: `Int -> forall a. Show a => a
+  -> String`.
 - Record fields can be operators: `data V a = V { (<+>) :: a -> a -> a }`.
 
 ### Changed
@@ -51,7 +56,19 @@ All notable changes to BHC are recorded here. The format follows
 - Functions with `Foldable t =>` took every container for a list: at a tree,
   a `Map`, a pair, `Maybe` or a newtype they crashed or gave a wrong answer.
   They now receive the container's own `Foldable` evidence (closure IO
-  model). A function with `Traversable t =>` alone still assumes a list.
+  model). So do functions and classes with `Traversable t =>` and `Functor t
+  =>` at those types.
+- `traverse` at a type that derives `Traversable` in another module did not
+  compile. Derived `Functor`, `Foldable` and `Traversable` of a type with a
+  container variable (`data Rose t a = Rose a (t (Rose t a))`) did not use
+  that container's instance: `sum` was 0.
+- In an instance with two `Functor` constraints (`instance (Functor f, Functor
+  g) => Functor (Product f g)`), `fmap` at either used the second, and
+  crashed; `Applicative` and `Monad` likewise.
+- `.` or `id` of the Prelude inside an instance of `Category` called the
+  instance's own method and never returned.
+- Constructors through an import alias (`Maybe.Just`, `Ord.LT`) were not in
+  scope.
 - In a program that imports `Data.List.NonEmpty`, `xor` from `Data.Bits`
   called the `xor` of that module, and crashed.
 - A separately compiled module with a type named like one of the bundled

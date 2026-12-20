@@ -245,6 +245,7 @@ pub fn lower_module_with_cache(
         let new_items = lower_decl(ctx, decl)?;
         items.extend(new_items);
     }
+    crate::derive_traversable::expand(ctx, &mut items);
 
     // Lower imports
     let imports = module.imports.iter().map(lower_import).collect();

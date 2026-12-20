@@ -29,6 +29,10 @@ enum ValueMonad {
     Function,
     /// `(,) a`, a `Functor` only: its `Applicative` needs a `Monoid a`.
     Pair,
+    /// `Map k`, a `Functor` only.
+    Map,
+    /// `IntMap`, a `Functor` only.
+    IntMap,
     /// `s -> (s, a)`, an `Applicative` no source type names
     /// ([`state_applicative_dict`]).
     State,
@@ -46,7 +50,11 @@ fn value_monad_of(ty: &Ty) -> Option<ValueMonad> {
             "Either" => Some(ValueMonad::Either),
             "->" | "(->)" => Some(ValueMonad::Function),
             "(,)" => Some(ValueMonad::Pair),
-            _ => None,
+            name => match crate::expr::runtime_container_elems(name) {
+                Some("Data.Map.elems") => Some(ValueMonad::Map),
+                Some("Data.IntMap.elems") => Some(ValueMonad::IntMap),
+                _ => None,
+            },
         },
         _ => None,
     }
@@ -78,7 +86,9 @@ pub(crate) fn value_monad_dict_with(
         ValueMonad::Either | ValueMonad::Function => {
             matches!(class, "Functor" | "Applicative" | "Monad")
         }
-        ValueMonad::Pair | ValueMonad::State => class == "Functor",
+        ValueMonad::Pair | ValueMonad::Map | ValueMonad::IntMap | ValueMonad::State => {
+            class == "Functor"
+        }
     };
     if !has_instance {
         return None;
@@ -323,6 +333,12 @@ impl Builder<'_> {
                 })
             }),
             ValueMonad::List => self.lam2(|b, f, xs| b.app2(b.named("map"), b.var(f), b.var(xs))),
+            ValueMonad::Map => {
+                self.lam2(|b, f, m| b.app2(b.named("Data.Map.map"), b.var(f), b.var(m)))
+            }
+            ValueMonad::IntMap => {
+                self.lam2(|b, f, m| b.app2(b.named("Data.IntMap.map"), b.var(f), b.var(m)))
+            }
         }
     }
 
@@ -344,6 +360,16 @@ impl Builder<'_> {
                 let k = b.lam(ignored, b.var(y));
                 b.app2(b.named("map"), k, b.var(xs))
             }),
+            ValueMonad::Map | ValueMonad::IntMap => self.lam2(|b, y, m| {
+                let map = if matches!(b.monad, ValueMonad::Map) {
+                    b.named("Data.Map.map")
+                } else {
+                    b.named("Data.IntMap.map")
+                };
+                let ignored = b.fresh("_");
+                let k = b.lam(ignored, b.var(y));
+                b.app2(map, k, b.var(m))
+            }),
         }
     }
 
@@ -358,7 +384,7 @@ impl Builder<'_> {
             ValueMonad::Maybe | ValueMonad::Either => self.just(self.var(&x)),
             ValueMonad::List => self.singleton(self.var(&x)),
             ValueMonad::Function => self.reader(|b, _| b.var(&x)),
-            ValueMonad::Pair => self.no_instance(),
+            ValueMonad::Pair | ValueMonad::Map | ValueMonad::IntMap => self.no_instance(),
         };
         self.lam(x, body)
     }

@@ -7881,21 +7881,25 @@ fn lower_user_traversal(
     let Some(Ty::App(con_ty, _)) = container_ty else {
         return Ok(None);
     };
-    let Some(con) = applied_head_name(&con_ty) else {
-        return Ok(None);
+    let method = if matches!(con_ty.as_ref(), Ty::Var(_)) {
+        traversable_var_method(ctx, &con_ty, span)
+    } else {
+        let Some(con) = applied_head_name(&con_ty) else {
+            return Ok(None);
+        };
+        if matches!(con.as_str(), "[]" | "List" | "Maybe" | "Either")
+            || ctx.derived_traversables.contains_key(&con)
+        {
+            return Ok(None);
+        }
+        ctx.instance_own_method(
+            Symbol::intern("Traversable"),
+            Symbol::intern("traverse"),
+            &con_ty,
+            span,
+        )
     };
-    if matches!(con.as_str(), "[]" | "List" | "Maybe" | "Either")
-        || ctx.derived_traversables.contains_key(&con)
-    {
-        return Ok(None);
-    }
-    let traverse = Symbol::intern("traverse");
-    let Some(method) = ctx
-        .class_registry()
-        .resolve_instance(Symbol::intern("Traversable"), &con_ty)
-        .and_then(|(inst, _)| inst.methods.get(&traverse).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned())
-    else {
+    let Some(method) = method else {
         return Ok(None);
     };
     let applicative = Symbol::intern("Applicative");
@@ -7932,16 +7936,28 @@ fn lower_user_traversal(
     if missing_container {
         let c = ctx.fresh_var("$trav_c", Ty::App(con_ty, Box::new(Ty::Error)), span);
         let call = app(
-            app(app(core::Expr::Var(method, span), dict), func),
+            app(app(method, dict), func),
             core::Expr::Var(c.clone(), span),
         );
         return Ok(Some(core::Expr::Lam(c, Box::new(call), span)));
     }
     let cont = lower_expr(ctx, args[cont_pos])?;
-    Ok(Some(app(
-        app(app(core::Expr::Var(method, span), dict), func),
-        cont,
-    )))
+    Ok(Some(app(app(app(method, dict), func), cont)))
+}
+
+/// `traverse` at the container variable `t`, from the `Traversable t`
+/// dictionary in scope: a function of the `Applicative` dictionary.
+fn traversable_var_method(ctx: &LowerContext, t: &Ty, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::foldable_dicts_enabled() {
+        return None;
+    }
+    let traversable = Symbol::intern("Traversable");
+    let dict = ctx.dict_for_exact_var(traversable, t, span).or_else(|| {
+        ctx.lookup_untyped_dict(traversable)
+            .map(|v| core::Expr::Var(v, span))
+    })?;
+    let slot = nullary_var("$sel_2", span);
+    Some(core::Expr::App(Box::new(slot), Box::new(dict), span))
 }
 
 /// The `Monoid` dictionary of a list, which is a builtin instance with no
@@ -7975,16 +7991,17 @@ pub(crate) fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
 }
 
 /// The `foldMap` of the `Foldable` instance at `con_ty`, if it has one.
-fn user_fold_map_method(ctx: &LowerContext, con_ty: &Ty) -> Option<core::Var> {
+fn user_fold_map_method(ctx: &mut LowerContext, con_ty: &Ty, span: Span) -> Option<core::Expr> {
     // A container variable is no instance's: it matched whichever came first.
     if matches!(con_ty, Ty::Var(_)) {
         return None;
     }
-    let fold_map = Symbol::intern("foldMap");
-    ctx.class_registry()
-        .resolve_instance(Symbol::intern("Foldable"), con_ty)
-        .and_then(|(inst, _)| inst.methods.get(&fold_map).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned())
+    ctx.instance_own_method(
+        Symbol::intern("Foldable"),
+        Symbol::intern("foldMap"),
+        con_ty,
+        span,
+    )
 }
 
 /// The `Monoid` dictionary a user `foldMap` is called with, at `monoid_ty`.
@@ -8049,7 +8066,7 @@ fn try_lower_user_fold_map_partial(
     {
         return Ok(None);
     }
-    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
+    let Some(method) = user_fold_map_method(ctx, &con_ty, span) else {
         return Ok(None);
     };
     let Some(dict) = fold_map_monoid_dict(ctx, &monoid_ty, head_ref.span, span) else {
@@ -8058,10 +8075,7 @@ fn try_lower_user_fold_map_partial(
     let g = lower_expr(ctx, g)?;
     let c = ctx.fresh_var("$fold_map_c", container_ty.as_ref().clone(), span);
     let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
-    let call = app(
-        app(app(core::Expr::Var(method, span), dict), g),
-        core::Expr::Var(c.clone(), span),
-    );
+    let call = app(app(app(method, dict), g), core::Expr::Var(c.clone(), span));
     Ok(Some(core::Expr::Lam(c, Box::new(call), span)))
 }
 
@@ -8105,7 +8119,7 @@ fn try_lower_user_fold_map(
     ) {
         return Ok(None);
     }
-    let Some(method) = user_fold_map_method(ctx, &con_ty) else {
+    let Some(method) = user_fold_map_method(ctx, &con_ty, span) else {
         return Ok(None);
     };
     // The monoid: the call's result type, else `g`'s result type.
@@ -8127,10 +8141,7 @@ fn try_lower_user_fold_map(
     let g = lower_expr(ctx, g)?;
     let c = lower_expr(ctx, x)?;
     let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
-    Ok(Some(app(
-        app(app(core::Expr::Var(method, span), dict), g),
-        c,
-    )))
+    Ok(Some(app(app(app(method, dict), g), c)))
 }
 
 /// `traverse`/`mapM`/`for`/`forM`/`sequenceA`/`sequence` (and their `_`
@@ -8564,17 +8575,35 @@ fn lower_applicative_list_traversal(
         ),
         _ => false,
     };
-    if let Some(list) = list_h {
-        if !ctx
-            .resolved_expr_ty_opt(list.span())
-            .is_none_or(|t| list_like(&t))
-        {
-            return Ok(None);
-        }
-    }
+    let container_ty = list_h
+        .and_then(|list| ctx.resolved_expr_ty_opt(list.span()))
+        .or_else(|| {
+            // Read off the traversal's own type: after the function, if it
+            // takes one first.
+            let Ty::Fun(first, rest) = ctx.resolved_expr_ty_opt(head_span)? else {
+                return None;
+            };
+            if elems || flipped {
+                return Some(*first);
+            }
+            match *rest {
+                Ty::Fun(container, _) => Some(*container),
+                _ => None,
+            }
+        });
+    let other_container = container_ty.clone().filter(|t| !list_like(t));
     let resolve = |ctx: &mut LowerContext, name: &str, class: &str| {
         if at_var {
-            ctx.select_method_via_superclass(Symbol::intern(class), Symbol::intern(name), head_span)
+            // By the applicative's own variable first: in an instance with
+            // `Traversable f` in its context, the nearest `Functor` in scope
+            // is the container's.
+            select_method_at_var(ctx, class, name, applicative_ty, head_span).or_else(|| {
+                ctx.select_method_via_superclass(
+                    Symbol::intern(class),
+                    Symbol::intern(name),
+                    head_span,
+                )
+            })
         } else {
             ctx.resolve_method_at_concrete_type(
                 Symbol::intern(name),
@@ -8598,6 +8627,40 @@ fn lower_applicative_list_traversal(
     let missing = list_h
         .is_none()
         .then(|| ctx.fresh_var("$atrav_xs", Ty::Error, span));
+    // Over `Maybe`, `Either e`, a pair or a `Map`: the container itself is a
+    // parameter, so that its shape is kept beside its elements. These went
+    // on to the list fold, which read a `Just` as a cons cell.
+    if let Some(container_ty) = other_container {
+        let c = ctx.fresh_var("$atrav_c", container_ty.clone(), span);
+        let container = core::Expr::Var(c.clone(), span);
+        let ops = ApplicativeOps {
+            pure_e,
+            ap_e,
+            fmap_e,
+        };
+        let Some(body) = applicative_container_traversal(
+            ctx,
+            &ops,
+            f_core,
+            &container_ty,
+            &container,
+            collect,
+            span,
+        ) else {
+            return Ok(None);
+        };
+        return Ok(Some(match list_h {
+            Some(list) => {
+                let list = lower_expr(ctx, list)?;
+                core::Expr::Let(
+                    Box::new(Bind::NonRec(c, Box::new(list))),
+                    Box::new(body),
+                    span,
+                )
+            }
+            None => core::Expr::Lam(c, Box::new(body), span),
+        }));
+    }
     let list_core = match (list_h, &missing) {
         (Some(list), _) => {
             let container = lower_expr(ctx, list)?;
@@ -8616,10 +8679,59 @@ fn lower_applicative_list_traversal(
         (None, Some(v)) => core::Expr::Var(v.clone(), span),
         (None, None) => return Ok(None),
     };
+    let ops = ApplicativeOps {
+        pure_e,
+        ap_e,
+        fmap_e,
+    };
+    let traversal = applicative_list_fold(ctx, &ops, f_core, list_core, collect, span);
+    Ok(Some(match missing {
+        Some(v) => core::Expr::Lam(v, Box::new(traversal), span),
+        None => traversal,
+    }))
+}
+
+/// The method `name` of the `class` dictionary in scope for the type variable
+/// `ty` itself, whatever other dictionaries of the class there are.
+fn select_method_at_var(
+    ctx: &LowerContext,
+    class: &str,
+    name: &str,
+    ty: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let class = Symbol::intern(class);
+    let dict = ctx
+        .dict_for_exact_var(class, ty, span)
+        .or_else(|| ctx.dict_known_for_var(class, ty, span))?;
+    let info = ctx.class_registry().lookup_class(class)?;
+    let method = info.methods.iter().position(|m| m.as_str() == name)?;
+    let selector = nullary_var(&format!("$sel_{}", info.superclasses.len() + method), span);
+    Some(core::Expr::App(Box::new(selector), Box::new(dict), span))
+}
+
+/// An applicative's methods, as Core.
+struct ApplicativeOps {
+    pure_e: core::Expr,
+    ap_e: core::Expr,
+    fmap_e: core::Expr,
+}
+
+/// The fold of [`lower_applicative_list_traversal`] over `list`, running `f`
+/// at each element (the elements themselves without it), keeping the results
+/// if `collect`.
+fn applicative_list_fold(
+    ctx: &mut LowerContext,
+    ops: &ApplicativeOps,
+    f: Option<core::Expr>,
+    list: core::Expr,
+    collect: bool,
+    span: Span,
+) -> core::Expr {
     let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
     let x = ctx.fresh_var("$atrav_x", Ty::Error, span);
     let acc = ctx.fresh_var("$atrav_acc", Ty::Error, span);
-    let action = match f_core {
+    let action = match f {
         Some(f) => app(f, core::Expr::Var(x.clone(), span)),
         None => core::Expr::Var(x.clone(), span),
     };
@@ -8646,7 +8758,10 @@ fn lower_applicative_list_traversal(
         Box::new(core::Expr::Lam(
             acc.clone(),
             Box::new(app(
-                app(ap_e, app(app(fmap_e, combine), action)),
+                app(
+                    ops.ap_e.clone(),
+                    app(app(ops.fmap_e.clone(), combine), action),
+                ),
                 core::Expr::Var(acc, span),
             )),
             span,
@@ -8654,11 +8769,100 @@ fn lower_applicative_list_traversal(
         span,
     );
     let foldr = nullary_var("foldr", span);
-    let traversal = app(app(app(foldr, step), app(pure_e, empty)), list_core);
-    Ok(Some(match missing {
-        Some(v) => core::Expr::Lam(v, Box::new(traversal), span),
-        None => traversal,
-    }))
+    app(app(app(foldr, step), app(ops.pure_e.clone(), empty)), list)
+}
+
+/// `traverse f c` for a `c` that is no list, through `pure`, `fmap` and
+/// `<*>`:
+///
+/// ```text
+/// case c of { Nothing -> pure Nothing; Just x -> fmap Just (f x) }
+/// case c of { Left e -> pure (Left e); Right x -> fmap Right (f x) }
+/// case c of { (a, x) -> fmap ((,) a) (f x) }
+/// fmap (\ys -> c with the elements ys) (traverse f (elems c))
+/// ```
+///
+/// With `collect` unset, the list fold over `c`'s elements. `None` for a type
+/// with no elements to list or no way to put them back.
+fn applicative_container_traversal(
+    ctx: &mut LowerContext,
+    ops: &ApplicativeOps,
+    f: Option<core::Expr>,
+    container_ty: &Ty,
+    container: &core::Expr,
+    collect: bool,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    if !collect {
+        let list = foldable_list(ctx, container_ty, container.clone(), span)?;
+        return Some(applicative_list_fold(ctx, ops, f, list, collect, span));
+    }
+    let act = |x: &Var| {
+        let x = core::Expr::Var(x.clone(), span);
+        match &f {
+            Some(f) => app(f.clone(), x),
+            None => x,
+        }
+    };
+    let mapped = |build: core::Expr, x: &Var| app(app(ops.fmap_e.clone(), build), act(x));
+    if pair_second(container_ty).is_some() {
+        let first = ctx.fresh_var("$atrav_a", Ty::Error, span);
+        let x = ctx.fresh_var("$atrav_x", Ty::Error, span);
+        let build = app(
+            nullary_var("(,)", span),
+            core::Expr::Var(first.clone(), span),
+        );
+        let rhs = mapped(build, &x);
+        return Some(case_of_pair(container.clone(), first, x, rhs, span));
+    }
+    let head = applied_head_name(container_ty)?;
+    if let Some(shape) = SumShape::of(head.as_str()) {
+        let (empty_name, empty_arity, full_name) = match shape {
+            SumShape::Maybe => ("Nothing", 0, "Just"),
+            SumShape::Either => ("Left", 1, "Right"),
+        };
+        let alt_con = |name: &str, tag, arity| {
+            AltCon::DataCon(DataCon {
+                name: Symbol::intern(name),
+                ty_con: TyCon::new(head, Kind::Star),
+                tag,
+                arity,
+            })
+        };
+        let kept: Vec<Var> = (0..empty_arity)
+            .map(|_| ctx.fresh_var("$atrav_e", Ty::Error, span))
+            .collect();
+        let empty = kept.iter().fold(nullary_var(empty_name, span), |built, v| {
+            app(built, core::Expr::Var(v.clone(), span))
+        });
+        let x = ctx.fresh_var("$atrav_x", Ty::Error, span);
+        let alts = vec![
+            Alt {
+                con: alt_con(empty_name, 0, empty_arity),
+                binders: kept,
+                rhs: app(ops.pure_e.clone(), empty),
+            },
+            Alt {
+                con: alt_con(full_name, 1, 1),
+                rhs: mapped(nullary_var(full_name, span), &x),
+                binders: vec![x],
+            },
+        ];
+        return Some(core::Expr::Case(
+            Box::new(container.clone()),
+            alts,
+            Ty::Error,
+            span,
+        ));
+    }
+    let elements = foldable_list(ctx, container_ty, container.clone(), span)?;
+    let ys = ctx.fresh_var("$atrav_ys", Ty::Error, span);
+    let ys_ref = core::Expr::Var(ys.clone(), span);
+    let filled = refill_container(ctx, container_ty, container.clone(), ys_ref, span)?;
+    let traversed = applicative_list_fold(ctx, ops, f, elements, collect, span);
+    let refill = core::Expr::Lam(ys, Box::new(filled), span);
+    Some(app(app(ops.fmap_e.clone(), refill), traversed))
 }
 
 /// `\mf mx -> mf >>= \g -> mx >>= \v -> pure (g v)` at `monad_ty`: `ap` used
@@ -11720,17 +11924,19 @@ fn try_lower_shows_prec(
 /// `None` when the instance defines `foldr` (the folds use that) or has no
 /// `foldMap`.
 fn fold_map_list(
-    ctx: &LowerContext,
+    ctx: &mut LowerContext,
     foldable_ty: &Ty,
     container: core::Expr,
     span: Span,
 ) -> Result<core::Expr, Box<core::Expr>> {
-    let method = ctx
+    let (foldable, fold_map) = (Symbol::intern("Foldable"), Symbol::intern("foldMap"));
+    let only_fold_map = ctx
         .class_registry()
-        .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
-        .filter(|(inst, _)| !inst.methods.contains_key(&Symbol::intern("foldr")))
-        .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("foldMap")).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned());
+        .resolve_instance(foldable, foldable_ty)
+        .is_some_and(|(inst, _)| !inst.methods.contains_key(&Symbol::intern("foldr")));
+    let method = only_fold_map
+        .then(|| ctx.instance_own_method(foldable, fold_map, foldable_ty, span))
+        .flatten();
     let (Some(method), Some(dict)) = (
         method,
         list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span),
@@ -11752,10 +11958,7 @@ fn fold_map_list(
         )),
         span,
     );
-    Ok(app(
-        app(app(core::Expr::Var(method, span), dict), singleton),
-        container,
-    ))
+    Ok(app(app(app(method, dict), singleton), container))
 }
 
 /// The builtin listing a runtime container's values in key order, for a
@@ -11906,8 +12109,12 @@ fn foldable_list(
             .and_then(|(inst, _)| inst.methods.get(&foldr).copied())
             .and_then(|id| ctx.lookup_var(id).cloned())
             .map(|v| core::Expr::Var(v, span));
+        // With the dictionaries of the instance's own context first: `sum`
+        // over `Reverse []` (`instance Foldable f => Foldable (Reverse f)`)
+        // called its `foldr` without `f`'s evidence.
         let foldr_e = ctx
-            .resolve_method_at_concrete_type(foldr, foldable, foldable_ty, span)
+            .instance_own_method(foldable, foldr, foldable_ty, span)
+            .or_else(|| ctx.resolve_method_at_concrete_type(foldr, foldable, foldable_ty, span))
             .or(direct)?;
         app(
             app(
@@ -12235,7 +12442,15 @@ fn refill_container(
     let Ty::App(con_ty, _) = container_ty else {
         return None;
     };
-    let con = applied_head_name(con_ty)?;
+    let evident = if matches!(con_ty.as_ref(), Ty::Var(_)) {
+        Some(traversable_var_method(ctx, con_ty, span)?)
+    } else {
+        None
+    };
+    let con = match evident {
+        Some(_) => Symbol::intern(""),
+        None => applied_head_name(con_ty)?,
+    };
     let map_module = match runtime_container_elems(con.as_str()) {
         Some("Data.Map.elems") => Some("Data.Map"),
         Some("Data.IntMap.elems") => Some("Data.IntMap"),
@@ -12269,19 +12484,22 @@ fn refill_container(
     let step = core::Expr::Lam(rest.clone(), Box::new(step), span);
     let step = core::Expr::Lam(ignored, Box::new(step), span);
     let derived = con.as_str() == "Maybe" || ctx.derived_traversables.contains_key(&con);
-    let traversal = if derived {
+    let traversal = if let Some(traverse) = evident {
+        let dict = crate::builtin_dicts::state_applicative_dict(ctx, span);
+        app(traverse, dict)
+    } else if derived {
         let (bind, pure) = crate::builtin_dicts::state_monad_ops(ctx, span);
         let spec = derived_traversal_fn(ctx, con, &TraversalMonad::Passed, span)?;
         app(app(spec, bind), pure)
     } else {
-        let traverse = Symbol::intern("traverse");
-        let id = ctx
-            .class_registry()
-            .resolve_instance(Symbol::intern("Traversable"), con_ty)
-            .and_then(|(inst, _)| inst.methods.get(&traverse).copied())?;
-        let method = ctx.lookup_var(id).cloned()?;
+        let method = ctx.instance_own_method(
+            Symbol::intern("Traversable"),
+            Symbol::intern("traverse"),
+            con_ty,
+            span,
+        )?;
         let dict = crate::builtin_dicts::state_applicative_dict(ctx, span);
-        app(core::Expr::Var(method, span), dict)
+        app(method, dict)
     };
     let filled = app(app(app(traversal, step), c), ys);
     let left = ctx.fresh_var("$refill_left", Ty::Error, span);
@@ -12451,16 +12669,19 @@ fn lower_user_foldr(
         Err(container) => *container,
     };
     let foldr = Symbol::intern("foldr");
-    let Some(method) = ctx
+    let foldable = Symbol::intern("Foldable");
+    let derived = ctx
         .class_registry()
-        .resolve_instance(Symbol::intern("Foldable"), &con_ty)
+        .resolve_instance(foldable, &con_ty)
         .and_then(|(inst, _)| inst.methods.get(&foldr).copied())
-        .and_then(|id| ctx.lookup_var(id).cloned())
-        .filter(|v| !v.name.as_str().starts_with("$derived_foldr_"))
-    else {
+        .and_then(|id| ctx.lookup_var(id))
+        .is_some_and(|v| v.name.as_str().starts_with("$derived_foldr_"));
+    if derived {
+        return Ok(None);
+    }
+    let Some(mut call) = ctx.instance_own_method(foldable, foldr, &con_ty, span) else {
         return Ok(None);
     };
-    let mut call = core::Expr::Var(method, span);
     for arg in &args[..2] {
         let a = lower_expr(ctx, arg)?;
         call = core::Expr::App(Box::new(call), Box::new(a), span);

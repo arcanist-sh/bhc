@@ -546,6 +546,8 @@ pub fn generate_interface(
         });
     }
 
+    record_generated_instances(&mut iface, typed);
+
     // Record re-exports so the consumer side can resolve names this module
     // exports but does not declare. Whole-module re-exports (`module X`)
     // become `(X, "*")` entries chased into X's interface — a facade like
@@ -955,6 +957,64 @@ fn ty_to_iface(ty: &TyckTy) -> Option<Type> {
         TyckTy::Nat(bhc_types::TyNat::Lit(n)) => Type::Nat(*n),
         _ => return None,
     })
+}
+
+/// The `Traversable` instances lowering wrote for `deriving (Traversable)`
+/// clauses: they are in the typed module and not in the source, and an
+/// importer calls their `traverse` like a hand-written one's.
+fn record_generated_instances(iface: &mut ModuleInterface, typed: &bhc_typeck::TypedModule) {
+    fn head(ty: &Type) -> Option<&str> {
+        match ty {
+            Type::Con(name) => Some(name),
+            Type::App(f, _) => head(f),
+            _ => None,
+        }
+    }
+    for item in &typed.hir.items {
+        let bhc_hir::Item::Instance(inst) = item else {
+            continue;
+        };
+        let class = inst.class.as_str();
+        if !matches!(class, "Functor" | "Foldable" | "Traversable") {
+            continue;
+        }
+        let Some(types) = inst
+            .types
+            .iter()
+            .map(ty_to_iface)
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let written = iface.instances.iter().any(|known| {
+            known.class == class
+                && known.types.first().and_then(head) == types.first().and_then(head)
+        });
+        if written {
+            continue;
+        }
+        let constraints = inst
+            .constraints
+            .iter()
+            .filter_map(|c| {
+                Some(Constraint {
+                    class: c.class.as_str().to_string(),
+                    args: c.args.iter().map(ty_to_iface).collect::<Option<_>>()?,
+                })
+            })
+            .collect();
+        iface.add_instance(ExportedInstance {
+            class: class.to_string(),
+            types,
+            constraints,
+            methods: inst
+                .methods
+                .iter()
+                .map(|m| m.name.as_str().to_string())
+                .collect(),
+            assoc_types: Vec::new(),
+        });
+    }
 }
 
 /// Whether a synonym's right-hand side is an application of a type of the

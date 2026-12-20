@@ -454,7 +454,30 @@ impl Default for LowerContext {
     }
 }
 
+/// The constructors of builtin types that `module` exports.
+fn builtin_module_constructors(module: &str) -> &'static [&'static str] {
+    match module {
+        "Data.Either" => &["Left", "Right"],
+        "Data.Maybe" => &["Just", "Nothing"],
+        "Data.Bool" => &["True", "False"],
+        "Data.Ord" => &["LT", "EQ", "GT"],
+        "Prelude" => &[
+            "Left", "Right", "Just", "Nothing", "True", "False", "LT", "EQ", "GT",
+        ],
+        _ => &[],
+    }
+}
+
 impl LowerContext {
+    /// Whether `def_id` is what the plain `name` means in this module, and
+    /// that is the Prelude's function.
+    #[must_use]
+    pub fn is_prelude_binding(&self, def_id: DefId, name: Symbol) -> bool {
+        crate::lower::is_prelude_export(name.as_str())
+            && self.lookup_value(name) == Some(def_id)
+            && self.prelude_in_scope(name)
+    }
+
     /// Whether the module's imports bring the Prelude's `name` into scope
     /// unqualified: always without an explicit `import Prelude`, otherwise
     /// when one of them lists it or does not hide it.
@@ -2353,7 +2376,7 @@ impl LowerContext {
         // As the `builtin$` aliases above, but taken once every fixed-DefId
         // builtin is bound: `foldMap` is rebound to its Foldable DefId
         // (10809) after the aliases above are made.
-        for name in ["foldMap", "Data.Map.toList"] {
+        for name in ["foldMap", "foldr", "traverse", "Data.Map.toList"] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -3135,6 +3158,18 @@ impl LowerContext {
             self.lazy_bytestring_qualifiers.insert(alias);
         }
         self.import_aliases.insert(alias, module);
+        // The constructors of the builtin types, which the modules' tables
+        // don't list: `E.Left` under `import qualified Data.Either as E`.
+        for name in builtin_module_constructors(module.as_str()) {
+            let name = Symbol::intern(name);
+            let qualified = Symbol::intern(&format!("{}.{}", alias.as_str(), name.as_str()));
+            if let (None, Some(def_id)) = (
+                self.lookup_constructor(qualified),
+                self.lookup_constructor(name),
+            ) {
+                self.bind_constructor(qualified, def_id);
+            }
+        }
     }
 
     /// Record that the imported type synonym `alias` comes from `module`.

@@ -620,6 +620,16 @@ fn test_rejected_standard_class_operations() {
     expect_rejected(file, "No instance for `RealFloat Integer`");
 }
 
+/// The arrow notation bhc does not translate is refused rather than
+/// mistranslated.
+#[test]
+fn test_rejected_arrow_notation() {
+    expect_rejected(
+        "arrow_command_application.hs",
+        "expected an arrow command that bhc supports",
+    );
+}
+
 // =============================================================================
 // Tier 1: Simple Tests
 // =============================================================================
@@ -6222,4 +6232,110 @@ fn test_tier3_primop_named_like_import_native() {
         return;
     }
     run_native_test("tier3_io/primop_named_like_import", Profile::Default);
+}
+
+/// `proc` notation over functions: application, `do`, `let`, `if`, `case` and operators between commands.
+#[test]
+fn test_tier3_arrow_notation_forms_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/arrow_notation_forms", Profile::Default);
+}
+
+/// `proc` notation over `Kleisli` and user-defined arrows.
+#[test]
+fn test_tier3_arrow_notation_arrows_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/arrow_notation_arrows", Profile::Default);
+}
+
+/// `.` and `id` of the Prelude inside an instance of `Category`.
+#[test]
+fn test_tier3_category_instance_prelude_compose_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/category_instance_prelude_compose",
+        Profile::Default,
+    );
+}
+
+/// Constructors through an alias of `Data.Maybe`, `Data.Ord`, `Data.Bool` and `Prelude`.
+#[test]
+fn test_tier3_qualified_constructor_aliases_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/qualified_constructor_aliases", Profile::Default);
+}
+
+/// Derived `Traversable` over each kind of field.
+#[test]
+fn test_tier3_traversable_derived_shapes_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversable_derived_shapes", Profile::Default);
+}
+
+/// Derived `Functor`, `Foldable` and `Traversable` of types with container variables.
+#[test]
+fn test_tier3_derived_container_variables_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/derived_container_variables", Profile::Default);
+}
+
+/// Functions and classes with `Traversable t =>`.
+#[test]
+fn test_tier3_traversable_evidence_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversable_evidence", Profile::Default);
+}
+
+/// Instances with two `Functor`, `Applicative` or `Monad` constraints.
+#[test]
+fn test_tier3_two_functor_contexts_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/two_functor_contexts", Profile::Default);
+}
+
+/// `Foldable` functions at an instance with a context.
+#[test]
+fn test_tier3_foldable_instance_context_uses_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_instance_context_uses", Profile::Default);
+}
+
+/// `traverse` and `mapM` at types whose derived instance is imported.
+#[test]
+fn test_tier2_multimodule_derived_traversable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/multimodule_derived_traversable",
+        Profile::Default,
+    );
 }

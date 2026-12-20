@@ -271,7 +271,8 @@ pub(crate) fn monad_witness_enabled() -> bool {
 }
 
 /// Whether `Foldable t =>` is passed as a dictionary: the function that lists
-/// a container's elements ([`DictContext::foldable_dict`]). Without it a
+/// a container's elements ([`DictContext::foldable_dict`]), and `Traversable t
+/// =>` as one with its `traverse` ([`DictContext::traversable_dict`]). Without it a
 /// function over any `Foldable` walked every container as a list, and crashed
 /// at a tree. `BHC_FOLDABLE_DICTS=0` opts out.
 pub(crate) fn foldable_dicts_enabled() -> bool {
@@ -535,7 +536,7 @@ impl ClassRegistry {
         }
         // `Foldable`: its dictionary lists the container's elements
         // ([`DictContext::foldable_dict`]).
-        if name == "Foldable" && foldable_dicts_enabled() {
+        if matches!(name, "Foldable" | "Traversable") && foldable_dicts_enabled() {
             return true;
         }
         // `Typeable`: its dictionary is the type's runtime representation
@@ -760,12 +761,27 @@ fn instance_heads_agree(inst_tys: &[Ty], tys: &[Ty]) -> bool {
             })
 }
 
+/// Above every other range of variable ids (see `LowerContext::new`).
+const FIRST_DICT_VAR_ID: u32 = 1_000_000_000;
+
+thread_local! {
+    /// Numbers the variables of the dictionaries of one module. Each
+    /// [`DictContext`] counted from 1000 before, so two dictionaries in one
+    /// function had variables of the same id, and the specializer took one's
+    /// parameter for the other's known dictionary.
+    static FRESH_DICT_VAR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Starts the numbering again for the next module, so that a module compiles
+/// to the same code whatever was compiled before it.
+pub(crate) fn reset_fresh_dict_vars() {
+    FRESH_DICT_VAR.with(|next| next.set(0));
+}
+
 /// Context for dictionary construction during lowering.
 pub struct DictContext<'a> {
     /// The class registry.
     pub registry: &'a ClassRegistry,
-    /// Fresh variable counter.
-    fresh_counter: u32,
     /// Generated dictionary bindings to be added to the module.
     pub dict_bindings: Vec<Bind>,
     /// Cache of already-constructed dictionaries (class, type) -> Var.
@@ -822,7 +838,6 @@ impl<'a> DictContext<'a> {
     pub fn new(registry: &'a ClassRegistry) -> Self {
         Self {
             registry,
-            fresh_counter: 1000, // Start high to avoid collisions
             dict_bindings: Vec::new(),
             dict_cache: FxHashMap::default(),
             var_map: None,
@@ -850,7 +865,6 @@ impl<'a> DictContext<'a> {
     pub fn new_with_var_map(registry: &'a ClassRegistry, var_map: FxHashMap<DefId, Var>) -> Self {
         Self {
             registry,
-            fresh_counter: 1000,
             dict_bindings: Vec::new(),
             dict_cache: FxHashMap::default(),
             var_map: Some(var_map),
@@ -1003,12 +1017,12 @@ impl<'a> DictContext<'a> {
 
     /// Generate a fresh variable.
     fn fresh_var(&mut self, prefix: &str, ty: Ty, _span: Span) -> Var {
-        let name = Symbol::intern(&format!("{}_{}", prefix, self.fresh_counter));
-        self.fresh_counter += 1;
+        let number = FRESH_DICT_VAR.with(|next| next.replace(next.get() + 1));
+        let name = Symbol::intern(&format!("{prefix}_{number}"));
         let checked_ty = bhc_core::fresh_checked_ty(prefix, &ty);
         Var {
             name,
-            id: VarId::new(self.fresh_counter as usize),
+            id: VarId::new((FIRST_DICT_VAR_ID + number) as usize),
             ty,
             checked_ty,
         }
@@ -1017,7 +1031,7 @@ impl<'a> DictContext<'a> {
     /// A type variable for a compiler-generated binder's checked type. Only
     /// its being a variable matters ([`bhc_core::Rep::Polymorphic`]), so one
     /// id serves, far above any the type checker hands out. It must not draw
-    /// on `fresh_counter`: that numbers the variables themselves.
+    /// on [`FRESH_DICT_VAR`]: that numbers the variables themselves.
     fn synthetic_ty_var(slot: u32) -> Ty {
         Ty::Var(TyVar::new(0xFFE0_0000 + slot, Kind::Star))
     }
@@ -1092,6 +1106,9 @@ impl<'a> DictContext<'a> {
         }
         if constraint.class.as_str() == "Foldable" && foldable_dicts_enabled() {
             return Some(self.foldable_dict(&constraint.args[0], span));
+        }
+        if constraint.class.as_str() == "Traversable" && foldable_dicts_enabled() {
+            return Some(self.traversable_dict(&constraint.args[0], span));
         }
         if is_builtin_exception_class(self.registry, constraint)
             && !matches!(constraint.args[0], Ty::Var(_))
@@ -1357,20 +1374,59 @@ impl<'a> DictContext<'a> {
         container: core::Expr,
         span: Span,
     ) -> Option<core::Expr> {
-        let foldable = Symbol::intern("Foldable");
+        let (method, fold) =
+            self.instance_method_at("Foldable", ty, &["foldr", "foldMap", "toList"], span)?;
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        Some(match method {
+            "foldr" => app(app(app(fold, named(":")), named("[]")), container),
+            "foldMap" => {
+                let monoid = crate::expr::list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span)?;
+                let x = self.fresh_var("$foldable_x", Ty::Error, span);
+                let one = app(
+                    app(named(":"), core::Expr::Var(x.clone(), span)),
+                    named("[]"),
+                );
+                let one = core::Expr::Lam(x, Box::new(one), span);
+                app(app(app(fold, monoid), one), container)
+            }
+            _ => app(fold, container),
+        })
+    }
+
+    /// The first of `methods` that the instance of `class` at `ty` defines,
+    /// applied to the dictionaries of the instance's context.
+    fn instance_method_at(
+        &mut self,
+        class: &str,
+        ty: &Ty,
+        methods: &[&'static str],
+        span: Span,
+    ) -> Option<(&'static str, core::Expr)> {
+        let class = Symbol::intern(class);
         if matches!(ty, Ty::Var(_)) {
             return None;
         }
-        let (instance, subst) = self.registry.resolve_instance(foldable, ty)?;
-        let (method, def_id) = ["foldr", "foldMap", "toList"]
-            .into_iter()
-            .find_map(|m| Some((m, *instance.methods.get(&Symbol::intern(m))?)))?;
+        let (instance, subst) = self.registry.resolve_instance(class, ty)?;
+        let (method, def_id) = methods
+            .iter()
+            .find_map(|m| Some((*m, *instance.methods.get(&Symbol::intern(m))?)))?;
         let wanted: Vec<Constraint> = instance
             .instance_constraints
             .iter()
             .filter(|c| {
                 self.registry
-                    .instance_context_needs_dict_param(foldable, c.class)
+                    .instance_context_needs_dict_param(class, c.class)
             })
             .map(|c| Constraint {
                 class: c.class,
@@ -1388,6 +1444,49 @@ impl<'a> DictContext<'a> {
                     })
             })
             .collect();
+        let applied = apply_constraint_dicts(self.method_reference(def_id, span), &context, span);
+        Some((method, applied))
+    }
+
+    /// The `Traversable` dictionary of `ty`: its `Functor` and `Foldable`
+    /// dictionaries and its `traverse`, which takes the `Applicative`
+    /// dictionary first.
+    fn traversable_dict(&mut self, ty: &Ty, span: Span) -> core::Expr {
+        if matches!(ty, Ty::Var(_)) {
+            let constraint = Constraint::new(Symbol::intern("Traversable"), ty.clone(), span);
+            if let Some(dict) = self.dict_in_scope_by_head(&constraint, span) {
+                return dict;
+            }
+        }
+        let functor = Constraint::new(Symbol::intern("Functor"), ty.clone(), span);
+        let builtin = {
+            let mut fresh = |base: &str| self.fresh_var(base, Ty::Error, span);
+            crate::builtin_dicts::value_monad_dict_with(&mut fresh, &functor, span)
+        };
+        let functor = builtin
+            .or_else(|| self.get_dictionary(&functor, span))
+            .unwrap_or_else(|| {
+                crate::context::null_dict_placeholder(functor.class, &functor.args, span)
+            });
+        let foldable = self.foldable_dict(ty, span);
+        let traverse = match self.instance_method_at("Traversable", ty, &["traverse"], span) {
+            Some((_, traverse)) => traverse,
+            None => self.builtin_traverse(ty, span),
+        };
+        make_dict(vec![functor, foldable, traverse], span)
+    }
+
+    /// `traverse` of a builtin container, as a function of the `Applicative`
+    /// dictionary `d`:
+    ///
+    /// ```text
+    /// \d f c -> foldr (\x r -> (:) <$> f x <*> r) (pure []) c            -- a list
+    /// \d f c -> case c of { Nothing -> pure Nothing; Just x -> Just <$> f x }
+    /// \d f c -> case c of { Left e -> pure (Left e); Right x -> Right <$> f x }
+    /// \d f c -> case c of { (a, x) -> (,) a <$> f x }
+    /// \d f c -> (\ys -> fromList (zip (keys c) ys)) <$> traverse f (elems c)
+    /// ```
+    fn builtin_traverse(&mut self, ty: &Ty, span: Span) -> core::Expr {
         let named = |name: &str| {
             core::Expr::Var(
                 Var {
@@ -1400,21 +1499,98 @@ impl<'a> DictContext<'a> {
             )
         };
         let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
-        let fold = apply_constraint_dicts(self.method_reference(def_id, span), &context, span);
-        Some(match method {
-            "foldr" => app(app(app(fold, named(":")), named("[]")), container),
-            "foldMap" => {
-                let monoid = crate::expr::list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span)?;
-                let x = self.fresh_var("$foldable_x", Ty::Error, span);
-                let one = app(
-                    app(named(":"), core::Expr::Var(x.clone(), span)),
-                    named("[]"),
-                );
-                let one = core::Expr::Lam(x, Box::new(one), span);
-                app(app(app(fold, monoid), one), container)
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let lam = |v: &Var, body: core::Expr| core::Expr::Lam(v.clone(), Box::new(body), span);
+        let dict = self.fresh_var("$trav_d", Ty::Error, span);
+        let f = self.fresh_var("$trav_f", Ty::Error, span);
+        let c = self.fresh_var("$trav_c", Ty::Error, span);
+        // An `Applicative` dictionary is its `Functor`'s, `pure` and `<*>`.
+        let pure = || app(named("$sel_1"), var(&dict));
+        let ap = || app(named("$sel_2"), var(&dict));
+        let fmap = || app(named("$sel_0"), app(named("$sel_0"), var(&dict)));
+        let mut head = ty;
+        while let Ty::App(inner, _) = head {
+            head = inner;
+        }
+        let name = match head {
+            Ty::Con(tc) => tc.name.as_str(),
+            Ty::Tuple(_) => "(,)",
+            _ => "[]",
+        };
+        let x = self.fresh_var("$trav_x", Ty::Error, span);
+        let mapped = |build: core::Expr| app(app(fmap(), build), app(var(&f), var(&x)));
+        let shape = match name {
+            "Maybe" => Some(vec![("Nothing", 0), ("Just", 1)]),
+            "Either" => Some(vec![("Left", 1), ("Right", 1)]),
+            "(,)" => Some(vec![("(,)", 2)]),
+            _ => None,
+        };
+        let body = if let Some(shape) = shape {
+            let ty_con = TyCon::new(Symbol::intern(name), Kind::Star);
+            let last = shape.len() - 1;
+            let alts = shape
+                .into_iter()
+                .enumerate()
+                .map(|(tag, (con, arity))| {
+                    // Every field but the last constructor's last is kept.
+                    let held = if tag == last { arity - 1 } else { arity };
+                    let mut binders: Vec<Var> = (0..held)
+                        .map(|_| self.fresh_var("$trav_k", Ty::Error, span))
+                        .collect();
+                    let kept = binders
+                        .iter()
+                        .fold(named(con), |built, v| app(built, var(v)));
+                    let rhs = if tag == last {
+                        binders.push(x.clone());
+                        mapped(kept)
+                    } else {
+                        app(pure(), kept)
+                    };
+                    core::Alt {
+                        con: core::AltCon::DataCon(core::DataCon {
+                            name: Symbol::intern(con),
+                            ty_con: ty_con.clone(),
+                            tag: tag as u32,
+                            arity: arity as u32,
+                        }),
+                        binders,
+                        rhs,
+                    }
+                })
+                .collect();
+            core::Expr::Case(Box::new(var(&c)), alts, Ty::Error, span)
+        } else {
+            let rest = self.fresh_var("$trav_r", Ty::Error, span);
+            let step = app(app(ap(), mapped(named(":"))), var(&rest));
+            let step = lam(&x, lam(&rest, step));
+            let fold = app(app(named("foldr"), step), app(pure(), named("[]")));
+            match crate::expr::runtime_container_elems(name) {
+                Some(elems @ ("Data.Map.elems" | "Data.IntMap.elems")) => {
+                    let keys = if elems == "Data.Map.elems" {
+                        "Data.Map.keys"
+                    } else {
+                        "Data.IntMap.keys"
+                    };
+                    // Typed at the map's keys, whose order `fromList` takes.
+                    let key = match ty {
+                        Ty::App(_, k) => k.as_ref().clone(),
+                        _ => Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                    };
+                    let entries = Ty::List(Box::new(Ty::Tuple(vec![key, Ty::Error])));
+                    let map_ty = Ty::App(Box::new(ty.clone()), Box::new(Ty::Error));
+                    let mut from_list = named("Data.Map.fromList");
+                    if let core::Expr::Var(v, _) = &mut from_list {
+                        v.ty = Ty::fun(entries, map_ty);
+                    }
+                    let ys = self.fresh_var("$trav_ys", Ty::Error, span);
+                    let pairs = app(app(named("zip"), app(named(keys), var(&c))), var(&ys));
+                    let refill = lam(&ys, app(from_list, pairs));
+                    app(app(fmap(), refill), app(fold, app(named(elems), var(&c))))
+                }
+                _ => app(fold, var(&c)),
             }
-            _ => app(fold, container),
-        })
+        };
+        lam(&dict, lam(&f, lam(&c, body)))
     }
 
     /// `Semigroup (Maybe t)` / `Monoid (Maybe t)` at a concrete `t`, written

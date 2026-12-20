@@ -68,11 +68,13 @@ fn specialize_expr(expr: &mut Expr, env: &mut DictEnv) -> usize {
         // Let bindings: check if this binds a known dictionary
         Expr::Let(bind, body, _) => {
             let mut count = 0;
+            let mut shadowed = Vec::new();
 
             match bind.as_mut() {
                 Bind::NonRec(var, rhs) => {
                     // First, recurse into the RHS itself
                     count += specialize_expr(rhs.as_mut(), env);
+                    shadowed.push((var.id, env.remove(&var.id)));
 
                     // Check if this is a dictionary binding ($d prefix + tuple RHS)
                     let name = var.name.as_str();
@@ -83,6 +85,7 @@ fn specialize_expr(expr: &mut Expr, env: &mut DictEnv) -> usize {
                     }
                 }
                 Bind::Rec(pairs) => {
+                    shadowed.extend(pairs.iter().map(|(var, _)| (var.id, env.remove(&var.id))));
                     for (_, rhs) in pairs.iter_mut() {
                         count += specialize_expr(rhs.as_mut(), env);
                     }
@@ -91,6 +94,7 @@ fn specialize_expr(expr: &mut Expr, env: &mut DictEnv) -> usize {
 
             // Recurse into the body (where $sel_N calls typically live)
             count += specialize_expr(body.as_mut(), env);
+            restore(env, shadowed);
             count
         }
 
@@ -123,20 +127,41 @@ fn specialize_expr(expr: &mut Expr, env: &mut DictEnv) -> usize {
         }
 
         // Recurse structurally through all other forms
-        Expr::Lam(_, body, _) | Expr::TyLam(_, body, _) | Expr::Lazy(body, _) => {
-            specialize_expr(body.as_mut(), env)
+        Expr::Lam(var, body, _) => {
+            let shadowed = vec![(var.id, env.remove(&var.id))];
+            let count = specialize_expr(body.as_mut(), env);
+            restore(env, shadowed);
+            count
         }
+        Expr::TyLam(_, body, _) | Expr::Lazy(body, _) => specialize_expr(body.as_mut(), env),
         Expr::TyApp(inner, _, _) | Expr::Cast(inner, _, _) | Expr::Tick(_, inner, _) => {
             specialize_expr(inner.as_mut(), env)
         }
         Expr::Case(scrut, alts, _, _) => {
             let mut count = specialize_expr(scrut.as_mut(), env);
             for alt in alts.iter_mut() {
+                let shadowed = alt
+                    .binders
+                    .iter()
+                    .map(|var| (var.id, env.remove(&var.id)))
+                    .collect();
                 count += specialize_expr(&mut alt.rhs, env);
+                restore(env, shadowed);
             }
             count
         }
         Expr::Var(_, _) | Expr::Lit(_, _, _) | Expr::Type(_, _) | Expr::Coercion(_, _) => 0,
+    }
+}
+
+/// Puts back what `env` knew of the variables a scope bound, now that the
+/// scope has ended.
+fn restore(env: &mut DictEnv, shadowed: Vec<(VarId, Option<Vec<Expr>>)>) {
+    for (id, known) in shadowed.into_iter().rev() {
+        match known {
+            Some(fields) => env.insert(id, fields),
+            None => env.remove(&id),
+        };
     }
 }
 
@@ -592,6 +617,22 @@ mod tests {
         let count = specialize_dictionaries(&mut module);
 
         assert_eq!(count, 1);
+    }
+
+    // --------------------------------------------------------
+    // A parameter hides a known dictionary of the same id, and a dictionary
+    // is known only in its let's body.
+    // --------------------------------------------------------
+    #[test]
+    fn test_known_dictionary_respects_scope() {
+        let dict = mk_tuple2(mk_int(1), mk_int(2));
+        let select = || mk_app(mk_var_expr("$sel_0", 0), mk_var_expr("$d", 7));
+        let hidden = mk_let_nonrec("$d", 7, dict.clone(), mk_lam("d", 7, select()));
+        let outside = mk_app(mk_let_nonrec("$d", 7, dict, mk_int(0)), select());
+        for body in [hidden, outside] {
+            let mut module = mk_module(vec![Bind::NonRec(mk_var("main", 1), Box::new(body))]);
+            assert_eq!(specialize_dictionaries(&mut module), 0);
+        }
     }
 
     // --------------------------------------------------------

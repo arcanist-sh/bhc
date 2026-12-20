@@ -1309,7 +1309,7 @@ fn specialize_matrix(
 
         let mut dicts = row.dicts.clone();
         if let Some(def_ref) = crate::existential::head_occurrence(ctx, pat) {
-            dicts.push((def_ref.clone(), dict_vars.to_vec()));
+            dicts.push((*def_ref, dict_vars.to_vec()));
         }
         new_rows.push(ClauseRow {
             pats: new_pats,
@@ -2679,6 +2679,7 @@ mod tests {
         let mut binders = Vec::new();
         pats.iter().for_each(|p| pattern_binders(p, &mut binders));
         ClauseRow {
+            dicts: Vec::new(),
             pats,
             guard: None,
             rhs: hir::Expr::Lit(hir::Lit::Int(rhs_val), Span::default()),

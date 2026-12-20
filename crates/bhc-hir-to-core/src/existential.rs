@@ -23,7 +23,7 @@ fn occurrences(ctx: &LowerContext, pat: &Pat, out: &mut Vec<DefRef>) {
             .lookup_constructor_or_by_name(def_ref.def_id)
             .is_some_and(|info| info.existential_dict_count > 0);
         if has_dicts {
-            out.push(def_ref.clone());
+            out.push(*def_ref);
         }
     };
     match pat {

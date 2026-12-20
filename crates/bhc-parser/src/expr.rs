@@ -240,10 +240,7 @@ impl<'src> Parser<'src> {
 
             // Arrow notation: `proc pat -> cmd` (Readers.ODT.StyleReader).
             // `proc` lexes as an ordinary identifier, so probe speculatively:
-            // only a pattern followed by `->` commits. Desugared permissively
-            // to `arr (\pat -> cmd)` — `arr`'s builtin scheme has a free result
-            // var, so it unifies with the declared arrow type, and `-<` inside
-            // the command is an ordinary permissive infix operator.
+            // only a pattern followed by `->` commits. See [`crate::arrow`].
             if matches!(&tok.node.kind, TokenKind::Ident(s) if s.as_str() == "proc") {
                 let start = tok.span;
                 let save_pos = self.pos;
@@ -252,9 +249,7 @@ impl<'src> Parser<'src> {
                     if self.eat(&TokenKind::Arrow) {
                         let body = self.parse_expr()?;
                         let span = start.to(body.span());
-                        let lam = Expr::Lam(vec![pat], Box::new(body), span);
-                        let arr = Expr::Var(Ident::from_str("arr"), start);
-                        return Ok(Expr::App(Box::new(arr), Box::new(lam), span));
+                        return self.desugar_proc(pat, body, span);
                     }
                 }
                 self.pos = save_pos;

@@ -96,6 +96,24 @@ pub fn lower_module_with_cache(
         })
         .collect();
 
+    // A type declared here hides an imported synonym of its name.
+    for decl in &module.decls {
+        let name = match decl {
+            ast::Decl::DataDecl(d) => d.name.name,
+            ast::Decl::Newtype(n) => n.name.name,
+            ast::Decl::ClassDecl(c) => c.name.name,
+            _ => continue,
+        };
+        ctx.qualified_synonyms.remove(&name);
+    }
+    crate::qualified_synonyms::collect(
+        &mut ctx.qualified_synonyms,
+        module.decls.iter().filter_map(|d| match d {
+            ast::Decl::TypeAlias(a) => Some((a.name.name, a.params.as_slice(), &a.ty)),
+            _ => None,
+        }),
+    );
+
     // Determine if we should inject an implicit Prelude import.
     // Skip if:
     // 1. The module is the Prelude itself
@@ -246,6 +264,7 @@ pub fn lower_module_with_cache(
         items.extend(new_items);
     }
     crate::derive_traversable::expand(ctx, &mut items);
+    crate::derive_wrapped::expand(ctx, &mut items);
 
     // Lower imports
     let imports = module.imports.iter().map(lower_import).collect();
@@ -7785,7 +7804,8 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
 /// argument types along the signature's arrows, under its own `forall` and
 /// context.
 fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Type) {
-    let mut ty = sig;
+    let written_out = crate::qualified_synonyms::written_out(&ctx.qualified_synonyms, sig);
+    let mut ty = written_out.as_ref().unwrap_or(sig);
     while let ast::Type::Paren(inner, _)
     | ast::Type::Forall(_, inner, _)
     | ast::Type::Constrained(_, inner, _) = ty
@@ -7794,7 +7814,7 @@ fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Ty
     }
     let mut i = 0;
     while let ast::Type::Fun(arg, rest, _) = ty {
-        record_rank_n_context(ctx, owner, i, arg);
+        record_rank_n_context(ctx, owner, i, arg, None);
         i += 1;
         ty = rest;
     }
@@ -9961,7 +9981,8 @@ fn lower_lit(lit: &ast::Lit) -> hir::Lit {
 /// constraints are extracted and placed in the scheme. Free type variables
 /// in the type are quantified over.
 fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Scheme {
-    match ty {
+    let written_out = crate::qualified_synonyms::written_out(&ctx.qualified_synonyms, ty);
+    match written_out.as_ref().unwrap_or(ty) {
         ast::Type::Constrained(constraints, inner, _span) => {
             // Flatten nested contexts: `C1 a => C2 a => T` (two `=>`, as in
             // indentWith's `(Stream ..) => HasReaderOptions st => ..`) must
@@ -10644,7 +10665,13 @@ fn rank_n_context(
 
 /// Record argument `arg` of `owner` in the module's higher-rank constrained
 /// arguments when its type is one.
-fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, ty: &ast::Type) {
+fn record_rank_n_context(
+    ctx: &mut LowerContext,
+    owner: hir::DefId,
+    arg: usize,
+    ty: &ast::Type,
+    field: Option<(Symbol, hir::DefId)>,
+) {
     if let Some((vars, constraints, ty)) = rank_n_context(ctx, ty) {
         ctx.rank_n_contexts.push(hir::RankNContext {
             owner,
@@ -10652,6 +10679,7 @@ fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, 
             vars,
             constraints,
             ty,
+            field,
         });
     }
 }
@@ -10661,15 +10689,19 @@ fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
     let con_def_id = ctx
         .lookup_constructor(con.name.name)
         .expect("constructor should be pre-bound");
+    let mut written_out = con.clone();
+    crate::qualified_synonyms::fields_written_out(&ctx.qualified_synonyms, &mut written_out);
+    let con = &written_out;
     match &con.fields {
         ast::ConFields::Positional(tys) => {
             for (i, t) in tys.iter().enumerate() {
-                record_rank_n_context(ctx, con_def_id, i, t);
+                record_rank_n_context(ctx, con_def_id, i, t, None);
             }
         }
         ast::ConFields::Record(fields) => {
             for (i, f) in fields.iter().enumerate() {
-                record_rank_n_context(ctx, con_def_id, i, &f.ty);
+                let field = ctx.lookup_value(f.name.name).map(|id| (f.name.name, id));
+                record_rank_n_context(ctx, con_def_id, i, &f.ty, field);
             }
         }
     }
@@ -11173,9 +11205,15 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         .map(|c| {
             c.args
                 .iter()
-                .filter_map(|t| match t {
-                    ast::Type::Var(tv, _) => param_indices.get(&tv.name.name).copied(),
-                    _ => None,
+                .filter_map(|mut t| {
+                    // `Typeable (g :: Type)` keeps the parentheses.
+                    while let ast::Type::Paren(inner, _) = t {
+                        t = inner;
+                    }
+                    match t {
+                        ast::Type::Var(tv, _) => param_indices.get(&tv.name.name).copied(),
+                        _ => None,
+                    }
                 })
                 .collect()
         })

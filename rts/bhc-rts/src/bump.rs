@@ -17,6 +17,7 @@
 
 use std::alloc::{alloc, Layout};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// The size of a chunk.
@@ -42,15 +43,76 @@ thread_local! {
 /// path.
 static CHUNKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// Chunks are aligned to their size, so an address names its chunk.
+const CHUNK_SHIFT: u32 = CHUNK_SIZE.trailing_zeros();
+
+/// The bits of a user-space address.
+const ADDRESS_BITS: u32 = 48;
+
+/// Chunk numbers covered by one second-level table, as a power of two.
+const LEAF_BITS: u32 = 14;
+
+/// One bit per chunk number.
+type Leaf = [AtomicU64; 1 << (LEAF_BITS - 6)];
+
+/// Which chunk-sized regions of the address space are chunks: a two-level
+/// bitmap, read without a lock by [`in_chunk`].
+static CHUNK_MAP: [AtomicPtr<Leaf>; 1 << (ADDRESS_BITS - CHUNK_SHIFT - LEAF_BITS)] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 1 << (ADDRESS_BITS - CHUNK_SHIFT - LEAF_BITS)];
+
+/// Record the chunk starting at `start` in [`CHUNK_MAP`].
+fn mark_chunk(start: usize) {
+    let number = start >> CHUNK_SHIFT;
+    let Some(slot) = CHUNK_MAP.get(number >> LEAF_BITS) else {
+        return;
+    };
+    let mut leaf = slot.load(Ordering::Acquire);
+    if leaf.is_null() {
+        let fresh = Box::into_raw(Box::new(
+            [const { AtomicU64::new(0) }; 1 << (LEAF_BITS - 6)],
+        ));
+        match slot.compare_exchange(leaf, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => leaf = fresh,
+            Err(other) => {
+                // SAFETY: `fresh` came from `Box::into_raw` and was not shared.
+                drop(unsafe { Box::from_raw(fresh) });
+                leaf = other;
+            }
+        }
+    }
+    let index = number & ((1 << LEAF_BITS) - 1);
+    // SAFETY: a leaf, once stored, is never freed.
+    let leaf = unsafe { &*leaf };
+    leaf[index >> 6].fetch_or(1 << (index & 63), Ordering::Release);
+}
+
+/// Whether the word `address` lies in a chunk. Any word may be asked about;
+/// constant time, without a lock.
+pub(crate) fn in_chunk(address: usize) -> bool {
+    let number = address >> CHUNK_SHIFT;
+    let Some(slot) = CHUNK_MAP.get(number >> LEAF_BITS) else {
+        return false;
+    };
+    let leaf = slot.load(Ordering::Acquire);
+    if leaf.is_null() {
+        return false;
+    }
+    let index = number & ((1 << LEAF_BITS) - 1);
+    // SAFETY: a leaf, once stored, is never freed.
+    let leaf = unsafe { &*leaf };
+    leaf[index >> 6].load(Ordering::Acquire) & (1 << (index & 63)) != 0
+}
+
 /// Start a new chunk for this thread. `None` when the system has no memory.
 fn new_chunk() -> Option<(usize, usize)> {
-    let layout = Layout::from_size_align(CHUNK_SIZE, 16).ok()?;
+    let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_SIZE).ok()?;
     // SAFETY: the layout has a non-zero size.
     let start = unsafe { alloc(layout) } as usize;
     if start == 0 {
         return None;
     }
     let end = start + CHUNK_SIZE;
+    mark_chunk(start);
     match CHUNKS.lock() {
         Ok(mut chunks) => chunks.push((start, end)),
         Err(poisoned) => poisoned.into_inner().push((start, end)),
@@ -120,6 +182,19 @@ mod tests {
         for pair in seen.windows(2) {
             assert!(pair[0].0 + pair[0].1 <= pair[1].0, "objects overlap");
         }
+    }
+
+    #[test]
+    fn chunk_addresses_are_recognised() {
+        let p = allocate(16) as usize;
+        assert!(in_chunk(p));
+        assert!(in_chunk(p + 8));
+        for word in [0usize, 7, 8, 42, usize::MAX, 1 << 47] {
+            assert!(!in_chunk(word), "{word:#x}");
+        }
+        assert!(!in_chunk(2.5f64.to_bits() as usize));
+        let local = 0u64;
+        assert!(!in_chunk(std::ptr::addr_of!(local) as usize));
     }
 
     #[test]

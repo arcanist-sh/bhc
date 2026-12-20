@@ -46,10 +46,12 @@
 
 mod context;
 mod derive_traversable;
+mod derive_wrapped;
 mod desugar;
 mod library_companions;
 pub mod loader;
 mod lower;
+pub mod qualified_synonyms;
 mod resolve;
 mod strictness;
 mod th_expand;

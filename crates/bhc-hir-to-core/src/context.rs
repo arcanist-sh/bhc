@@ -270,6 +270,9 @@ pub struct LowerContext {
     /// and the variables bound from them (see `crate::rank_n`).
     rank_n: FxHashMap<(DefId, usize), bhc_hir::RankNContext>,
     rank_n_binders: FxHashMap<DefId, bhc_hir::RankNContext>,
+    /// The selectors of higher-rank constrained fields
+    /// (`crate::rank_n::collect_selectors`).
+    rank_n_selectors: FxHashMap<DefId, bhc_hir::RankNContext>,
 
     /// Head type constructors of instances that arrived through a module
     /// interface, keyed by class — `(Monad, ParsecT)` when compiling a module
@@ -395,6 +398,7 @@ impl LowerContext {
             local_value_defs: FxHashSet::default(),
             rank_n: FxHashMap::default(),
             rank_n_binders: FxHashMap::default(),
+            rank_n_selectors: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
             type_aliases: FxHashMap::default(),
             declared_aliases: FxHashMap::default(),
@@ -7051,6 +7055,12 @@ impl LowerContext {
         self.rank_n_binders.get(&def_id).cloned()
     }
 
+    /// The record for the selector of a higher-rank constrained field, if
+    /// `def_id` is one.
+    pub(crate) fn rank_n_selector(&self, def_id: DefId) -> Option<bhc_hir::RankNContext> {
+        self.rank_n_selectors.get(&def_id).cloned()
+    }
+
     /// The dictionary for `constraint`, from its instance or the
     /// dictionaries in scope, with any bindings its construction needs.
     pub(crate) fn build_dictionary(
@@ -7120,6 +7130,7 @@ impl LowerContext {
             .map(|rc| ((rc.owner, rc.arg), rc.clone()))
             .collect();
         self.rank_n_binders = crate::rank_n::collect_binders(module, &self.rank_n);
+        self.rank_n_selectors = crate::rank_n::collect_selectors(&self.rank_n);
 
         // First pass: collect all top-level definitions and create Core variables
         // We use named_var here to preserve the original names for external visibility

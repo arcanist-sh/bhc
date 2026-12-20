@@ -637,6 +637,13 @@ pub struct Lowering<'ctx, 'm> {
     /// (Reader s a)` derives its Monad, and `return x :: Future s a` must
     /// build the Reader closure `runF` will call.
     newtype_underlying: FxHashMap<String, Ty>,
+
+    /// Occurrences of a parameter as the RESULT of the function being lowered
+    /// (`keep x = x`), by the address of the expression: the parameter may be
+    /// a suspended argument of type `f a`, and returning it as it is hands
+    /// the caller a thunk where it expects a value. See
+    /// [`Self::record_returned_params`].
+    returned_params: FxHashSet<usize>,
     /// Type recovered for a case-pattern binder from its constructor's field type,
     /// keyed by the binder's `VarId`. Consulted by `print`/`show` dispatch so a
     /// non-`Int` field (e.g. `Bool`) is not misprinted as an integer.
@@ -722,6 +729,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             adt_show_vars: FxHashMap::default(),
             con_field_types: FxHashMap::default(),
             newtype_underlying: FxHashMap::default(),
+            returned_params: FxHashSet::default(),
             binder_field_types: FxHashMap::default(),
             stub_functions: FxHashMap::default(),
             io_run_next: false,
@@ -801,6 +809,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             adt_show_vars: FxHashMap::default(),
             con_field_types: FxHashMap::default(),
             newtype_underlying: FxHashMap::default(),
+            returned_params: FxHashSet::default(),
             binder_field_types: FxHashMap::default(),
             stub_functions: FxHashMap::default(),
             io_run_next: false,
@@ -9141,6 +9150,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 let r = self.call_double_rts(&format!("bhc_{name}_double"), &[x])?;
                 Ok(Some(self.floating_result(args[0], r)?.into()))
             }
+            "^^" if self.is_rational_operand(args[0]) => {
+                self.lower_builtin_power(args[0], args[1], true)
+            }
             // `x ** y`, and `x ^^ n` as the same power with the exponent
             // converted: both were stubs that aborted.
             "**" | "^^" => {
@@ -9570,7 +9582,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 self.lower_integer_binop_rts(args[0], args[1], symbol)
             }
             "gcd" => self.lower_builtin_int_binop_rts(args[0], args[1], 1000500, "gcd"),
-            "^" => self.lower_builtin_power(args[0], args[1]),
+            "^" => self.lower_builtin_power(args[0], args[1], false),
             "lcm" => self.lower_builtin_int_binop_rts(args[0], args[1], 1000501, "lcm"),
 
             // Division with tuples
@@ -13190,6 +13202,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         base_expr: &Expr,
         exp_expr: &Expr,
+        fractional: bool,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         enum Rep {
             Int,
@@ -13247,6 +13260,31 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         } else {
             self.coerce_to_int(exp_val)?
         };
+
+        if self.is_rational_type(&head_base) || self.is_rational_expr(base_expr) {
+            let fractional = i64_ty.const_int(u64::from(fractional), false);
+            let base = self.value_to_ptr(base_val)?;
+            let symbol = "bhc_rational_pow";
+            let function = match self.module.get_function(symbol) {
+                Some(function) => function,
+                None => {
+                    let ptr_ty = self.type_mapper().ptr_type();
+                    let params = [ptr_ty.into(), i64_ty.into(), i64_ty.into()];
+                    self.module
+                        .add_function(symbol, ptr_ty.fn_type(&params, false))
+                }
+            };
+            return Ok(self
+                .builder()
+                .build_call(
+                    function,
+                    &[base.into(), exponent.into(), fractional.into()],
+                    "rational_pow",
+                )
+                .map_err(|e| CodegenError::Internal(format!("{symbol}: {e:?}")))?
+                .try_as_basic_value()
+                .basic());
+        }
 
         // At a floating base, GHC's order of multiplications (repeated
         // squaring), so the result rounds as GHC's does.
@@ -20921,7 +20959,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // it falls through to the boxed-int branch and prints its pointer
                 // (print x = putStrLn (show x)). `show` of a Rational already
                 // does this; `print` must too.
-                if self.is_rational_expr(val_expr) {
+                if self.is_rational_operand(val_expr) {
                     let show_fn = *self.functions.get(&VarId::new(1000915)).ok_or_else(|| {
                         CodegenError::Internal("bhc_rational_show not declared".to_string())
                     })?;
@@ -30526,7 +30564,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Lower `negate` - negate a numeric value.
     fn lower_builtin_negate(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // Rational dispatch
-        if self.is_rational_expr(expr) {
+        if self.is_rational_operand(expr) {
             return self.lower_builtin_rational_unary(expr, 1000907, "negate");
         }
         // A bignum at `Integer` (#57): its pointer is not the value.
@@ -30559,7 +30597,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Lower `abs` - absolute value.
     fn lower_builtin_abs(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // Rational dispatch
-        if self.is_rational_expr(expr) {
+        if self.is_rational_operand(expr) {
             return self.lower_builtin_rational_unary(expr, 1000908, "abs");
         }
         // A bignum at `Integer` (#57): its pointer is not the value.
@@ -30614,7 +30652,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// Lower `signum` - sign of a value (-1, 0, or 1).
     fn lower_builtin_signum(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // Rational dispatch
-        if self.is_rational_expr(expr) {
+        if self.is_rational_operand(expr) {
             return self.lower_builtin_rational_unary(expr, 1000909, "signum");
         }
         // A bignum at `Integer` (#57): its pointer is not the value.
@@ -30841,7 +30879,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // A Rational is rounded exactly by the RTS: read as a Double, its
         // pointer gave 0 (`truncate (10 / 3 :: Rational)`).
         let rational_arg = matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_rational_type(a))
-            || self.is_rational_expr(expr);
+            || self.is_rational_operand(expr);
         if rational_arg && val.is_pointer_value() {
             let ptr_type = self.type_mapper().ptr_type();
             let i64_type = self.type_mapper().i64_type();
@@ -31073,7 +31111,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // If the argument is already Rational, it's identity
-        if self.is_rational_expr(expr) {
+        if self.is_rational_operand(expr) {
             return self.lower_expr(expr);
         }
         let val = self
@@ -31742,7 +31780,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // Rational comparison
-        if self.is_rational_expr(a_expr) || self.is_rational_expr(b_expr) {
+        if self.is_rational_operand(a_expr) || self.is_rational_operand(b_expr) {
             let a_val = self
                 .lower_expr(a_expr)?
                 .ok_or_else(|| CodegenError::Internal("compare: no lhs".to_string()))?;
@@ -32372,7 +32410,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("properFraction: no value".to_string()))?;
         // A Rational splits exactly: read as a Double, its pointer gave
         // `(0, x)` for `properFraction (10 / 3 :: Rational)`.
-        if x.is_pointer_value() && self.is_rational_expr(x_expr) {
+        if x.is_pointer_value() && self.is_rational_operand(x_expr) {
             let err = |e: inkwell::builder::BuilderError| {
                 CodegenError::Internal(format!("properFraction: {e:?}"))
             };
@@ -34626,7 +34664,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // Check if the expression is Rational (when type info unavailable)
-        if self.is_rational_expr(expr) {
+        if self.is_rational_operand(expr) {
             let val = self
                 .lower_expr(expr)?
                 .ok_or_else(|| CodegenError::Internal("show rational: no value".to_string()))?;
@@ -39488,7 +39526,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         a_expr: &Expr,
         b_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        if self.is_rational_expr(a_expr) || self.is_rational_expr(b_expr) {
+        if self.is_rational_operand(a_expr) || self.is_rational_operand(b_expr) {
             return self.lower_rational_min_max(a_expr, b_expr, false);
         }
         if let Some(v) = self.lower_min_max_adt(a_expr, b_expr, false)? {
@@ -39576,7 +39614,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         a_expr: &Expr,
         b_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        if self.is_rational_expr(a_expr) || self.is_rational_expr(b_expr) {
+        if self.is_rational_operand(a_expr) || self.is_rational_operand(b_expr) {
             return self.lower_rational_min_max(a_expr, b_expr, true);
         }
         if let Some(v) = self.lower_min_max_adt(a_expr, b_expr, true)? {
@@ -56276,12 +56314,57 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(ptr)
     }
 
+    /// Whether the argument `expr` of the builtin being lowered is a
+    /// Rational: by the builtin's own type, or by the expression.
+    fn is_rational_operand(&self, expr: &Expr) -> bool {
+        matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_rational_type(a))
+            || self.is_rational_expr(expr)
+    }
+
     /// Check if an expression is of Rational type.
     fn is_rational_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Var(var, _) => self.is_rational_type(&var.ty),
             Expr::TyApp(inner, _, _) => self.is_rational_expr(inner),
             Expr::App(f, arg, _) => {
+                // A call with all its arguments, or with dictionaries its
+                // type does not show: `go 3 0`, and `p $dReal x` for `p ::
+                // Real a => a -> Rational`.
+                let mut head = f.as_ref();
+                let mut count = 1;
+                while let Expr::App(inner, _, _) | Expr::TyApp(inner, _, _) = head {
+                    if matches!(head, Expr::App(..)) {
+                        count += 1;
+                    }
+                    head = inner;
+                }
+                // A lambda applied to all its arguments: its body's type.
+                let mut body = head;
+                let mut params = 0;
+                while let Expr::Lam(_, inner, _) = body {
+                    params += 1;
+                    body = inner;
+                }
+                if params > 0 {
+                    return params == count && self.is_rational_expr(body);
+                }
+                if let Expr::Var(var, _) = head {
+                    let mut result = &var.ty;
+                    let mut arity = 0;
+                    loop {
+                        match result {
+                            Ty::Forall(_, body) => result = body,
+                            Ty::Fun(_, to) => {
+                                arity += 1;
+                                result = to;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if arity > 0 && count >= arity && self.is_rational_type(result) {
+                        return true;
+                    }
+                }
                 // Check if function returns Rational
                 match f.as_ref() {
                     Expr::Var(var, _) => {
@@ -56341,6 +56424,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         op: PrimOp,
         args: &[&Expr],
+        op_at_rational: bool,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // Map PrimOp to RTS VarId
         let (rts_var_id, rts_name): (usize, &str) = match op {
@@ -56391,7 +56475,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("rational primop: no rhs".to_string()))?;
 
         // Convert non-Rational operands (Int) to Rational via bhc_rational_from_int
-        let lhs_ptr = if self.is_rational_expr(args[0]) {
+        let lhs_ptr = if self.is_rational_expr(args[0])
+            || (op_at_rational && lhs.is_pointer_value())
+        {
             self.value_to_ptr(lhs)?
         } else {
             // Int value -> convert to Rational
@@ -56409,7 +56495,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .ok_or_else(|| CodegenError::Internal("int_to_rational returned void".to_string()))?
                 .into_pointer_value()
         };
-        let rhs_ptr = if self.is_rational_expr(args[1]) {
+        let rhs_ptr = if self.is_rational_expr(args[1])
+            || (op_at_rational && rhs.is_pointer_value())
+        {
             self.value_to_ptr(rhs)?
         } else {
             let from_int_fn = *self.functions.get(&VarId::new(1000912)).ok_or_else(|| {
@@ -57439,6 +57527,132 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .ok_or_else(|| CodegenError::Internal("bhc_force returned void".to_string()))?;
 
         Ok(result)
+    }
+
+    /// `word`, evaluated if it is a thunk and left alone if it is a scalar or
+    /// any other object: for a value whose type does not say which it can be.
+    fn force_word(&self, word: PointerValue<'ctx>) -> CodegenResult<PointerValue<'ctx>> {
+        let ptr_ty = self.type_mapper().ptr_type();
+        let function = self
+            .module
+            .get_function("bhc_force_word")
+            .unwrap_or_else(|| {
+                self.module
+                    .add_function("bhc_force_word", ptr_ty.fn_type(&[ptr_ty.into()], false))
+            });
+        Ok(self
+            .builder()
+            .build_call(function, &[word.into()], "forced_word")
+            .map_err(|e| CodegenError::Internal(format!("failed to force a word: {e:?}")))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("bhc_force_word returned void".to_string()))?
+            .into_pointer_value())
+    }
+
+    /// Whether a value of type `ty` may be a raw scalar OR a thunk: a type
+    /// variable, `f a` with `f` unknown, or a newtype whose content is a
+    /// scalar or such a type.
+    ///
+    /// Only when IO actions are closures and scalars are not boxed. Under the
+    /// eager IO model arguments of type `m a` are not suspended, and a boxed
+    /// scalar is told from a thunk by its header.
+    fn may_be_scalar_or_thunk(&self, ty: &Ty) -> bool {
+        if !crate::io_closure_mode() || bhc_types::boxed_values() {
+            return false;
+        }
+        let mut ty = ty.clone();
+        // Bounded: newtypes over newtypes are a few deep, and a cycle must
+        // not hang.
+        for depth in 0..8 {
+            let mut head = &ty;
+            while let Ty::App(f, _) = head {
+                head = f;
+            }
+            match head {
+                Ty::Var(_) => return true,
+                Ty::Con(c) => match self.newtype_underlying.get(c.name.as_str()) {
+                    Some(content) => ty = content.clone(),
+                    // A plain `Int` parameter is never suspended.
+                    None => return depth > 0 && Self::knot_type_is_opaque(&ty),
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the field of the newtype constructor `con`, bound at type
+    /// `binder_ty`, may be a raw scalar.
+    fn newtype_field_may_be_scalar(&self, con: &bhc_core::DataCon, binder_ty: &Ty) -> bool {
+        if !crate::io_closure_mode() || bhc_types::boxed_values() {
+            return false;
+        }
+        // The type it is bound at, when that is known to be something else.
+        if Self::type_is_heap_data(binder_ty) || matches!(binder_ty, Ty::Fun(..)) {
+            return false;
+        }
+        let Some(declared) = self.newtype_underlying.get(con.ty_con.name.as_str()) else {
+            return false;
+        };
+        match declared {
+            Ty::Var(_) => true,
+            // `P (m a)`: a suspended action stays suspended.
+            Ty::App(..) => {
+                !matches!(Self::app_head_ty(declared), Ty::Var(_))
+                    && self.may_be_scalar_or_thunk(declared)
+            }
+            _ => Self::knot_type_is_opaque(declared) || self.may_be_scalar_or_thunk(declared),
+        }
+    }
+
+    /// The head of a type application.
+    fn app_head_ty(ty: &Ty) -> &Ty {
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f;
+        }
+        head
+    }
+
+    /// Record where `body` returns one of `params` as it is, for
+    /// [`Self::lower_expr`] to evaluate it there. Returns what was recorded,
+    /// to be taken out again once the body is lowered.
+    fn record_returned_params(&mut self, params: &[Var], body: &Expr) -> Vec<usize> {
+        let mut ids: FxHashSet<VarId> = params
+            .iter()
+            .filter(|p| self.may_be_scalar_or_thunk(&p.ty))
+            .map(|p| p.id)
+            .collect();
+        let mut found = Vec::new();
+        if !ids.is_empty() {
+            self.returned_vars(body, &mut ids, &mut found);
+        }
+        self.returned_params.extend(found.iter().copied());
+        found
+    }
+
+    /// The occurrences of `ids` in `expr` that are its value.
+    fn returned_vars(&self, expr: &Expr, ids: &mut FxHashSet<VarId>, found: &mut Vec<usize>) {
+        match expr {
+            Expr::Var(v, _) if ids.contains(&v.id) => found.push(expr as *const Expr as usize),
+            Expr::Let(_, body, _) => self.returned_vars(body, ids, found),
+            Expr::Case(scrut, alts, _, _) => {
+                // `case x of { y -> … }` gives the parameter another name.
+                let renames = matches!(Self::peel_expr(scrut), Expr::Var(v, _)
+                    if ids.contains(&v.id));
+                for alt in alts {
+                    if renames && matches!(alt.con, AltCon::Default) {
+                        ids.extend(alt.binders.iter().map(|b| b.id));
+                    }
+                    self.returned_vars(&alt.rhs, ids, found);
+                }
+            }
+            Expr::TyApp(e, _, _) | Expr::Cast(e, _, _) | Expr::Tick(_, e, _) => {
+                self.returned_vars(e, ids, found);
+            }
+            _ => {}
+        }
     }
 
     /// Generate a unique name for a thunk evaluation function.
@@ -59088,7 +59302,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let integer_param_positions = self.extract_integer_param_positions(&var.ty);
 
         // Lower the function body, handling lambda parameters
-        let result = self.lower_function_body(fn_val, expr, &integer_param_positions)?;
+        let result = self.lower_function_body(fn_val, expr, &var.ty, &integer_param_positions)?;
         let result = self.promote_integer_result(&var.ty, result)?;
 
         // Pop all the pushed layers
@@ -59140,7 +59354,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
     /// Lower a Core expression to LLVM IR.
     fn lower_expr(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let result = self.lower_expr_unadapted(expr)?;
+        let mut result = self.lower_expr_unadapted(expr)?;
+        if let Some(BasicValueEnum::PointerValue(word)) = result {
+            if !self.returned_params.is_empty()
+                && self
+                    .returned_params
+                    .contains(&(expr as *const Expr as usize))
+            {
+                result = Some(self.force_word(word)?.into());
+            }
+        }
         // A function argument of a builtin that applies it to a fixed number
         // of arguments at once: make it a closure of that arity.
         if !self.expected_fn_arity.is_empty() {
@@ -59634,7 +59857,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Lower the body in tail position (enables tail call optimization)
         let was_tail = self.in_tail_position;
         self.in_tail_position = true;
-        let result = self.lower_expr(current_body)?;
+        let returned = self.record_returned_params(&params, current_body);
+        let result = self.lower_expr(current_body);
+        for key in &returned {
+            self.returned_params.remove(key);
+        }
+        let result = result?;
         self.in_tail_position = was_tail;
 
         // Build return
@@ -59778,7 +60006,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .get_insert_block()
                     .is_some_and(|bb| bb.get_terminator().is_some());
                 if !has_terminator {
-                    result = Some(self.build_force(p.into())?);
+                    result = Some(
+                        if self.may_be_scalar_or_thunk(&Self::call_result_ty(inner)) {
+                            self.force_word(p)?.into()
+                        } else {
+                            self.build_force(p.into())?
+                        },
+                    );
                 }
             }
         }
@@ -65107,8 +65341,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 return Ok(Some(result.into()));
             }
         }
-        // Check if operands are Rational — dispatch to RTS
-        if !args.is_empty() && self.is_rational_expr(args[0]) {
+        // Check if operands are Rational — dispatch to RTS. The operator's own
+        // type counts too: `foldl (-) 10 xs + 1` shows none on its operand.
+        let op_at_rational = matches!(op_ty, Ty::Fun(a, _) if self.is_rational_type(a));
+        if !args.is_empty() && (op_at_rational || self.is_rational_expr(args[0])) {
             match op {
                 PrimOp::Add
                 | PrimOp::Sub
@@ -65124,7 +65360,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 | PrimOp::Le
                 | PrimOp::Gt
                 | PrimOp::Ge => {
-                    return self.lower_rational_primop(op, args);
+                    return self.lower_rational_primop(op, args, op_at_rational);
                 }
                 _ => {}
             }
@@ -65141,7 +65377,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 | PrimOp::Le
                 | PrimOp::Gt
                 | PrimOp::Ge => {
-                    return self.lower_rational_primop(op, args);
+                    return self.lower_rational_primop(op, args, op_at_rational);
                 }
                 _ => {}
             }
@@ -69319,7 +69555,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let integer_param_positions = self.extract_integer_param_positions(&var.ty);
 
         // Handle lambda parameters
-        let result = self.lower_function_body(fn_val, expr, &integer_param_positions)?;
+        let result = self.lower_function_body(fn_val, expr, &var.ty, &integer_param_positions)?;
         let result = self.promote_integer_result(&var.ty, result)?;
 
         // Check if the current block already has a terminator (e.g., from `error` or `unreachable`)
@@ -69420,7 +69656,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let integer_param_positions = self.extract_integer_param_positions(&var.ty);
 
         // Handle lambda parameters
-        let result = self.lower_function_body(fn_val, expr, &integer_param_positions)?;
+        let result = self.lower_function_body(fn_val, expr, &var.ty, &integer_param_positions)?;
         let result = self.promote_integer_result(&var.ty, result)?;
 
         // Check if the current block already has a terminator
@@ -69481,12 +69717,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         fn_val: FunctionValue<'ctx>,
         expr: &Expr,
+        declared: &Ty,
         integer_param_positions: &[bool],
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         self.emit_preempt_check()?;
         // If the expression is a lambda, bind parameters to function arguments
         // Note: param_idx starts at 1 because index 0 is the env/closure pointer
         let mut current = expr;
+        // The parameters at their declared types: Core's lambdas are mostly
+        // untyped. A dictionary parameter has no arrow of its own.
+        let mut bound_params: Vec<Var> = Vec::new();
+        let mut declared = declared;
         let mut param_idx = 1;
         let mut lambda_idx = 0usize; // Index into integer_param_positions
 
@@ -69501,6 +69742,19 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     if let Some(arg) = fn_val.get_nth_param(param_idx) {
                         self.env.insert(param.id, arg);
                     }
+                    while let Ty::Forall(_, inner) = declared {
+                        declared = inner;
+                    }
+                    let mut bound = param.clone();
+                    if !param.name.as_str().starts_with("$d") {
+                        if let Ty::Fun(from, to) = declared {
+                            if matches!(bound.ty, Ty::Error) {
+                                bound.ty = from.as_ref().clone();
+                            }
+                            declared = to;
+                        }
+                    }
+                    bound_params.push(bound);
                     // E.45: Track Integer parameters using function type signature
                     // (param.ty is Ty::Error in Core IR, so use declared type instead)
                     if self.is_integer_type(&param.ty)
@@ -69540,6 +69794,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                                         self.env.insert(binder.id, *val);
                                     }
                                 }
+                                let aliased =
+                                    bound_params.iter().find(|p| p.id == scrut_var.id).cloned();
+                                if let Some(param) = aliased {
+                                    for binder in &alt.binders {
+                                        bound_params.push(Var {
+                                            id: binder.id,
+                                            ..param.clone()
+                                        });
+                                    }
+                                }
                                 current = &alt.rhs;
                                 continue;
                             }
@@ -69563,7 +69827,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Lower the body
         let was_tail = self.in_tail_position;
         self.in_tail_position = remaining_params.is_empty(); // Only tail if no eta-expansion needed
-        let result = self.lower_expr(current)?;
+        let returned = self.record_returned_params(&bound_params, current);
+        let result = self.lower_expr(current);
+        for key in &returned {
+            self.returned_params.remove(key);
+        }
+        let result = result?;
         self.in_tail_position = was_tail;
 
         // If there are remaining parameters, the body should evaluate to a closure.
@@ -70712,9 +70981,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if let Some(alt) = alts.first() {
             if let AltCon::DataCon(con) = &alt.con {
                 if self.is_newtype_constructor(con.name.as_str()) && con.arity == 1 {
-                    // Bind the single field to the scrutinee value directly
+                    // Bind the single field to the scrutinee value directly.
+                    // The scrutinee may be a suspended argument (`fmap g (go
+                    // (n - 1))` at this newtype); a field that can be a raw
+                    // scalar is read as one, so it has to be the value.
                     if let Some(binder) = alt.binders.first() {
-                        self.env.insert(binder.id, scrut_val);
+                        let mut field = scrut_val;
+                        if let BasicValueEnum::PointerValue(word) = scrut_val {
+                            if self.newtype_field_may_be_scalar(con, &binder.ty) {
+                                field = self.force_word(word)?.into();
+                            }
+                        }
+                        self.env.insert(binder.id, field);
                     }
                     let result = self.lower_expr(&alt.rhs)?;
                     // Clean up bindings

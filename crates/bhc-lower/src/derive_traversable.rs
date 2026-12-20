@@ -34,7 +34,7 @@ use bhc_types::{Constraint, Kind, Subst, Ty, TyCon, TyVar};
 use rustc_hash::FxHashMap;
 
 /// The type synonyms in scope: parameters and right-hand side by name.
-type Aliases = FxHashMap<Symbol, (Vec<TyVar>, Ty)>;
+pub(crate) type Aliases = FxHashMap<Symbol, (Vec<TyVar>, Ty)>;
 
 /// A class whose instances are written out here.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,13 +221,13 @@ fn instance_for(
 }
 
 /// Writes the equations of one instance.
-struct Writer<'a> {
-    ctx: &'a mut LowerContext,
+pub(crate) struct Writer<'a> {
+    pub(crate) ctx: &'a mut LowerContext,
     aliases: &'a Aliases,
     /// The type's last parameter, whose occurrences are traversed.
     param: &'a TyVar,
     /// The declaration's span, which the nodes' spans lie in.
-    within: Span,
+    pub(crate) within: Span,
     /// The next node's span: its offset and length.
     next: (u32, u32),
     /// The containers that are type variables (`f` in `data T f a = T (f
@@ -235,9 +235,31 @@ struct Writer<'a> {
     context: Vec<Ty>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    pub(crate) fn new(
+        ctx: &'a mut LowerContext,
+        aliases: &'a Aliases,
+        param: &'a TyVar,
+        within: Span,
+    ) -> Self {
+        Writer {
+            ctx,
+            aliases,
+            param,
+            within,
+            next: (0, 0),
+            context: Vec::new(),
+        }
+    }
+
+    /// Moves on to spans that another writer for the same declaration has not
+    /// used: it starts at the narrowest.
+    pub(crate) fn skip_spans(&mut self) {
+        self.next = (0, self.within.hi.0.saturating_sub(self.within.lo.0) / 4);
+    }
+
     /// A span no other node has: the type checker records types by span.
-    fn span(&mut self) -> Span {
+    pub(crate) fn span(&mut self) -> Span {
         let length = self.within.hi.0.saturating_sub(self.within.lo.0);
         let (offset, width) = self.next;
         self.next = if offset + width + 1 < length {
@@ -249,7 +271,7 @@ impl Writer<'_> {
         Span::from_raw(lo, (lo + width).min(self.within.hi.0))
     }
 
-    fn builtin(&mut self, name: &str) -> Option<hir::Expr> {
+    pub(crate) fn builtin(&mut self, name: &str) -> Option<hir::Expr> {
         let def_id = self
             .ctx
             .lookup_value(Symbol::intern(&format!("builtin${name}")))?;
@@ -257,13 +279,13 @@ impl Writer<'_> {
         Some(hir::Expr::Var(hir::DefRef { def_id, span }))
     }
 
-    fn app(&mut self, f: hir::Expr, x: hir::Expr) -> hir::Expr {
+    pub(crate) fn app(&mut self, f: hir::Expr, x: hir::Expr) -> hir::Expr {
         let span = self.span();
         hir::Expr::App(Box::new(f), Box::new(x), span)
     }
 
     /// A fresh variable: its pattern and its definition.
-    fn variable(&mut self, name: &str) -> (hir::Pat, DefId) {
+    pub(crate) fn variable(&mut self, name: &str) -> (hir::Pat, DefId) {
         let name = Symbol::intern(name);
         let id = self.ctx.fresh_def_id();
         let span = self.span();
@@ -271,12 +293,12 @@ impl Writer<'_> {
         (hir::Pat::Var(name, id, span), id)
     }
 
-    fn var(&mut self, def_id: DefId) -> hir::Expr {
+    pub(crate) fn var(&mut self, def_id: DefId) -> hir::Expr {
         let span = self.span();
         hir::Expr::Var(hir::DefRef { def_id, span })
     }
 
-    fn fields(con: &hir::ConDef) -> Vec<Ty> {
+    pub(crate) fn fields(con: &hir::ConDef) -> Vec<Ty> {
         match &con.fields {
             hir::ConFields::Positional(tys) => tys.clone(),
             hir::ConFields::Named(named) => named.iter().map(|f| f.ty.clone()).collect(),
@@ -285,7 +307,11 @@ impl Writer<'_> {
 
     /// A pattern variable for each field of `con`, and the pattern `Con x1 …
     /// xn` they make.
-    fn fields_pattern(&mut self, con: &hir::ConDef, fields: &[Ty]) -> (hir::Pat, Vec<DefId>) {
+    pub(crate) fn fields_pattern(
+        &mut self,
+        con: &hir::ConDef,
+        fields: &[Ty],
+    ) -> (hir::Pat, Vec<DefId>) {
         let (patterns, variables) = (0..fields.len())
             .map(|i| self.variable(&format!("derived$x{i}")))
             .unzip();
@@ -297,7 +323,7 @@ impl Writer<'_> {
         (hir::Pat::Con(con_ref, patterns, span), variables)
     }
 
-    fn construct(&mut self, con: &hir::ConDef, arguments: Vec<hir::Expr>) -> hir::Expr {
+    pub(crate) fn construct(&mut self, con: &hir::ConDef, arguments: Vec<hir::Expr>) -> hir::Expr {
         let span = self.span();
         let mut built = hir::Expr::Con(hir::DefRef {
             def_id: con.id,
@@ -309,7 +335,7 @@ impl Writer<'_> {
         built
     }
 
-    fn equation(&self, pats: Vec<hir::Pat>, rhs: hir::Expr) -> hir::Equation {
+    pub(crate) fn equation(&self, pats: Vec<hir::Pat>, rhs: hir::Expr) -> hir::Equation {
         hir::Equation {
             pats,
             guards: Vec::new(),

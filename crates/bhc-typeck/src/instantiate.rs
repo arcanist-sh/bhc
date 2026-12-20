@@ -14,6 +14,7 @@
 //! Instantiation also handles type-level naturals and lists for
 //! shape-indexed tensor types.
 
+use bhc_intern::Symbol;
 use bhc_types::{Scheme, Ty, TyList, TyNat};
 use rustc_hash::FxHashMap;
 
@@ -64,6 +65,21 @@ pub fn instantiate(ctx: &mut TyCtxt, scheme: &Scheme) -> Ty {
                 .map(|t| substitute(t, &subst))
                 .collect();
             ctx.emit_constraint_multi(constraint.class, substituted_args, constraint.span);
+        } else if matches!(
+            constraint.class.as_str(),
+            "Floating" | "RealFrac" | "RealFloat"
+        ) && bhc_types::numeric_class_dict_passed("Fractional")
+        {
+            // Not dictionary-passed themselves: their superclass is asked
+            // for. With nothing asked, `k 9` for `k :: Floating a => a -> a`
+            // had only the literal's `Num` and ran at `Int`, reading the
+            // number as a `Double`'s bits.
+            let args: Vec<Ty> = constraint
+                .args
+                .iter()
+                .map(|t| substitute(t, &subst))
+                .collect();
+            ctx.emit_constraint_multi(Symbol::intern("Fractional"), args, constraint.span);
         } else if constraint.class.as_str() == "Storable"
             || (crate::io_closure_mode()
                 && (!crate::infer::is_builtin_class(constraint.class)

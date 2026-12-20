@@ -44,15 +44,43 @@ All notable changes to BHC are recorded here. The format follows
 - `forall` after an arrow without parentheses: `Int -> forall a. Show a => a
   -> String`.
 - Record fields can be operators: `data V a = V { (<+>) :: a -> a -> a }`.
+- Type synonyms with a context, as lens libraries use them (`type Lens s a =
+  forall f. Functor f => (a -> f a) -> s -> f s`), in signatures, arguments,
+  fields and class methods, also from another module (closure IO model).
 
 ### Changed
 
 - Interface files (`.bhi`) record operator fixities and the equations of
-  type families, and what derived `Read` needs to know of a type; their
-  version is 8, so modules compiled by an earlier bhc are compiled again.
+  type families, what derived `Read` needs to know of a type, and the
+  `forall`s and contexts of arguments, fields and synonyms; their version is
+  9, so modules compiled by an earlier bhc are compiled again.
 
 ### Fixed
 
+- `newtype W a = W a deriving (Num, Fractional, Semigroup, …)`: the instance
+  of a newtype over its type parameter is written out, for `Semigroup`,
+  `Monoid`, `Num`, `Real`, `Integral`, `Fractional`, `Floating`, `RealFrac`
+  and `Enum`. `W "a" <> W "b"` did not compile and `W 1 / W 4` printed the
+  bits of a `Double` (closure IO model). `Ix` and `Bounded` there, and
+  enumerations at a fractional type inside such an instance, are still wrong.
+- A function with a `Floating`, `RealFrac` or `RealFloat` constraint, or a
+  local one that computes with fractional numbers, called with an integer
+  literal (`h :: Floating a => a -> a; h 9`) printed garbage.
+- `Rational` inside user functions, with literals, folds, powers, comparisons
+  and enumerations: it crashed or printed addresses, and `1.5 :: Rational`
+  printed `1.5`. Numerators and denominators still overflow beyond 64 bits.
+- A superclass with a kind annotation (`class Typeable (g :: Type) => Gen g`)
+  is found again: `typeOf (Proxy @g)` showed `Bool` for `Proxy * Bool`.
+- A recursive function at a newtype's `Functor`, `Applicative` or `Monad`
+  could return an unevaluated result as if it were the value: `fmap (+ 1)
+  (step (n - 1) x)` printed an address. So could a function that returns its
+  argument unchanged at a newtype.
+- Arguments and fields of a type like `forall a. Num a => a -> a` from
+  another module received no evidence for the constraint, and a numeric
+  lambda given for one computed at `Int` whatever the type; selectors, record
+  construction and updates of such fields did not work (closure IO model).
+- A name re-exported with `module M` could get the type of an unrelated name
+  in a program compiled from all its modules at once.
 - Functions with `Foldable t =>` took every container for a list: at a tree,
   a `Map`, a pair, `Maybe` or a newtype they crashed or gave a wrong answer.
   They now receive the container's own `Foldable` evidence (closure IO

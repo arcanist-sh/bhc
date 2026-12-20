@@ -106,7 +106,52 @@ impl TypeConverter {
                 Ty::List(Box::new(elem))
             }
             IfaceType::Nat(n) => Ty::Nat(bhc_types::TyNat::Lit(*n)),
+            IfaceType::Forall(names, _, body) => {
+                let (vars, body) = self.quantified(names, |this| this.convert_type(body));
+                Ty::Forall(vars, Box::new(body))
+            }
         }
+    }
+
+    /// Run `convert` with `names` standing for new variables, which hide
+    /// those of the same names outside.
+    fn quantified<T>(
+        &mut self,
+        names: &[String],
+        convert: impl FnOnce(&mut Self) -> T,
+    ) -> (Vec<TyVar>, T) {
+        let hidden: Vec<(String, Option<TyVar>)> = names
+            .iter()
+            .map(|n| (n.clone(), self.var_map.remove(n)))
+            .collect();
+        let vars = names.iter().map(|n| self.get_or_create_var(n)).collect();
+        let converted = convert(self);
+        for (name, outer) in hidden {
+            match outer {
+                Some(var) => self.var_map.insert(name, var),
+                None => self.var_map.remove(&name),
+            };
+        }
+        (vars, converted)
+    }
+
+    /// A higher-rank constrained type, `forall vars. context => type`: its
+    /// variables, its context and the type. `None` for any other type.
+    pub fn qualified_argument(
+        &mut self,
+        ty: &IfaceType,
+    ) -> Option<(Vec<TyVar>, Vec<Constraint>, Ty)> {
+        let IfaceType::Forall(names, context, body) = ty else {
+            return None;
+        };
+        if context.is_empty() {
+            return None;
+        }
+        let (vars, (context, ty)) = self.quantified(names, |this| {
+            let context = context.iter().map(|c| this.convert_constraint(c)).collect();
+            (context, this.convert_type(body))
+        });
+        Some((vars, context, ty))
     }
 
     /// Convert an interface constraint to an internal constraint.
@@ -283,6 +328,37 @@ mod tests {
         let scheme = conv.convert_type_signature(&sig);
         assert_eq!(scheme.vars.len(), 1);
         assert!(matches!(scheme.ty, Ty::Fun(_, _)));
+    }
+
+    #[test]
+    fn a_quantified_argument_has_variables_of_its_own() {
+        let var = |n: &str| Type::Var(n.to_string());
+        let fun = |a, b| Type::Fun(Box::new(a), Box::new(b));
+        let show = IfaceConstraint {
+            class: "Show".to_string(),
+            args: vec![var("a")],
+        };
+        let argument = Type::Forall(
+            vec!["a".to_string()],
+            vec![show],
+            Box::new(fun(var("a"), var("b"))),
+        );
+
+        let mut conv = TypeConverter::new(90000);
+        let outer_a = conv.convert_type(&var("a"));
+        let outer_b = conv.convert_type(&var("b"));
+        let (vars, constraints, ty) = conv
+            .qualified_argument(&argument)
+            .expect("a constrained forall");
+
+        assert_eq!(vars.len(), 1);
+        let own_a = Ty::Var(vars[0].clone());
+        assert_ne!(own_a, outer_a);
+        assert_eq!(constraints[0].args, vec![own_a.clone()]);
+        assert_eq!(ty, Ty::Fun(Box::new(own_a), Box::new(outer_b)));
+        // The outer variable is in scope again afterwards.
+        assert_eq!(conv.convert_type(&var("a")), outer_a);
+        assert!(conv.qualified_argument(&var("a")).is_none());
     }
 
     #[test]

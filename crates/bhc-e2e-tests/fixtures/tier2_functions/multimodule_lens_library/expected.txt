@@ -1,0 +1,6 @@
+ada
+U {_n = "ADA", _age = 36}
+(U {_n = "ada", _age = 37},"ada")
+Grp (U {_n = "ada", _age = 36}) [U {_n = "bob", _age = 5},U {_n = "cy", _age = 7}]
+(["ada","bob","cy"],48)
+(3,-0.5)

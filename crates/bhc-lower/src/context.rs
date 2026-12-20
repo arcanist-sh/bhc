@@ -275,6 +275,9 @@ pub struct LowerContext {
     /// The module's higher-rank constrained arguments, collected as its
     /// constructors and signatures are lowered (`hir::Module::rank_n_contexts`).
     pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
+    /// The type synonyms in scope that stand for a type with a context
+    /// (`type Lens s a = forall f. Functor f => …`).
+    pub qualified_synonyms: crate::qualified_synonyms::QualifiedSynonyms,
     /// The type synonyms the module being lowered declares.
     pub local_type_alias_names: FxHashSet<Symbol>,
     /// The modules each imported type synonym comes from.
@@ -522,6 +525,7 @@ impl LowerContext {
         let root_scope = Scope::new(ScopeId::new(0), None);
         Self {
             rank_n_contexts: Vec::new(),
+            qualified_synonyms: FxHashMap::default(),
             local_type_alias_names: FxHashSet::default(),
             alias_modules: FxHashMap::default(),
             current_module_name: None,
@@ -2376,7 +2380,10 @@ impl LowerContext {
         // As the `builtin$` aliases above, but taken once every fixed-DefId
         // builtin is bound: `foldMap` is rebound to its Foldable DefId
         // (10809) after the aliases above are made.
-        for name in ["foldMap", "foldr", "traverse", "Data.Map.toList"] {
+        for name in ["foldMap", "foldr", "traverse", "Data.Map.toList", "map"]
+            .into_iter()
+            .chain(crate::derive_wrapped::methods())
+        {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }

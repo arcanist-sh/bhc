@@ -6339,3 +6339,96 @@ fn test_tier2_multimodule_derived_traversable_native() {
         Profile::Default,
     );
 }
+
+/// Type synonyms with a context (`type Lens s a = forall f. Functor f => …`) in signatures.
+#[test]
+fn test_tier3_lens_synonyms_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lens_synonyms", Profile::Default);
+}
+
+/// The selector of a field of type `forall a. Show a => a -> String`.
+#[test]
+fn test_tier3_rank_n_constrained_selector_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_constrained_selector", Profile::Default);
+}
+
+/// Records with `forall` fields: construction, update, selectors and patterns.
+#[test]
+fn test_tier3_rank_n_record_fields_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_record_fields", Profile::Default);
+}
+
+/// Records of polymorphic operations, and numeric lambdas for `forall a. Num a =>` arguments.
+#[test]
+fn test_tier3_rank_n_operation_records_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_operation_records", Profile::Default);
+}
+
+/// Functions with a constraint given for a higher-rank argument.
+#[test]
+fn test_tier3_rank_n_evidence_arguments_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_evidence_arguments", Profile::Default);
+}
+
+/// A recursive function at a newtype functor, unwrapped: the value, not its thunk.
+#[test]
+fn test_tier3_newtype_functor_unwrapped_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/newtype_functor_unwrapped", Profile::Default);
+}
+
+/// Functions over newtypes that return an argument as it is.
+#[test]
+fn test_tier3_newtype_returned_thunks_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/newtype_returned_thunks", Profile::Default);
+}
+
+/// A lens library, a class of lenses over it and their use, in three modules.
+#[test]
+fn test_tier2_multimodule_lens_library_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/multimodule_lens_library", Profile::Default);
+}
+
+/// The selectors of imported `forall` fields, of a newtype and of a record.
+#[test]
+fn test_tier2_multimodule_forall_fields_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/multimodule_forall_fields",
+        Profile::Default,
+    );
+}

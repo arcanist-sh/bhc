@@ -353,7 +353,8 @@ fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) 
         }
     };
     let lhs = structured(a)?;
-    (structured(x)? == lhs).then_some(lhs)
+    // Not `==`: the checker's `Either` and an annotation's differ in kind.
+    bhc_types::types_equal(&structured(x)?, &lhs).then_some(lhs)
 }
 
 /// The list type both operands of an (in)equality are resolved at, when it
@@ -369,7 +370,7 @@ fn ground_list_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) -> Opt
         }
     };
     let lhs = list_of(a)?;
-    (list_of(x)? == lhs).then_some(lhs)
+    bhc_types::types_equal(&list_of(x)?, &lhs).then_some(lhs)
 }
 
 fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<core::Expr> {
@@ -503,18 +504,8 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
     }
 }
 
-/// Lower a literal, packing a STRING literal that is used at type `Text`.
-///
-/// bhc's `Text` is a real struct — `bhc_text_pack` walks a char list and
-/// allocates a `{data ptr, offset, byte_len}` header, and every `Data.Text.*`
-/// RTS entry point reads that header. A string literal is a char list, so an
-/// OverloadedStrings literal at type `Text` was handed to those functions
-/// unconverted: `TIO.putStrLn ("hello" :: Text)` printed an empty line and
-/// `T.length` on it segfaulted. `fromString` is gone by Core (it lowers to
-/// identity, which is right for `String`), so the conversion has to key off the
-/// literal's own occurrence type.
-/// The Rational `n % 1`.
-fn rational_literal(n: i128, span: Span) -> core::Expr {
+/// The Rational `n % d`.
+pub(crate) fn rational_literal(n: i64, d: i64, span: Span) -> core::Expr {
     let ratio = Var {
         name: Symbol::intern("%"),
         id: VarId::new(0),
@@ -525,16 +516,59 @@ fn rational_literal(n: i128, span: Span) -> core::Expr {
     core::Expr::App(
         Box::new(core::Expr::App(
             Box::new(core::Expr::Var(ratio, span)),
-            Box::new(int(n as i64)),
+            Box::new(int(n)),
             span,
         )),
-        Box::new(int(1)),
+        Box::new(int(d)),
         span,
     )
 }
 
+/// The fraction a decimal literal denotes (`0.1` is `1/10`, not the double
+/// nearest to it), when both parts fit a machine word.
+fn decimal_fraction(f: f64) -> Option<(i64, i64)> {
+    // The shortest decimal that reads back as `f`: the literal as written,
+    // for any of up to 15 digits. `Display` writes no exponent.
+    let written = format!("{f}");
+    let (whole, fraction) = written.split_once('.').unwrap_or((&written, ""));
+    let numerator: i64 = format!("{whole}{fraction}").parse().ok()?;
+    let denominator = 10i64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    Some((numerator, denominator))
+}
+
+/// Whether `ty` is `Rational` or a `Ratio a`.
+pub(crate) fn is_ratio_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(c) => c.name.as_str() == "Rational",
+        Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"),
+        _ => false,
+    }
+}
+
+/// Lower a literal, packing a STRING literal that is used at type `Text`.
+///
+/// bhc's `Text` is a real struct — `bhc_text_pack` walks a char list and
+/// allocates a `{data ptr, offset, byte_len}` header, and every `Data.Text.*`
+/// RTS entry point reads that header. A string literal is a char list, so an
+/// OverloadedStrings literal at type `Text` was handed to those functions
+/// unconverted: `TIO.putStrLn ("hello" :: Text)` printed an empty line and
+/// `T.length` on it segfaulted. `fromString` is gone by Core (it lowers to
+/// identity, which is right for `String`), so the conversion has to key off the
+/// literal's own occurrence type.
 fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<core::Expr> {
     let core_lit = lower_lit(lit, span)?;
+    // At `Rational`, the fraction: `1.5 :: Rational` stayed a `Double`, whose
+    // bits were then read as a pointer to one.
+    if let Lit::Float(f) = lit {
+        if ctx
+            .resolved_expr_ty_opt(span)
+            .is_some_and(|t| is_ratio_type(&t))
+        {
+            if let Some((n, d)) = decimal_fraction(*f) {
+                return Ok(rational_literal(n, d, span));
+            }
+        }
+    }
     // A fractional literal at a type the program gives its own `Fractional`
     // instance: `fromRational (toRational d)` through that instance (`V 1 1 *
     // 0.5` multiplied by a machine double's bits).
@@ -746,13 +780,13 @@ fn lower_lit_at(ctx: &mut LowerContext, lit: &Lit, span: Span) -> LowerResult<co
             }
             // At `Rational`: `n % 1`. A bare machine int in a `[Rational]`
             // reached `bhc_rational_compare` as a null pointer (#163).
-            Some("Rational") => return Ok(rational_literal(*n, span)),
+            Some("Rational") => return Ok(rational_literal(*n as i64, 1, span)),
             _ if resolved.as_ref().is_some_and(|t| {
                 matches!(t, Ty::App(f, _)
                 if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "Ratio"))
             }) =>
             {
-                return Ok(rational_literal(*n, span));
+                return Ok(rational_literal(*n as i64, 1, span));
             }
             _ => {}
         }
@@ -3050,6 +3084,12 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
     if let Some(method) = lower_user_numeric_method(ctx, def_ref) {
         return Ok(method);
     }
+    if let Some(occurrence) = refined_occurrence_ty(ctx, def_ref.span) {
+        let at_rational = crate::rational::lower_rational_operation(ctx, def_ref, &occurrence);
+        if let Some(operation) = at_rational {
+            return Ok(operation);
+        }
+    }
     if let Some(then) = lower_list_then(ctx, def_ref) {
         return Ok(then);
     }
@@ -3061,6 +3101,15 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
             ctx,
             &rc,
             var,
+            def_ref.span,
+        ));
+    }
+    if let Some(rc) = ctx.rank_n_selector(def_ref.def_id) {
+        let selector = lower_var_inner(ctx, def_ref)?;
+        return Ok(crate::rank_n::apply_selected(
+            ctx,
+            &rc,
+            selector,
             def_ref.span,
         ));
     }
@@ -9155,7 +9204,7 @@ fn list_ap_lambda(ctx: &mut LowerContext, span: Span) -> core::Expr {
 }
 
 /// Whether `ty` is a list type, as `[a]` or as `[] a`.
-fn is_list_ty(ty: &Ty) -> bool {
+pub(crate) fn is_list_ty(ty: &Ty) -> bool {
     match ty {
         Ty::List(_) => true,
         Ty::App(f, _) => {
@@ -18064,7 +18113,7 @@ fn lower_if(
 }
 
 /// Create a Core if expression (case on Bool).
-fn make_if_expr(
+pub(crate) fn make_if_expr(
     cond: core::Expr,
     then_br: core::Expr,
     else_br: core::Expr,
@@ -18231,6 +18280,21 @@ fn lower_list(ctx: &mut LowerContext, elems: &[hir::Expr], span: Span) -> LowerR
     })
 }
 
+/// Lower the value given for field `index` of the constructor `con`. A field
+/// with a context of its own (`forall a. Show a => a -> String`) is a
+/// function of its dictionaries (`crate::rank_n`).
+fn lower_field_value(
+    ctx: &mut LowerContext,
+    con: DefId,
+    index: usize,
+    value: &hir::Expr,
+) -> LowerResult<core::Expr> {
+    match ctx.rank_n_context(con, index).cloned() {
+        Some(rc) => crate::rank_n::lower_abstracted(ctx, &rc, value),
+        None => lower_expr(ctx, value),
+    }
+}
+
 /// Lower a record construction to Core.
 fn lower_record(
     ctx: &mut LowerContext,
@@ -18276,9 +18340,9 @@ fn lower_record(
     }
 
     let mut result = con_core;
-    for (name, field) in ordered {
+    for (index, (name, field)) in ordered.into_iter().enumerate() {
         let value_core = match field {
-            Some(field) => lower_expr(ctx, &field.value)?,
+            Some(field) => lower_field_value(ctx, con_ref.def_id, index, &field.value)?,
             None => make_error_expr(
                 &format!("Missing field in record construction {}", name.as_str()),
                 span,
@@ -18422,7 +18486,13 @@ fn lower_record_update(
         let mut updates: std::collections::HashMap<Symbol, core::Expr> =
             std::collections::HashMap::new();
         for field in fields {
-            let value_core = lower_expr(ctx, &field.value)?;
+            let index = ctx
+                .lookup_constructor(info.con_id)
+                .and_then(|con| con.field_names.iter().position(|n| *n == field.name));
+            let value_core = match index {
+                Some(index) => lower_field_value(ctx, info.con_id, index, &field.value)?,
+                None => lower_expr(ctx, &field.value)?,
+            };
             updates.insert(field.name, value_core);
         }
 

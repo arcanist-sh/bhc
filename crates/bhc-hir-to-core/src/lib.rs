@@ -23,6 +23,7 @@ mod expr;
 mod list_library;
 mod pattern;
 mod rank_n;
+mod rational;
 mod read_desc;
 mod text_library;
 

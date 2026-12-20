@@ -39,7 +39,7 @@ use std::io::{Read, Write};
 use thiserror::Error;
 
 /// Current interface file format version.
-pub const INTERFACE_VERSION: u32 = 8;
+pub const INTERFACE_VERSION: u32 = 9;
 
 /// Magic bytes for interface files.
 pub const INTERFACE_MAGIC: &[u8; 4] = b"BHCI";
@@ -113,6 +113,11 @@ pub enum Type {
     List(Box<Type>),
     /// A type-level natural number (`16` in `type SeedSize SMGen = 16`).
     Nat(u64),
+    /// `forall vars. context => type`: the type of a higher-rank argument or
+    /// field, or what a type synonym stands for (`type Lens s a = forall f.
+    /// Functor f => …`). A signature's own quantifiers are in its
+    /// [`TypeSignature`].
+    Forall(Vec<String>, Vec<Constraint>, Box<Type>),
 }
 
 impl Type {

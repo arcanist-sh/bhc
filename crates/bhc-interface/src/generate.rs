@@ -286,7 +286,7 @@ pub fn generate_interface(
                     name: ta.name.name.as_str().to_string(),
                     params,
                     kind,
-                    definition: Some(TypeDefinition::TypeSynonym(convert_ast_type(&ta.ty))),
+                    definition: Some(TypeDefinition::TypeSynonym(convert_quantified_type(&ta.ty))),
                 });
             }
             bhc_ast::Decl::ClassDecl(cls) => {
@@ -846,7 +846,7 @@ fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
     }
     let mut fields = Vec::new();
     while let bhc_ast::Type::Fun(arg, rest, _) = ty {
-        fields.push(convert_ast_type(arg));
+        fields.push(convert_quantified_type(arg));
         ty = rest;
     }
     DataConstructor {
@@ -870,13 +870,16 @@ fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
     match &con.fields {
         bhc_ast::ConFields::Positional(types) => DataConstructor {
             name: con.name.name.as_str().to_string(),
-            fields: types.iter().map(convert_ast_type).collect(),
+            fields: types.iter().map(convert_quantified_type).collect(),
             field_names: None,
             existential_context,
         },
         bhc_ast::ConFields::Record(fields) => DataConstructor {
             name: con.name.name.as_str().to_string(),
-            fields: fields.iter().map(|f| convert_ast_type(&f.ty)).collect(),
+            fields: fields
+                .iter()
+                .map(|f| convert_quantified_type(&f.ty))
+                .collect(),
             field_names: Some(
                 fields
                     .iter()
@@ -953,15 +956,20 @@ fn ty_to_iface(ty: &TyckTy) -> Option<Type> {
             Type::Tuple(v)
         }
         TyckTy::List(e) => Type::List(Box::new(ty_to_iface(e)?)),
-        TyckTy::Forall(_, t) => ty_to_iface(t)?,
+        TyckTy::Forall(vs, t) => Type::Forall(
+            vs.iter().map(|v| format!("v{}", v.id)).collect(),
+            Vec::new(),
+            Box::new(ty_to_iface(t)?),
+        ),
         TyckTy::Nat(bhc_types::TyNat::Lit(n)) => Type::Nat(*n),
         _ => return None,
     })
 }
 
-/// The `Traversable` instances lowering wrote for `deriving (Traversable)`
-/// clauses: they are in the typed module and not in the source, and an
-/// importer calls their `traverse` like a hand-written one's.
+/// The instances lowering wrote for `deriving` clauses (`Traversable`, or
+/// `Num` of a newtype over a parameter): they are in the typed module and not
+/// in the source, and an importer calls their methods like a hand-written
+/// one's.
 fn record_generated_instances(iface: &mut ModuleInterface, typed: &bhc_typeck::TypedModule) {
     fn head(ty: &Type) -> Option<&str> {
         match ty {
@@ -975,7 +983,21 @@ fn record_generated_instances(iface: &mut ModuleInterface, typed: &bhc_typeck::T
             continue;
         };
         let class = inst.class.as_str();
-        if !matches!(class, "Functor" | "Foldable" | "Traversable") {
+        if !matches!(
+            class,
+            "Functor"
+                | "Foldable"
+                | "Traversable"
+                | "Semigroup"
+                | "Monoid"
+                | "Num"
+                | "Real"
+                | "Integral"
+                | "Fractional"
+                | "Floating"
+                | "RealFrac"
+                | "Enum"
+        ) {
             continue;
         }
         let Some(types) = inst
@@ -1097,6 +1119,21 @@ fn expand_synonyms(ty: Type, aliases: &AliasMap, depth: u32) -> Type {
                 .collect(),
         ),
         Type::List(e) => Type::List(Box::new(expand_synonyms(*e, aliases, depth + 1))),
+        Type::Forall(vars, context, body) => Type::Forall(
+            vars,
+            context
+                .into_iter()
+                .map(|c| Constraint {
+                    args: c
+                        .args
+                        .into_iter()
+                        .map(|t| expand_synonyms(t, aliases, depth + 1))
+                        .collect(),
+                    ..c
+                })
+                .collect(),
+            Box::new(expand_synonyms(*body, aliases, depth + 1)),
+        ),
         Type::Var(_) | Type::Nat(_) => ty,
     }
 }
@@ -1116,6 +1153,23 @@ fn subst_vars(ty: Type, subst: &HashMap<String, Type>) -> Type {
         ),
         Type::Tuple(ts) => Type::Tuple(ts.into_iter().map(|t| subst_vars(t, subst)).collect()),
         Type::List(e) => Type::List(Box::new(subst_vars(*e, subst))),
+        // A synonym's definition has variable names of its own (`v12`), so a
+        // replacement cannot be captured.
+        Type::Forall(vars, context, body) => {
+            let mut subst = subst.clone();
+            for v in &vars {
+                subst.remove(v);
+            }
+            let context = context
+                .into_iter()
+                .map(|c| Constraint {
+                    args: c.args.into_iter().map(|t| subst_vars(t, &subst)).collect(),
+                    ..c
+                })
+                .collect();
+            let body = Box::new(subst_vars(*body, &subst));
+            Type::Forall(vars, context, body)
+        }
     }
 }
 
@@ -1144,6 +1198,30 @@ fn flatten_instance_head(ty: &bhc_ast::Type, param_count: usize) -> Vec<&bhc_ast
         spine.split_off(spine.len() - param_count)
     } else {
         spine
+    }
+}
+
+/// Whether lowering writes out `nt`'s derived instance of a class over types
+/// of kind `*` (its `derive_wrapped`): the newtype is over one of its
+/// parameters. [`record_generated_instances`] records it.
+fn written_out_instance(nt: &bhc_ast::NewtypeDecl, class: &str) -> bool {
+    matches!(
+        class,
+        "Semigroup"
+            | "Monoid"
+            | "Num"
+            | "Real"
+            | "Integral"
+            | "Fractional"
+            | "Floating"
+            | "RealFrac"
+    ) && {
+        let field = match &nt.constr.fields {
+            bhc_ast::ConFields::Positional(tys) => tys.first(),
+            bhc_ast::ConFields::Record(fields) => fields.first().map(|f| &f.ty),
+        };
+        matches!(field, Some(bhc_ast::Type::Var(v, _))
+            if nt.params.iter().any(|p| p.name.name == v.name.name))
     }
 }
 
@@ -1224,6 +1302,9 @@ fn record_newtype_derived_instances(
     };
     for clause in &nt.deriving {
         let class = clause.class.name.as_str();
+        if written_out_instance(nt, class) {
+            continue;
+        }
         if VALUE_CLASSES.contains(&class) {
             iface.add_instance(ExportedInstance {
                 class: class.to_string(),
@@ -1444,9 +1525,10 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
         bhc_ast::Type::App(f, x, _) => {
             Type::App(Box::new(convert_ast_type(f)), Box::new(convert_ast_type(x)))
         }
-        bhc_ast::Type::Fun(a, b, _) => {
-            Type::Fun(Box::new(convert_ast_type(a)), Box::new(convert_ast_type(b)))
-        }
+        bhc_ast::Type::Fun(a, b, _) => Type::Fun(
+            Box::new(convert_quantified_type(a)),
+            Box::new(convert_ast_type(b)),
+        ),
         bhc_ast::Type::Tuple(ts, _) => Type::Tuple(ts.iter().map(convert_ast_type).collect()),
         bhc_ast::Type::List(t, _) => Type::List(Box::new(convert_ast_type(t))),
         bhc_ast::Type::Paren(t, _) => convert_ast_type(t),
@@ -1461,6 +1543,34 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
         }
         bhc_ast::Type::NatLit(n, _) => Type::Nat(*n),
         bhc_ast::Type::PromotedList(_, _) => Type::Con("Unknown".to_string()),
+    }
+}
+
+/// Convert the type of an argument or a field, or the definition of a
+/// synonym, whose own `forall` and context belong to it.
+fn convert_quantified_type(ty: &bhc_ast::Type) -> Type {
+    let mut vars = Vec::new();
+    let mut context = Vec::new();
+    let mut inner = ty;
+    loop {
+        inner = match inner {
+            bhc_ast::Type::Paren(t, _) | bhc_ast::Type::Bang(t, _) | bhc_ast::Type::Lazy(t, _) => t,
+            bhc_ast::Type::Forall(vs, t, _) => {
+                vars.extend(vs.iter().map(|v| v.name.name.as_str().to_string()));
+                t
+            }
+            bhc_ast::Type::Constrained(cs, t, _) => {
+                context.extend(cs.iter().map(convert_ast_constraint));
+                t
+            }
+            _ => break,
+        };
+    }
+    let converted = convert_ast_type(inner);
+    if vars.is_empty() {
+        converted
+    } else {
+        Type::Forall(vars, context, Box::new(converted))
     }
 }
 

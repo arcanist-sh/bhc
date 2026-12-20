@@ -1869,6 +1869,8 @@ fn rational_parts(r: *const u8) -> (i64, i64) {
     if r.is_null() {
         rts_abort("Rational operation on null pointer");
     }
+    // An operand can be a thunk (`go (n - 1) (acc + 1 / n)`).
+    let r = unsafe { bhc_force(r.cast_mut()) };
     unsafe { (object::field(r, 0) as i64, object::field(r, 1) as i64) }
 }
 
@@ -2090,6 +2092,40 @@ pub extern "C" fn bhc_rational_round(r: *mut u8, mode: i64) -> i64 {
         _ => n / d,
     };
     q as i64
+}
+
+/// `r ^ n` (`fractional` 0) or `r ^^ n` (1), which a negative exponent
+/// inverts.
+#[no_mangle]
+pub extern "C" fn bhc_rational_pow(r: *mut u8, n: i64, fractional: i64) -> *mut u8 {
+    let (num, den) = rational_parts(r);
+    if n < 0 && fractional == 0 {
+        let text = CString::new("Negative exponent").unwrap_or_default();
+        bhc_throw(bhc_make_some_exception(
+            EXC_TAG_ERROR_CALL,
+            text.into_raw().cast(),
+        ));
+        return rational_make_normalized(0, 1);
+    }
+    let (mut base, mut left) = ((num, den), n.unsigned_abs());
+    let mut power = (1i64, 1i64);
+    while left > 0 {
+        if left & 1 == 1 {
+            power = (power.0.wrapping_mul(base.0), power.1.wrapping_mul(base.1));
+        }
+        left >>= 1;
+        if left > 0 {
+            base = (base.0.wrapping_mul(base.0), base.1.wrapping_mul(base.1));
+        }
+    }
+    if n >= 0 {
+        return rational_make_normalized(power.0, power.1);
+    }
+    if power.0 == 0 {
+        throw_arith("Ratio has zero denominator");
+        return rational_make_normalized(0, 1);
+    }
+    rational_make_normalized(power.1, power.0)
 }
 
 /// Rational reciprocal: (a/b) -> (b/a)
@@ -8104,6 +8140,39 @@ pub unsafe extern "C" fn bhc_unbox(word: *const u8) -> i64 {
             }
             _ => word as i64,
         }
+    }
+}
+
+/// The value of a word that is a suspended computation, or a scalar's own
+/// bits, or any other object, when the code at hand cannot know which.
+///
+/// Generated code suspends an argument of type `f a` that calls back into the
+/// function being defined (`fmap g (go (n - 1))`): for a parser that is what
+/// makes the recursion finite. At `newtype K a b = K a` the same word is
+/// where an `Int` would be, and reading the thunk as one gave its address.
+///
+/// A word is taken for a thunk when it points into the heap at an object
+/// with a thunk's header. An `Int` equal to the address of a live thunk
+/// would be mistaken for it; built for boxed values the question does not
+/// arise (#94).
+///
+/// # Safety
+///
+/// `word` may be anything; if it is the address of a thunk, forcing it runs
+/// Haskell code.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_force_word(word: *mut u8) -> *mut u8 {
+    let address = word as usize;
+    if address & 7 != 0 || !crate::bump::in_chunk(address) {
+        return word;
+    }
+    // SAFETY: an aligned address within a chunk is readable.
+    match unsafe { object::tag(word) } {
+        BHC_TAG_THUNK | BHC_TAG_BLACKHOLE | BHC_TAG_INDIRECTION => {
+            // SAFETY: the header is a thunk's. Its value may be a thunk too.
+            unsafe { bhc_force_word(bhc_force(word)) }
+        }
+        _ => word,
     }
 }
 

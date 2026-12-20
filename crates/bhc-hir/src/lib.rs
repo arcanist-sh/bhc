@@ -910,6 +910,8 @@ pub struct RankNContext {
     pub constraints: Vec<bhc_types::Constraint>,
     /// The type under the constraints.
     pub ty: Ty,
+    /// The field's name, when it has one, and its selector.
+    pub field: Option<(Symbol, DefId)>,
 }
 
 /// An export specification.

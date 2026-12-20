@@ -265,6 +265,10 @@ pub struct TyCtxt {
     /// `infer::abstract_local_num_constraints`: each use emits them at its
     /// instantiated types, as the constraints were pending before.
     pub(crate) local_num_abstracted: rustc_hash::FxHashSet<DefId>,
+    /// The type variables of a local function that its body computes with as
+    /// fractional numbers, which its scheme does not say: each use asks for
+    /// `Fractional` there.
+    pub(crate) local_fractional_vars: FxHashMap<DefId, Vec<u32>>,
     /// The source names of the module's definitions, for messages about a
     /// `DefId` (an unbound variable printed as `DefId(1234)`, #146).
     pub(crate) def_names: FxHashMap<DefId, Symbol>,
@@ -461,6 +465,7 @@ impl TyCtxt {
             class_op_uses: Vec::new(),
             literal_pattern_tys: Vec::new(),
             local_num_abstracted: rustc_hash::FxHashSet::default(),
+            local_fractional_vars: FxHashMap::default(),
             def_names: FxHashMap::default(),
             fractional_operands: Vec::new(),
             exception_try_defs: rustc_hash::FxHashSet::default(),
@@ -1010,6 +1015,7 @@ impl TyCtxt {
 
         // Take constraints to avoid borrow conflicts
         let mut constraints = std::mem::take(&mut self.constraints);
+        self.add_numeric_instance_contexts(&mut constraints);
 
         // Sort constraints so more-specific numeric classes (Fractional, Floating)
         // are solved before less-specific ones (Num, Integral). This ensures that
@@ -1037,7 +1043,7 @@ impl TyCtxt {
             let args: Vec<Ty> = constraint
                 .args
                 .iter()
-                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply(t)))
+                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply_resolved(t)))
                 .collect();
 
             // Try to solve the constraint
@@ -1094,6 +1100,7 @@ impl TyCtxt {
 
         // Extract only the new constraints (leave earlier ones in place)
         let mut new_constraints: Vec<Constraint> = self.constraints.drain(start_idx..).collect();
+        self.add_numeric_instance_contexts(&mut new_constraints);
 
         // Sort so more-specific numeric classes (Fractional) are solved before
         // less-specific ones (Num), preventing premature defaulting to Int.
@@ -1118,7 +1125,7 @@ impl TyCtxt {
             let args: Vec<Ty> = constraint
                 .args
                 .iter()
-                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply(t)))
+                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply_resolved(t)))
                 .collect();
 
             // Try to solve the constraint
@@ -1259,6 +1266,60 @@ impl TyCtxt {
         }
 
         unsolved
+    }
+
+    /// Add what the instances that solve numeric `constraints` ask of type
+    /// variables in their turn: `W 1 / W 4` needs `Fractional (W a)`, and
+    /// through `instance Fractional a => Fractional (W a)` needs `Fractional
+    /// a`. Without it `a` had only the literals' `Num` and defaulted to
+    /// `Int`. Rigid variables are left out: what is known of them is given.
+    fn add_numeric_instance_contexts(&self, constraints: &mut Vec<Constraint>) {
+        let numeric = |class: Symbol| {
+            matches!(
+                class.as_str(),
+                "Num" | "Real" | "Integral" | "Fractional" | "Floating" | "RealFrac" | "RealFloat"
+            )
+        };
+        // An instance's context is smaller than its head; the bound is for
+        // `UndecidableInstances`.
+        const MAX_ADDED: usize = 1000;
+        let asked = constraints.len();
+        let mut next = 0;
+        while next < constraints.len() && constraints.len() < asked + MAX_ADDED {
+            let constraint = &constraints[next];
+            next += 1;
+            let [arg] = constraint.args.as_slice() else {
+                continue;
+            };
+            if !numeric(constraint.class) {
+                continue;
+            }
+            let arg = self.subst.apply_resolved(arg);
+            if !matches!(arg, Ty::App(..)) || arg.free_vars().is_empty() {
+                continue;
+            }
+            let (class, span) = (constraint.class, constraint.span);
+            let Some((instance, subst)) = self
+                .env
+                .resolve_instance_multi(class, std::slice::from_ref(&arg))
+            else {
+                continue;
+            };
+            let added: Vec<Constraint> = instance
+                .context
+                .iter()
+                .filter(|c| numeric(c.class) && c.args.len() == 1)
+                .map(|c| {
+                    let arg = self.subst.apply_resolved(&subst.apply(&c.args[0]));
+                    Constraint::new_multi(c.class, vec![arg], span)
+                })
+                .filter(|c| match &c.args[0] {
+                    Ty::Var(v) => !self.rigid_vars.contains(&v.id),
+                    other => !other.free_vars().is_empty(),
+                })
+                .collect();
+            constraints.extend(added);
+        }
     }
 
     /// Try to solve a constraint recursively, checking instance contexts.

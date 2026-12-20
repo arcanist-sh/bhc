@@ -330,6 +330,10 @@ pub struct CompiledModuleInfo {
     /// an importer that sees the name defined twice qualifies it by this
     /// module instead of leaving the bare name to the wrong definition.
     pub reexport_origins: FxHashMap<bhc_intern::Symbol, String>,
+    /// The higher-rank constrained arguments and fields of the exported
+    /// functions and constructors, its own and the re-exported ones; owners
+    /// and fields are by this module's DefIds, as in `exports`.
+    pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
 }
 
 /// Accumulates compilation artifacts across modules during multi-module compilation.
@@ -878,9 +882,13 @@ impl Compiler {
                     .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                     .collect(),
             );
+            let written_out = bhc_lower::qualified_synonyms::module_written_out(
+                &lower_ctx.qualified_synonyms,
+                &ast,
+            );
             let mut iface = bhc_interface::generate::generate_interface(
                 &module_name,
-                &ast,
+                written_out.as_ref().unwrap_or(&ast),
                 &typed,
                 &class_params,
                 &lower_ctx.interface_class_method_names(),
@@ -3124,6 +3132,21 @@ impl Compiler {
                 .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                 .collect(),
         );
+        let written_out =
+            bhc_lower::qualified_synonyms::module_written_out(&lower_ctx.qualified_synonyms, &ast);
+        let rank_n_contexts = {
+            let exported: FxHashSet<bhc_hir::DefId> = exports
+                .values
+                .values()
+                .copied()
+                .chain(exports.constructors.values().map(|c| c.def_id))
+                .collect();
+            hir.rank_n_contexts
+                .iter()
+                .filter(|rc| exported.contains(&rc.owner))
+                .cloned()
+                .collect()
+        };
         let compiled_info = CompiledModuleInfo {
             module_name: module_name.to_string(),
             symbols: compiled_symbols,
@@ -3134,7 +3157,7 @@ impl Compiler {
             con_existentials: hir_con_existentials(&hir),
             interface: Some(Box::new(bhc_interface::generate::generate_interface(
                 module_name,
-                &ast,
+                written_out.as_ref().unwrap_or(&ast),
                 &typed,
                 &lower_ctx
                     .all_class_param_counts()
@@ -3145,6 +3168,7 @@ impl Compiler {
             ))),
             reexport_core_names,
             reexport_origins,
+            rank_n_contexts,
         };
 
         Ok((object_path, compiled_info))
@@ -3606,18 +3630,51 @@ impl Compiler {
                 let Some(compiled) = reg.modules.get(export.name.as_str()) else {
                     continue;
                 };
+                // X's DefIds belong to X's own compilation. Where this module
+                // has the same item in scope, its own DefId is the one that
+                // finds the item's type and origin in `lower_ctx`: X's would
+                // find nothing, or an unrelated definition of that number.
+                let own_value = |name: Symbol, theirs: bhc_hir::DefId| {
+                    let origin = compiled
+                        .reexport_origins
+                        .get(&name)
+                        .map_or(export.name.as_str(), String::as_str);
+                    lower_ctx
+                        .lookup_value(name)
+                        .filter(|id| {
+                            lower_ctx
+                                .imported_value_origins
+                                .get(id)
+                                .is_some_and(|o| o == origin)
+                        })
+                        .unwrap_or(theirs)
+                };
                 for (&name, &def_id) in &compiled.exports.values {
-                    exports.values.entry(name).or_insert(def_id);
+                    exports
+                        .values
+                        .entry(name)
+                        .or_insert_with(|| own_value(name, def_id));
                 }
                 for (&name, &def_id) in &compiled.exports.types {
                     exports.types.entry(name).or_insert(def_id);
                 }
-                for (name, con_info) in &compiled.exports.constructors {
-                    exports
+                for (&name, con_info) in &compiled.exports.constructors {
+                    let def_id = exports
                         .constructors
-                        .entry(*name)
-                        .or_insert_with(|| con_info.clone());
-                    exports.values.entry(*name).or_insert(con_info.def_id);
+                        .entry(name)
+                        .or_insert_with(|| {
+                            let mut info = con_info.clone();
+                            if let Some(own) = lower_ctx.lookup_constructor(name).filter(|id| {
+                                lower_ctx.defs.get(id).is_some_and(|d| {
+                                    d.type_con_name == Some(con_info.type_con_name)
+                                })
+                            }) {
+                                info.def_id = own;
+                            }
+                            info
+                        })
+                        .def_id;
+                    exports.values.entry(name).or_insert(def_id);
                 }
             }
         }
@@ -4080,6 +4137,7 @@ impl Compiler {
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
+                    rank_n_contexts: Vec::new(),
                 }),
             });
         }
@@ -4095,6 +4153,7 @@ impl Compiler {
             interface: None,
             reexport_core_names: FxHashMap::default(),
             reexport_origins: FxHashMap::default(),
+            rank_n_contexts: Vec::new(),
         })
     }
 
@@ -4417,6 +4476,27 @@ impl Compiler {
             }
             remapped_exports.constructors = new_constructors;
 
+            if !info.rank_n_contexts.is_empty() {
+                let mut renamed: FxHashMap<bhc_hir::DefId, bhc_hir::DefId> = info
+                    .exports
+                    .values
+                    .iter()
+                    .filter_map(|(n, old)| Some((*old, *remapped_exports.values.get(n)?)))
+                    .collect();
+                // After the values: a constructor is exported as a value too,
+                // and its calls use the constructor's own DefId.
+                renamed.extend(info.exports.constructors.iter().filter_map(|(n, old)| {
+                    Some((old.def_id, remapped_exports.constructors.get(n)?.def_id))
+                }));
+                ctx.rank_n_contexts
+                    .extend(info.rank_n_contexts.iter().filter_map(|rc| {
+                        Some(bhc_hir::RankNContext {
+                            owner: *renamed.get(&rc.owner)?,
+                            field: rc.field.and_then(|(n, id)| Some((n, *renamed.get(&id)?))),
+                            ..rc.clone()
+                        })
+                    }));
+            }
             cache.insert(sym, remapped_exports);
         }
 
@@ -4496,6 +4576,17 @@ impl Compiler {
                 .collect::<Vec<_>>()
                 .join(".");
             if let Some(info) = registry.modules.get(&name) {
+                // A synonym with a context, from the module that defines it:
+                // `name` may only re-export it.
+                for exported_type in registry
+                    .modules
+                    .values()
+                    .filter_map(|m| m.interface.as_deref())
+                    .flat_map(|iface| &iface.types)
+                    .filter(|t| info.exports.types.contains_key(&Symbol::intern(&t.name)))
+                {
+                    register_qualified_synonym(&mut ctx, exported_type);
+                }
                 ctx.interface_type_aliases
                     .extend(info.type_aliases.iter().cloned());
                 for (alias, _, _) in &info.type_aliases {
@@ -5421,6 +5512,7 @@ impl Compiler {
                             })
                             .collect();
                         let body_ty = converter.convert_type(body);
+                        register_qualified_synonym(ctx, exported_type);
                         ctx.interface_type_aliases
                             .push((type_name, param_vars, body_ty));
                         ctx.note_alias_module(type_name, Symbol::intern(module_name));
@@ -5493,8 +5585,9 @@ impl Compiler {
                                 // An `Integer` field likewise: a fresh variable
                                 // left `print (toModifiedJulianDay d)` unable to
                                 // tell the bignum from a machine int.
-                                if !ty_has_vars(&ty)
-                                    && (ty_mentions_text(&ty) || ty_is_integer(&ty))
+                                if ty_has_forall(&ty)
+                                    || (!ty_has_vars(&ty)
+                                        && (ty_mentions_text(&ty) || ty_is_integer(&ty)))
                                 {
                                     let record = bhc_types::Ty::Con(bhc_types::TyCon::new(
                                         type_name,
@@ -5545,7 +5638,9 @@ impl Compiler {
                                 field_tys.push(converted);
                                 continue;
                             }
-                            if ty_mentions_any(&converted, &con_param_vars) {
+                            if ty_mentions_any(&converted, &con_param_vars)
+                                || ty_has_forall(&converted)
+                            {
                                 accessor_schemes[i] = Some(bhc_types::Scheme::poly(
                                     con_param_vars.clone(),
                                     converted.clone(),
@@ -5876,6 +5971,7 @@ impl Compiler {
             ctx.register_pattern_synonym(name, args, Self::interface_pat_to_ast(&ps.pattern));
         }
 
+        register_higher_rank_arguments(ctx, iface, &exports);
         exports
     }
 
@@ -6820,6 +6916,7 @@ impl Compiler {
                         interface: None,
                         reexport_core_names: FxHashMap::default(),
                         reexport_origins: FxHashMap::default(),
+                        rank_n_contexts: Vec::new(),
                     },
                 );
             }
@@ -6883,9 +6980,13 @@ impl Compiler {
                                 .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                                 .collect(),
                         );
+                        let written_out = bhc_lower::qualified_synonyms::module_written_out(
+                            &lower_ctx.qualified_synonyms,
+                            &ast,
+                        );
                         let mut iface = bhc_interface::generate::generate_interface(
                             mod_name,
-                            &ast,
+                            written_out.as_ref().unwrap_or(&ast),
                             &typed,
                             &class_params,
                             &lower_ctx.interface_class_method_names(),
@@ -7035,6 +7136,7 @@ impl Compiler {
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
+                    rank_n_contexts: Vec::new(),
                 },
             );
 
@@ -7994,6 +8096,7 @@ impl Compiler {
                                     interface: None,
                                     reexport_core_names: FxHashMap::default(),
                                     reexport_origins: FxHashMap::default(),
+                                    rank_n_contexts: Vec::new(),
                                 },
                             );
                         }
@@ -8816,7 +8919,7 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
         bhc_hir::ConFields::Named(fields) if fields.len() == 1 => fields[0].ty.clone(),
         _ => return None,
     };
-    if nt.params.is_empty() || !ty_mentions_any(&field, &nt.params) {
+    if nt.params.is_empty() || !(ty_mentions_any(&field, &nt.params) || ty_has_forall(&field)) {
         return None;
     }
     let kind = nt.params.iter().fold(bhc_types::Kind::Star, |k, _| {
@@ -8896,6 +8999,134 @@ fn parameterless_con_scheme(
         .rev()
         .fold(head, |acc, f| bhc_types::Ty::fun(f, acc));
     Some(bhc_types::Scheme::poly(quantified, ty))
+}
+
+/// An interface type as the source type it was written as.
+fn interface_type_to_ast(ty: &bhc_interface::Type) -> bhc_ast::Type {
+    use bhc_ast::Type as A;
+    use bhc_interface::Type as I;
+    let span = bhc_span::Span::default();
+    let ident = |n: &str| bhc_intern::Ident::new(Symbol::intern(n));
+    let var = |n: &str| bhc_ast::TyVar {
+        name: ident(n),
+        span,
+    };
+    let on = |t: &I| Box::new(interface_type_to_ast(t));
+    match ty {
+        I::Var(n) => A::Var(var(n), span),
+        I::Con(n) => A::Con(ident(n), span),
+        I::App(f, x) => A::App(on(f), on(x), span),
+        I::Fun(a, b) => A::Fun(on(a), on(b), span),
+        I::Tuple(ts) => A::Tuple(ts.iter().map(interface_type_to_ast).collect(), span),
+        I::List(t) => A::List(on(t), span),
+        I::Nat(n) => A::NatLit(*n, span),
+        I::Forall(vars, context, body) => {
+            let mut inner = on(body);
+            if !context.is_empty() {
+                let context = context
+                    .iter()
+                    .map(|c| bhc_ast::Constraint {
+                        class: ident(&c.class),
+                        args: c.args.iter().map(interface_type_to_ast).collect(),
+                        span,
+                    })
+                    .collect();
+                inner = Box::new(A::Constrained(context, inner, span));
+            }
+            A::Forall(vars.iter().map(|v| var(v)).collect(), inner, span)
+        }
+    }
+}
+
+/// Bring an imported synonym with a context (`type Lens s a = forall f.
+/// Functor f => …`) into scope for `bhc_lower::qualified_synonyms`.
+fn register_qualified_synonym(ctx: &mut LowerContext, exported_type: &bhc_interface::ExportedType) {
+    let Some(bhc_interface::TypeDefinition::TypeSynonym(body)) = &exported_type.definition else {
+        return;
+    };
+    let body = interface_type_to_ast(body);
+    if bhc_lower::qualified_synonyms::has_context(&body) {
+        ctx.qualified_synonyms.insert(
+            Symbol::intern(&exported_type.name),
+            bhc_lower::qualified_synonyms::QualifiedSynonym {
+                params: exported_type
+                    .params
+                    .iter()
+                    .map(|p| Symbol::intern(p))
+                    .collect(),
+                body,
+            },
+        );
+    }
+}
+
+/// Record the higher-rank constrained parameters and fields an imported
+/// module exports (`over :: (forall f. Functor f => …) -> …`): calls here
+/// abstract those arguments over their dictionaries, as the module itself
+/// does (`bhc_hir::RankNContext`).
+fn register_higher_rank_arguments(
+    ctx: &mut LowerContext,
+    iface: &bhc_interface::ModuleInterface,
+    exports: &ModuleExports,
+) {
+    let mut converter = bhc_interface::convert::TypeConverter::new(95000);
+    let mut record = |owner, arg, ty: &bhc_interface::Type, field| {
+        converter.reset_vars();
+        if let Some((vars, constraints, ty)) = converter.qualified_argument(ty) {
+            ctx.rank_n_contexts.push(bhc_hir::RankNContext {
+                owner,
+                arg,
+                vars,
+                constraints,
+                ty,
+                field,
+            });
+        }
+    };
+    for value in &iface.values {
+        let Some(&owner) = exports.values.get(&Symbol::intern(&value.name)) else {
+            continue;
+        };
+        let mut ty = &value.signature.ty;
+        let mut arg = 0;
+        while let bhc_interface::Type::Fun(from, to) = ty {
+            record(owner, arg, from, None);
+            arg += 1;
+            ty = to;
+        }
+    }
+    for exported_type in &iface.types {
+        let constructors = match &exported_type.definition {
+            Some(bhc_interface::TypeDefinition::Data(cons)) => cons.as_slice(),
+            Some(bhc_interface::TypeDefinition::Newtype(con)) => std::slice::from_ref(con),
+            _ => continue,
+        };
+        for con in constructors {
+            let Some(info) = exports.constructors.get(&Symbol::intern(&con.name)) else {
+                continue;
+            };
+            for (i, ty) in con.fields.iter().enumerate() {
+                let field = con.field_names.as_ref().and_then(|names| {
+                    let name = Symbol::intern(names.get(i)?);
+                    Some((name, *exports.values.get(&name)?))
+                });
+                record(info.def_id, i, ty, field);
+            }
+        }
+    }
+}
+
+/// Whether a `forall` occurs in `ty`: a polymorphic field's type is kept as
+/// it is declared, so that each use of the field has its own type.
+fn ty_has_forall(ty: &bhc_types::Ty) -> bool {
+    use bhc_types::Ty;
+    match ty {
+        Ty::Forall(..) => true,
+        Ty::App(a, b) | Ty::Fun(a, b) => ty_has_forall(a) || ty_has_forall(b),
+        Ty::List(t) => ty_has_forall(t),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_forall),
+        _ => false,
+    }
 }
 
 /// Record an imported class's default-signature constraints (BHC-BRIEF-0010)
@@ -8978,7 +9209,6 @@ fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc
         || con.gadt_return_ty.is_some()
         || !con.existential_vars.is_empty()
         || !con.existential_context.is_empty()
-        || data.params.is_empty()
     {
         return None;
     }
@@ -8986,7 +9216,10 @@ fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc
         bhc_hir::ConFields::Positional(tys) => tys.clone(),
         bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
     };
-    if !fields.iter().any(|f| ty_mentions_any(f, &data.params)) {
+    if !fields
+        .iter()
+        .any(|f| ty_mentions_any(f, &data.params) || ty_has_forall(f))
+    {
         return None;
     }
     let kind = data.params.iter().fold(bhc_types::Kind::Star, |k, p| {
@@ -9076,7 +9309,7 @@ fn ty_mentions_text(ty: &bhc_types::Ty) -> bool {
 /// matching `Plain xs` had no type, so pandoc-types' `walkBlockM` could not
 /// tell its seven `Walkable` dictionaries apart and took the last.
 fn pinnable_field(ty: &bhc_types::Ty) -> bool {
-    !ty_has_vars(ty)
+    !ty_has_vars(ty) || ty_has_forall(ty)
 }
 
 /// Expand a parameterless interface type synonym (`Attr`), once.

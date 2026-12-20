@@ -589,6 +589,11 @@ pub fn generate_interface(
                 bhc_ast::Import::Pattern(_, _) => false,
             };
             let mut candidates: Vec<String> = Vec::new();
+            // A name can be exported under its qualifier (`module M
+            // (C.choice) where import qualified N as C`). The export keeps
+            // only the bare name, so the qualified imports are candidates
+            // too, after those that bring it into scope unqualified.
+            let mut qualified: Vec<String> = Vec::new();
             for import in &ast.imports {
                 match &import.spec {
                     Some(bhc_ast::ImportSpec::Only(items)) => {
@@ -596,18 +601,12 @@ pub fn generate_interface(
                             return module_of(import);
                         }
                     }
-                    Some(bhc_ast::ImportSpec::Hiding(items)) => {
-                        if !import.qualified && !items.iter().any(item_matches) {
-                            candidates.push(module_of(import));
-                        }
-                    }
-                    None => {
-                        if !import.qualified {
-                            candidates.push(module_of(import));
-                        }
-                    }
+                    Some(bhc_ast::ImportSpec::Hiding(items)) if items.iter().any(item_matches) => {}
+                    _ if import.qualified => qualified.push(module_of(import)),
+                    _ => candidates.push(module_of(import)),
                 }
             }
+            candidates.append(&mut qualified);
             candidates.join(";")
         };
 

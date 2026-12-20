@@ -1,0 +1,20 @@
+(Right 3,Left "odd 5")
+(Right (-3),Left "odd 3")
+(Just 3,[1,2,1,0])
+3
+2
+1
+1
+2
+3
+(6,6)
+1
+2
+([1,2],["1","2"])
+(Just (),Just (),Left 'e',[(),()])
+(Nothing,Left "e",[(),()])
+'a'
+'b'
+Just ()
+1
+3

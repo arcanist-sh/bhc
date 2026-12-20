@@ -1,12 +1,12 @@
 -- |
 -- Module      : Control.Monad.Lift
--- Description : Functions of Control.Monad, Control.Applicative and Data.Functor
+-- Description : Functions of Control.Monad, Control.Applicative, Data.Functor and Data.Foldable
 -- License     : BSD-3-Clause
 --
--- The lifting functions of several arguments, 'mfilter' and the functor
--- operators, as base defines them.
--- An @import Control.Monad@ or @import Control.Applicative@ brings these in
--- (the rest of those modules is builtin).
+-- The lifting functions of several arguments, 'mfilter', 'mapAndUnzipM', the
+-- monadic folds and the functor operators, as base defines them.
+-- An import of one of the modules they belong to brings these in (the rest of
+-- those modules is builtin).
 module Control.Monad.Lift
   ( liftM2
   , liftM3
@@ -14,6 +14,9 @@ module Control.Monad.Lift
   , liftM5
   , liftA3
   , mfilter
+  , mapAndUnzipM
+  , foldrM
+  , foldlM
   , (<&>)
   , ($>)
   , (<$!>)
@@ -71,6 +74,22 @@ mfilter :: MonadPlus m => (a -> Bool) -> m a -> m a
 mfilter p ma = do
   a <- ma
   if p a then return a else mzero
+
+-- | Run the action for each element, and unzip the results.
+mapAndUnzipM :: Monad m => (a -> m (b, c)) -> [a] -> m ([b], [c])
+mapAndUnzipM f xs = unzip <$> traverse f xs
+
+-- | A monadic fold from the right.
+foldrM :: (Foldable t, Monad m) => (a -> b -> m b) -> b -> t a -> m b
+foldrM f z0 xs = foldl c return xs z0
+  where
+    c k x z = f x z >>= k
+
+-- | A monadic fold from the left.
+foldlM :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m b
+foldlM f z0 xs = foldr c return xs z0
+  where
+    c x k z = f z x >>= k
 
 -- | 'fmap' with its arguments flipped.
 (<&>) :: Functor f => f a -> (a -> b) -> f b

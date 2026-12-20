@@ -22,7 +22,8 @@ All notable changes to BHC are recorded here. The format follows
   `System.Posix.Types`, `Data.Array.Base` and `GHC.Arr`; `create`,
   `createAndTrim`, `mallocByteString` and `unsafeCreate` from
   `Data.ByteString.Internal`; `getNumCapabilities` and relatives from
-  `Control.Concurrent`; `<&>`, `$>`, `<$!>` and `<**>` (closure IO model).
+  `Control.Concurrent`; `<&>`, `$>`, `<$!>` and `<**>`; `mapAndUnzipM`,
+  `foldrM` and `foldlM` (closure IO model).
 
 ### Changed
 
@@ -31,6 +32,29 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `foldM`, `foldM_`, `filterM` and `ap` in a function over any monad
+  (`Monad m =>`) returned garbage or crashed at every monad but `IO`; so did
+  `void` under `Functor f =>`, and a point-free `filterM p`.
+- `foldM` and `foldM_` over a `Map`, a `Set` or a `Maybe` crashed.
+- Functions over any functor or monad work at `Either` and at functions, and
+  over any functor at pairs: there was no dictionary to pass, and the results
+  were garbage.
+- `<*>`, `<*`, `*>`, `>>=`, `=<<`, `<$`, `join` and `void` passed as values at
+  `Maybe`, lists or `Either` (`zipWith (<*>) fs xs`) ran `IO`'s version.
+- `pure = MaybeT . return . Just`, and `fmap = liftM` or `liftA` in an
+  instance, as hand-written transformers have them, crashed.
+- All operator sections, tuple sections and `\case` functions of a module
+  shared one argument type, so `(Just 'q' <*)` could be compiled for an `Int`
+  argument because of a `(+ 1)` elsewhere.
+- `flip`, `uncurry`, `foldl`, `on`, `zipWith` and others used as values with a
+  composed function (`map (flip (f . g))`) gave wrong results or crashed.
+- `<|>`, `empty`, `many`, `some` and `optional` work under `MonadPlus m =>`,
+  and `optional`, `some` and `many` at `Maybe` and lists.
+- `when` and `unless` at `Maybe`, `Either` and lists, and `sequenceA_` at any
+  applicative; results of `*>`, `<*`, `foldM_` and `optional` print correctly
+  when the name comes from an import.
+- `module M (C.choice) where import qualified N as C`: modules compiled
+  separately against `M` could not find the function.
 - A qualified `Data.List` name (`L.\\`, `L.insert`, `L.union`) is the list
   function even when a container's function of that name is imported bare.
 - `Data.Map.difference`, `\\`, `intersection` and `intersectionWith` accept

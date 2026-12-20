@@ -1064,8 +1064,17 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "Control.Monad",
         "Control.Monad.Lift",
-        &["liftM2", "liftM3", "liftM4", "liftM5", "mfilter", "<$!>"],
+        &[
+            "liftM2",
+            "liftM3",
+            "liftM4",
+            "liftM5",
+            "mfilter",
+            "mapAndUnzipM",
+            "<$!>",
+        ],
     ),
+    ("Data.Foldable", "Control.Monad.Lift", &["foldrM", "foldlM"]),
     (
         "Control.Applicative",
         "Control.Monad.Lift",

@@ -60539,6 +60539,24 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         let ptr_type = self.type_mapper().ptr_type();
 
+        // As in `lower_builtin`: a function argument the code below jumps to
+        // with several arguments at once has to take that many. `flip <$> Just
+        // ((,) . id)` reaches here with a composition, which takes one.
+        let mut adapted = args.to_vec();
+        for &(index, arity) in Self::builtin_function_args(name) {
+            if let Some(BasicValueEnum::PointerValue(function)) = adapted.get(index).copied() {
+                // `flip` calls its function whatever the other arguments are,
+                // so a suspended one can be evaluated to see its arity.
+                let function = if name == "flip" {
+                    self.build_force(function.into())?.into_pointer_value()
+                } else {
+                    function
+                };
+                adapted[index] = self.closure_of_arity(function, arity)?.into();
+            }
+        }
+        let args = adapted.as_slice();
+
         // Closure IO model: an IO builtin reached as a value (a dictionary
         // slot, a partial application) yields an action, not its effect.
         if crate::io_closure_mode() && !std::mem::take(&mut self.io_run_next) {

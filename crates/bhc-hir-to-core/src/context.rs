@@ -1843,13 +1843,16 @@ impl LowerContext {
         // === Register MonadPlus class ===
         // Methods: mplus, mzero (dispatched like `empty` above; parsec's
         // `choice ps = foldr (<|>) mzero ps` needs the bare `mzero` resolved
-        // to `$instance_mzero_ParsecT`). Superclass: Monad.
+        // to `$instance_mzero_ParsecT`). Superclasses: Monad and Alternative,
+        // whose `<|>`, `empty`, `many` and `optional` a `MonadPlus m =>`
+        // function uses without naming it (parser-combinators'
+        // `Control.Monad.Combinators`).
         let monad_plus_class = ClassInfo {
             name: Symbol::intern("MonadPlus"),
             param_count: 1,
             methods: vec![Symbol::intern("mplus"), Symbol::intern("mzero")],
             method_types: FxHashMap::default(),
-            superclasses: vec![Symbol::intern("Monad")],
+            superclasses: vec![Symbol::intern("Monad"), Symbol::intern("Alternative")],
             superclass_params: vec![],
             superclass_args: Vec::new(),
             defaults: FxHashMap::default(),

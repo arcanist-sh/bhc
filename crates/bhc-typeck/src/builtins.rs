@@ -1196,18 +1196,18 @@ impl Builtins {
                 )
             }),
             ("foldM_", {
-                // foldM_ :: (b -> a -> IO b) -> b -> [a] -> IO ()
-                let io_b = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(b.clone())),
-                );
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                // foldM_ :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()
+                let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, star_to_star.clone());
+                let t = TyVar::new(BUILTIN_TYVAR_TRAV, star_to_star);
+                let m_b = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(b.clone())));
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
+                    vec![t, m, a.clone(), b.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(Ty::Var(a.clone()), io_b)),
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(list_a, io_unit)),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(Ty::Var(a.clone()), m_b)),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(t_a, m_unit)),
                     ),
                 )
             }),
@@ -3365,11 +3365,13 @@ impl Builtins {
                     Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
                 let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
-                // `f b`, not `f (Maybe a)`: Text.Parsec's `optional` (`f ()`)
-                // shares the name.
+                let maybe_a = Ty::App(
+                    Box::new(Ty::Con(self.maybe_con.clone())),
+                    Box::new(Ty::Var(a.clone())),
+                );
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone()],
-                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(maybe_a)),
                 )
             }),
             ("some", {
@@ -7306,42 +7308,38 @@ impl Builtins {
                 Box::new(Ty::Var(fold_m.clone())),
                 Box::new(Ty::Var(b.clone())),
             );
-            let io_b = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(b.clone())),
-            );
             let list_a2 = Ty::List(Box::new(Ty::Var(a.clone())));
             env.register_value(
                 DefId::new(11001),
                 Symbol::intern("foldM"),
                 Scheme::poly(
-                    vec![fold_t, fold_m, a.clone(), b.clone()],
+                    vec![fold_t.clone(), fold_m.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(b.clone()),
                             Ty::fun(Ty::Var(a.clone()), fold_m_b.clone()),
                         ),
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(fold_t_a, fold_m_b)),
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            Ty::fun(fold_t_a.clone(), fold_m_b.clone()),
+                        ),
                     ),
                 ),
             );
 
-            // foldM_ :: (b -> a -> IO b) -> b -> [a] -> IO ()
-            let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+            // foldM_ :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()
+            let fold_m_unit = Ty::App(Box::new(Ty::Var(fold_m.clone())), Box::new(Ty::unit()));
             env.register_value(
                 DefId::new(11002),
                 Symbol::intern("foldM_"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
+                    vec![fold_t.clone(), fold_m.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(b.clone()),
-                            Ty::fun(Ty::Var(a.clone()), io_b.clone()),
+                            Ty::fun(Ty::Var(a.clone()), fold_m_b.clone()),
                         ),
-                        Ty::fun(
-                            Ty::Var(b.clone()),
-                            Ty::fun(list_a2.clone(), io_unit.clone()),
-                        ),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(fold_t_a.clone(), fold_m_unit)),
                     ),
                 ),
             );
@@ -8160,7 +8158,6 @@ impl Builtins {
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
-            let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
             let d = TyVar::new_star(BUILTIN_TYVAR_B + 2);
             // The applicative/traversal functor is polymorphic, not IO:
             // `traverse :: Applicative f => (a -> f b) -> t a -> f (t b)`.
@@ -8258,11 +8255,15 @@ impl Builtins {
                     ),
                 ),
             );
-            // sequenceA_ :: Applicative f => c -> f ()
+            // sequenceA_ :: (Foldable t, Applicative f) => t (f a) -> f ()
+            let f_a = Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
             env.register_value(
                 DefId::new(12005),
                 Symbol::intern("sequenceA_"),
-                Scheme::poly(vec![f.clone(), c.clone()], Ty::fun(Ty::Var(c), io_unit)),
+                Scheme::poly(
+                    vec![f, t.clone(), a],
+                    Ty::fun(Ty::App(Box::new(Ty::Var(t)), Box::new(f_a)), io_unit),
+                ),
             );
         }
 

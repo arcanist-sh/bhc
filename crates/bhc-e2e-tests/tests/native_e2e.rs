@@ -5582,3 +5582,129 @@ fn test_tier3_set_and_list_operators_native() {
 fn test_tier3_map_difference_value_types_native() {
     run_native_test("tier3_io/map_difference_value_types", Profile::Default);
 }
+
+/// `<|>`, `many` and `optional` under `MonadPlus m =>`, and `optional` at `Maybe` and lists.
+#[test]
+fn test_tier3_alternative_under_monad_plus_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/alternative_under_monad_plus", Profile::Default);
+}
+
+/// `flip`, `uncurry`, `foldl` and others as values, given a composed function.
+#[test]
+fn test_tier3_builtins_with_composed_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/builtins_with_composed_functions",
+        Profile::Default,
+    );
+}
+
+/// A permutation parser over existential branches, as parser-combinators writes it.
+#[test]
+fn test_tier3_existential_permutation_parser_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/existential_permutation_parser", Profile::Default);
+}
+
+/// The functions of `Control.Monad` at a hand-written parser.
+#[test]
+fn test_tier3_monad_functions_at_a_parser_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_functions_at_a_parser", Profile::Default);
+}
+
+/// Monad transformers with `pure = T . return . Just` and `fmap = liftM`.
+#[test]
+fn test_tier3_hand_written_transformers_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/hand_written_transformers", Profile::Default);
+}
+
+/// `<*>`, `<*`, `>>=`, `void` … passed as values at `Maybe`, lists, `Either` and pairs.
+#[test]
+fn test_tier3_functor_operations_as_values_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/functor_operations_as_values", Profile::Default);
+}
+
+/// Functions over any functor or monad, at `Either`, functions and pairs.
+#[test]
+fn test_tier3_either_function_pair_dictionaries_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/either_function_pair_dictionaries",
+        Profile::Default,
+    );
+}
+
+/// Operator sections, tuple sections and `\case` at different types in one module.
+#[test]
+fn test_tier3_section_argument_types_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/section_argument_types", Profile::Default);
+}
+
+/// Every traversal of `Control.Monad` and `Data.Foldable` in a `Monad m =>` function.
+#[test]
+fn test_tier3_traversals_over_any_monad_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversals_over_any_monad", Profile::Default);
+}
+
+/// `foldrM`, `foldlM`, `foldM_`, `mapAndUnzipM`, `when` and `sequenceA_` at several monads.
+#[test]
+fn test_tier3_monadic_folds_over_containers_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monadic_folds_over_containers", Profile::Default);
+}
+
+/// `foldM` over a `Map`, a `Set` and a `Maybe`.
+#[test]
+fn test_tier3_fold_m_over_map_and_set_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/fold_m_over_map_and_set", Profile::Default);
+}
+
+/// `void`, `join`, `ap` and `liftM` as values over any functor or monad.
+#[test]
+fn test_tier3_join_and_void_as_values_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/join_and_void_as_values", Profile::Default);
+}

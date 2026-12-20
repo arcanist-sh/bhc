@@ -9763,10 +9763,8 @@ impl TyCtxt {
                 // Unqualified `optional`: the builtin (DefKind::Value)
                 // otherwise keeps whatever scheme `register_primitive_ops`
                 // assigns its DefId (builtin-list drift once made it `[Char]
-                // -> Bool`). Control.Applicative's is `f a -> f (Maybe a)` but
-                // Text.Parsec's, which reaches here under the same name, is
-                // `f a -> f ()` (pandoc's readers): `f a -> f b` serves both
-                // and keeps the parser type on the result.
+                // -> Bool`). This is Control.Applicative's;
+                // parsec's `f a -> f ()` is compiled from its own source.
                 "optional" => {
                     let f = TyVar::new(
                         0xFFFF_0A10,
@@ -9774,8 +9772,14 @@ impl TyCtxt {
                     );
                     let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                     Scheme::poly(
-                        vec![f.clone(), a.clone(), b.clone()],
-                        Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                        vec![f.clone(), a.clone()],
+                        Ty::fun(
+                            f_of(Ty::Var(a.clone())),
+                            f_of(Ty::App(
+                                Box::new(Ty::Con(self.builtins.maybe_con.clone())),
+                                Box::new(Ty::Var(a.clone())),
+                            )),
+                        ),
                     )
                 }
                 "Text.Parsec.Combinator.choice" => {
@@ -10402,6 +10406,9 @@ impl TyCtxt {
                         | "many"
                         | "some"
                         | "optional"
+                        // Likewise `print (runP (item *> item) s)`.
+                        | "*>"
+                        | "<*"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"
@@ -10430,6 +10437,8 @@ impl TyCtxt {
                         // was unknown and `print (foldM f z xs)` at `Maybe`
                         // printed an address.
                         | "foldM"
+                        | "foldM_"
+                        | "sequenceA_"
                         // `import Control.Monad`'s re-exports, any monad:
                         // typed fresh, `print (replicateM_ 2 [1, 2])` ran as
                         // IO and printed nothing.

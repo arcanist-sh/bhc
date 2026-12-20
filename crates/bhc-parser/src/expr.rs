@@ -773,8 +773,8 @@ impl<'src> Parser<'src> {
 
             // (`op` x) desugars to (\y -> y `op` x)
             let y = Ident::from_str("$section_arg");
-            let y_pat = Pat::Var(y, Span::DUMMY);
-            let y_expr = Expr::Var(y, Span::DUMMY);
+            let y_pat = Pat::Var(y, implicit_arg_span(span, 0));
+            let y_expr = Expr::Var(y, implicit_arg_span(span, 0));
             let body = Expr::Infix(
                 Box::new(y_expr),
                 func,
@@ -804,11 +804,11 @@ impl<'src> Parser<'src> {
                 let body = Expr::Infix(
                     Box::new(operand),
                     op,
-                    Box::new(Expr::Var(y, Span::DUMMY)),
+                    Box::new(Expr::Var(y, implicit_arg_span(span, 0))),
                     section_body_span(span),
                 );
                 return Ok(Expr::Lam(
-                    vec![Pat::Var(y, Span::DUMMY)],
+                    vec![Pat::Var(y, implicit_arg_span(span, 0))],
                     Box::new(body),
                     span,
                 ));
@@ -855,8 +855,8 @@ impl<'src> Parser<'src> {
                 // Left section: `(x +)` desugars to `(\y -> x + y)`
                 let span = start.to(self.tokens[self.pos - 1].span);
                 let y = Ident::from_str("$section_arg");
-                let y_pat = Pat::Var(y, Span::DUMMY);
-                let y_expr = Expr::Var(y, Span::DUMMY);
+                let y_pat = Pat::Var(y, implicit_arg_span(span, 0));
+                let y_expr = Expr::Var(y, implicit_arg_span(span, 0));
                 let body = Expr::Infix(
                     Box::new(first),
                     op,
@@ -936,8 +936,8 @@ impl<'src> Parser<'src> {
             if self.eat(&TokenKind::RParen) {
                 let span = start.to(self.tokens[self.pos - 1].span);
                 let y = Ident::from_str("$section_arg");
-                let y_pat = Pat::Var(y, Span::DUMMY);
-                let y_expr = Expr::Var(y, Span::DUMMY);
+                let y_pat = Pat::Var(y, implicit_arg_span(span, 0));
+                let y_expr = Expr::Var(y, implicit_arg_span(span, 0));
                 let body = Expr::Infix(
                     Box::new(first),
                     func,
@@ -1083,8 +1083,9 @@ impl<'src> Parser<'src> {
                 None => {
                     let name = Ident::from_str(&format!("$tsec_{}", hole_idx));
                     hole_idx += 1;
-                    params.push(Pat::Var(name, Span::DUMMY));
-                    tuple_exprs.push(Expr::Var(name, Span::DUMMY));
+                    let at = implicit_arg_span(span, params.len() as u32);
+                    params.push(Pat::Var(name, at));
+                    tuple_exprs.push(Expr::Var(name, at));
                 }
             }
         }
@@ -1387,8 +1388,8 @@ impl<'src> Parser<'src> {
 
             // Lambda-case desugars to \x -> case x of { ... }
             let x = Ident::from_str("$lambdacase_arg");
-            let x_pat = Pat::Var(x, Span::DUMMY);
-            let x_expr = Expr::Var(x, Span::DUMMY);
+            let x_pat = Pat::Var(x, implicit_arg_span(span, 0));
+            let x_expr = Expr::Var(x, implicit_arg_span(span, 0));
             let case_expr = Expr::Case(Box::new(x_expr), alts, span);
             return Ok(Expr::Lam(vec![x_pat], Box::new(case_expr), span));
         }
@@ -1974,8 +1975,8 @@ impl<'src> Parser<'src> {
 
         // Desugar (+ x) to (\y -> y + x)
         let y = Ident::from_str("$section_arg");
-        let y_pat = Pat::Var(y, Span::DUMMY);
-        let y_expr = Expr::Var(y, Span::DUMMY);
+        let y_pat = Pat::Var(y, implicit_arg_span(span, 0));
+        let y_expr = Expr::Var(y, implicit_arg_span(span, 0));
         let body = Expr::Infix(Box::new(y_expr), op, Box::new(arg), section_body_span(span));
         Ok(Expr::Lam(vec![y_pat], Box::new(body), span))
     }
@@ -2001,6 +2002,16 @@ fn section_body_span(span: Span) -> Span {
     } else {
         span
     }
+}
+
+/// The span of the `index`th argument of a desugared section, tuple section or
+/// `\case`: the start of the whole, `span`, and one character more for each
+/// argument. No expression has it (one starting there is at least as long as
+/// the whole). Types are recorded by span, so with a dummy span the arguments
+/// of all sections of a module shared one type: after `map (+ 1) ns`,
+/// `(Just 'q' <*)` was compiled for an argument of type `Int`.
+fn implicit_arg_span(span: Span, index: u32) -> Span {
+    Span::from_raw(span.lo.0, span.lo.0 + 1 + index)
 }
 
 /// The name without its qualifier: `Seq.|>` is `|>`, `E.catch` is `catch`.

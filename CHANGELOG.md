@@ -36,7 +36,7 @@ All notable changes to BHC are recorded here. The format follows
 - `Data.Foldable1`.
 - The functions of `Data.Map`, `Data.IntMap`, `Data.Set`, `Data.IntSet`,
   `Data.Sequence`, `Data.Text`, `Data.ByteString` and their `Strict`, `Lazy`
-  and `Char8` versions that were missing (about 600 names), written in
+  and `Char8` versions that were missing (over 600, counted per module), in
   Haskell; and `bool` from `Data.Bool` (closure IO model).
 - Record fields can be operators: `data V a = V { (<+>) :: a -> a -> a }`.
 
@@ -48,6 +48,14 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- Functions with `Foldable t =>` took every container for a list: at a tree,
+  a `Map`, a pair, `Maybe` or a newtype they crashed or gave a wrong answer.
+  They now receive the container's own `Foldable` evidence (closure IO
+  model). A function with `Traversable t =>` alone still assumes a list.
+- In a program that imports `Data.List.NonEmpty`, `xor` from `Data.Bits`
+  called the `xor` of that module, and crashed.
+- A separately compiled module with a type named like one of the bundled
+  library, such as `Tree`, could use the library type's instances.
 - Operations on a `Map` or `Set` in a function that knows its key type only
   by `Ord k =>` compared strings, tuples and other boxed keys by address:
   `M.insert` made a second entry, `M.member` was `False`. `M.delete` there

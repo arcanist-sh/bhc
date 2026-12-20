@@ -155,7 +155,7 @@ fn test_rejected_method_without_instance() {
 fn test_rejected_unimplemented_function() {
     expect_build_rejected(
         "unimplemented_function.hs",
-        "`Data.Text.scanr` is not implemented by bhc; the program cannot be compiled",
+        "`readProcess` is not implemented by bhc; the program cannot be compiled",
     );
 }
 
@@ -6172,4 +6172,54 @@ fn test_tier3_unused_error_arguments_native() {
         return;
     }
     run_native_test("tier3_io/unused_error_arguments", Profile::Default);
+}
+
+/// Functions with `Foldable t =>` at trees, maps, pairs, `Maybe` and newtypes.
+#[test]
+fn test_tier3_foldable_evidence_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_evidence", Profile::Default);
+}
+
+/// `mapM_`, `for_`, `traverse_`, `sequence_` and `foldM` over a container known only by its `Foldable` evidence.
+#[test]
+fn test_tier3_foldable_monadic_traversals_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_monadic_traversals", Profile::Default);
+}
+
+/// The `Data.Foldable` functions under `Foldable t =>`.
+#[test]
+fn test_tier3_foldable_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_functions", Profile::Default);
+}
+
+/// `Foldable` evidence for an instance that has a context of its own.
+#[test]
+fn test_tier3_foldable_instance_context_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_instance_context", Profile::Default);
+}
+
+/// `xor` of `Data.Bits` beside the `xor` of `Data.List.NonEmpty`.
+#[test]
+fn test_tier3_primop_named_like_import_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/primop_named_like_import", Profile::Default);
 }

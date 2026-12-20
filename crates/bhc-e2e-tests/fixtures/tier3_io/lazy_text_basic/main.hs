@@ -31,10 +31,10 @@ main = do
     putStrLn (T.unpack back)
 
     -- length of empty
-    putStrLn (showInt (TL.length TL.empty))
+    putStrLn (showInt (fromIntegral $ TL.length TL.empty))
 
     -- length of non-empty
-    putStrLn (showInt (TL.length lazy1))
+    putStrLn (showInt (fromIntegral $ TL.length lazy1))
 
     -- pack / unpack roundtrip
     let lazy2 = TL.pack "Packed lazy"

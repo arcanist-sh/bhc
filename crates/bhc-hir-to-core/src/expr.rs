@@ -7948,7 +7948,7 @@ fn lower_user_traversal(
 /// dictionary in the registry: `(semigroup, mempty, mappend, mconcat)` with
 /// the semigroup `((<>), sconcat)`, as a derived dictionary is laid out,
 /// built from `(++)`, `[]` and `concat`. `None` for any other type.
-fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
+pub(crate) fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
     let is_list = match ty {
         Ty::List(_) => true,
         Ty::App(f, _) => matches!(f.as_ref(), Ty::Con(c) if c.name.as_str() == "[]"),
@@ -7976,6 +7976,10 @@ fn list_monoid_dict(ty: &Ty, span: Span) -> Option<core::Expr> {
 
 /// The `foldMap` of the `Foldable` instance at `con_ty`, if it has one.
 fn user_fold_map_method(ctx: &LowerContext, con_ty: &Ty) -> Option<core::Var> {
+    // A container variable is no instance's: it matched whichever came first.
+    if matches!(con_ty, Ty::Var(_)) {
+        return None;
+    }
     let fold_map = Symbol::intern("foldMap");
     ctx.class_registry()
         .resolve_instance(Symbol::intern("Foldable"), con_ty)
@@ -8595,7 +8599,20 @@ fn lower_applicative_list_traversal(
         .is_none()
         .then(|| ctx.fresh_var("$atrav_xs", Ty::Error, span));
     let list_core = match (list_h, &missing) {
-        (Some(list), _) => lower_expr(ctx, list)?,
+        (Some(list), _) => {
+            let container = lower_expr(ctx, list)?;
+            let evident = (!collect)
+                .then(|| ctx.resolved_expr_ty_opt(list.span()))
+                .flatten()
+                .filter(|t| is_evident_foldable(ctx, t, span));
+            match evident {
+                Some(t) => match foldable_list(ctx, &t, container, span) {
+                    Some(elements) => elements,
+                    None => return Ok(None),
+                },
+                None => container,
+            }
+        }
         (None, Some(v)) => core::Expr::Var(v.clone(), span),
         (None, None) => return Ok(None),
     };
@@ -9222,6 +9239,9 @@ fn try_lower_bare_sequence(
 /// Whether the `Foldable` instance of `foldable_ty` is hand-written with a
 /// `foldr`: a derived instance's is named for what derived it.
 fn defines_foldr(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
+    if matches!(foldable_ty, Ty::Var(_)) {
+        return false;
+    }
     ctx.class_registry()
         .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
         .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("foldr")).copied())
@@ -9232,6 +9252,9 @@ fn defines_foldr(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
 /// Whether the `Foldable` instance of `foldable_ty` is hand-written with a
 /// `foldMap` (a derived instance has only `foldr`).
 fn defines_fold_map(ctx: &LowerContext, foldable_ty: &Ty) -> bool {
+    if matches!(foldable_ty, Ty::Var(_)) {
+        return false;
+    }
     ctx.class_registry()
         .resolve_instance(Symbol::intern("Foldable"), foldable_ty)
         .is_some_and(|(inst, _)| inst.methods.contains_key(&Symbol::intern("foldMap")))
@@ -11738,7 +11761,7 @@ fn fold_map_list(
 /// The builtin listing a runtime container's values in key order, for a
 /// `Map`, `IntMap` or `Set` type constructor name: what their `Foldable`
 /// instances fold over.
-fn runtime_container_elems(type_name: &str) -> Option<&'static str> {
+pub(crate) fn runtime_container_elems(type_name: &str) -> Option<&'static str> {
     match type_name {
         "Map" | "Data.Map.Map" | "Data.Map.Internal.Map" | "Data.Map.Strict.Map" => {
             Some("Data.Map.elems")
@@ -11781,6 +11804,12 @@ fn foldable_list(
     let Ty::App(foldable_ty, elem_ty) = container_ty else {
         return None;
     };
+    // A container known only by its `Foldable` evidence, which lists it.
+    if matches!(foldable_ty.as_ref(), Ty::Var(_)) {
+        let evidence = foldable_var_evidence(ctx, foldable_ty, span)?;
+        let list = core::Expr::App(Box::new(evidence), Box::new(container), span);
+        return Some(typed_list(ctx, elem_ty, list, span));
+    }
     let head = applied_head_name(foldable_ty).map(|n| n.as_str().to_string());
     if matches!(head.as_deref(), None | Some("[]" | "List")) {
         return None;
@@ -12366,7 +12395,9 @@ fn lower_user_foldr(
     args: &[&hir::Expr],
     span: Span,
 ) -> LowerResult<Option<core::Expr>> {
-    let pair_ty = call_arg_ty(ctx, head_ref, args, 2).filter(|t| pair_second(t).is_some());
+    // A pair, or a container known only by its `Foldable` evidence.
+    let pair_ty = call_arg_ty(ctx, head_ref, args, 2)
+        .filter(|t| pair_second(t).is_some() || is_evident_foldable(ctx, t, span));
     if let Some(pair_ty) = pair_ty {
         // `foldr f z (a, b)` is `f b z`, through the pair's one-element list.
         let container = lower_expr(ctx, args[2])?;
@@ -12441,8 +12472,6 @@ fn lower_user_foldr(
     )))
 }
 
-/// Whether `ty` is `T a` for a `T` that is not the list type, so a
-/// `Foldable` consumer goes through [`foldable_list`].
 /// A pair's second component type, for `Foldable ((,) a)`/`Functor ((,) a)`:
 /// the pair is spelled `(a, b)` or, applied, `(,) a b`.
 fn pair_second(ty: &Ty) -> Option<&Ty> {
@@ -12458,6 +12487,28 @@ fn pair_second(ty: &Ty) -> Option<&Ty> {
     }
 }
 
+/// The `Foldable` dictionary in scope for the type variable `ty`
+/// ([`crate::dictionary::DictContext::foldable_dict`]).
+fn foldable_var_evidence(ctx: &LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::foldable_dicts_enabled() {
+        return None;
+    }
+    let foldable = Symbol::intern("Foldable");
+    ctx.dict_for_exact_var(foldable, ty, span).or_else(|| {
+        ctx.lookup_untyped_dict(foldable)
+            .map(|v| core::Expr::Var(v, span))
+    })
+}
+
+/// Whether `ty` is `t a` for a type variable `t` whose `Foldable` dictionary
+/// is in scope.
+fn is_evident_foldable(ctx: &LowerContext, ty: &Ty, span: Span) -> bool {
+    matches!(ty, Ty::App(f, _) if matches!(f.as_ref(), Ty::Var(_))
+        && foldable_var_evidence(ctx, f, span).is_some())
+}
+
+/// Whether `ty` is `T a` for a `T` that is not the list type, so a
+/// `Foldable` consumer goes through [`foldable_list`].
 fn is_foldable_non_list(ty: &Ty) -> bool {
     // `Foldable ((,) a)`: a pair holds its second component.
     if pair_second(ty).is_some() {
@@ -12466,6 +12517,9 @@ fn is_foldable_non_list(ty: &Ty) -> bool {
     let Ty::App(f, _) = ty else {
         return false;
     };
+    if matches!(f.as_ref(), Ty::Var(_)) {
+        return crate::dictionary::foldable_dicts_enabled();
+    }
     !matches!(
         applied_head_name(f)
             .map(|n| n.as_str().to_string())
@@ -12893,6 +12947,10 @@ fn lower_monadic_traversal_spine_inner(
         // `mapM_ print (k, v)` runs the action on `v` only: through the list
         // builtin the closure model printed nothing.
         if pair_second(&cty).is_some() && !collect {
+            foldable_cty = Some(cty.clone());
+        }
+        // Known only by its `Foldable` evidence.
+        if !collect && is_evident_foldable(ctx, &cty, span) {
             foldable_cty = Some(cty.clone());
         }
         let mut head = &cty;

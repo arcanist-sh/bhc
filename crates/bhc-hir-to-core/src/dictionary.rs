@@ -183,15 +183,17 @@ pub fn with_functor_from_traversable(constraints: &[Constraint]) -> Vec<Constrai
         if c.class.as_str() != "Traversable" {
             continue;
         }
-        let has_functor = out
-            .iter()
-            .any(|o| o.class.as_str() == "Functor" && o.args == c.args);
-        if !has_functor {
-            out.push(Constraint::new_multi(
-                Symbol::intern("Functor"),
-                c.args.clone(),
-                c.span,
-            ));
+        for superclass in ["Functor", "Foldable"] {
+            let given = out
+                .iter()
+                .any(|o| o.class.as_str() == superclass && o.args == c.args);
+            if !given && (superclass == "Functor" || foldable_dicts_enabled()) {
+                out.push(Constraint::new_multi(
+                    Symbol::intern(superclass),
+                    c.args.clone(),
+                    c.span,
+                ));
+            }
         }
     }
     out
@@ -265,6 +267,18 @@ pub(crate) fn monad_witness_enabled() -> bool {
     *ON.get_or_init(|| match std::env::var("BHC_MONAD_WITNESS") {
         Ok(v) => !matches!(v.as_str(), "0" | "off" | "false"),
         Err(_) => true,
+    })
+}
+
+/// Whether `Foldable t =>` is passed as a dictionary: the function that lists
+/// a container's elements ([`DictContext::foldable_dict`]). Without it a
+/// function over any `Foldable` walked every container as a list, and crashed
+/// at a tree. `BHC_FOLDABLE_DICTS=0` opts out.
+pub(crate) fn foldable_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bhc_types::io_closure_mode()
+            && !matches!(std::env::var("BHC_FOLDABLE_DICTS").as_deref(), Ok("0"))
     })
 }
 
@@ -517,6 +531,11 @@ impl ClassRegistry {
         // `MonadPlus` likewise: `instance MonadPlus m => ArrowZero (Kleisli
         // m)` fails with the inner `mzero`.
         if bhc_types::io_closure_mode() && matches!(name, "Alternative" | "MonadPlus") {
+            return true;
+        }
+        // `Foldable`: its dictionary lists the container's elements
+        // ([`DictContext::foldable_dict`]).
+        if name == "Foldable" && foldable_dicts_enabled() {
             return true;
         }
         // `Typeable`: its dictionary is the type's runtime representation
@@ -1071,6 +1090,9 @@ impl<'a> DictContext<'a> {
         if constraint.class.as_str() == "KnownNat" {
             return known_nat_value(&constraint.args[0], &self.scope_dicts, span);
         }
+        if constraint.class.as_str() == "Foldable" && foldable_dicts_enabled() {
+            return Some(self.foldable_dict(&constraint.args[0], span));
+        }
         if is_builtin_exception_class(self.registry, constraint)
             && !matches!(constraint.args[0], Ty::Var(_))
         {
@@ -1246,6 +1268,153 @@ impl<'a> DictContext<'a> {
 
         self.dict_cache.insert(cache_key, dict_var.clone());
         Some(core::Expr::Var(dict_var, span))
+    }
+
+    /// The `Foldable` dictionary of the container `ty`: the function from a
+    /// container to the list of its elements. Every fold is a fold of that
+    /// list, so the class's other methods need no slot.
+    ///
+    /// A container nothing is known of is taken to be a list, which is what
+    /// the builtin folds do with it.
+    fn foldable_dict(&mut self, ty: &Ty, span: Span) -> core::Expr {
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        if matches!(ty, Ty::Var(_)) {
+            let constraint = Constraint::new(Symbol::intern("Foldable"), ty.clone(), span);
+            if let Some(dict) = self.dict_in_scope_by_head(&constraint, span) {
+                return dict;
+            }
+        }
+        let c = self.fresh_var("$foldable_c", Ty::Error, span);
+        let container = core::Expr::Var(c.clone(), span);
+        let singleton = |x: core::Expr| app(app(named(":"), x), named("[]"));
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f;
+        }
+        let name = match head {
+            Ty::Con(tc) => tc.name.as_str(),
+            Ty::Tuple(parts) if parts.len() == 2 => "(,)",
+            _ => "[]",
+        };
+        let sum_shape = match name {
+            "Maybe" => Some(("Nothing", 0, "Just")),
+            "Either" => Some(("Left", 1, "Right")),
+            _ => None,
+        };
+        let list = if let Some((empty, empty_arity, full)) = sum_shape {
+            let ty_con = TyCon::new(Symbol::intern(name), Kind::Star);
+            let x = self.fresh_var("$foldable_x", Ty::Error, span);
+            let ignored: Vec<Var> = (0..empty_arity)
+                .map(|_| self.fresh_var("$foldable_none", Ty::Error, span))
+                .collect();
+            let alt = |con: &str, tag, binders: Vec<Var>, rhs| core::Alt {
+                con: core::AltCon::DataCon(core::DataCon {
+                    name: Symbol::intern(con),
+                    ty_con: ty_con.clone(),
+                    tag,
+                    arity: binders.len() as u32,
+                }),
+                binders,
+                rhs,
+            };
+            let alts = vec![
+                alt(empty, 0, ignored, named("[]")),
+                alt(
+                    full,
+                    1,
+                    vec![x.clone()],
+                    singleton(core::Expr::Var(x, span)),
+                ),
+            ];
+            core::Expr::Case(Box::new(container), alts, Ty::Error, span)
+        } else if name == "(,)" {
+            singleton(app(named("snd"), container))
+        } else if let Some(elems) = crate::expr::runtime_container_elems(name) {
+            app(named(elems), container)
+        } else {
+            self.instance_elements(ty, container.clone(), span)
+                .unwrap_or(container)
+        };
+        core::Expr::Lam(c, Box::new(list), span)
+    }
+
+    /// The elements of `container`, at the type `ty` of a declared or derived
+    /// `Foldable` instance: through its `foldr`, `foldMap` or `toList`.
+    fn instance_elements(
+        &mut self,
+        ty: &Ty,
+        container: core::Expr,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let foldable = Symbol::intern("Foldable");
+        if matches!(ty, Ty::Var(_)) {
+            return None;
+        }
+        let (instance, subst) = self.registry.resolve_instance(foldable, ty)?;
+        let (method, def_id) = ["foldr", "foldMap", "toList"]
+            .into_iter()
+            .find_map(|m| Some((m, *instance.methods.get(&Symbol::intern(m))?)))?;
+        let wanted: Vec<Constraint> = instance
+            .instance_constraints
+            .iter()
+            .filter(|c| {
+                self.registry
+                    .instance_context_needs_dict_param(foldable, c.class)
+            })
+            .map(|c| Constraint {
+                class: c.class,
+                args: c.args.iter().map(|a| subst.apply(a)).collect(),
+                span,
+            })
+            .collect();
+        let context: Vec<core::Expr> = wanted
+            .iter()
+            .map(|c| {
+                self.dict_in_scope_by_head(c, span)
+                    .or_else(|| self.get_dictionary(c, span))
+                    .unwrap_or_else(|| {
+                        crate::context::null_dict_placeholder(c.class, &c.args, span)
+                    })
+            })
+            .collect();
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let fold = apply_constraint_dicts(self.method_reference(def_id, span), &context, span);
+        Some(match method {
+            "foldr" => app(app(app(fold, named(":")), named("[]")), container),
+            "foldMap" => {
+                let monoid = crate::expr::list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span)?;
+                let x = self.fresh_var("$foldable_x", Ty::Error, span);
+                let one = app(
+                    app(named(":"), core::Expr::Var(x.clone(), span)),
+                    named("[]"),
+                );
+                let one = core::Expr::Lam(x, Box::new(one), span);
+                app(app(app(fold, monoid), one), container)
+            }
+            _ => app(fold, container),
+        })
     }
 
     /// `Semigroup (Maybe t)` / `Monoid (Maybe t)` at a concrete `t`, written
@@ -2163,6 +2332,10 @@ pub fn select_method(
     registry: &ClassRegistry,
     span: Span,
 ) -> Option<core::Expr> {
+    // `Foldable`'s dictionary is one function and has no slots.
+    if class.as_str() == "Foldable" && foldable_dicts_enabled() {
+        return None;
+    }
     let class_info = registry.lookup_class(class)?;
 
     // Calculate the field index

@@ -11233,7 +11233,13 @@ impl TyCtxt {
                     }
                 }
                 self.guide_instance_method_type(instance, method);
-            } else if let Some(scheme) = self.traversable_method_scheme(instance, method.name) {
+            } else if let Some(scheme) =
+                self.traversable_method_scheme(instance, method.name)
+                    .map(|sc| Scheme {
+                        ty: own.apply(&sc.ty),
+                        ..sc
+                    })
+            {
                 // A hand-written `Traversable` instance's `traverse`: checked
                 // with its own `Applicative f` given, so `pure`/`<*>` inside
                 // resolve at that applicative, not at the container (#66).
@@ -11332,6 +11338,17 @@ impl TyCtxt {
                 let scheme = self.generalize(&fresh);
                 self.def_schemes.insert(method.id, scheme.clone());
                 self.env.insert_global(method.id, scheme);
+            }
+        }
+        // What the copies became in the bodies stands for the head's variables
+        // too: `foldr f z (W x) = foldr f z x` folds `x :: f a` with the
+        // dictionary of `instance Foldable f => Foldable (W f)`.
+        for v in instance.types.iter().flat_map(Ty::free_vars) {
+            let image = own.get(&v).map(|copy| self.subst.apply_resolved(copy));
+            if let Some(Ty::Var(w)) = image {
+                if w.id != v.id {
+                    self.sig_var_origins.entry(w.id).or_insert(v.id);
+                }
             }
         }
         self.checking_instance_methods = outer;

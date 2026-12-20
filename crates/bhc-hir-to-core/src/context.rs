@@ -3881,6 +3881,30 @@ impl LowerContext {
                 return self.known_nat_dict(&arg, span);
             }
         }
+        if constraint.class.as_str() == "Foldable" && crate::dictionary::foldable_dicts_enabled() {
+            let ty = self.to_signature_vars(&self.expand_type_aliases(constraint.args.first()?));
+            if matches!(ty, Ty::Var(_)) {
+                if let Some(var) = self.lookup_untyped_dict(constraint.class) {
+                    return Some(core::Expr::Var(var, span));
+                }
+            }
+            let constraint = Constraint::new(constraint.class, ty, span);
+            let mut dict_ctx =
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
+            dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+            dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+            let dict = dict_ctx.get_dictionary(&constraint, span)?;
+            return Some(
+                dict_ctx
+                    .take_bindings()
+                    .into_iter()
+                    .rev()
+                    .fold(dict, |body, bind| {
+                        core::Expr::Let(Box::new(bind), Box::new(body), span)
+                    }),
+            );
+        }
         if let Some(dict) = self.builtin_exception_dict(constraint, span) {
             return Some(dict);
         }
@@ -9551,6 +9575,10 @@ fn builtin_constraint_is_dict_passed(c: &Constraint) -> bool {
             || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
             // The type-level number (`natVal`).
             || (c.class.as_str() == "KnownNat" && !c.args.is_empty())
+            // The list of a container's elements.
+            || (c.class.as_str() == "Foldable"
+                && crate::dictionary::foldable_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
             || (crate::dictionary::monad_witness_enabled()
                 && matches!(
                     c.class.as_str(),

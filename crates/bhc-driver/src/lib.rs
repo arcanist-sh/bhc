@@ -4424,10 +4424,20 @@ impl Compiler {
                 .unwrap_or_default();
             let mut names: Vec<&String> = registry.modules.keys().collect();
             names.sort();
+            let unrelated = unrelated_instance_modules(
+                ast,
+                registry
+                    .modules
+                    .values()
+                    .filter_map(|info| info.interface.as_deref()),
+            );
             for name in names {
                 let Some(iface) = registry.modules[name].interface.as_deref() else {
                     continue;
                 };
+                if unrelated.contains(name) {
+                    continue;
+                }
                 let known_classes: FxHashSet<Symbol> =
                     ctx.interface_classes.iter().map(|c| c.0).collect();
                 let known_symbols: FxHashSet<(Symbol, String)> = ctx
@@ -4712,7 +4722,7 @@ impl Compiler {
                     .join(".")
             })
             .unwrap_or_default();
-        self.register_db_instances_globally(&flat_dirs, &packages, &current_module, ctx);
+        self.register_db_instances_globally(&flat_dirs, &packages, &current_module, ast, ctx);
     }
 
     /// Register class dictionary layouts, instance metadata, and
@@ -4726,6 +4736,7 @@ impl Compiler {
         flat_dirs: &[Utf8PathBuf],
         packages: &[ConfPackage],
         current_module: &str,
+        ast: &bhc_ast::Module,
         ctx: &mut LowerContext,
     ) {
         // Collect candidate .bhi paths: recursive walks of the flat dirs and
@@ -4773,15 +4784,18 @@ impl Compiler {
             .map(|(class, types, _, _)| format!("{class:?}|{types:?}"))
             .collect();
 
-        for path in &paths {
-            let Some(utf8_path) = Utf8PathBuf::from_path_buf(path.clone()).ok() else {
+        let interfaces: Vec<bhc_interface::ModuleInterface> = paths
+            .iter()
+            .filter_map(|path| Utf8PathBuf::from_path_buf(path.clone()).ok())
+            .filter_map(|path| bhc_interface::ModuleInterface::read_from_file(&path).ok())
+            .collect();
+        let unrelated = unrelated_instance_modules(ast, interfaces.iter());
+        for iface in &interfaces {
+            if unrelated.contains(&iface.header.module_name) {
                 continue;
-            };
-            let Ok(iface) = bhc_interface::ModuleInterface::read_from_file(&utf8_path) else {
-                continue;
-            };
+            }
             Self::register_interface_class_data(
-                &iface,
+                iface,
                 current_module,
                 ctx,
                 &known_classes,
@@ -8400,6 +8414,74 @@ fn collect_files_with_extension(
             out.push(path);
         }
     }
+}
+
+/// The type constructor `ty` is an application of, if it is one.
+fn interface_type_head(ty: &bhc_interface::Type) -> Option<&str> {
+    match ty {
+        bhc_interface::Type::Con(name) => Some(name),
+        bhc_interface::Type::App(f, _) => interface_type_head(f),
+        _ => None,
+    }
+}
+
+/// The modules of `interfaces` whose instances must not be seen by the module
+/// `ast`: it does not import them, directly or through other modules, and
+/// they have an instance for a type named like one `ast` defines. Instances
+/// are looked up by the type's name, so `instance Foldable Tree` of the
+/// bundled `Data.Tree` was used for a module's own `Tree`.
+fn unrelated_instance_modules<'a>(
+    ast: &bhc_ast::Module,
+    interfaces: impl Iterator<Item = &'a bhc_interface::ModuleInterface>,
+) -> FxHashSet<String> {
+    let own_types: FxHashSet<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            bhc_ast::Decl::DataDecl(d) => Some(d.name.name.as_str()),
+            bhc_ast::Decl::Newtype(d) => Some(d.name.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if own_types.is_empty() {
+        return FxHashSet::default();
+    }
+    let by_name: FxHashMap<&str, &bhc_interface::ModuleInterface> = interfaces
+        .map(|iface| (iface.header.module_name.as_str(), iface))
+        .collect();
+    let mut pending: Vec<String> = ast
+        .imports
+        .iter()
+        .map(|import| {
+            let parts: Vec<&str> = import.module.parts.iter().map(|p| p.as_str()).collect();
+            parts.join(".")
+        })
+        .collect();
+    let mut reached: FxHashSet<String> = FxHashSet::default();
+    while let Some(module) = pending.pop() {
+        if let Some(iface) = by_name.get(module.as_str()) {
+            pending.extend(
+                iface
+                    .dependencies
+                    .iter()
+                    .map(|d| d.module.clone())
+                    .filter(|d| !reached.contains(d)),
+            );
+        }
+        reached.insert(module);
+    }
+    by_name
+        .iter()
+        .filter(|(module, iface)| {
+            !reached.contains(**module)
+                && iface.instances.iter().any(|inst| {
+                    inst.types
+                        .iter()
+                        .any(|ty| interface_type_head(ty).is_some_and(|t| own_types.contains(t)))
+                })
+        })
+        .map(|(module, _)| (*module).to_string())
+        .collect()
 }
 
 /// The Core name of an imported class-body default: module-qualified when

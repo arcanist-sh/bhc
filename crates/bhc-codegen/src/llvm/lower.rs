@@ -2125,7 +2125,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // (undefined in App.o → stubbed) and fired on a False flag. The
             // qualified LLVM symbol (`sym.llvm_name`) is still declared above, so
             // a genuine QUALIFIED use of the imported function still links.
-            if self.builtin_info(sym.name.as_str()).is_none() {
+            // Primitive operations too: importing `Data.List.NonEmpty`, which
+            // has an `xor`, made every bare `xor` of `Data.Bits` call it.
+            if self.builtin_info(sym.name.as_str()).is_none()
+                && !shadows_codegen_builtin(sym.name.as_str())
+            {
                 self.external_functions.insert(sym.name, fn_val);
             }
             // An imported type's derived `show`: `print`/`show` of a value of
@@ -8885,15 +8889,25 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // `Maybe`/`Either`: `a <* b` is `a >> (b >> a)` — the first
                 // failure, else `a` (a value, so naming it twice is free).
                 // Taken for IO, `Just 5 <* Just 2` ran `Just 5` as an action.
-                if matches!(
-                    self.current_value_monad(args[0]),
-                    Some(ValueMonad::Maybe | ValueMonad::Either)
-                ) {
+                if let Some(monad @ (ValueMonad::Maybe | ValueMonad::Either)) =
+                    self.current_value_monad(args[0])
+                {
                     let span = args[0].span();
+                    // Typed at the monad: `b`'s own type may be erased, and
+                    // `b >> a` was then built as an IO action.
+                    let name = match monad {
+                        ValueMonad::Maybe => "Maybe",
+                        _ => "Either",
+                    };
+                    let monad = Ty::Con(bhc_types::TyCon::new(
+                        Symbol::intern(name),
+                        bhc_types::Kind::star_to_star(),
+                    ));
+                    let result = Ty::App(Box::new(monad), Box::new(Ty::Error));
                     let then = Var {
                         name: Symbol::intern(">>"),
                         id: VarId::new(SYNTHETIC_BUILTIN_BASE + self.builtin_arg_counter),
-                        ty: Ty::Error,
+                        ty: Ty::fun(result.clone(), Ty::fun(result.clone(), result)),
                         checked_ty: Ty::Error,
                     };
                     self.builtin_arg_counter += 1;

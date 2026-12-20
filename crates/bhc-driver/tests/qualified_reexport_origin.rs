@@ -119,3 +119,23 @@ fn imported_definition_wins_over_a_builtin_of_the_same_name() {
         ),
     ]);
 }
+
+/// A module's own `Tree` does not get the instances of the bundled
+/// `Data.Tree`, which it does not import: instances are looked up by the
+/// type's name, and `length` called `Data.Tree`'s `foldr`.
+#[test]
+fn own_type_does_not_use_an_unimported_types_instance() {
+    let db = compile_in_order(&[(
+        "Own",
+        "module Own (Tree (..), count) where\n\
+         data Tree a = Leaf | Node (Tree a) a (Tree a)\n\
+         instance Foldable Tree where\n\
+         \x20 foldMap _ Leaf = mempty\n\
+         \x20 foldMap f (Node l x r) = foldMap f l <> f x <> foldMap f r\n\
+         count :: Tree Int -> Int\n\
+         count t = sum t + length t\n",
+    )]);
+    let object = std::fs::read(db.path().join("Own.o")).unwrap();
+    let foreign = b"Data.Tree.$instance";
+    assert!(!object.windows(foreign.len()).any(|w| w == foreign));
+}

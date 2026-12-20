@@ -1428,6 +1428,26 @@ unsafe fn pap_call_closure(closure: *mut u8, args: &[*mut u8]) -> *mut u8 {
     }
 }
 
+/// A two-argument closure applied to both its arguments, whether its code
+/// takes them together or one at a time.
+///
+/// # Safety
+///
+/// `closure` must be a function of two arguments, or a thunk of one.
+pub(crate) unsafe fn apply_closure_2(closure: *mut u8, a: *mut u8, b: *mut u8) -> *mut u8 {
+    // SAFETY: the caller guarantees a function value; a one-argument code
+    // answers with the function of the second argument.
+    unsafe {
+        let closure = bhc_force(closure);
+        if object::closure_arity(closure) == 1 {
+            let rest = bhc_force(pap_call_closure(closure, &[a]));
+            pap_call_closure(rest, &[b])
+        } else {
+            pap_call_closure(closure, &[a, b])
+        }
+    }
+}
+
 /// Shared body of the resume functions: read the captured callee + args from
 /// the PAP env and issue the saturated call with the new args appended.
 ///
@@ -2904,27 +2924,20 @@ unsafe fn show_elem(ptr: *const u8, type_tag: i64) -> String {
     }
 }
 
-/// Read the characters of a `Data.Text.Text`.
+/// Read the characters of a `Text` or `ByteString`, strict or lazy.
 ///
 /// Reads the header through `bhc_rts_alloc::object`, so `show` can render a
 /// Text without the runtime depending on the text library.
 unsafe fn bhc_text_show_str(text: *const u8) -> String {
-    if text.is_null() {
-        return String::new();
-    }
-    // SAFETY: the caller guarantees a `Text`.
-    let (data, off, len) = unsafe {
-        (
-            object::bytes_buffer(text),
-            object::bytes_offset(text),
-            object::bytes_len(text),
-        )
-    };
-    if data.is_null() || len > (1 << 30) {
-        return String::new();
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(data.add(off), len) };
-    String::from_utf8_lossy(bytes).into_owned()
+    // SAFETY: the caller guarantees a string of one of these types.
+    let bytes = unsafe { string_bytes(text) };
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The bytes of a `Text` or `ByteString`, strict or lazy, forced where needed.
+unsafe fn string_bytes(text: *const u8) -> std::borrow::Cow<'static, [u8]> {
+    // SAFETY: the caller guarantees a string of one of these types.
+    unsafe { object::string_bytes(text, |o| bhc_force(o.cast_mut()).cast_const()) }
 }
 
 /// Show a `Data.Text.Text` — the string it holds, in quotes.
@@ -3188,6 +3201,7 @@ pub extern "C" fn bhc_show_unit(_unit_ptr: *const u8) -> *mut c_char {
 ///   26=a type parameter applied to a type (`f a` in `Show (f a) => Show
 ///      (Reverse f a)`): `child1` describes the constructor (tag 18 until
 ///      filled) and `child2` the argument. `resolve_show_desc` applies it.
+///   27=a `ByteString`, strict or lazy: its bytes are the characters 0 to 255.
 #[repr(C)]
 pub struct ShowTypeDesc {
     /// Type tag (see table above).
@@ -3278,6 +3292,12 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                 hs_show_string(&s)
             }
             6 => "()".to_string(),
+            27 => hs_show_string(
+                &string_bytes(ptr)
+                    .iter()
+                    .map(|b| char::from(*b))
+                    .collect::<String>(),
+            ),
             8 => {
                 // Text: an opaque handle, shown like the String it holds.
                 let s = bhc_text_show_str(ptr);
@@ -3854,7 +3874,7 @@ unsafe fn compare_any_with(
             5 => read_char_list(a).cmp(&read_char_list(b)),
             6 => Ordering::Equal,
             7 => nullary_tag(a, 2).cmp(&nullary_tag(b, 2)),
-            8 => bhc_text_show_str(a).cmp(&bhc_text_show_str(b)),
+            8 | 27 => string_bytes(a).cmp(&string_bytes(b)),
             9 => integer(a).cmp(integer(b)),
             10 => compare_lists(a, b, &*desc.child1, eq_only),
             11 => {

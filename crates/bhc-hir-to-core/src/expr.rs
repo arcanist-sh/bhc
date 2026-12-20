@@ -262,14 +262,15 @@ fn type_equality_operator(
     };
     // `compare` likewise: over a comprehension's values it was LT whatever
     // they were.
-    let Some(op_name) = ctx
-        .lookup_var(dr.def_id)
-        .map(|v| v.name)
-        .filter(|n| matches!(n.as_str(), "==" | "/=" | "compare"))
-    else {
+    let Some(op_name) = ctx.lookup_var(dr.def_id).map(|v| v.name).filter(|n| {
+        matches!(
+            n.as_str(),
+            "==" | "/=" | "compare" | "<" | "<=" | ">" | ">="
+        )
+    }) else {
         return e;
     };
-    let is_eq = matches!(op_name.as_str(), "==" | "/=");
+    let is_compare = op_name.as_str() == "compare";
     // Only `Text`, and only when BOTH operands say so: a scalar operand typed
     // `Char` made codegen force a raw character as a boxed object, and a
     // desugared section's operand carries a synthetic span whose recorded
@@ -293,11 +294,8 @@ fn type_equality_operator(
     } else {
         return e;
     };
-    let result = if is_eq {
-        Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star))
-    } else {
-        Ty::Con(TyCon::new(Symbol::intern("Ordering"), Kind::Star))
-    };
+    let result = if is_compare { "Ordering" } else { "Bool" };
+    let result = Ty::Con(TyCon::new(Symbol::intern(result), Kind::Star));
     match e {
         core::Expr::App(g, rhs, sp) => match *g {
             core::Expr::App(head, lhs, sp2) => match *head {
@@ -337,7 +335,16 @@ fn ground_structured_operands(ctx: &LowerContext, a: &hir::Expr, x: &hir::Expr) 
             Ty::Con(c)
                 if matches!(
                     c.name.as_str(),
-                    "Ordering" | "Bool" | "Integer" | "Double" | "Float" | "Text"
+                    "Ordering"
+                        | "Bool"
+                        | "Integer"
+                        | "Double"
+                        | "Float"
+                        | "Text"
+                        | "LazyText"
+                        | "ByteString"
+                        | "ShortByteString"
+                        | "LazyByteString"
                 ) =>
             {
                 Some(t)
@@ -375,7 +382,7 @@ fn lower_expr_inner(ctx: &mut LowerContext, expr: &hir::Expr) -> LowerResult<cor
             Ok(apply_method_level_dicts_to_value(ctx, def_ref, e))
         }
 
-        Expr::Con(def_ref) => lower_con(ctx, def_ref),
+        Expr::Con(def_ref) => lower_con_with_dicts(ctx, def_ref, None),
 
         Expr::App(f, x, span) => {
             if ctx.show_targs.is_some() {
@@ -1014,6 +1021,17 @@ fn occurrence_in_dict_monad_var(ctx: &LowerContext, span: Span) -> bool {
 /// was ever in scope and these methods went to the concrete-instance dispatch
 /// below; refusing restores exactly that behaviour instead of guessing.
 fn in_scope_dict_matches(ctx: &LowerContext, class_name: Symbol, span: Span) -> bool {
+    // A `Show`/`Eq`/`Ord`/`Read` dictionary in scope is for a type variable.
+    // An occurrence whose type has none is the concrete type's own method:
+    // `show (n :: Int) ++ show b` under `Show b` showed `n` through `b`'s
+    // dictionary, reading the number as an address.
+    if (crate::dictionary::is_desc_dict_class(class_name.as_str()) || class_name.as_str() == "Read")
+        && ctx
+            .resolved_expr_ty_opt(span)
+            .is_some_and(|occ| matches!(occ, Ty::Fun(..)) && occ.free_vars().is_empty())
+    {
+        return false;
+    }
     let Some(dict_ty) = ctx.lookup_dict_ty(class_name).cloned() else {
         // An instance context's monad dictionary is registered untyped, but
         // the context says it is for a type variable: an occurrence at a
@@ -1376,6 +1394,56 @@ fn lower_ord_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Op
     ))
 }
 
+/// `class.method` from a dictionary known to be for the type variable `ty`.
+fn method_at_signature_var(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    method: &str,
+    ty: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let dict = ctx.dict_known_for_var(class, &ctx.to_signature_vars_pub(ty), span)?;
+    select_from_dict_expr(ctx, dict, class.as_str(), method, span)
+}
+
+/// `case found of { Nothing -> Nothing; Just p -> Just (snd p) }`.
+fn value_of_found_pair(
+    ctx: &mut LowerContext,
+    found: core::Expr,
+    result_ty: Ty,
+    span: Span,
+) -> core::Expr {
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let pair = ctx.fresh_var("lookup_f", Ty::Error, span);
+    let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::Star);
+    let alts = vec![
+        Alt {
+            con: AltCon::DataCon(DataCon {
+                name: Symbol::intern("Nothing"),
+                ty_con: maybe.clone(),
+                tag: 0,
+                arity: 0,
+            }),
+            binders: vec![],
+            rhs: nullary_var("Nothing", span),
+        },
+        Alt {
+            con: AltCon::DataCon(DataCon {
+                name: Symbol::intern("Just"),
+                ty_con: maybe,
+                tag: 1,
+                arity: 1,
+            }),
+            binders: vec![pair.clone()],
+            rhs: app(
+                nullary_var("Just", span),
+                app(nullary_var("snd", span), core::Expr::Var(pair, span)),
+            ),
+        },
+    ];
+    core::Expr::Case(Box::new(found), alts, result_ty, span)
+}
+
 /// `class.method` from the dictionary in scope: the class's own, or one
 /// whose class reaches it through superclasses (`Ord a =>` gives `Eq`'s
 /// `==`; a class default gets its class's superclasses).
@@ -1389,6 +1457,90 @@ fn class_method_in_scope(
         return ctx.select_method_from_dict(&dict, class, Symbol::intern(method), span);
     }
     ctx.select_method_via_superclass(class, Symbol::intern(method), span)
+}
+
+/// The key (element) type of the container a `Data.Map` or `Data.Set`
+/// operation of type `occ` compares keys of, for the operations that do.
+fn compared_key_of_op(ctx: &LowerContext, name: &str, occ: &Ty) -> Option<Ty> {
+    let mut params = Vec::new();
+    let mut result = occ;
+    while let Ty::Fun(p, r) = result {
+        params.push(p.as_ref());
+        result = r.as_ref();
+    }
+    match name {
+        "Data.Map.lookup" | "Data.Map.member" | "Data.Map.notMember" | "Data.Set.member"
+        | "Data.Set.notMember" => params.first().map(|k| (*k).clone()),
+        "Data.Map.findWithDefault" | "Data.Map.!" => params.get(1).map(|k| (*k).clone()),
+        "Data.Map.insert"
+        | "Data.Map.insertWith"
+        | "Data.Map.delete"
+        | "Data.Map.adjust"
+        | "Data.Map.alter"
+        | "Data.Map.update"
+        | "Data.Map.fromList"
+        | "Data.Map.fromListWith"
+        | "Data.Map.mapKeys" => match ctx.expand_type_aliases(result) {
+            Ty::App(f, _) => match *f {
+                Ty::App(_, k) => Some(*k),
+                _ => None,
+            },
+            _ => None,
+        },
+        "Data.Set.insert" | "Data.Set.delete" | "Data.Set.fromList" | "Data.Set.map" => {
+            match ctx.expand_type_aliases(result) {
+                Ty::App(_, k) => Some(*k),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `$keyed desc op`: a `Map` or `Set` operation whose key type has type
+/// variables an `Ord` dictionary in scope describes. Codegen compares the
+/// keys by that descriptor. With the operation's type alone it knew nothing
+/// of the keys and compared them as words, so under `Ord k =>` two equal
+/// strings were two keys.
+fn keyed_container_op(ctx: &mut LowerContext, name: Symbol, span: Span) -> Option<core::Expr> {
+    if !(name.as_str().starts_with("Data.Map.") || name.as_str().starts_with("Data.Set.")) {
+        return None;
+    }
+    let occ = ctx.resolved_expr_ty_opt(span)?;
+    let key = compared_key_of_op(ctx, name.as_str(), &occ)?;
+    if !has_type_variables(&key) || !ctx.described_in_scope(&key, span) {
+        return None;
+    }
+    let desc = ctx.type_desc_expr(&key, span)?;
+    let var = |name: Symbol, ty: Ty| {
+        core::Expr::Var(
+            Var {
+                name,
+                id: VarId::new(0),
+                ty,
+                checked_ty: Ty::Error,
+            },
+            span,
+        )
+    };
+    let keyed_ty = Ty::fun(Ty::Error, Ty::fun(occ.clone(), occ.clone()));
+    let head = var(Symbol::intern(core::KEYED_CONTAINER_OP), keyed_ty);
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    Some(app(app(head, desc), var(name, occ)))
+}
+
+/// The unqualified name of a `Prelude`, `Data.List` or `Data.Foldable`
+/// function. `None` for the same name in another module: `Data.Map.delete`
+/// under `Ord k =>` was compiled as the list `delete`, and crashed.
+fn list_function_name(name: &str) -> Option<&str> {
+    match name.rsplit_once('.') {
+        None => Some(name),
+        Some((
+            "Prelude" | "Data.List" | "Data.OldList" | "Data.Foldable" | "GHC.List" | "GHC.OldList",
+            bare,
+        )) => Some(bare),
+        Some(_) => None,
+    }
 }
 
 /// The list functions that compare elements for equality, at a type-variable
@@ -1411,7 +1563,18 @@ fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Opt
     };
     let eq = Symbol::intern("Eq");
     let eq_expr = match &elem_ty {
-        Ty::Var(_) => class_method_in_scope(ctx, eq, "==", span)?,
+        Ty::Var(_) => method_at_signature_var(ctx, eq, "==", &elem_ty, span)
+            .or_else(|| class_method_in_scope(ctx, eq, "==", span))?,
+        // `nub (xs :: [(a, b)])`: through the variables' descriptors.
+        t if has_type_variables(t) && has_concrete_head(t) => {
+            if !ctx.described_in_scope(t, span) {
+                return None;
+            }
+            let desc = ctx.type_desc_expr(t, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            let dict = crate::dictionary::desc_dict_expr("Eq", desc, &mut fresh, span)?;
+            select_from_dict_expr(ctx, dict, "Eq", "==", span)?
+        }
         t if name == "elemIndex" && has_concrete_head(t) && !has_type_variables(t) => {
             let dict = ctx.resolve_dictionary(&Constraint::new(eq, t.clone(), span), span)?;
             let dict_var = ctx.fresh_var("$dEqIdx", Ty::Error, span);
@@ -1461,6 +1624,16 @@ fn lower_eq_list_via_dict(ctx: &mut LowerContext, name: &str, span: Span) -> Opt
             app(builtin("findIndex"), test),
             core::Expr::Var(xs.clone(), span),
         ),
+        "lookup" => {
+            let pair = ctx.fresh_var("$el_p", Ty::Error, span);
+            let key = app(builtin("fst"), core::Expr::Var(pair.clone(), span));
+            let same = core::Expr::Lam(pair, Box::new(app(test, key)), span);
+            let found = app(
+                app(builtin("find"), same),
+                core::Expr::Var(xs.clone(), span),
+            );
+            value_of_found_pair(ctx, found, Ty::Error, span)
+        }
         _ => return None,
     };
     Some(core::Expr::Lam(
@@ -3238,7 +3411,86 @@ fn generic_read(ctx: &mut LowerContext, name: &str, span: Span) -> Option<core::
     if let Some(e) = read_via_hand_written(ctx, bare, &target, span) {
         return Some(e);
     }
-    generic_read_at(ctx, bare, &target, span, false)
+    generic_read_at(ctx, bare, &target, span, false).or_else(|| {
+        let reads_prec = reads_prec_with_holes(ctx, &target, span)?;
+        Some(read_via_reads_prec(ctx, bare, reads_prec, span))
+    })
+}
+
+/// Whether `readsPrec` at `target` is a function of the program's own: a
+/// hand-written instance's.
+fn has_hand_written_read(ctx: &LowerContext, target: &Ty) -> bool {
+    !matches!(target, Ty::Var(_) | Ty::Error)
+        && ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern("Read"), target)
+            .and_then(|(inst, _)| inst.methods.get(&Symbol::intern("readsPrec")).copied())
+            .and_then(|id| ctx.lookup_var(id))
+            .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"))
+}
+
+/// `readsPrec` at a type with parts only the program can read, such as
+/// `[a]` under `Read a` or a list of a type with a hand-written instance:
+/// the runtime's generic reader, given those parts' own `readsPrec`. `None`
+/// when a part has none, or the type has no description.
+fn reads_prec_with_holes(ctx: &mut LowerContext, target: &Ty, span: Span) -> Option<core::Expr> {
+    if !crate::dictionary::builtin_show_dicts_enabled() {
+        return None;
+    }
+    let (description, holes) =
+        crate::read_desc::read_description_with_holes(&ctx.read_shapes, target, &|t| {
+            matches!(t, Ty::Var(_)) || (t != target && has_hand_written_read(ctx, t))
+        })?;
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let mut readers = Vec::new();
+    for hole in &holes {
+        readers.push(match hole {
+            Ty::Var(_) => reads_prec_from_scope(ctx, hole, span)?,
+            _ => reads_prec_at(ctx, hole.clone(), span)?,
+        });
+    }
+    if matches!(target, Ty::Var(_)) {
+        return readers.pop();
+    }
+    let readers = readers
+        .into_iter()
+        .rev()
+        .fold(nullary_var("[]", span), |rest, reader| {
+            app(app(nullary_var(":", span), reader), rest)
+        });
+    let description = core::Expr::Lit(
+        Literal::String(Symbol::intern(&description)),
+        Ty::Error,
+        span,
+    );
+    let prec = ctx.fresh_var("$read_prec", Ty::Error, span);
+    let text = ctx.fresh_var("$read_text", Ty::Error, span);
+    let call = app(
+        app(
+            app(
+                app(nullary_var("$reads_prec_generic", span), description),
+                readers,
+            ),
+            core::Expr::Var(prec.clone(), span),
+        ),
+        core::Expr::Var(text.clone(), span),
+    );
+    Some(core::Expr::Lam(
+        prec,
+        Box::new(core::Expr::Lam(text, Box::new(call), span)),
+        span,
+    ))
+}
+
+/// `readsPrec` of the `Read` dictionary in scope for the variable `ty`.
+fn reads_prec_from_scope(ctx: &mut LowerContext, ty: &Ty, span: Span) -> Option<core::Expr> {
+    let read = Symbol::intern("Read");
+    let want = [ctx.to_signature_vars_pub(ty)];
+    let dict = match ctx.lookup_dict_for(read, &want) {
+        Ok(Some(d)) => d,
+        _ => ctx.lookup_dict(read)?.clone(),
+    };
+    ctx.select_method_from_dict(&dict, read, Symbol::intern("readsPrec"), span)
 }
 
 /// `read`, `readMaybe` or `reads` at a type whose `Read` instance is written
@@ -3251,27 +3503,32 @@ fn read_via_hand_written(
     target: &Ty,
     span: Span,
 ) -> Option<core::Expr> {
-    if matches!(target, Ty::Var(_) | Ty::Error) {
+    if !has_hand_written_read(ctx, target) {
         return None;
     }
-    let read_class = Symbol::intern("Read");
-    let reads_prec = Symbol::intern("readsPrec");
-    let hand_written = ctx
-        .class_registry()
-        .resolve_instance(read_class, target)
-        .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
-        .and_then(|id| ctx.lookup_var(id))
-        .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
-    if !hand_written {
-        return None;
-    }
-    let method = ctx.resolve_method_at_concrete_type(reads_prec, read_class, target, span)?;
+    let method = ctx.resolve_method_at_concrete_type(
+        Symbol::intern("readsPrec"),
+        Symbol::intern("Read"),
+        target,
+        span,
+    )?;
+    Some(read_via_reads_prec(ctx, bare, method, span))
+}
+
+/// `read`, `readMaybe` or `reads` (`bare`) by the `readsPrec` function
+/// `method`.
+fn read_via_reads_prec(
+    ctx: &mut LowerContext,
+    bare: &str,
+    method: core::Expr,
+    span: Span,
+) -> core::Expr {
     let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
     let var = |v: &Var| core::Expr::Var(v.clone(), span);
     let b = |n: &str| nullary_var(n, span);
     let reads = app(method, core::Expr::Lit(Literal::Int(0), Ty::Error, span));
     if bare == "reads" {
-        return Some(reads);
+        return reads;
     }
     let s = ctx.fresh_var("$read_s", Ty::Error, span);
     let q = ctx.fresh_var("$read_q", Ty::Error, span);
@@ -3320,7 +3577,7 @@ fn read_via_hand_written(
             span,
         ),
     };
-    Some(core::Expr::Lam(
+    core::Expr::Lam(
         s,
         Box::new(core::Expr::Let(
             Box::new(Bind::NonRec(results, Box::new(found))),
@@ -3328,7 +3585,7 @@ fn read_via_hand_written(
             span,
         )),
         span,
-    ))
+    )
 }
 
 /// [`generic_read`] at a given `target` type: `bare` is `read`, `readMaybe`
@@ -3659,7 +3916,10 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
             && !ctx.is_local_binder(def_ref.def_id)
             && ctx.lookup_scheme(def_ref.def_id).is_none()
         {
-            let bare = name.as_str().rsplit('.').next().unwrap_or("");
+            if let Some(e) = keyed_container_op(ctx, name, def_ref.span) {
+                return Ok(e);
+            }
+            let bare = list_function_name(name.as_str()).unwrap_or("");
             if matches!(bare, "maximum" | "minimum" | "sort") {
                 if let Some(e) = lower_ord_list_via_dict(ctx, bare, def_ref.span) {
                     return Ok(e);
@@ -3675,6 +3935,7 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                     | "elem"
                     | "notElem"
                     | "elemIndex"
+                    | "lookup"
             ) {
                 if let Some(e) = lower_eq_list_via_dict(ctx, bare, def_ref.span) {
                     return Ok(e);
@@ -3754,7 +4015,9 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
         // parser called a stub — pandoc's `readMarkdown` aborted in the first
         // `do` block it reached. Drop the qualifier and let the dispatch below
         // find the instance's own `*>`.
-        let name = instance_local_qualified_method(ctx, name).unwrap_or(name);
+        let name = instance_local_qualified_method(ctx, name)
+            .or_else(|| imported_method_name(ctx, def_ref.def_id, name))
+            .unwrap_or(name);
         if let Some(e) = lower_value_pure_at_builtin(ctx, name, def_ref.span) {
             return Ok(e);
         }
@@ -3944,6 +4207,14 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                 // must come out of the Monoid dictionary's Semigroup slot.
                 // Applied `a <> b` already took that hop in `lower_app`; the
                 // bare operator stayed the builtin and hit its stub.
+                //
+                // The exact dictionary first: with `class Monoid v => Measured
+                // v a`, `Node (measure a <> measure b)` reaches `Monoid v`
+                // only through a class of two parameters, which the untyped
+                // hop does not take.
+                if let Some(sel) = method_from_dict_for_type_var(ctx, class_name, name, def_ref) {
+                    return Ok(sel);
+                }
                 if ctx.lookup_dict(class_name).is_none() {
                     if let Some(method_expr) =
                         ctx.select_method_via_superclass(class_name, name, def_ref.span)
@@ -3988,34 +4259,12 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                         return Ok(method_expr);
                     }
                 }
-                // The dictionary for the occurrence's own type first, direct
-                // or through a superclass of a holder about that type: with
+                // The dictionary for the occurrence's own type first: with
                 // `(GSum a, GSum b)` in scope, `sumSize :: Tagged a` is `a`'s
                 // superclass, which the untyped hop below cannot tell from
                 // `b`'s.
-                if let Some([want]) = ctx
-                    .class_params_from_occurrence_any(class_name, def_ref.def_id, def_ref.span)
-                    .as_deref()
-                {
-                    let want = ctx.to_signature_vars_pub(want);
-                    if matches!(want, Ty::Var(_)) {
-                        if let Some(dict) = ctx.dict_known_for_var(class_name, &want, def_ref.span)
-                        {
-                            let dict_var = ctx.fresh_var("$dict_for", Ty::Error, def_ref.span);
-                            if let Some(sel) = ctx.select_method_from_dict(
-                                &dict_var,
-                                class_name,
-                                name,
-                                def_ref.span,
-                            ) {
-                                return Ok(core::Expr::Let(
-                                    Box::new(Bind::NonRec(dict_var, Box::new(dict))),
-                                    Box::new(sel),
-                                    def_ref.span,
-                                ));
-                            }
-                        }
-                    }
+                if let Some(sel) = method_from_dict_for_type_var(ctx, class_name, name, def_ref) {
+                    return Ok(sel);
                 }
                 // No direct dict in scope — try superclass extraction.
                 // If we have MyOrd in scope and need MyEq, extract MyEq from MyOrd.
@@ -4071,6 +4320,16 @@ fn lower_var_inner(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core
                         def_ref.def_id,
                         def_ref.span,
                     ) {
+                        // A dictionary in scope at those parameters first: the
+                        // `tst` of `instance RL a b => RC a b Bool where match
+                        // = tst` is the instance context's.
+                        if let Ok(Some(dict)) = ctx.lookup_dict_for(class_name, &want) {
+                            if let Some(method_expr) =
+                                ctx.select_method_from_dict(&dict, class_name, name, def_ref.span)
+                            {
+                                return Ok(method_expr);
+                            }
+                        }
                         if let Some(method_expr) =
                             method_from_instance_dict(ctx, class_name, name, &want, def_ref.span)
                         {
@@ -5906,6 +6165,26 @@ fn canonical_functor_method(name: Symbol) -> Symbol {
         "liftM" | "liftA" | "<$>" => Symbol::intern("fmap"),
         _ => name,
     }
+}
+
+/// The name under which a class's tables list the imported method `name`,
+/// whose Core name carries its module (`Cl.maximum`, where the class shares
+/// the name with a builtin). `None` when the reference is no method of a
+/// class the program declares: its own scheme must carry that class.
+fn imported_method_name(ctx: &LowerContext, def_id: DefId, name: Symbol) -> Option<Symbol> {
+    if ctx.class_method_of_def(def_id, name).is_some() {
+        return None;
+    }
+    let (_, bare) = name.as_str().rsplit_once('.')?;
+    if bare.is_empty() {
+        return None;
+    }
+    let bare = Symbol::intern(bare);
+    let class = ctx.class_method_of_def(def_id, bare)?;
+    let constrained = ctx
+        .lookup_scheme(def_id)
+        .is_some_and(|s| s.constraints.iter().any(|c| c.class == class));
+    (constrained && ctx.is_user_class(class)).then_some(bare)
 }
 
 /// Monads codegen implements itself: the IO and transformer fast paths, plus
@@ -7872,6 +8151,23 @@ fn lower_generated_traversal(
         "sequenceA_" | "sequence_" => (false, None, 0, 1),
         _ => return Ok(None),
     };
+    // A `Map`, under the closure IO model: its elements are traversed as a
+    // list and the result takes their place. Left to the list loop, the tree
+    // was read as cons cells.
+    if collect && io_closure_mode() && (args.len() == n_args || args.len() == cont_pos) {
+        if let Some(container_ty) = call_arg_ty(ctx, head_ref, args, cont_pos) {
+            let is_map = traversable_head(&container_ty).is_some_and(|(head, _)| {
+                matches!(
+                    runtime_container_elems(head.as_str()),
+                    Some("Data.Map.elems" | "Data.IntMap.elems")
+                )
+            });
+            if is_map {
+                let positions = (fn_pos, cont_pos);
+                return lower_map_traversal(ctx, args, positions, &container_ty, monad_ty, span);
+            }
+        }
+    }
     if args.len() != n_args {
         return Ok(None);
     }
@@ -7974,6 +8270,66 @@ fn lower_generated_traversal(
     Ok(Some(core::Expr::App(
         Box::new(core::Expr::App(Box::new(bind_e), Box::new(call), span)),
         Box::new(core::Expr::Lam(ignored, Box::new(unit), span)),
+        span,
+    )))
+}
+
+/// `traverse f m` at a `Map` or `IntMap` `m`, whose argument positions are
+/// `fn_pos` (absent for `sequence`) and `cont_pos`:
+///
+/// ```text
+/// traverse f (elems m) >>= \ys -> pure (m with the elements ys)
+/// ```
+///
+/// Without its container (`relabel = traverse f`), a function of it.
+fn lower_map_traversal(
+    ctx: &mut LowerContext,
+    args: &[&hir::Expr],
+    (fn_pos, cont_pos): (Option<usize>, usize),
+    container_ty: &Ty,
+    monad_ty: &Ty,
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+    let monad = TraversalMonad::of(monad_ty);
+    let Some((bind, pure)) = traversal_ops(ctx, monad_ty, span) else {
+        return Ok(None);
+    };
+    let Some(list_traversal) = derived_traversal_fn(ctx, Symbol::intern("List"), &monad, span)
+    else {
+        return Ok(None);
+    };
+    let map = ctx.fresh_var("$trav_map", container_ty.clone(), span);
+    let map_ref = core::Expr::Var(map.clone(), span);
+    let Some(elems) = foldable_list(ctx, container_ty, map_ref.clone(), span) else {
+        return Ok(None);
+    };
+    let ys = ctx.fresh_var("$trav_ys", Ty::Error, span);
+    let ys_ref = core::Expr::Var(ys.clone(), span);
+    let Some(filled) = refill_container(ctx, container_ty, map_ref, ys_ref, span) else {
+        return Ok(None);
+    };
+    let func = match fn_pos {
+        Some(pos) => lower_expr(ctx, args[pos])?,
+        None => {
+            let v = ctx.fresh_var("$trav_id", Ty::Error, span);
+            core::Expr::Lam(v.clone(), Box::new(core::Expr::Var(v, span)), span)
+        }
+    };
+    let mut traversal = list_traversal;
+    if matches!(monad, TraversalMonad::Passed) {
+        traversal = app(app(traversal, bind.clone()), pure.clone());
+    }
+    let traversed = app(app(traversal, func), elems);
+    let rebuild = core::Expr::Lam(ys, Box::new(app(pure, filled)), span);
+    let body = app(app(bind, traversed), rebuild);
+    let Some(container) = args.get(cont_pos) else {
+        return Ok(Some(core::Expr::Lam(map, Box::new(body), span)));
+    };
+    let container = lower_expr(ctx, container)?;
+    Ok(Some(core::Expr::Let(
+        Box::new(Bind::NonRec(map, Box::new(container))),
+        Box::new(body),
         span,
     )))
 }
@@ -9014,21 +9370,22 @@ fn lower_read_builtin(ctx: &mut LowerContext, name: Symbol, span: Span) -> Optio
 }
 
 /// `readsPrec` at the type `target`: that type's hand-written `readsPrec`,
-/// or else `reads` at the type (builtin and derived instances), ignoring the
-/// precedence, as `reads` accepts a value in parentheses or not.
+/// or else the generic reader at the type (builtin and derived instances).
+/// Where that cannot be had, `reads` at the type, ignoring the precedence.
 pub(crate) fn reads_prec_at(ctx: &mut LowerContext, target: Ty, span: Span) -> Option<core::Expr> {
     let lam = |v: Var, body: core::Expr| core::Expr::Lam(v, Box::new(body), span);
-    let read_class = Symbol::intern("Read");
-    let reads_prec = Symbol::intern("readsPrec");
-    let hand_written = !matches!(target, Ty::Var(_) | Ty::Error)
-        && ctx
-            .class_registry()
-            .resolve_instance(read_class, &target)
-            .and_then(|(inst, _)| inst.methods.get(&reads_prec).copied())
-            .and_then(|id| ctx.lookup_var(id))
-            .is_some_and(|v| !v.name.as_str().starts_with("$derived_read_"));
-    if hand_written {
-        return ctx.resolve_method_at_concrete_type(reads_prec, read_class, &target, span);
+    if has_hand_written_read(ctx, &target) {
+        return ctx.resolve_method_at_concrete_type(
+            Symbol::intern("readsPrec"),
+            Symbol::intern("Read"),
+            &target,
+            span,
+        );
+    }
+    if !matches!(target, Ty::Var(_) | Ty::Error) {
+        if let Some(e) = reads_prec_with_holes(ctx, &target, span) {
+            return Some(e);
+        }
     }
     let d = ctx.fresh_var("$rp_d", Ty::Error, span);
     let reads = match generic_read_at(ctx, "reads", &target, span, true) {
@@ -10396,6 +10753,44 @@ fn applied_head_ty(t: &Ty) -> &Ty {
     }
 }
 
+/// The method `name` out of the dictionary for the occurrence's own type
+/// variable, in scope directly or through a superclass of a dictionary about
+/// that variable.
+fn method_from_dict_for_type_var(
+    ctx: &mut LowerContext,
+    class: Symbol,
+    name: Symbol,
+    def_ref: &DefRef,
+) -> Option<core::Expr> {
+    let want = if matches!(class.as_str(), "Semigroup" | "Monoid" | "Default") {
+        // Every method of these builtin classes returns the class's type.
+        let mut ty = ctx.resolved_expr_ty_opt(def_ref.span)?;
+        while let Ty::Fun(_, result) = ty {
+            ty = *result;
+        }
+        ty
+    } else {
+        let mut params =
+            ctx.class_params_from_occurrence_any(class, def_ref.def_id, def_ref.span)?;
+        if params.len() != 1 {
+            return None;
+        }
+        params.remove(0)
+    };
+    let want = ctx.to_signature_vars_pub(&want);
+    if !matches!(want, Ty::Var(_)) {
+        return None;
+    }
+    let dict = ctx.dict_known_for_var(class, &want, def_ref.span)?;
+    let dict_var = ctx.fresh_var("$dict_for", Ty::Error, def_ref.span);
+    let method = ctx.select_method_from_dict(&dict_var, class, name, def_ref.span)?;
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dict_var, Box::new(dict))),
+        Box::new(method),
+        def_ref.span,
+    ))
+}
+
 /// `mappend` at a type whose `Monoid` instance does not define it is the
 /// type's `Semigroup` `<>`, base's default (`mappend = (<>)`). colour's
 /// `instance Monoid (Colour a)` defines only `mempty` and `mconcat`, and
@@ -11154,6 +11549,19 @@ fn try_lower_shows_prec(
     if matches!(x_ty, Ty::Error) {
         return Ok(None);
     }
+    // At a type variable whose `Show` dictionary is in scope, the method out
+    // of it (`lower_show_at_type_var`).
+    if matches!(x_ty, Ty::Var(_))
+        && ctx
+            .dict_known_for_var(
+                Symbol::intern("Show"),
+                &ctx.to_signature_vars_pub(&x_ty),
+                span,
+            )
+            .is_some()
+    {
+        return Ok(None);
+    }
     let app = |a: core::Expr, b: core::Expr| core::Expr::App(Box::new(a), Box::new(b), span);
     let int = |n: i64| core::Expr::Lit(Literal::Int(n), Ty::Error, span);
     let d = match prec {
@@ -11200,8 +11608,6 @@ fn try_lower_shows_prec(
     } else {
         None
     };
-    // At a type variable `show` is the builtin one, as for a `show x` there:
-    // `Show` is not dictionary-passed.
     let x_core = lower_expr(ctx, x)?;
     if let Some(method) = user_method {
         return Ok(Some(app(app(method, d), x_core)));
@@ -11564,6 +11970,9 @@ fn lower_foldable_consumer(
         )) => op,
         Some(_) => return Ok(None),
     };
+    if matches!(bare, "mapAccumL" | "mapAccumR") {
+        return lower_map_accum(ctx, bare, head_ref, args, span);
+    }
     if let ("foldr", 3) = (bare, args.len()) {
         return lower_user_foldr(ctx, head_ref, args, span);
     }
@@ -11706,6 +12115,152 @@ fn lower_foldable_consumer(
     Ok(Some(result))
 }
 
+/// `mapAccumL f s c`/`mapAccumR f s c` over a container that is no list:
+///
+/// ```text
+/// case mapAccumL f s (toList c) of (s', ys) -> (s', refill c ys)
+/// ```
+///
+/// where `refill` traverses `c`, taking each element's result from `ys`
+/// ([`refill_container`]). `None` for a list, which the builtin walks itself.
+fn lower_map_accum(
+    ctx: &mut LowerContext,
+    name: &str,
+    head_ref: &DefRef,
+    args: &[&hir::Expr],
+    span: Span,
+) -> LowerResult<Option<core::Expr>> {
+    let Some(container_ty) = call_arg_ty(ctx, head_ref, args, 2) else {
+        return Ok(None);
+    };
+    if args.len() > 3 || !is_foldable_non_list(&container_ty) {
+        return Ok(None);
+    }
+    let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    // The arguments still to come are parameters.
+    let params: Vec<Var> = (args.len()..3)
+        .map(|_| ctx.fresh_var("$accum_arg", Ty::Error, span))
+        .collect();
+    let c = ctx.fresh_var("$accum_c", container_ty.clone(), span);
+    let c_ref = core::Expr::Var(c.clone(), span);
+    let Some(elems) = foldable_list(ctx, &container_ty, c_ref.clone(), span) else {
+        return Ok(None);
+    };
+    let results = ctx.fresh_var("$accum_ys", Ty::Error, span);
+    let results_ref = core::Expr::Var(results.clone(), span);
+    let Some(refilled) = refill_container(ctx, &container_ty, c_ref, results_ref, span) else {
+        return Ok(None);
+    };
+    let mut values = Vec::with_capacity(3);
+    for arg in args {
+        values.push(lower_expr(ctx, arg)?);
+    }
+    values.extend(params.iter().map(|p| core::Expr::Var(p.clone(), span)));
+    let container = values
+        .pop()
+        .unwrap_or(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+    let walk = values.into_iter().fold(nullary_var(name, span), app);
+    let walk = app(walk, elems);
+    let state = ctx.fresh_var("$accum_s", Ty::Error, span);
+    let pair = |a: core::Expr, b: core::Expr| app(app(nullary_var("(,)", span), a), b);
+    let rhs = pair(core::Expr::Var(state.clone(), span), refilled);
+    let body = case_of_pair(walk, state, results, rhs, span);
+    let call = core::Expr::Let(
+        Box::new(Bind::NonRec(c, Box::new(container))),
+        Box::new(body),
+        span,
+    );
+    Ok(Some(params.into_iter().rev().fold(call, |acc, p| {
+        core::Expr::Lam(p, Box::new(acc), span)
+    })))
+}
+
+/// `case e of { (a, b) -> rhs }`.
+fn case_of_pair(e: core::Expr, a: Var, b: Var, rhs: core::Expr, span: Span) -> core::Expr {
+    let pair = DataCon {
+        name: Symbol::intern("(,)"),
+        ty_con: TyCon::new(Symbol::intern("(,)"), Kind::Star),
+        tag: 0,
+        arity: 2,
+    };
+    let alt = Alt {
+        con: AltCon::DataCon(pair),
+        binders: vec![a, b],
+        rhs,
+    };
+    core::Expr::Case(Box::new(e), vec![alt], Ty::Error, span)
+}
+
+/// The container `c` (of type `container_ty`) with its elements replaced, in
+/// order, by those of the list `ys`: `c` traversed in the applicative
+/// `ys -> (ys, a)`, each step taking the head. A `Map` is rebuilt from its
+/// keys. `None` for a type with no traversal to use.
+fn refill_container(
+    ctx: &mut LowerContext,
+    container_ty: &Ty,
+    c: core::Expr,
+    ys: core::Expr,
+    span: Span,
+) -> Option<core::Expr> {
+    let app = |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
+    let Ty::App(con_ty, _) = container_ty else {
+        return None;
+    };
+    let con = applied_head_name(con_ty)?;
+    let map_module = match runtime_container_elems(con.as_str()) {
+        Some("Data.Map.elems") => Some("Data.Map"),
+        Some("Data.IntMap.elems") => Some("Data.IntMap"),
+        Some(_) => return None,
+        None => None,
+    };
+    if let Some(module) = map_module {
+        let keys = app(nullary_var(&format!("{module}.keys"), span), c);
+        let pairs = app(app(nullary_var("zip", span), keys), ys);
+        // Typed at the map's keys, whose order `fromList` takes.
+        let key = match con_ty.as_ref() {
+            Ty::App(_, k) => k.as_ref().clone(),
+            _ => Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        };
+        let entries = Ty::List(Box::new(Ty::Tuple(vec![key, Ty::Error])));
+        let map_ty = Ty::App(con_ty.clone(), Box::new(Ty::Error));
+        let mut from_list = nullary_var("Data.Map.fromList", span);
+        if let core::Expr::Var(v, _) = &mut from_list {
+            v.ty = Ty::fun(entries, map_ty);
+        }
+        return Some(app(from_list, pairs));
+    }
+    // `\_ ys -> (tail ys, head ys)`
+    let ignored = ctx.fresh_var("$refill_x", Ty::Error, span);
+    let rest = ctx.fresh_var("$refill_ys", Ty::Error, span);
+    let of_rest = |f: &str| app(nullary_var(f, span), core::Expr::Var(rest.clone(), span));
+    let step = app(
+        app(nullary_var("(,)", span), of_rest("tail")),
+        of_rest("head"),
+    );
+    let step = core::Expr::Lam(rest.clone(), Box::new(step), span);
+    let step = core::Expr::Lam(ignored, Box::new(step), span);
+    let derived = con.as_str() == "Maybe" || ctx.derived_traversables.contains_key(&con);
+    let traversal = if derived {
+        let (bind, pure) = crate::builtin_dicts::state_monad_ops(ctx, span);
+        let spec = derived_traversal_fn(ctx, con, &TraversalMonad::Passed, span)?;
+        app(app(spec, bind), pure)
+    } else {
+        let traverse = Symbol::intern("traverse");
+        let id = ctx
+            .class_registry()
+            .resolve_instance(Symbol::intern("Traversable"), con_ty)
+            .and_then(|(inst, _)| inst.methods.get(&traverse).copied())?;
+        let method = ctx.lookup_var(id).cloned()?;
+        let dict = crate::builtin_dicts::state_applicative_dict(ctx, span);
+        app(core::Expr::Var(method, span), dict)
+    };
+    let filled = app(app(app(traversal, step), c), ys);
+    let left = ctx.fresh_var("$refill_left", Ty::Error, span);
+    let out = ctx.fresh_var("$refill_out", Ty::Error, span);
+    let out_ref = core::Expr::Var(out.clone(), span);
+    Some(case_of_pair(filled, left, out, out_ref, span))
+}
+
 thread_local! {
     /// Set while [`lower_foldable_consumer_value`] lowers the head it wraps,
     /// so that occurrence takes the ordinary path.
@@ -11741,6 +12296,9 @@ fn lower_foldable_consumer_value(
         Some(("Prelude" | "Data.Foldable" | "Data.List" | "Data.OldList" | "GHC.List", op)) => op,
         Some(_) => return Ok(None),
     };
+    if matches!(bare, "mapAccumL" | "mapAccumR") {
+        return lower_map_accum(ctx, bare, def_ref, &[], def_ref.span);
+    }
     let (arity, container_pos) = match bare {
         "sum" | "product" | "length" | "null" | "maximum" | "minimum" | "toList" | "concat"
         | "and" | "or" => (1, 0),
@@ -12334,7 +12892,7 @@ fn lower_monadic_traversal_spine_inner(
     if let Some(cty) = container_ty {
         // `mapM_ print (k, v)` runs the action on `v` only: through the list
         // builtin the closure model printed nothing.
-        if pair_second(&cty).is_some() && !collect && !elems {
+        if pair_second(&cty).is_some() && !collect {
             foldable_cty = Some(cty.clone());
         }
         let mut head = &cty;
@@ -12364,7 +12922,7 @@ fn lower_monadic_traversal_spine_inner(
                     )));
                 }
             }
-            if collect || elems || !is_foldable_non_list(&cty) {
+            if collect || !is_foldable_non_list(&cty) {
                 return Ok(None);
             }
             foldable_cty = Some(cty);
@@ -13327,6 +13885,9 @@ fn try_lower_structural_lookup(
         },
     };
     let structural = match &key_ty {
+        // A key with type variables goes through the `Eq` dictionary in scope
+        // (`lower_eq_list_via_dict`).
+        t if has_type_variables(t) && ctx.described_in_scope(t, span) => false,
         Ty::Tuple(_) | Ty::List(_) | Ty::App(..) => true,
         // Not `Bool` (a boxed constructor) or `Integer` (a bignum): compared
         // as words, `lookup True [(True, 0)]` was Nothing.
@@ -13345,7 +13906,6 @@ fn try_lower_structural_lookup(
         |fun: core::Expr, arg: core::Expr| core::Expr::App(Box::new(fun), Box::new(arg), span);
     let key_var = ctx.fresh_var("lookup_k", key_ty.clone(), span);
     let pair = ctx.fresh_var("lookup_p", Ty::Error, span);
-    let found = ctx.fresh_var("lookup_f", Ty::Error, span);
     let bool_ty = Ty::Con(TyCon::new(Symbol::intern("Bool"), Kind::Star));
     let eq = core::Expr::Var(
         Var {
@@ -13368,33 +13928,7 @@ fn try_lower_structural_lookup(
         span,
     );
     let search = app(app(nullary_var("find", span), same), table);
-    let maybe = TyCon::new(Symbol::intern("Maybe"), Kind::Star);
-    let alts = vec![
-        Alt {
-            con: AltCon::DataCon(DataCon {
-                name: Symbol::intern("Nothing"),
-                ty_con: maybe.clone(),
-                tag: 0,
-                arity: 0,
-            }),
-            binders: vec![],
-            rhs: nullary_var("Nothing", span),
-        },
-        Alt {
-            con: AltCon::DataCon(DataCon {
-                name: Symbol::intern("Just"),
-                ty_con: maybe,
-                tag: 1,
-                arity: 1,
-            }),
-            binders: vec![found.clone()],
-            rhs: app(
-                nullary_var("Just", span),
-                app(nullary_var("snd", span), core::Expr::Var(found, span)),
-            ),
-        },
-    ];
-    let result = core::Expr::Case(Box::new(search), alts, result_ty, span);
+    let result = value_of_found_pair(ctx, search, result_ty, span);
     Ok(Some(core::Expr::Let(
         Box::new(Bind::NonRec(key_var, Box::new(key))),
         Box::new(result),
@@ -13566,7 +14100,10 @@ fn apply_value_dicts(
 ) -> core::Expr {
     let span = def_ref.span;
     let own = ctx
-        .class_method_of_def(def_ref.def_id, var.name)
+        .class_method_of_def(
+            def_ref.def_id,
+            imported_method_name(ctx, def_ref.def_id, var.name).unwrap_or(var.name),
+        )
         .filter(|class| ctx.is_user_class(*class))
         .and_then(|class| {
             let i = constraints.iter().position(|c| c.class == class)?;
@@ -14707,7 +15244,8 @@ fn lower_app(
     // We peel the chain to find the head Var, then resolve dictionaries from x's type.
     if let Some((head_def_ref, collected_args)) = peel_app_chain(f) {
         if let Some(var) = ctx.lookup_var(head_def_ref.def_id).cloned() {
-            let method_name = canonical_functor_method(var.name);
+            let method_name = imported_method_name(ctx, head_def_ref.def_id, var.name)
+                .unwrap_or_else(|| canonical_functor_method(var.name));
             if std::env::var("BHC_DBG_FMAP").is_ok() && is_fmap_like_method(method_name) {
                 eprintln!(
                     "[fmap] head={} is_method={:?} args={} occ={:?}",
@@ -15757,32 +16295,9 @@ fn lower_app(
     // When a constructor like `MkDesc Foo` has existential constraints
     // (e.g., `Describable d`), we need: `MkDesc dict_Describable_Foo Foo`
     if let Expr::Con(def_ref) = f {
-        if let Some(info) = ctx.lookup_constructor(def_ref.def_id).cloned() {
-            if info.existential_dict_count > 0 {
-                let mut result = lower_expr(ctx, f)?;
-                // The constraints at the types this construction gives the
-                // existential variables: the declared field types matched
-                // against the constructor's occurrence type. `Handler (\(Boom
-                // s) -> …)` is `Exception Boom`; taken from the whole field's
-                // type (`Boom -> IO a`) it resolved to nothing and the
-                // dictionary was dropped, so a match on the constructor fell
-                // through.
-                if let Some(dicts) = existential_dicts_at(ctx, def_ref, &info) {
-                    for dict in dicts {
-                        result = core::Expr::App(Box::new(result), Box::new(dict), span);
-                    }
-                } else if let Some(arg_ty) = try_infer_arg_type(ctx, x) {
-                    for class_name in &info.existential_classes {
-                        let constraint = Constraint::new(*class_name, arg_ty.clone(), span);
-                        if let Some(dict_expr) = ctx.resolve_dictionary(&constraint, def_ref.span) {
-                            result = core::Expr::App(Box::new(result), Box::new(dict_expr), span);
-                        }
-                    }
-                }
-                let x_core = lower_expr(ctx, x)?;
-                return Ok(core::Expr::App(Box::new(result), Box::new(x_core), span));
-            }
-        }
+        let con = lower_con_with_dicts(ctx, def_ref, Some(x))?;
+        let x_core = lower_expr(ctx, x)?;
+        return Ok(core::Expr::App(Box::new(con), Box::new(x_core), span));
     }
 
     // Default: lower f and x normally
@@ -15796,7 +16311,7 @@ fn lower_app(
 /// skipped rather than failing the match (the field's monad still a variable
 /// at the construction, `Boom -> m x` against `e -> IO a`, says nothing about
 /// `e`). The first binding of a variable wins.
-fn bind_type_vars(pat: &Ty, ty: &Ty, binds: &mut rustc_hash::FxHashMap<u32, Ty>) {
+pub(crate) fn bind_type_vars(pat: &Ty, ty: &Ty, binds: &mut rustc_hash::FxHashMap<u32, Ty>) {
     match (pat, ty) {
         (Ty::Var(v), _) => {
             binds.entry(v.id).or_insert_with(|| ty.clone());
@@ -15815,42 +16330,71 @@ fn bind_type_vars(pat: &Ty, ty: &Ty, binds: &mut rustc_hash::FxHashMap<u32, Ty>)
     }
 }
 
-/// The dictionaries an existential constructor takes at this occurrence,
-/// one per constraint of its declared context, instantiated by matching its
-/// declared field types against the occurrence's type. `None` when the
-/// context or a dictionary is not known.
+/// A constructor with the dictionaries an existential one stores applied to
+/// it, whether it is then applied to its fields, partially (`zipWith P xs`)
+/// or not at all (`map MkShowable`).
+fn lower_con_with_dicts(
+    ctx: &mut LowerContext,
+    def_ref: &DefRef,
+    first_field: Option<&hir::Expr>,
+) -> LowerResult<core::Expr> {
+    let mut con = lower_con(ctx, def_ref)?;
+    let Some(info) = ctx
+        .lookup_constructor(def_ref.def_id)
+        .filter(|info| info.existential_dict_count > 0)
+        .cloned()
+    else {
+        return Ok(con);
+    };
+    for dict in existential_dicts_at(ctx, def_ref, &info, first_field) {
+        con = core::Expr::App(Box::new(con), Box::new(dict), def_ref.span);
+    }
+    Ok(con)
+}
+
+/// The dictionaries an existential constructor takes at this occurrence, one
+/// per constraint of its context that is stored.
+///
+/// The types come from matching the declared field types against the
+/// occurrence's: `Handler (\(Boom s) -> …)` is `Exception Boom`, which the
+/// field's own type (`Boom -> IO a`) does not say. A dictionary that cannot be
+/// found is a reference code generation reports as unsupported: leaving it out
+/// would shift every field by one.
 fn existential_dicts_at(
     ctx: &mut LowerContext,
     def_ref: &DefRef,
     info: &crate::context::ConstructorInfo,
-) -> Option<Vec<core::Expr>> {
-    let constraints = info.existential_context.clone();
-    if constraints.is_empty()
-        || constraints.len() != info.existential_dict_count as usize
-        || info.field_types.is_empty()
-    {
-        return None;
-    }
-    let mut occ = ctx.resolved_expr_ty_opt(def_ref.span)?;
-    let mut binds = rustc_hash::FxHashMap::default();
-    for field in &info.field_types {
-        let Ty::Fun(arg, rest) = occ else {
-            return None;
-        };
-        bind_type_vars(field, &arg, &mut binds);
-        occ = *rest;
-    }
-    let mut dicts = Vec::with_capacity(constraints.len());
-    for c in &constraints {
+    first_field: Option<&hir::Expr>,
+) -> Vec<core::Expr> {
+    let span = def_ref.span;
+    let binds = crate::existential::field_bindings(ctx, def_ref, info).unwrap_or_default();
+    let mut dicts = Vec::with_capacity(info.existential_context.len());
+    for c in &info.existential_context {
         let args: Vec<Ty> = c
             .args
             .iter()
-            .map(|a| crate::substitute(a, &binds))
+            .map(|a| ctx.to_signature_vars_pub(&crate::substitute(a, &binds)))
             .collect();
-        let constraint = Constraint::new_multi(c.class, args, def_ref.span);
-        dicts.push(ctx.resolve_dictionary(&constraint, def_ref.span)?);
+        let at_occurrence = Constraint::new_multi(c.class, args.clone(), span);
+        let dict = ctx.resolve_dictionary(&at_occurrence, span).or_else(|| {
+            let ty = try_infer_arg_type(ctx, first_field?)?;
+            ctx.resolve_dictionary(&Constraint::new(c.class, ty, span), span)
+        });
+        dicts.push(dict.unwrap_or_else(|| {
+            let wanted: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let name = format!("{} dictionary for {}", c.class.as_str(), wanted.join(" "));
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(&name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        }));
     }
-    Some(dicts)
+    dicts
 }
 
 /// `f @T1 @T2 …` where `f`'s constraints mention a type variable its type
@@ -15875,7 +16419,9 @@ fn lower_ambiguous_type_app(
         return None;
     };
     let name = ctx.lookup_var(def_ref.def_id)?.name;
-    if ctx.class_method_of_def(def_ref.def_id, name).is_some() {
+    if ctx.class_method_of_def(def_ref.def_id, name).is_some()
+        || imported_method_name(ctx, def_ref.def_id, name).is_some()
+    {
         return None;
     }
     let scheme = ctx.lookup_scheme(def_ref.def_id)?.clone();
@@ -15955,7 +16501,8 @@ fn lower_type_app(
     // Check if this is a type application to a class method
     if let Expr::Var(def_ref) = expr {
         if let Some(var) = ctx.lookup_var(def_ref.def_id) {
-            let method_name = canonical_functor_method(var.name);
+            let method_name = imported_method_name(ctx, def_ref.def_id, var.name)
+                .unwrap_or_else(|| canonical_functor_method(var.name));
 
             // Check if this is a class method that needs dictionary resolution.
             // Applies to user-defined classes and monad-family classes at non-builtin types.
@@ -16098,30 +16645,8 @@ fn lower_lambda(
     };
     // A parameter matched against an existential constructor (`\(Handler h)
     // rest -> …`) brings its dictionaries into scope for the body, as a
-    // `case` alternative does: binders made here, in scope while the body
-    // is lowered, and handed to the pattern below.
-    let mut param_dicts: Vec<Vec<Var>> = Vec::with_capacity(pats.len());
-    let mut pushed = false;
-    for pat in pats {
-        let classes = get_existential_classes(ctx, pat);
-        if classes.is_empty() {
-            param_dicts.push(Vec::new());
-            continue;
-        }
-        if !pushed {
-            ctx.push_dict_scope();
-            pushed = true;
-        }
-        let vars: Vec<Var> = classes
-            .iter()
-            .map(|class| {
-                let v = ctx.fresh_var(&format!("$dict_{}", class.as_str()), Ty::Error, span);
-                ctx.register_dict(*class, v.clone());
-                v
-            })
-            .collect();
-        param_dicts.push(vars);
-    }
+    // `case` alternative does.
+    let pushed = crate::existential::open_scope(ctx, pats, span);
     let body_core = lower_expr(ctx, body);
     if pushed {
         ctx.pop_dict_scope();
@@ -16141,8 +16666,8 @@ fn lower_lambda(
     // returning a closure, and a builtin fold that applies its function to
     // both arguments at once (`foldl (\(a, b) x -> …)`) crashed.
     let mut binders: Vec<Var> = Vec::with_capacity(pats.len());
-    let mut matches: Vec<(Var, &hir::Pat, Vec<Var>)> = Vec::new();
-    for (pat, dicts) in pats.iter().zip(param_dicts) {
+    let mut matches: Vec<(Var, &hir::Pat)> = Vec::new();
+    for pat in pats {
         match pat {
             hir::Pat::Var(name, def_id, _) => {
                 let var = ctx.lookup_var(*def_id).cloned().unwrap_or_else(|| Var {
@@ -16157,17 +16682,14 @@ fn lower_lambda(
             _ => {
                 let arg_var = ctx.fresh_var("lam", Ty::Error, span);
                 binders.push(arg_var.clone());
-                matches.push((arg_var, pat, dicts));
+                matches.push((arg_var, pat));
             }
         }
     }
 
     // Wrap the body in the matches, the first pattern outermost.
     let mut result = body_core;
-    for (arg_var, pat, dicts) in matches.into_iter().rev() {
-        if !dicts.is_empty() {
-            ctx.existential_dict_binders = dicts;
-        }
+    for (arg_var, pat) in matches.into_iter().rev() {
         let alt = lower_pat_to_alt(ctx, pat, result, span)?;
         let default_alt = Alt {
             con: AltCon::Default,
@@ -16887,19 +17409,7 @@ fn lower_case(
 
             // For existential constructors, push a dict scope and register
             // dictionary variables so method calls in the RHS can resolve them.
-            let existential_classes = get_existential_classes(ctx, &alt.pat);
-            if !existential_classes.is_empty() {
-                ctx.push_dict_scope();
-                let mut dict_binders = Vec::new();
-                for class_name in &existential_classes {
-                    let dict_var =
-                        ctx.fresh_var(&format!("$dict_{}", class_name.as_str()), Ty::Error, span);
-                    ctx.register_dict(*class_name, dict_var.clone());
-                    dict_binders.push(dict_var);
-                }
-                // Store for pattern lowering to reuse as alt binders
-                ctx.existential_dict_binders = dict_binders;
-            }
+            let dict_scope = crate::existential::open_scope(ctx, [&alt.pat], span);
 
             let rhs = if alt.guards.is_empty() {
                 lower_expr(ctx, &alt.rhs)?
@@ -16907,7 +17417,7 @@ fn lower_case(
                 lower_guarded_rhs(ctx, &alt.guards, &alt.rhs, span)?
             };
 
-            if !existential_classes.is_empty() {
+            if dict_scope {
                 ctx.pop_dict_scope();
             }
 
@@ -16983,18 +17493,7 @@ fn lower_case(
     for (i, alt) in alts.iter().enumerate() {
         bind_pattern_vars(ctx, &alt.pat, None);
 
-        let existential_classes = get_existential_classes(ctx, &alt.pat);
-        if !existential_classes.is_empty() {
-            ctx.push_dict_scope();
-            let mut dict_binders = Vec::new();
-            for class_name in &existential_classes {
-                let dict_var =
-                    ctx.fresh_var(&format!("$dict_{}", class_name.as_str()), Ty::Error, span);
-                ctx.register_dict(*class_name, dict_var.clone());
-                dict_binders.push(dict_var);
-            }
-            ctx.existential_dict_binders = dict_binders;
-        }
+        let dict_scope = crate::existential::open_scope(ctx, [&alt.pat], span);
 
         let rhs = if alt.guards.is_empty() {
             lower_expr(ctx, &alt.rhs)?
@@ -17005,7 +17504,7 @@ fn lower_case(
             };
             lower_guarded_rhs_or(ctx, &alt.guards, &alt.rhs, on_failure, span)?
         };
-        if !existential_classes.is_empty() {
+        if dict_scope {
             ctx.pop_dict_scope();
         }
 
@@ -17210,22 +17709,6 @@ pub(crate) fn retype_var_uses(expr: &mut core::Expr, id: VarId, ty: &Ty) {
             }
         }
         core::Expr::Lit(..) | core::Expr::Type(..) | core::Expr::Coercion(..) => {}
-    }
-}
-
-/// Get the existential class names for a constructor pattern.
-/// Returns empty vec for non-existential constructors.
-fn get_existential_classes(ctx: &LowerContext, pat: &hir::Pat) -> Vec<Symbol> {
-    match pat {
-        hir::Pat::Con(def_ref, _, _) | hir::Pat::RecordCon(def_ref, _, _) => {
-            if let Some(info) = ctx.lookup_constructor(def_ref.def_id) {
-                if info.existential_dict_count > 0 {
-                    return info.existential_classes.clone();
-                }
-            }
-            vec![]
-        }
-        _ => vec![],
     }
 }
 
@@ -17481,7 +17964,7 @@ fn lower_record(
     // mode = PageMode }` for `data Style = Style { mode, lineLength }` must
     // apply `PageMode` first. A field left out is a runtime error when forced,
     // as in GHC (`Missing field in record construction`).
-    let con_core = lower_con(ctx, con_ref)?;
+    let con_core = lower_con_with_dicts(ctx, con_ref, None)?;
 
     let canonical: Vec<Symbol> = ctx
         .lookup_constructor(con_ref.def_id)
@@ -17547,14 +18030,19 @@ fn lower_field_access(
         // Generate a case expression to extract the field
         // case r of Con x0 x1 ... xn -> xi (where xi is the field we want)
 
-        // Create binder variables for all fields
-        let mut binders = Vec::with_capacity(info.total_fields);
+        // Create binder variables for all fields, after an existential
+        // constructor's dictionaries.
+        let dicts = ctx
+            .lookup_constructor(info.con_id)
+            .map_or(0, |ci| ci.existential_dict_count as usize);
+        let total_fields = dicts + info.total_fields;
+        let mut binders = Vec::with_capacity(total_fields);
         let mut result_var = None;
 
-        for i in 0..info.total_fields {
+        for i in 0..total_fields {
             let var_name = format!("$field_{i}");
             let var = ctx.fresh_var(&var_name, Ty::Error, span);
-            if i == info.field_index {
+            if i == dicts + info.field_index {
                 result_var = Some(var.clone());
             }
             binders.push(var);
@@ -17580,7 +18068,7 @@ fn lower_field_access(
             name: con_name,
             ty_con: tycon,
             tag,
-            arity: info.total_fields as u32,
+            arity: total_fields as u32,
         };
 
         // Create the case alternative
@@ -17659,9 +18147,14 @@ fn lower_record_update(
             updates.insert(field.name, value_core);
         }
 
-        // Create binder variables for all fields
-        let mut binders = Vec::with_capacity(info.total_fields);
-        for i in 0..info.total_fields {
+        // Create binder variables for all fields, after an existential
+        // constructor's dictionaries, which the new record keeps.
+        let dicts = ctx
+            .lookup_constructor(info.con_id)
+            .map_or(0, |ci| ci.existential_dict_count as usize);
+        let total_fields = dicts + info.total_fields;
+        let mut binders = Vec::with_capacity(total_fields);
+        for i in 0..total_fields {
             let var_name = format!("$old_{i}");
             let var = ctx.fresh_var(&var_name, Ty::Error, span);
             binders.push(var);
@@ -17708,7 +18201,10 @@ fn lower_record_update(
 
         // Apply each field (using updated value if present, otherwise old value)
         for (i, binder) in binders.iter().enumerate() {
-            let field_name = field_names.get(i).copied();
+            let field_name = i
+                .checked_sub(dicts)
+                .and_then(|i| field_names.get(i))
+                .copied();
             let field_value = if let Some(fname) = field_name {
                 if let Some(new_val) = updates.get(&fname) {
                     new_val.clone()
@@ -18087,16 +18583,27 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
     }
     // `show e` under `Exception e`, whose superclass `Show` is: with no
     // `Show` dictionary for that variable itself.
-    let via_exception = if ctx.lookup_dict_for_var_exact(show, &shown).is_none()
-        && matches!(shown, Ty::Var(_))
-    {
-        ctx.exception_dict_for_var(&shown).map(|d| {
-            crate::dictionary::make_field_selector(&d, crate::dictionary::EXCEPTION_DICT_SHOW, span)
-        })
-    } else {
-        None
-    };
-    let dict_in_scope = via_exception.is_some() || ctx.lookup_dict(show).is_some();
+    let via_superclass =
+        if ctx.lookup_dict_for_var_exact(show, &shown).is_none() && matches!(shown, Ty::Var(_)) {
+            // Or under a class of the program's own with `Show` above it.
+            ctx.exception_dict_for_var(&shown)
+                .map(|d| {
+                    crate::dictionary::make_field_selector(
+                        &d,
+                        crate::dictionary::EXCEPTION_DICT_SHOW,
+                        span,
+                    )
+                })
+                .or_else(|| ctx.dict_known_for_var(show, &ctx.to_signature_vars_pub(&shown), span))
+        } else {
+            None
+        };
+    let dict_in_scope = via_superclass.is_some()
+        || ctx.lookup_dict(show).is_some()
+        || shown.free_vars().into_iter().any(|v| {
+            let v = ctx.to_signature_vars_pub(&Ty::Var(v));
+            ctx.dict_known_for_var(show, &v, span).is_some()
+        });
     // With no Show dictionary in scope, only a type with a constructor
     // head: its descriptor (variables as the unknown type) shows it.
     // `instance Show1 V where liftShowsPrec _ _ = showsPrec` at `V a`
@@ -18113,7 +18620,7 @@ fn lower_show_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
         return None;
     }
     let dict = match &shown {
-        Ty::Var(_) if via_exception.is_some() => via_exception?,
+        Ty::Var(_) if via_superclass.is_some() => via_superclass?,
         Ty::Var(_) if !dict_in_scope => {
             // A value use with no dictionary (see above): the unknown type.
             let desc = crate::dictionary::type_desc_of(Ty::Error, span);
@@ -18194,12 +18701,7 @@ fn lower_read_at_type_var(ctx: &mut LowerContext, name: Symbol, span: Span) -> O
     if !matches!(target, Ty::Var(_)) {
         return None;
     }
-    let want = [ctx.to_signature_vars_pub(&target)];
-    let dict = match ctx.lookup_dict_for(read, &want) {
-        Ok(Some(d)) => d,
-        _ => ctx.lookup_dict(read)?.clone(),
-    };
-    let selected = ctx.select_method_from_dict(&dict, read, Symbol::intern("readsPrec"), span)?;
+    let selected = reads_prec_from_scope(ctx, &target, span)?;
     Some(match bare {
         "reads" => core::Expr::App(
             Box::new(selected),
@@ -18236,10 +18738,17 @@ fn lower_eq_ord_at_type_var(
         // machine words.
         let occ = ctx.resolved_expr_ty_opt(span)?;
         let operand = fun_arg(&occ)?;
-        if !matches!(operand, Ty::Var(_)) {
-            return None;
-        }
-        let dict = ctx.lookup_superclass_dict_for_var_exact(class, &operand, span)?;
+        let dict = if matches!(operand, Ty::Var(_)) {
+            ctx.lookup_superclass_dict_for_var_exact(class, &operand, span)?
+        } else {
+            // `(a, b) < (b, a)` under `class Ord k => Key k`.
+            if !ctx.described_in_scope(&operand, span) {
+                return None;
+            }
+            let desc = ctx.type_desc_expr(&operand, span)?;
+            let mut fresh = |n: &str| ctx.fresh_var(n, Ty::Error, span);
+            crate::dictionary::desc_dict_expr(class.as_str(), desc, &mut fresh, span)?
+        };
         let dv = ctx.fresh_var("$cmp_dict", Ty::Error, span);
         let selected = ctx.select_method_from_dict(&dv, class, Symbol::intern(bare), span)?;
         return Some(core::Expr::Let(
@@ -18256,11 +18765,14 @@ fn lower_eq_ord_at_type_var(
     let dict = match &operand {
         Ty::Var(_) => {
             let want = [ctx.to_signature_vars_pub(&operand)];
-            match ctx.lookup_dict_for(class, &want) {
-                Ok(Some(d)) => core::Expr::Var(d, span),
-                _ => match ctx.lookup_dict(class).cloned() {
-                    Some(d) => core::Expr::Var(d, span),
-                    None => ctx.dict_in_scope_or_via_superclass(class, span)?,
+            match ctx.dict_known_for_var(class, &want[0], span) {
+                Some(d) => d,
+                None => match ctx.lookup_dict_for(class, &want) {
+                    Ok(Some(d)) => core::Expr::Var(d, span),
+                    _ => match ctx.lookup_dict(class).cloned() {
+                        Some(d) => core::Expr::Var(d, span),
+                        None => ctx.dict_in_scope_or_via_superclass(class, span)?,
+                    },
                 },
             }
         }

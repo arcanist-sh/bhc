@@ -18,6 +18,16 @@ use bhc_types::{Scheme, Ty};
 
 use crate::context::TyCtxt;
 
+/// Record the type a pattern's constructor has there. Lowering reads off it
+/// what the dictionaries of an existential constructor are for; an imported
+/// one's scheme does not show its context, so any with a type variable is
+/// recorded.
+fn record_constructor_ty(ctx: &mut TyCtxt, def_ref: &bhc_hir::DefRef, con_ty: &Ty) {
+    if matches!(con_ty, Ty::Fun(..)) && !con_ty.free_vars().is_empty() {
+        ctx.expr_types.insert(def_ref.span, con_ty.clone());
+    }
+}
+
 /// Infer the type of a pattern, adding bindings to the environment.
 ///
 /// Returns the type that values matching this pattern must have.
@@ -93,6 +103,7 @@ pub fn infer_pattern(ctx: &mut TyCtxt, pat: &Pat) -> Ty {
                 } else {
                     ctx.instantiate_as_given(&s)
                 };
+                record_constructor_ty(ctx, def_ref, &con_ty);
 
                 // The constructor type should be: arg1 -> arg2 -> ... -> result
                 // We need to unify sub-pattern types with arguments
@@ -117,6 +128,7 @@ pub fn infer_pattern(ctx: &mut TyCtxt, pat: &Pat) -> Ty {
                 } else {
                     ctx.instantiate_as_given(&s)
                 };
+                record_constructor_ty(ctx, def_ref, &con_ty);
 
                 // Extract the result type from the constructor type
                 // Con type is: T1 -> T2 -> ... -> Tn -> Result

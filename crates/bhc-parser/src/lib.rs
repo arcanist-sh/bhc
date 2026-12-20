@@ -204,7 +204,8 @@ impl<'src> Parser<'src> {
                         "%".to_string()
                     }
                     Some(TokenKind::Backtick) => {
-                        if let Some(TokenKind::Ident(sym)) = tokens.get(i + 1).map(|t| &t.node.kind)
+                        if let Some(TokenKind::Ident(sym) | TokenKind::ConId(sym)) =
+                            tokens.get(i + 1).map(|t| &t.node.kind)
                         {
                             let n = sym.as_str().to_string();
                             i += 3; // ` name `
@@ -1565,6 +1566,16 @@ f n = n
         } else {
             panic!("Expected FunBind, got: {:?}", module.decls[1]);
         }
+    }
+
+    #[test]
+    fn test_operator_field_names() {
+        let src = "data T = T { (<+>), (%) :: Int, name :: Int }\n\
+                   f t = t { (<+>) = 1, name = 2 }\n\
+                   g T { (<+>) = x } = x\n";
+        let (module, diagnostics) = parse_module(src, FileId::new(0));
+        assert!(module.is_some(), "{diagnostics:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

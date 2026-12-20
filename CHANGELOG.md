@@ -30,14 +30,68 @@ All notable changes to BHC are recorded here. The format follows
   through `loop` at functions still fails with `<<loop>>`.
 
 - `GHC.Ix`, with `unsafeIndex` and `unsafeRangeSize`, also from `GHC.Arr`.
+- `NonEmpty` is a type of its own with base's instances, and
+  `Data.List.NonEmpty` has base's functions. It was another name for a list,
+  so `toList`, `show` and pattern matches mixed the two up (closure IO model).
+- `Data.Foldable1`.
+- The functions of `Data.Map`, `Data.IntMap`, `Data.Set`, `Data.IntSet`,
+  `Data.Sequence`, `Data.Text`, `Data.ByteString` and their `Strict`, `Lazy`
+  and `Char8` versions that were missing (about 600 names), written in
+  Haskell; and `bool` from `Data.Bool` (closure IO model).
+- Record fields can be operators: `data V a = V { (<+>) :: a -> a -> a }`.
 
 ### Changed
 
 - Interface files (`.bhi`) record operator fixities and the equations of
-  type families; their version is 7, so modules compiled by an earlier bhc are compiled again.
+  type families, and what derived `Read` needs to know of a type; their
+  version is 8, so modules compiled by an earlier bhc are compiled again.
 
 ### Fixed
 
+- Operations on a `Map` or `Set` in a function that knows its key type only
+  by `Ord k =>` compared strings, tuples and other boxed keys by address:
+  `M.insert` made a second entry, `M.member` was `False`. `M.delete` there
+  was the list function `delete`, and crashed. `mapKeys` did not join the
+  keys it made equal.
+- `maybe`, `either`, `fromMaybe`, `fromLeft`, `fromRight`, `findWithDefault`,
+  `insertWith`, `foldr`, `foldl` and `flip` raised an `error` argument that
+  they did not use.
+- `==`, `<` and `compare` of lazy `Text`, and of strict and lazy
+  `ByteString`, compared addresses in places; `show` of them printed an
+  address, or `\65533` for bytes above 127. `import Data.Text.Lazy (Text)`
+  meant the strict `Text`.
+- The bytes of a `ByteString` are `Word8`. They were typed `Int`, so
+  arithmetic on them did not wrap and some correct programs were rejected.
+- Constructors with built-in class contexts (`data Shown = forall a. Show a
+  => Shown a`, and GADTs) keep the evidence for their fields, and `==`,
+  `compare` and `show` find evidence through superclasses at any depth.
+  They printed or compared addresses.
+- `lookup` at a key type known only by `Eq k =>` always gave `Nothing`.
+- `show`, `==`, `compare` and their relatives at a known type, in a function
+  with a `Show b`, `Eq b` or `Ord b` constraint, used `b`'s instance:
+  `show (n :: Int) ++ show b` crashed or printed an address.
+- `read`, `readMaybe` and `reads` at a type variable (`Read a => String ->
+  a`) or at a type containing one (`Maybe [a]`) read everything as an `Int`.
+  A type with a hand-written `Read` instance is now read inside lists, tuples
+  and derived instances too, and derived `Read` respects precedence.
+- A class method's own constraints (`render :: Show a => t a -> String`) are
+  passed to its default and to instances for `Show`, `Eq`, `Ord`, `Read` and
+  `Typeable` as well. Results were wrong, or the program crashed.
+- A method of an imported class named like a builtin (`maximum`) was called
+  with its dictionaries in the wrong order.
+- `show` and `print` of a tuple, list or `Maybe` that a method of a class
+  variable returns printed an address.
+- Derived `Read` and `Show` of imported types know the constructors' fixities
+  and field names, also from interface files, and derived `Read` reads
+  constructors declared infix.
+- `sequence`, `sequence_`, `mapAccumL`, `mapAccumR` and `concatMap` work at
+  any container, and `traverse`, `mapM` and `for` at `Map` and `IntMap` in
+  any applicative.
+- `++`, `concat`, `concatMap`, `scanl`, `scanl1` and `tails` stop where their
+  input is not evaluated yet, so they work on infinite lists.
+- A list defined by a function that reads it (`primes = 2 : filter isPrime
+  [3 ..]`) overflowed the stack.
+- `foldMap` with two recursive calls crashed when the results were lists.
 - Bang patterns force their argument in function clauses, lambdas, `case`,
   `do` and `let`, and lazy patterns do not; `let (a, b) = …` evaluates its
   right-hand side only when a variable of it is used. A bang inside a pattern

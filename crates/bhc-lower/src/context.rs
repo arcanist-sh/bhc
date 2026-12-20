@@ -435,6 +435,8 @@ pub struct LowerContext {
     /// Whether this module's bare `ByteString` is the lazy one
     /// ([`bhc_ast::bare_bytestring_is_lazy`]).
     pub bare_bytestring_lazy: bool,
+    /// Whether a bare `Text` is the lazy one ([`bhc_ast::bare_text_is_lazy`]).
+    pub bare_text_lazy: bool,
     /// Qualified imports: maps "Module.name" to the unqualified name for resolution
     qualified_names: FxHashMap<Symbol, Symbol>,
     /// Type signatures: maps function name to its declared type
@@ -538,6 +540,7 @@ impl LowerContext {
             lazy_text_qualifiers: rustc_hash::FxHashSet::default(),
             lazy_bytestring_qualifiers: rustc_hash::FxHashSet::default(),
             bare_bytestring_lazy: false,
+            bare_text_lazy: false,
             qualified_names: FxHashMap::default(),
             type_signatures: FxHashMap::default(),
             class_param_counts: FxHashMap::default(),
@@ -1548,7 +1551,16 @@ impl LowerContext {
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
         for name in [
-            "show", "pure", "trace", "compare", "fmap", "<*>", ">>=", "-", "seq",
+            "show",
+            "pure",
+            "trace",
+            "compare",
+            "fmap",
+            "<*>",
+            ">>=",
+            "-",
+            "seq",
+            "concatMap",
         ] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);

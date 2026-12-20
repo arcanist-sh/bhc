@@ -18,6 +18,7 @@ mod builtin_dicts;
 mod context;
 pub mod deriving;
 pub mod dictionary;
+mod existential;
 mod expr;
 mod list_library;
 mod pattern;
@@ -35,7 +36,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-pub use context::{ConstructorInfo, LowerContext};
+pub use context::{existential_constraint_is_stored, ConstructorInfo, LowerContext};
 
 /// Information about a definition from the lowering pass.
 /// This mirrors `bhc_lower::context::DefInfo`.
@@ -272,6 +273,32 @@ pub fn set_imported_default_core_names(
     map: rustc_hash::FxHashMap<(bhc_intern::Symbol, bhc_intern::Symbol), bhc_intern::Symbol>,
 ) {
     IMPORTED_DEFAULT_CORE_NAMES.with(|m| *m.borrow_mut() = map);
+}
+
+/// The precedences of imported constructor operators, and the shapes of the
+/// imported types that derive `Read`.
+type ImportedConstructorFacts = (
+    rustc_hash::FxHashMap<bhc_intern::Symbol, u8>,
+    bhc_hir::read_shape::ReadShapes,
+);
+
+thread_local! {
+    static IMPORTED_CONSTRUCTOR_FACTS: std::cell::RefCell<ImportedConstructorFacts> =
+        std::cell::RefCell::new(ImportedConstructorFacts::default());
+}
+
+/// What the next module's imports say of their constructors: the fixities
+/// `showsPrec` parenthesizes by, and what `read` needs of the types that
+/// derive `Read`. Consumed by [`lower_module_with_imports`].
+pub fn set_imported_constructor_facts(
+    fixities: rustc_hash::FxHashMap<bhc_intern::Symbol, u8>,
+    read_shapes: bhc_hir::read_shape::ReadShapes,
+) {
+    IMPORTED_CONSTRUCTOR_FACTS.with(|f| *f.borrow_mut() = (fixities, read_shapes));
+}
+
+pub(crate) fn take_imported_constructor_facts() -> ImportedConstructorFacts {
+    IMPORTED_CONSTRUCTOR_FACTS.with(|f| std::mem::take(&mut *f.borrow_mut()))
 }
 
 thread_local! {

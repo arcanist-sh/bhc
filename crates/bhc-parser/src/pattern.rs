@@ -795,28 +795,7 @@ impl<'src> Parser<'src> {
 
     /// Parse a field pattern: `field = pat`, `Mod.field = pat`, or `field` (punning)
     fn parse_field_pat(&mut self) -> ParseResult<FieldPat> {
-        let tok = self.current().ok_or(ParseError::UnexpectedEof {
-            expected: "field name".to_string(),
-        })?;
-
-        let (qualifier, name, span) = match &tok.node.kind {
-            TokenKind::Ident(sym) => (None, Ident::new(*sym), tok.span),
-            TokenKind::QualIdent(qual, sym) => {
-                let module_name = ModuleName {
-                    parts: vec![*qual],
-                    span: tok.span,
-                };
-                (Some(module_name), Ident::new(*sym), tok.span)
-            }
-            _ => {
-                return Err(ParseError::Unexpected {
-                    found: tok.node.kind.description().to_string(),
-                    expected: "field name".to_string(),
-                    span: tok.span,
-                });
-            }
-        };
-        self.advance();
+        let (qualifier, name, span) = self.parse_field_name()?;
 
         let pat = if self.eat(&TokenKind::Eq) {
             Some(self.parse_pattern()?)

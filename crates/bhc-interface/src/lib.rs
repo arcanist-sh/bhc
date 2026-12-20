@@ -39,7 +39,7 @@ use std::io::{Read, Write};
 use thiserror::Error;
 
 /// Current interface file format version.
-pub const INTERFACE_VERSION: u32 = 7;
+pub const INTERFACE_VERSION: u32 = 8;
 
 /// Magic bytes for interface files.
 pub const INTERFACE_MAGIC: &[u8; 4] = b"BHCI";
@@ -372,6 +372,10 @@ pub struct ModuleInterface {
     /// `type instance` declarations.
     #[serde(default)]
     pub type_family_equations: Vec<AssocTypeEquation>,
+    /// The types an importer can `read` through a derived instance: the
+    /// module's own, those it exports again, and the types they hold.
+    #[serde(default)]
+    pub read_shapes: bhc_hir::read_shape::ReadShapes,
 }
 
 /// A pattern in the restricted shape a pattern synonym's right-hand side
@@ -446,6 +450,7 @@ impl ModuleInterface {
             pattern_synonyms: Vec::new(),
             fixities: Vec::new(),
             type_family_equations: Vec::new(),
+            read_shapes: bhc_hir::read_shape::ReadShapes::default(),
         }
     }
 

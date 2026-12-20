@@ -72,6 +72,11 @@ pub mod specialize;
 pub mod uarray;
 pub mod worker_wrapper;
 
+/// The head of `$keyed desc op args…`: the `Map` or `Set` operation `op`,
+/// comparing keys by the type descriptor `desc`. Lowering to Core writes it
+/// where the key type is known only through an `Ord` dictionary.
+pub const KEYED_CONTAINER_OP: &str = "$keyed";
+
 use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;

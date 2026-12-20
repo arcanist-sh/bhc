@@ -74,6 +74,7 @@ pub fn generate_interface(
         .collect();
     LAZY_BYTESTRING_QUALIFIERS.with(|q| *q.borrow_mut() = lazy_bytestring_qualifiers);
     BARE_BYTESTRING_LAZY.with(|b| b.set(bhc_ast::bare_bytestring_is_lazy(&ast.imports)));
+    BARE_TEXT_LAZY.with(|b| b.set(bhc_ast::bare_text_is_lazy(&ast.imports)));
 
     // Compute a simple hash from the source for consistency checking
     iface.header.module_hash = compute_module_hash(module_name);
@@ -823,16 +824,23 @@ fn convert_pat(pat: &bhc_ast::Pat) -> Option<InterfacePat> {
     })
 }
 
-/// Convert an AST constructor declaration to an interface DataConstructor.
-/// A GADT constructor's fields: the argument types of its signature, under
-/// any `forall` and context.
+/// A GADT constructor's fields, the argument types of its signature under any
+/// `forall`, and its context.
 fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
     let mut ty = &con.ty;
-    while let bhc_ast::Type::Forall(_, inner, _)
-    | bhc_ast::Type::Constrained(_, inner, _)
-    | bhc_ast::Type::Paren(inner, _) = ty
-    {
-        ty = inner;
+    let mut existential_context = Vec::new();
+    loop {
+        ty = match ty {
+            bhc_ast::Type::Forall(_, inner, _) | bhc_ast::Type::Paren(inner, _) => inner,
+            bhc_ast::Type::Constrained(constraints, inner, _) => {
+                existential_context.extend(constraints.iter().map(|c| Constraint {
+                    class: c.class.name.as_str().to_string(),
+                    args: c.args.iter().map(convert_ast_type).collect(),
+                }));
+                inner
+            }
+            _ => break,
+        };
     }
     let mut fields = Vec::new();
     while let bhc_ast::Type::Fun(arg, rest, _) = ty {
@@ -843,10 +851,11 @@ fn convert_gadt_con_decl(con: &bhc_ast::GadtConDecl) -> DataConstructor {
         name: con.name.name.as_str().to_string(),
         fields,
         field_names: None,
-        existential_context: Vec::new(),
+        existential_context,
     }
 }
 
+/// Convert an AST constructor declaration to an interface `DataConstructor`.
 fn convert_con_decl(con: &bhc_ast::ConDecl) -> DataConstructor {
     let existential_context: Vec<Constraint> = con
         .existential_context
@@ -1315,6 +1324,8 @@ pub fn set_bypassed_qualified_types(types: Vec<(String, String)>) {
 thread_local! {
     /// Whether the module's bare `ByteString` is the lazy one.
     static BARE_BYTESTRING_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a bare `Text` is the lazy one in the module being converted.
+    static BARE_TEXT_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
@@ -1340,6 +1351,11 @@ fn convert_ast_type(ty: &bhc_ast::Type) -> Type {
             if ident.name.as_str() == "ByteString" && BARE_BYTESTRING_LAZY.with(|b| b.get()) =>
         {
             Type::Con("LazyByteString".to_string())
+        }
+        bhc_ast::Type::Con(ident, _)
+            if ident.name.as_str() == "Text" && BARE_TEXT_LAZY.with(|b| b.get()) =>
+        {
+            Type::Con("LazyText".to_string())
         }
         // bhc's boxed approximation of the unboxed types, as bhc-lower's
         // `lower_type` reads them.

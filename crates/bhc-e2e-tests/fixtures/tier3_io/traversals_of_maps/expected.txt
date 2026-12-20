@@ -1,0 +1,21 @@
+(3,N (N L "a0" L) "b1" (N L "c2" L))
+(3,N (N L "a2" L) "b1" (N L "c0" L))
+(4,R "x0" [R "y1" [],R "z2" [R "w3" []]])
+(4,R "x3" [R "y2" [],R "z1" [R "w0" []]])
+((6,Just "q5"),(5,Nothing))
+(2,fromList [(1,"a0"),(3,"c1")])
+(2,fromList [(1,"a1"),(3,"c0")])
+((3,["a0","b1","c2"]),(3,["a2","b1","c0"]))
+N (N L "a0" L) "b1" (N L "c2" L)
+[(4,N (N L "a1" L) "b2" (N L "c3" L)),(1,L)]
+[(5,R "x4" [R "y3" [],R "z2" [R "w1" []]])]
+("2.5","aabbcc")
+([Just 1,Just 2],Just (N (N L 'a' L) 'b' (N L 'c' L)),Nothing)
+'a'
+'b'
+'c'
+'x'
+'y'
+'z'
+'w'
+fromList [(1,'a')]

@@ -18,6 +18,7 @@
 use std::alloc::{self, Layout};
 use std::ptr;
 
+use crate::text::any_string_bytes;
 use bhc_rts_alloc::object;
 
 /// The header before a bytestring's own bytes.
@@ -432,7 +433,7 @@ pub extern "C" fn bhc_bs_eq(a: *const u8, b: *const u8) -> i64 {
         return 0;
     }
     unsafe {
-        if bs_bytes(a) == bs_bytes(b) {
+        if any_string_bytes(a) == any_string_bytes(b) {
             1
         } else {
             0
@@ -445,21 +446,11 @@ pub extern "C" fn bhc_bs_eq(a: *const u8, b: *const u8) -> i64 {
 /// Returns 0 (LT), 1 (EQ), or 2 (GT), matching Haskell `Ordering` tags.
 #[no_mangle]
 pub extern "C" fn bhc_bs_compare(a: *const u8, b: *const u8) -> i64 {
-    use std::cmp::Ordering;
-    let a_bytes = if a.is_null() {
-        &[]
-    } else {
-        unsafe { bs_bytes(a) }
-    };
-    let b_bytes = if b.is_null() {
-        &[]
-    } else {
-        unsafe { bs_bytes(b) }
-    };
-    match a_bytes.cmp(b_bytes) {
-        Ordering::Less => 0,
-        Ordering::Equal => 1,
-        Ordering::Greater => 2,
+    // SAFETY: the caller passes two strings of the same type.
+    match unsafe { any_string_bytes(a).cmp(&any_string_bytes(b)) } {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
     }
 }
 

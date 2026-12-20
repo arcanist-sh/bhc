@@ -1,0 +1,21 @@
+(Just (fromList [("a",10),("b",20),("c",30)]),Nothing)
+(fromList [("a",(100,1)),("b",(101,2)),("c",(102,3))],103)
+(Left "too big: 3",Right (fromList [("a",1),("b",2)]))
+1
+2
+3
+fromList [("a","1"),("b","2"),("c","3")]
+fromList [("a",1),("b",2),("c",3)]
+b
+a
+fromList [(2,('b','b')),(5,('a','a'))]
+Nothing
+[fromList [(1,1),(2,2)],fromList [(1,1),(2,12)],fromList [(1,11),(2,2)],fromList [(1,11),(2,12)]]
+Just (fromList [("a",10),("b",20),("c",30)])
+1
+2
+3
+fromList [("a",2),("b",4),("c",6)]
+1
+2
+3

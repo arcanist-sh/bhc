@@ -233,6 +233,9 @@ pub struct TyCtxt {
 
     /// Inferred types for expressions, keyed by source `Span` (spec/BHC-BRIEF-0002).
     pub(crate) expr_types: FxHashMap<Span, Ty>,
+    /// The types inside GADT branches that only the branch's refinements
+    /// settle (see [`Self::in_gadt_branch`]).
+    branch_expr_types: FxHashMap<Span, Ty>,
 
     /// Type schemes for definitions (`DefId` -> Scheme).
     pub(crate) def_schemes: FxHashMap<DefId, Scheme>,
@@ -450,6 +453,7 @@ impl TyCtxt {
             builtins: Builtins::default(),
             file_id,
             expr_types: FxHashMap::default(),
+            branch_expr_types: FxHashMap::default(),
             def_schemes: FxHashMap::default(),
             dollar_def: None,
             numeric_conversion_defs: rustc_hash::FxHashSet::default(),
@@ -2270,10 +2274,9 @@ impl TyCtxt {
                     Scheme::poly(vars, con_ty)
                 }
 
-                // NonEmpty constructor
-                ":|" => {
-                    // (:|) :: a -> [a] -> NonEmpty a
-                    // For now, approximate as a -> [a] -> [a]
+                // `NonEmpty`'s constructor where there is no bundled
+                // `Data.List.NonEmpty` and the type is a list (`lib.rs`).
+                ":|" if !bhc_types::io_closure_mode() => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(
                         vec![a.clone()],
@@ -3324,6 +3327,15 @@ impl TyCtxt {
             } else {
                 raw_name
             };
+            // The ByteString the module at hand is about.
+            let lazy_bytes = raw_name.starts_with("Data.ByteString.Lazy.");
+            let bytes_ty = || {
+                if lazy_bytes {
+                    self.builtins.lazy_bs_ty.clone()
+                } else {
+                    self.builtins.bytestring_ty.clone()
+                }
+            };
             // An `IntMap` function the IntMap schemes below do not list takes
             // `Data.Map`'s scheme at `Int` keys: hir-to-core lowers it as the
             // `Map` one (the two share a runtime representation).
@@ -3697,19 +3709,25 @@ impl TyCtxt {
                     let t_list_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(list_a.clone()));
                     Scheme::poly(vec![a.clone(), t], Ty::fun(t_list_a, list_a))
                 }
-                // concatMap :: (a -> [b]) -> [a] -> [b]. List-only: a list
-                // comprehension's generator desugars to it, and the list type
-                // is what fixes `x <- "pq"` (OverloadedStrings) as a String.
-                "concatMap" => {
-                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                // concatMap :: Foldable t => (a -> [b]) -> t a -> [b]. A list
+                // comprehension's generator desugars to `GHC.List`'s, over
+                // lists only: the list type is what fixes `x <- "pq"`
+                // (OverloadedStrings) as a String.
+                "concatMap" | "GHC.List.concatMap" => {
+                    let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
                     let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
-                    Scheme::poly(
-                        vec![a.clone(), b.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), list_b.clone()),
-                            Ty::fun(list_a, list_b),
-                        ),
-                    )
+                    let f = Ty::fun(Ty::Var(a.clone()), list_b.clone());
+                    let (vars, xs) = if name == "concatMap" {
+                        let t_a =
+                            Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                        (vec![a.clone(), b.clone(), t], t_a)
+                    } else {
+                        (
+                            vec![a.clone(), b.clone()],
+                            Ty::List(Box::new(Ty::Var(a.clone()))),
+                        )
+                    };
+                    Scheme::poly(vars, Ty::fun(f, Ty::fun(xs, list_b)))
                 }
                 // id :: a -> a
                 "id" => Scheme::poly(
@@ -5742,87 +5760,63 @@ impl TyCtxt {
                 "Data.ByteString.empty" => Scheme::mono(self.builtins.bytestring_ty.clone()),
                 // Data.ByteString: Int -> ByteString
                 "Data.ByteString.singleton" => Scheme::mono(Ty::fun(
-                    self.builtins.int_ty.clone(),
+                    self.builtins.word8_ty.clone(),
                     self.builtins.bytestring_ty.clone(),
                 )),
                 // Data.ByteString.Char8: Char-oriented interfaces
                 "Data.ByteString.Char8.pack" | "Data.ByteString.Lazy.Char8.pack" => {
                     // pack :: String -> ByteString (Char8 uses [Char] not [Word8])
-                    Scheme::mono(Ty::fun(
-                        self.builtins.string_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(self.builtins.string_ty.clone(), bytes_ty()))
                 }
                 "Data.ByteString.Char8.unpack" | "Data.ByteString.Lazy.Char8.unpack" => {
                     // unpack :: ByteString -> String
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.string_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(bytes_ty(), self.builtins.string_ty.clone()))
                 }
                 "Data.ByteString.Char8.head"
                 | "Data.ByteString.Char8.last"
                 | "Data.ByteString.Lazy.Char8.head"
                 | "Data.ByteString.Lazy.Char8.last" => {
                     // head/last :: ByteString -> Char
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.char_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(bytes_ty(), self.builtins.char_ty.clone()))
                 }
                 "Data.ByteString.Char8.index" => {
                     // index :: ByteString -> Int -> Char
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
+                        bytes_ty(),
                         Ty::fun(self.builtins.int_ty.clone(), self.builtins.char_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.singleton" | "Data.ByteString.Lazy.Char8.singleton" => {
                     // singleton :: Char -> ByteString
-                    Scheme::mono(Ty::fun(
-                        self.builtins.char_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(self.builtins.char_ty.clone(), bytes_ty()))
                 }
                 "Data.ByteString.Char8.cons" | "Data.ByteString.Lazy.Char8.cons" => {
                     // cons :: Char -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         self.builtins.char_ty.clone(),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.snoc" | "Data.ByteString.Lazy.Char8.snoc" => {
                     // snoc :: ByteString -> Char -> ByteString. It shared
                     // `cons`'s scheme, which rejected every correct use.
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        Ty::fun(
-                            self.builtins.char_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        bytes_ty(),
+                        Ty::fun(self.builtins.char_ty.clone(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.map" | "Data.ByteString.Lazy.Char8.map" => {
                     // map :: (Char -> Char) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.char_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.filter" | "Data.ByteString.Lazy.Char8.filter" => {
                     // filter :: (Char -> Bool) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.elem"
@@ -5832,10 +5826,7 @@ impl TyCtxt {
                     // elem :: Char -> ByteString -> Bool
                     Scheme::mono(Ty::fun(
                         self.builtins.char_ty.clone(),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bool_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), self.builtins.bool_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.find" | "Data.ByteString.Lazy.Char8.find" => {
@@ -5846,7 +5837,7 @@ impl TyCtxt {
                     );
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(self.builtins.bytestring_ty.clone(), maybe_char),
+                        Ty::fun(bytes_ty(), maybe_char),
                     ))
                 }
                 "Data.ByteString.Char8.foldr"
@@ -5861,10 +5852,7 @@ impl TyCtxt {
                                 self.builtins.char_ty.clone(),
                                 Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                             ),
-                            Ty::fun(
-                                Ty::Var(a.clone()),
-                                Ty::fun(self.builtins.bytestring_ty.clone(), Ty::Var(a.clone())),
-                            ),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(bytes_ty(), Ty::Var(a.clone()))),
                         ),
                     )
                 }
@@ -5880,10 +5868,7 @@ impl TyCtxt {
                                 Ty::Var(a.clone()),
                                 Ty::fun(self.builtins.char_ty.clone(), Ty::Var(a.clone())),
                             ),
-                            Ty::fun(
-                                Ty::Var(a.clone()),
-                                Ty::fun(self.builtins.bytestring_ty.clone(), Ty::Var(a.clone())),
-                            ),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(bytes_ty(), Ty::Var(a.clone()))),
                         ),
                     )
                 }
@@ -5894,57 +5879,42 @@ impl TyCtxt {
                     // any/all :: (Char -> Bool) -> ByteString -> Bool
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bool_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), self.builtins.bool_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.concatMap" | "Data.ByteString.Lazy.Char8.concatMap" => {
                     // concatMap :: (Char -> ByteString) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
-                        Ty::fun(
-                            self.builtins.char_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(self.builtins.char_ty.clone(), bytes_ty()),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.intercalate" | "Data.ByteString.Lazy.Char8.intercalate" => {
                     // intercalate :: ByteString -> [ByteString] -> ByteString
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        Ty::fun(
-                            Ty::List(Box::new(self.builtins.bytestring_ty.clone())),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        bytes_ty(),
+                        Ty::fun(Ty::List(Box::new(bytes_ty())), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.uncons" | "Data.ByteString.Lazy.Char8.uncons" => {
                     // uncons :: ByteString -> Maybe (Char, ByteString)
-                    let pair = Ty::Tuple(vec![
-                        self.builtins.char_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ]);
+                    let pair = Ty::Tuple(vec![self.builtins.char_ty.clone(), bytes_ty()]);
                     let maybe_pair = Ty::App(
                         Box::new(Ty::Con(self.builtins.maybe_con.clone())),
                         Box::new(pair),
                     );
-                    Scheme::mono(Ty::fun(self.builtins.bytestring_ty.clone(), maybe_pair))
+                    Scheme::mono(Ty::fun(bytes_ty(), maybe_pair))
                 }
                 // uncons :: ByteString -> Maybe (Word8, ByteString), unsnoc
                 // :: ByteString -> Maybe (ByteString, Word8) (and at `Char`
-                // for `Data.ByteString.Char8.unsnoc`); a byte is an `Int`.
+                // for `Data.ByteString.Char8.unsnoc`).
                 "Data.ByteString.uncons"
                 | "Data.ByteString.unsnoc"
                 | "Data.ByteString.Char8.unsnoc" => {
                     let elem = if name == "Data.ByteString.Char8.unsnoc" {
                         self.builtins.char_ty.clone()
                     } else {
-                        self.builtins.int_ty.clone()
+                        self.builtins.word8_ty.clone()
                     };
                     let bytes = self.builtins.bytestring_ty.clone();
                     let pair = if name.ends_with("unsnoc") {
@@ -5956,13 +5926,13 @@ impl TyCtxt {
                 }
                 // Data.ByteString: [Int] -> ByteString
                 "Data.ByteString.pack" => Scheme::mono(Ty::fun(
-                    Ty::List(Box::new(self.builtins.int_ty.clone())),
+                    Ty::List(Box::new(self.builtins.word8_ty.clone())),
                     self.builtins.bytestring_ty.clone(),
                 )),
                 // Data.ByteString: ByteString -> [Int]
                 "Data.ByteString.unpack" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
-                    Ty::List(Box::new(self.builtins.int_ty.clone())),
+                    Ty::List(Box::new(self.builtins.word8_ty.clone())),
                 )),
                 // Data.ByteString: ByteString -> Bool
                 "Data.ByteString.null" => Scheme::mono(Ty::fun(
@@ -5970,12 +5940,15 @@ impl TyCtxt {
                     self.builtins.bool_ty.clone(),
                 )),
                 // Data.ByteString: ByteString -> Int
-                "Data.ByteString.length" | "Data.ByteString.head" | "Data.ByteString.last" => {
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.int_ty.clone(),
-                    ))
-                }
+                "Data.ByteString.length" => Scheme::mono(Ty::fun(
+                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.int_ty.clone(),
+                )),
+                // Data.ByteString: ByteString -> Word8
+                "Data.ByteString.head" | "Data.ByteString.last" => Scheme::mono(Ty::fun(
+                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.word8_ty.clone(),
+                )),
                 // Data.ByteString: ByteString -> ByteString
                 "Data.ByteString.tail" | "Data.ByteString.init" | "Data.ByteString.reverse" => {
                     Scheme::mono(Ty::fun(
@@ -5994,7 +5967,11 @@ impl TyCtxt {
                 // Data.ByteString: Int -> ByteString -> ByteString
                 "Data.ByteString.cons" | "Data.ByteString.take" | "Data.ByteString.drop" => {
                     Scheme::mono(Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        if name == "Data.ByteString.cons" {
+                            self.builtins.word8_ty.clone()
+                        } else {
+                            self.builtins.int_ty.clone()
+                        },
                         Ty::fun(
                             self.builtins.bytestring_ty.clone(),
                             self.builtins.bytestring_ty.clone(),
@@ -6005,13 +5982,13 @@ impl TyCtxt {
                 "Data.ByteString.snoc" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
                     Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        self.builtins.word8_ty.clone(),
                         self.builtins.bytestring_ty.clone(),
                     ),
                 )),
                 // Data.ByteString: Int -> ByteString -> Bool
                 "Data.ByteString.elem" => Scheme::mono(Ty::fun(
-                    self.builtins.int_ty.clone(),
+                    self.builtins.word8_ty.clone(),
                     Ty::fun(
                         self.builtins.bytestring_ty.clone(),
                         self.builtins.bool_ty.clone(),
@@ -6020,7 +5997,7 @@ impl TyCtxt {
                 // Data.ByteString: ByteString -> Int -> Int
                 "Data.ByteString.index" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
-                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.int_ty.clone()),
+                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.word8_ty.clone()),
                 )),
                 // Data.ByteString: ByteString -> ByteString -> Bool
                 "Data.ByteString.eq"
@@ -6126,7 +6103,7 @@ impl TyCtxt {
                 "Data.ByteString.replicate" => Scheme::mono(Ty::fun(
                     self.builtins.int_ty.clone(),
                     Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        self.builtins.word8_ty.clone(),
                         self.builtins.bytestring_ty.clone(),
                     ),
                 )),
@@ -6895,6 +6872,8 @@ impl TyCtxt {
                 | "Data.Map.adjustWithKey"
                 | "Data.Map.updateLookupWithKey"
                 | "Data.Map.mapKeysWith"
+                | "Data.Map.mapKeys"
+                | "Data.Map.unionWithKey"
                 | "Data.Map.mapAccum"
                 | "Data.Map.mapAccumWithKey"
                 | "Data.Map.lookupIndex"
@@ -6986,6 +6965,14 @@ impl TyCtxt {
                         "updateLookupWithKey" => f(
                             f(k.clone(), f(v.clone(), maybe(v.clone()))),
                             f(k.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone()))),
+                        ),
+                        "mapKeys" => f(
+                            f(k.clone(), w.clone()),
+                            f(m.clone(), map_of(w.clone(), v.clone())),
+                        ),
+                        "unionWithKey" => f(
+                            f(k.clone(), f(v.clone(), f(v.clone(), v.clone()))),
+                            f(m.clone(), f(m.clone(), m.clone())),
                         ),
                         "mapKeysWith" => f(
                             f(v.clone(), f(v.clone(), v.clone())),
@@ -7216,13 +7203,6 @@ impl TyCtxt {
                         ),
                     };
                     Scheme::poly(vec![v, r, k], body)
-                }
-                "Data.Map.unionWithKey" | "Data.Map.mapKeys" => {
-                    // Permissive fallback: a -> b
-                    Scheme::poly(
-                        vec![a.clone(), b.clone()],
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                    )
                 }
                 // The `Data.Set` functions hir-to-core writes over the element
                 // list (`list_library::lower_set_library_fn`).
@@ -7548,6 +7528,7 @@ impl TyCtxt {
                             only_a,
                             Ty::fun(int(), Ty::fun(im(va()), self.builtins.maybe_of(va()))),
                         ),
+                        "!" => Scheme::poly(only_a, Ty::fun(im(va()), Ty::fun(int(), va()))),
                         "findWithDefault" => Scheme::poly(
                             only_a,
                             Ty::fun(va(), Ty::fun(int(), Ty::fun(im(va()), va()))),
@@ -8566,21 +8547,7 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a.clone(), list_a)),
                     )
                 }
-                "mapAccumL" | "mapAccumR" => {
-                    let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
-                    let pair_a_listb = Ty::Tuple(vec![
-                        Ty::Var(a.clone()),
-                        Ty::List(Box::new(Ty::Var(b.clone()))),
-                    ]);
-                    let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(c.clone()), pair_ab)),
-                            Ty::fun(Ty::Var(a.clone()), Ty::fun(list_c, pair_a_listb)),
-                        ),
-                    )
-                }
+                "mapAccumL" | "mapAccumR" => crate::builtins::map_accum_scheme(&a, &b),
 
                 // Data.Text.IO operations
                 "Data.Text.IO.hPutStr" | "Data.Text.IO.hPutStrLn" => {
@@ -11525,17 +11492,18 @@ impl TyCtxt {
                 subst.insert(v, t.clone());
             }
         }
-        let vars: Vec<TyVar> = scheme
-            .vars
-            .iter()
-            .filter(|v| {
-                !class_c
-                    .args
-                    .iter()
-                    .any(|a| matches!(a, Ty::Var(p) if p.id == v.id))
-            })
-            .cloned()
-            .collect();
+        let mut vars: Vec<TyVar> = Vec::new();
+        for v in &scheme.vars {
+            let of_class = class_c
+                .args
+                .iter()
+                .any(|a| matches!(a, Ty::Var(p) if p.id == v.id));
+            if !of_class {
+                let named = bhc_types::method_var_in_instance(v, &instance.types);
+                subst.insert(v, Ty::Var(named.clone()));
+                vars.push(named);
+            }
+        }
         let constraints = scheme
             .constraints
             .iter()
@@ -11657,8 +11625,9 @@ impl TyCtxt {
     }
 
     /// The class's type for `method` at `instance`, with fresh copies of the
-    /// head's variables (returned too, by the head variable they copy) and
-    /// of the method's own. `None` when the class or method is unknown.
+    /// head's variables and of the method's own (returned too, by the
+    /// variable they copy; the method's as `method_var_in_instance` names
+    /// them). `None` when the class or method is unknown.
     fn instance_method_expected_type(
         &mut self,
         instance: &InstanceDef,
@@ -11691,6 +11660,8 @@ impl TyCtxt {
         for v in &method_scheme.vars {
             if !class.params.iter().any(|p| p.id == v.id) {
                 let fresh = self.fresh_ty();
+                let named = bhc_types::method_var_in_instance(v, &instance.types);
+                own.insert(&named, fresh.clone());
                 subst.insert(v, fresh);
             }
         }
@@ -11710,15 +11681,23 @@ impl TyCtxt {
         // this instance's copies of the head's: each copy's image stands for
         // the head variable, so lowering can tell two context dictionaries
         // of one class apart (`instance (G f, G h) => G (f :*: h)`).
-        for t in &instance.types {
-            for v in t.free_vars() {
-                if let Some(copy) = own.get(&v) {
-                    for image in [copy.clone(), self.subst.apply_resolved(copy)] {
-                        if let Ty::Var(w) = image {
-                            if w.id != v.id {
-                                self.sig_var_origins.insert(w.id, v.id);
-                            }
-                        }
+        // The method's own variables likewise (`two :: (Show a, Show b) =>
+        // f a -> b -> String`).
+        let method_vars = self
+            .env
+            .lookup_class(instance.class)
+            .and_then(|class| class.methods.get(&method.name))
+            .map(|scheme| scheme.vars.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| bhc_types::method_var_in_instance(&v, &instance.types));
+        let head_vars = instance.types.iter().flat_map(Ty::free_vars);
+        for v in head_vars.chain(method_vars).collect::<Vec<_>>() {
+            let Some(copy) = own.get(&v) else { continue };
+            for image in [copy.clone(), self.subst.apply_resolved(copy)] {
+                if let Ty::Var(w) = image {
+                    if w.id != v.id {
+                        self.sig_var_origins.insert(w.id, v.id);
                     }
                 }
             }
@@ -11898,7 +11877,11 @@ impl TyCtxt {
             if free.is_empty() {
                 Scheme::mono(con_ty)
             } else {
-                Scheme::poly(free, con_ty)
+                Scheme {
+                    vars: free,
+                    constraints: con.existential_context.clone(),
+                    ty: con_ty,
+                }
             }
         } else {
             // H98 constructor: standard scheme
@@ -12667,10 +12650,10 @@ impl TyCtxt {
                 Ty::fun(arg, acc)
             });
             for eq in equations {
-                let saved = self.subst.clone();
-                let eq_ty = self.infer_equation(eq);
-                self.unify(&outer, &eq_ty, span);
-                self.subst = saved;
+                self.in_gadt_branch(|ctx| {
+                    let eq_ty = ctx.infer_equation(eq);
+                    ctx.unify(&outer, &eq_ty, span);
+                });
             }
             return outer;
         }
@@ -12684,6 +12667,30 @@ impl TyCtxt {
         }
 
         first_ty
+    }
+
+    /// Check one branch of a match on a GADT, whose refinements of the type's
+    /// indices hold only there.
+    ///
+    /// The types its refinements settle are kept for lowering: in `sh (Eql a
+    /// b) = show (ev a == ev b)`, `show` is at `Bool`, which the substitution
+    /// dropped here alone says.
+    pub(crate) fn in_gadt_branch<R>(&mut self, check: impl FnOnce(&mut Self) -> R) -> R {
+        let saved_subst = self.subst.clone();
+        let outside = std::mem::take(&mut self.expr_types);
+        let result = check(self);
+        let inside = std::mem::replace(&mut self.expr_types, outside);
+        for (span, ty) in inside {
+            if !ty.free_vars().is_empty() {
+                let settled = self.subst.apply_resolved(&ty);
+                if settled.free_vars().is_empty() {
+                    self.branch_expr_types.entry(span).or_insert(settled);
+                }
+            }
+            self.expr_types.insert(span, ty);
+        }
+        self.subst = saved_subst;
+        result
     }
 
     /// Infer the type of a single equation.
@@ -12804,6 +12811,7 @@ impl TyCtxt {
             .expr_types
             .iter()
             .map(|(id, ty)| {
+                let ty = self.branch_expr_types.get(id).unwrap_or(ty);
                 let resolved = self.subst.apply_resolved(ty);
                 if families.is_empty() {
                     (*id, resolved)

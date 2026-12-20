@@ -554,14 +554,41 @@ pub enum ImportSpec {
 /// signatures are lazy.
 #[must_use]
 pub fn bare_bytestring_is_lazy(imports: &[ImportDecl]) -> bool {
-    let brings_bytestring = |import: &ImportDecl| {
+    bare_type_is_lazy(
+        imports,
+        "ByteString",
+        &[
+            "Data.ByteString.Lazy",
+            "Data.ByteString.Lazy.Char8",
+            "Data.ByteString.Lazy.Internal",
+        ],
+        &["Data.ByteString", "Data.ByteString.Char8"],
+    )
+}
+
+/// Whether a module's bare `Text` is the LAZY Text, as
+/// [`bare_bytestring_is_lazy`] for ByteString: `import Data.Text.Lazy (Text)`.
+#[must_use]
+pub fn bare_text_is_lazy(imports: &[ImportDecl]) -> bool {
+    bare_type_is_lazy(
+        imports,
+        "Text",
+        &["Data.Text.Lazy", "Data.Text.Internal.Lazy"],
+        &["Data.Text", "Data.Text.Internal"],
+    )
+}
+
+/// Whether `imports` bring the type `name` into unqualified scope from one of
+/// the `lazy` modules and from none of the `strict` ones.
+fn bare_type_is_lazy(imports: &[ImportDecl], name: &str, lazy: &[&str], strict: &[&str]) -> bool {
+    let brings_type = |import: &ImportDecl| {
         if import.qualified {
             return false;
         }
         let names_it = |items: &[Import]| {
-            items.iter().any(
-                |i| matches!(i, Import::Type(ident, _, _) if ident.name.as_str() == "ByteString"),
-            )
+            items
+                .iter()
+                .any(|i| matches!(i, Import::Type(ident, _, _) if ident.name.as_str() == name))
         };
         match &import.spec {
             None => true,
@@ -569,28 +596,19 @@ pub fn bare_bytestring_is_lazy(imports: &[ImportDecl]) -> bool {
             Some(ImportSpec::Hiding(items)) => !names_it(items),
         }
     };
-    let module_of = |import: &ImportDecl| {
-        import
-            .module
-            .parts
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join(".")
+    let from = |modules: &[&str]| {
+        imports.iter().any(|i| {
+            let module = i
+                .module
+                .parts
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            modules.contains(&module.as_str()) && brings_type(i)
+        })
     };
-    let lazy = imports.iter().any(|i| {
-        matches!(
-            module_of(i).as_str(),
-            "Data.ByteString.Lazy" | "Data.ByteString.Lazy.Char8" | "Data.ByteString.Lazy.Internal"
-        ) && brings_bytestring(i)
-    });
-    let strict = imports.iter().any(|i| {
-        matches!(
-            module_of(i).as_str(),
-            "Data.ByteString" | "Data.ByteString.Char8"
-        ) && brings_bytestring(i)
-    });
-    lazy && !strict
+    from(lazy) && !from(strict)
 }
 
 /// A single import item.
@@ -919,6 +937,8 @@ pub struct ConDecl {
     pub name: Ident,
     /// Constructor fields.
     pub fields: ConFields,
+    /// Declared infix: ``a :+: b`` or ``a `C` b``.
+    pub infix: bool,
     /// Existentially quantified type variables (from `forall a.` syntax).
     pub existential_vars: Vec<TyVar>,
     /// Existential context constraints (from `C a =>` syntax).

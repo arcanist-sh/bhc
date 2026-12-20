@@ -539,6 +539,11 @@ pub struct Lowering<'ctx, 'm> {
     /// block in `IO`. The operator's own type can: `>>=` is a `Ty::Fun`, and
     /// those reach Core.
     current_builtin_ty: Ty,
+    /// The descriptor the keys of the container builtin being lowered are
+    /// compared by, when it was given one (`$keyed`).
+    current_key_desc: Option<PointerValue<'ctx>>,
+    /// The same, for the builtin application lowered next.
+    next_key_desc: Option<PointerValue<'ctx>>,
     /// The argument types of the builtin call being lowered, for a builtin
     /// whose occurrence type kept a variable its arguments resolve
     /// (`isPrefixOf [Nothing] ms` typed `[Maybe v] -> [Maybe v] -> Bool`).
@@ -578,6 +583,11 @@ pub struct Lowering<'ctx, 'm> {
     /// infinite `block()` -> `yamlMetaBlock'()` -> `block()` call cycle
     /// (stack overflow). Non-recursive CAF references keep the eager call.
     recursive_caf_ids: FxHashSet<VarId>,
+    /// For a top-level value built by a constructor, the top-level functions
+    /// that read it back: `isPrime` for `primes = 2 : filter isPrime [3 ..]`.
+    /// A field that mentions one of them is stored unevaluated, as a field
+    /// that mentions the value itself is.
+    caf_readers: FxHashMap<VarId, FxHashSet<VarId>>,
     /// The public, memoizing function of each memoized CAF, by its binder.
     /// While its body is lowered, `functions` maps the binder to the private
     /// body function; a self-reference thunk must call the public one, so it
@@ -689,6 +699,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             show_desc_counter: 0,
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
+            current_key_desc: None,
+            next_key_desc: None,
             current_builtin_arg_tys: Vec::new(),
             current_builtin_checked_ty: Ty::Error,
             compared_key_ty: std::cell::RefCell::new(None),
@@ -698,6 +710,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             rec_value_vars: FxHashSet::default(),
             bottom_cafs: FxHashSet::default(),
             recursive_caf_ids: FxHashSet::default(),
+            caf_readers: FxHashMap::default(),
             caf_public: FxHashMap::default(),
             lazy_depth: 0,
             memo_caf_ids: FxHashSet::default(),
@@ -765,6 +778,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             show_desc_counter: 0,
             builtin_arg_counter: 0,
             current_builtin_ty: Ty::Error,
+            current_key_desc: None,
+            next_key_desc: None,
             current_builtin_arg_tys: Vec::new(),
             current_builtin_checked_ty: Ty::Error,
             compared_key_ty: std::cell::RefCell::new(None),
@@ -774,6 +789,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             rec_value_vars: FxHashSet::default(),
             bottom_cafs: FxHashSet::default(),
             recursive_caf_ids: FxHashSet::default(),
+            caf_readers: FxHashMap::default(),
             caf_public: FxHashMap::default(),
             lazy_depth: 0,
             memo_caf_ids: FxHashSet::default(),
@@ -6691,7 +6707,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             || self.is_ordered_by_constructors(ty)
             || self.is_list_type(ty)
             || self.is_string_type(ty)
-            || self.is_text_type(ty)
+            || self.is_string_object_type(ty)
             || self.is_integer_type(ty)
             || self.is_double_type(ty)
             || self.is_float_type(ty)
@@ -6786,7 +6802,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 Ok(acc)
             }
-            t if self.is_text_type(t) => {
+            t if self.is_string_object_type(t) => {
                 // bhc_text_compare answers the Ordering tag.
                 let cmp_fn = *self.functions.get(&VarId::new(1000205)).ok_or_else(|| {
                     CodegenError::Internal("bhc_text_compare not declared".to_string())
@@ -7550,7 +7566,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 }
                 Ok(acc)
             }
-            t if self.is_text_type(t) => {
+            t if self.is_string_object_type(t) => {
                 let eq_fn = *self.functions.get(&VarId::new(1000204)).ok_or_else(|| {
                     CodegenError::Internal("bhc_text_eq not declared".to_string())
                 })?;
@@ -8104,6 +8120,33 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         })
     }
 
+    /// Resume a `concatMap` that stopped inside a list `f` returned:
+    /// `inner`, then `concatMap f` over the cells after `outer_cell`.
+    fn lower_concat_map_rest(
+        &mut self,
+        func: &Expr,
+        outer_cell: &Expr,
+        inner: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let mut values = Vec::with_capacity(3);
+        for arg in [func, outer_cell, inner] {
+            let value = self.lower_expr(arg)?.ok_or_else(|| {
+                CodegenError::Internal("concatMap: no value to resume with".to_string())
+            })?;
+            values.push(self.value_to_ptr(value)?);
+        }
+        let outer_tail = self.extract_adt_field(values[1], 2, 1)?;
+        let resume = self.get_or_create_lazy_resume_fn("concatMap", 1, 1)?;
+        let rest = self.alloc_thunk(
+            resume.as_global_value().as_pointer_value(),
+            &[
+                (VarId::new(0), values[0].into()),
+                (VarId::new(0), outer_tail.into()),
+            ],
+        )?;
+        self.append_values(values[2].into(), rest.into())
+    }
+
     /// The thunk evaluation function that resumes list builtin `builtin` on
     /// the rest of its input (see `split_lazy_tails`): its environment holds
     /// `n_fn_args` arguments passed as is, then `n_lists` list tails, which it
@@ -8559,6 +8602,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             "drop" => self.lower_builtin_drop(args[0], args[1]),
             "reverse" => self.lower_builtin_reverse(args[0]),
             "append" | "++" => self.lower_builtin_append(args[0], args[1]),
+            CONCAT_MAP_REST => self.lower_concat_map_rest(args[0], args[1], args[2]),
+            SCANL_REST => {
+                let mut values = Vec::with_capacity(3);
+                for arg in args {
+                    values.push(self.lower_expr(arg)?.ok_or_else(|| {
+                        CodegenError::Internal("scanl: no value to resume with".to_string())
+                    })?);
+                }
+                let func = self.value_to_ptr(values[0])?;
+                self.scanl_values(func, values[1], values[2], true)
+            }
+            APPEND_REST => self.lower_builtin_append(args[1], args[0]),
             "enumFromTo" => self.lower_builtin_enum_from_to(args[0], args[1]),
             "replicate" => self.lower_builtin_replicate(args[0], args[1]),
             "sum" => self.lower_builtin_sum(args[0]),
@@ -10270,6 +10325,53 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         "read_generic",
                     )
                     .map_err(|e| CodegenError::Internal(format!("read generic: {e:?}")))?
+                    .try_as_basic_value()
+                    .basic())
+            }
+            "$reads_prec_generic" => {
+                let Expr::Lit(Literal::String(description), _, _) = args[0] else {
+                    return Err(CodegenError::Internal(
+                        "readsPrec: the type description is not a literal".to_string(),
+                    ));
+                };
+                let mut operand = |e: &Expr| {
+                    self.lower_expr(e)?
+                        .ok_or_else(|| CodegenError::Internal("readsPrec: no operand".to_string()))
+                };
+                let (holes, prec, text) = (operand(args[1])?, operand(args[2])?, operand(args[3])?);
+                let holes = self.value_to_ptr(holes)?;
+                let prec = self.coerce_to_int(prec)?;
+                let text = self.value_to_ptr(text)?;
+                let ptr_type = self.type_mapper().ptr_type();
+                let i64_type = self.type_mapper().i64_type();
+                let reader = match self.module.get_function("bhc_reads_prec_generic") {
+                    Some(f) => f,
+                    None => self.module.add_function(
+                        "bhc_reads_prec_generic",
+                        ptr_type.fn_type(
+                            &[
+                                ptr_type.into(),
+                                ptr_type.into(),
+                                i64_type.into(),
+                                ptr_type.into(),
+                            ],
+                            false,
+                        ),
+                    ),
+                };
+                let description = self
+                    .builder()
+                    .build_global_string_ptr(description.as_str(), "read_description")
+                    .map_err(|e| CodegenError::Internal(format!("read description: {e:?}")))?
+                    .as_pointer_value();
+                Ok(self
+                    .builder()
+                    .build_call(
+                        reader,
+                        &[description.into(), holes.into(), prec.into(), text.into()],
+                        "reads_prec_generic",
+                    )
+                    .map_err(|e| CodegenError::Internal(format!("readsPrec generic: {e:?}")))?
                     .try_as_basic_value()
                     .basic())
             }
@@ -12643,9 +12745,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let list1_val = self
             .lower_expr(list1_expr)?
             .ok_or_else(|| CodegenError::Internal("append: list1 has no value".to_string()))?;
-        let list2_val = self
-            .lower_expr(list2_expr)?
-            .ok_or_else(|| CodegenError::Internal("append: list2 has no value".to_string()))?;
+        // `[1] ++ undefined`: the second list is only read past the first.
+        // So is one that reads the list being defined: `fibs = [0, 1] ++
+        // zipWith (+) fibs (tail fibs)`.
+        let knot = self.reads_value_under_construction(list2_expr);
+        let lazy_list2 = if knot || self.arg_should_thunk(list2_expr) {
+            self.lazy_force_result = knot;
+            self.lower_lazy(list2_expr)?
+        } else {
+            None
+        };
+        let list2_val = match lazy_list2 {
+            Some(thunk) => Some(thunk),
+            None => self.lower_expr(list2_expr)?,
+        }
+        .ok_or_else(|| CodegenError::Internal("append: list2 has no value".to_string()))?;
         self.append_values(list1_val, list2_val)
     }
 
@@ -12660,7 +12774,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         list1_val: BasicValueEnum<'ctx>,
         list2_val: BasicValueEnum<'ctx>,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let list1_ptr = match list1_val {
+        // `(++)` passed as a function can be handed a suspended list, and
+        // `mempty <> rest` through a `Monoid` dictionary answers one: the
+        // first list is evaluated here, and so is the answer below.
+        let list1_ptr = match self.build_force(list1_val)? {
             BasicValueEnum::PointerValue(p) => p,
             _ => return Err(CodegenError::TypeError("append expects a list".to_string())),
         };
@@ -12737,17 +12854,33 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Reverse loop body
         self.builder().position_at_end(rev_body);
         let rev_head = self.extract_adt_field(rev_current, 2, 0)?;
-        let rev_tail = self.extract_list_tail(rev_current)?;
         let rev_new_acc = self.build_cons(rev_head.into(), rev_acc_phi.as_basic_value())?;
+        // `[1 ..] ++ ys`: the first list is walked as far as it is evaluated,
+        // and the rest is appended when it is asked for.
+        let lazy =
+            self.split_lazy_tails(APPEND_REST, &[list2_ptr], &[rev_current], None, rev_exit)?;
+        let tm = self.type_mapper();
         self.builder()
             .build_unconditional_branch(rev_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
-        rev_acc_phi.add_incoming(&[(&nil, entry_block), (&rev_new_acc, rev_body)]);
-        rev_list_phi.add_incoming(&[(&list1_ptr, entry_block), (&rev_tail, rev_body)]);
+        rev_acc_phi.add_incoming(&[(&nil, entry_block), (&rev_new_acc, lazy.cont_block)]);
+        rev_list_phi.add_incoming(&[(&list1_ptr, entry_block), (&lazy.tails[0], lazy.cont_block)]);
 
         // After reversing, fold reversed list onto list2
         self.builder().position_at_end(rev_exit);
+        let exit_phi = |name: &str| {
+            self.builder()
+                .build_phi(tm.ptr_type(), name)
+                .map_err(|e| CodegenError::Internal(format!("failed to build phi: {e:?}")))
+        };
+        let rest_phi = exit_phi("append_rest")?;
+        rest_phi.add_incoming(&[(&list2_ptr, rev_header), (&lazy.thunk, lazy.lazy_block)]);
+        let reversed_phi = exit_phi("append_reversed")?;
+        reversed_phi.add_incoming(&[
+            (&rev_acc_phi.as_basic_value(), rev_header),
+            (&rev_new_acc, lazy.lazy_block),
+        ]);
         self.builder()
             .build_unconditional_branch(fold_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -12787,15 +12920,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_unconditional_branch(fold_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
-        fold_acc_phi.add_incoming(&[(&list2_ptr, rev_exit), (&fold_new_acc, fold_body)]);
+        fold_acc_phi.add_incoming(&[
+            (&rest_phi.as_basic_value(), rev_exit),
+            (&fold_new_acc, fold_body),
+        ]);
         fold_list_phi.add_incoming(&[
-            (&rev_acc_phi.as_basic_value().into_pointer_value(), rev_exit),
+            (&reversed_phi.as_basic_value(), rev_exit),
             (&fold_tail, fold_body),
         ]);
 
         // Return result
         self.builder().position_at_end(fold_exit);
-        Ok(Some(fold_acc_phi.as_basic_value()))
+        Ok(Some(self.build_force(fold_acc_phi.as_basic_value())?))
     }
 
     /// Lower `enumFromTo` - generate a list [from..to].
@@ -16090,214 +16226,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         list_val: BasicValueEnum<'ctx>,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let list_ptr = match list_val {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => {
-                return Err(CodegenError::TypeError(
-                    "concat expects a list of lists".to_string(),
-                ))
-            }
-        };
-        let list_ptr = self.value_to_ptr(self.build_force(list_ptr.into())?)?;
-
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
-        let current_fn = self
-            .builder()
-            .get_insert_block()
-            .and_then(|b| b.get_parent())
-            .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
-
-        let entry_block = self
-            .builder()
-            .get_insert_block()
-            .ok_or_else(|| CodegenError::Internal("no current block".to_string()))?;
-
-        // Build nil in entry block
-        let nil = self.build_nil()?;
-
-        // Outer loop: iterate over list of lists
-        let outer_header = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_outer_header");
-        let outer_body = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_outer_body");
-        let outer_exit = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_outer_exit");
-
-        // Inner loop: iterate over current inner list
-        let inner_header = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_inner_header");
-        let inner_body = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_inner_body");
-        let inner_exit = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "concat_inner_exit");
-
-        self.builder()
-            .build_unconditional_branch(outer_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Outer loop header
-        self.builder().position_at_end(outer_header);
-        let result_phi = self
-            .builder()
-            .build_phi(ptr_type, "concat_result")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        let outer_list_phi = self
-            .builder()
-            .build_phi(ptr_type, "concat_outer_list")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-
-        // Check if outer list is empty
-        let outer_tag =
-            self.extract_adt_tag(outer_list_phi.as_basic_value().into_pointer_value())?;
-        let outer_is_empty = self
-            .builder()
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                outer_tag,
-                tm.i64_type().const_zero(),
-                "outer_is_empty",
-            )
-            .map_err(|e| CodegenError::Internal(format!("failed to compare tag: {:?}", e)))?;
-
-        self.builder()
-            .build_conditional_branch(outer_is_empty, outer_exit, outer_body)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Outer loop body: get current inner list and process it
-        self.builder().position_at_end(outer_body);
-        let inner_list_ptr =
-            self.extract_adt_field(outer_list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let outer_tail_ptr =
-            self.extract_list_tail(outer_list_phi.as_basic_value().into_pointer_value())?;
-
-        self.builder()
-            .build_unconditional_branch(inner_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Inner loop header
-        self.builder().position_at_end(inner_header);
-        let inner_result_phi = self
-            .builder()
-            .build_phi(ptr_type, "concat_inner_result")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        let inner_list_phi = self
-            .builder()
-            .build_phi(ptr_type, "concat_inner_list")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-
-        // Check if inner list is empty
-        let inner_tag =
-            self.extract_adt_tag(inner_list_phi.as_basic_value().into_pointer_value())?;
-        let inner_is_empty = self
-            .builder()
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                inner_tag,
-                tm.i64_type().const_zero(),
-                "inner_is_empty",
-            )
-            .map_err(|e| CodegenError::Internal(format!("failed to compare tag: {:?}", e)))?;
-
-        self.builder()
-            .build_conditional_branch(inner_is_empty, inner_exit, inner_body)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Inner loop body: cons head onto result
-        self.builder().position_at_end(inner_body);
-        let head_ptr =
-            self.extract_adt_field(inner_list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr =
-            self.extract_list_tail(inner_list_phi.as_basic_value().into_pointer_value())?;
-        let new_cons = self.build_cons(head_ptr.into(), inner_result_phi.as_basic_value())?;
-
-        self.builder()
-            .build_unconditional_branch(inner_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Inner phi incoming values
-        inner_result_phi.add_incoming(&[
-            (&result_phi.as_basic_value(), outer_body),
-            (&new_cons, inner_body),
-        ]);
-        inner_list_phi.add_incoming(&[(&inner_list_ptr, outer_body), (&tail_ptr, inner_body)]);
-
-        // Inner loop exit: continue with outer loop
-        self.builder().position_at_end(inner_exit);
-        self.builder()
-            .build_unconditional_branch(outer_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        // Outer phi incoming values
-        result_phi.add_incoming(&[
-            (&nil, entry_block),
-            (&inner_result_phi.as_basic_value(), inner_exit),
-        ]);
-        outer_list_phi.add_incoming(&[(&list_ptr, entry_block), (&outer_tail_ptr, inner_exit)]);
-
-        // Outer exit: reverse the result
-        self.builder().position_at_end(outer_exit);
-
-        // Inline reverse
-        let rev_header = self.llvm_ctx.append_basic_block(current_fn, "rev_header");
-        let rev_body = self.llvm_ctx.append_basic_block(current_fn, "rev_body");
-        let rev_exit = self.llvm_ctx.append_basic_block(current_fn, "rev_exit");
-
-        let nil2 = self.build_nil()?;
-
-        self.builder()
-            .build_unconditional_branch(rev_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        self.builder().position_at_end(rev_header);
-        let rev_acc = self
-            .builder()
-            .build_phi(ptr_type, "rev_acc")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        let rev_list = self
-            .builder()
-            .build_phi(ptr_type, "rev_list")
-            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-
-        let rev_tag = self.extract_adt_tag(rev_list.as_basic_value().into_pointer_value())?;
-        let rev_is_empty = self
-            .builder()
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                rev_tag,
-                tm.i64_type().const_zero(),
-                "rev_is_empty",
-            )
-            .map_err(|e| CodegenError::Internal(format!("failed to compare tag: {:?}", e)))?;
-
-        self.builder()
-            .build_conditional_branch(rev_is_empty, rev_exit, rev_body)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        self.builder().position_at_end(rev_body);
-        let rev_head =
-            self.extract_adt_field(rev_list.as_basic_value().into_pointer_value(), 2, 0)?;
-        let rev_tail = self.extract_list_tail(rev_list.as_basic_value().into_pointer_value())?;
-        let rev_new_cons = self.build_cons(rev_head.into(), rev_acc.as_basic_value())?;
-
-        self.builder()
-            .build_unconditional_branch(rev_header)
-            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
-
-        rev_acc.add_incoming(&[(&nil2, outer_exit), (&rev_new_cons, rev_body)]);
-        rev_list.add_incoming(&[
-            (&result_phi.as_basic_value(), outer_exit),
-            (&rev_tail, rev_body),
-        ]);
-
-        self.builder().position_at_end(rev_exit);
-        Ok(Some(rev_acc.as_basic_value()))
+        let identity = self
+            .create_builtin_closure("id", 1)?
+            .ok_or_else(|| CodegenError::Internal("concat: no identity".to_string()))?;
+        let identity = self.value_to_ptr(identity)?;
+        self.concat_map_values(identity, list_val)
     }
 
     /// The list `Applicative`/`Monad` products, on lowered lists:
@@ -16446,6 +16379,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .lower_expr(list_expr)?
             .ok_or_else(|| CodegenError::Internal("concatMap: list has no value".to_string()))?;
 
+        self.concat_map_values(func_ptr, list_val)
+    }
+
+    /// `concatMap` on lowered values; `concat` is this with the identity.
+    ///
+    /// The result is built as far as both the outer list and the lists `f`
+    /// returns are evaluated. The rest is a thunk (see `split_lazy_tails`).
+    fn concat_map_values(
+        &mut self,
+        func_ptr: PointerValue<'ctx>,
+        list_val: BasicValueEnum<'ctx>,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         let list_ptr = match list_val {
             BasicValueEnum::PointerValue(p) => p,
             _ => {
@@ -16590,9 +16535,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(inner_body);
         let inner_head_ptr =
             self.extract_adt_field(inner_list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let inner_tail_ptr =
-            self.extract_list_tail(inner_list_phi.as_basic_value().into_pointer_value())?;
         let new_cons = self.build_cons(inner_head_ptr.into(), inner_result_phi.as_basic_value())?;
+        let inner_lazy = self.split_lazy_tails(
+            CONCAT_MAP_REST,
+            &[func_ptr, outer_cell],
+            &[inner_list_phi.as_basic_value().into_pointer_value()],
+            None,
+            outer_exit,
+        )?;
 
         self.builder()
             .build_unconditional_branch(inner_header)
@@ -16601,10 +16551,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Inner phi incoming values
         inner_result_phi.add_incoming(&[
             (&result_phi.as_basic_value(), outer_body),
-            (&new_cons, inner_body),
+            (&new_cons, inner_lazy.cont_block),
         ]);
-        inner_list_phi
-            .add_incoming(&[(&inner_list_ptr, outer_body), (&inner_tail_ptr, inner_body)]);
+        inner_list_phi.add_incoming(&[
+            (&inner_list_ptr, outer_body),
+            (&inner_lazy.tails[0], inner_lazy.cont_block),
+        ]);
 
         // Inner loop exit: continue with the outer tail, or stop at an
         // unevaluated one once the result has an element (`f` may return
@@ -16644,7 +16596,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "concatmap_rev_start")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        rev_start.add_incoming(&[(&nil, outer_header), (&lazy.thunk, lazy.lazy_block)]);
+        rev_start.add_incoming(&[
+            (&nil, outer_header),
+            (&lazy.thunk, lazy.lazy_block),
+            (&inner_lazy.thunk, inner_lazy.lazy_block),
+        ]);
         let rev_from = self
             .builder()
             .build_phi(ptr_type, "concatmap_rev_from")
@@ -16652,6 +16608,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         rev_from.add_incoming(&[
             (&result_phi.as_basic_value(), outer_header),
             (&inner_result_phi.as_basic_value(), lazy.lazy_block),
+            (&new_cons, inner_lazy.lazy_block),
         ]);
 
         // Inline reverse
@@ -17025,10 +16982,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         def_expr: &Expr,
         maybe_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let def_val = self
-            .lower_expr(def_expr)?
-            .ok_or_else(|| CodegenError::Internal("fromMaybe: default has no value".to_string()))?;
-
         let maybe_val = self
             .lower_expr(maybe_expr)?
             .ok_or_else(|| CodegenError::Internal("fromMaybe: maybe has no value".to_string()))?;
@@ -17043,8 +16996,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         };
 
         let tag = self.extract_adt_tag(maybe_ptr)?;
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let ptr_type = self.type_mapper().ptr_type();
 
         let current_fn = self
             .builder()
@@ -17067,7 +17020,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "is_nothing",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -17079,7 +17032,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Nothing → return default (value_to_ptr also boxes Double defaults:
         // MediaWiki's `fromMaybe 1.0 $ parseWidth w`)
         self.builder().position_at_end(nothing_block);
+        let def_val = self
+            .lower_expr(def_expr)?
+            .ok_or_else(|| CodegenError::Internal("fromMaybe: default has no value".to_string()))?;
         let def_as_ptr = self.value_to_ptr(def_val)?;
+        let nothing_end = self.current_block("fromMaybe")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -17097,7 +17054,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "fromMaybe_result")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        phi.add_incoming(&[(&def_as_ptr, nothing_block), (&val_ptr, just_block)]);
+        phi.add_incoming(&[(&def_as_ptr, nothing_end), (&val_ptr, just_block)]);
 
         Ok(Some(phi.as_basic_value()))
     }
@@ -17109,23 +17066,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         f_expr: &Expr,
         maybe_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let def_val = self
-            .lower_expr(def_expr)?
-            .ok_or_else(|| CodegenError::Internal("maybe: default has no value".to_string()))?;
-
-        let f_val = self
-            .lower_expr(f_expr)?
-            .ok_or_else(|| CodegenError::Internal("maybe: function has no value".to_string()))?;
-
-        let f_ptr = match f_val {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => {
-                return Err(CodegenError::TypeError(
-                    "maybe: f must be a closure".to_string(),
-                ))
-            }
-        };
-
         let maybe_val = self
             .lower_expr(maybe_expr)?
             .ok_or_else(|| CodegenError::Internal("maybe: maybe has no value".to_string()))?;
@@ -17136,8 +17076,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         };
 
         let tag = self.extract_adt_tag(maybe_ptr)?;
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let ptr_type = self.type_mapper().ptr_type();
 
         let current_fn = self
             .builder()
@@ -17156,7 +17096,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "is_nothing",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -17167,13 +17107,31 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Nothing → return default (value_to_ptr also boxes Double defaults)
         self.builder().position_at_end(nothing_block);
+        // Evaluated here and not before the branch: the default is often an
+        // `error`, which is an error only for a `Nothing`.
+        let def_val = self
+            .lower_expr(def_expr)?
+            .ok_or_else(|| CodegenError::Internal("maybe: default has no value".to_string()))?;
         let def_as_ptr = self.value_to_ptr(def_val)?;
+        let nothing_end = self.current_block("maybe")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
         // Just → call f(payload)
         self.builder().position_at_end(just_block);
+        let f_val = self
+            .lower_expr(f_expr)?
+            .ok_or_else(|| CodegenError::Internal("maybe: function has no value".to_string()))?;
+
+        let f_ptr = match f_val {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => {
+                return Err(CodegenError::TypeError(
+                    "maybe: f must be a closure".to_string(),
+                ))
+            }
+        };
         let payload = self.extract_adt_field(maybe_ptr, 1, 0)?;
         let fn_ptr = self.extract_closure_fn_ptr(f_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
@@ -17198,6 +17156,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 ))
             }
         };
+        let just_end = self.current_block("maybe")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -17208,7 +17167,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "maybe_result")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        phi.add_incoming(&[(&def_as_ptr, nothing_block), (&call_as_ptr, just_block)]);
+        phi.add_incoming(&[(&def_as_ptr, nothing_end), (&call_as_ptr, just_end)]);
 
         Ok(Some(phi.as_basic_value()))
     }
@@ -17606,10 +17565,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         def_expr: &Expr,
         either_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let def_val = self
-            .lower_expr(def_expr)?
-            .ok_or_else(|| CodegenError::Internal("fromLeft: default has no value".to_string()))?;
-
         let either_val = self
             .lower_expr(either_expr)?
             .ok_or_else(|| CodegenError::Internal("fromLeft: either has no value".to_string()))?;
@@ -17624,8 +17579,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         };
 
         let tag = self.extract_adt_tag(either_ptr)?;
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let ptr_type = self.type_mapper().ptr_type();
 
         let current_fn = self
             .builder()
@@ -17649,7 +17604,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "is_left",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -17667,7 +17622,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Right → return default (value_to_ptr also boxes Double defaults)
         self.builder().position_at_end(right_block);
+        let def_val = self
+            .lower_expr(def_expr)?
+            .ok_or_else(|| CodegenError::Internal("fromLeft: default has no value".to_string()))?;
         let def_as_ptr = self.value_to_ptr(def_val)?;
+        let right_end = self.current_block("fromLeft")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -17678,7 +17637,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "fromLeft_result")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        phi.add_incoming(&[(&payload, left_block), (&def_as_ptr, right_block)]);
+        phi.add_incoming(&[(&payload, left_block), (&def_as_ptr, right_end)]);
 
         Ok(Some(phi.as_basic_value()))
     }
@@ -17689,10 +17648,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         def_expr: &Expr,
         either_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let def_val = self
-            .lower_expr(def_expr)?
-            .ok_or_else(|| CodegenError::Internal("fromRight: default has no value".to_string()))?;
-
         let either_val = self
             .lower_expr(either_expr)?
             .ok_or_else(|| CodegenError::Internal("fromRight: either has no value".to_string()))?;
@@ -17707,8 +17662,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         };
 
         let tag = self.extract_adt_tag(either_ptr)?;
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let ptr_type = self.type_mapper().ptr_type();
 
         let current_fn = self
             .builder()
@@ -17732,7 +17687,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_int(1, false),
+                i64_type.const_int(1, false),
                 "is_right",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -17750,7 +17705,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Left → return default (value_to_ptr also boxes Double defaults)
         self.builder().position_at_end(left_block);
+        let def_val = self
+            .lower_expr(def_expr)?
+            .ok_or_else(|| CodegenError::Internal("fromRight: default has no value".to_string()))?;
         let def_as_ptr = self.value_to_ptr(def_val)?;
+        let left_end = self.current_block("fromRight")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -17761,7 +17720,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "fromRight_result")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        phi.add_incoming(&[(&payload, right_block), (&def_as_ptr, left_block)]);
+        phi.add_incoming(&[(&payload, right_block), (&def_as_ptr, left_end)]);
 
         Ok(Some(phi.as_basic_value()))
     }
@@ -17773,30 +17732,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         g_expr: &Expr,
         either_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
-        let f_val = self
-            .lower_expr(f_expr)?
-            .ok_or_else(|| CodegenError::Internal("either: f has no value".to_string()))?;
-        let f_ptr = match f_val {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => {
-                return Err(CodegenError::TypeError(
-                    "either: f must be a closure".to_string(),
-                ))
-            }
-        };
-
-        let g_val = self
-            .lower_expr(g_expr)?
-            .ok_or_else(|| CodegenError::Internal("either: g has no value".to_string()))?;
-        let g_ptr = match g_val {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => {
-                return Err(CodegenError::TypeError(
-                    "either: g must be a closure".to_string(),
-                ))
-            }
-        };
-
         let either_val = self
             .lower_expr(either_expr)?
             .ok_or_else(|| CodegenError::Internal("either: either has no value".to_string()))?;
@@ -17806,8 +17741,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         };
 
         let tag = self.extract_adt_tag(either_ptr)?;
-        let tm = self.type_mapper();
-        let ptr_type = tm.ptr_type();
+        let i64_type = self.type_mapper().i64_type();
+        let ptr_type = self.type_mapper().ptr_type();
 
         let current_fn = self
             .builder()
@@ -17824,7 +17759,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "is_left",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -17837,6 +17772,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Left → call f(payload)
         self.builder().position_at_end(left_block);
+        let f_val = self
+            .lower_expr(f_expr)?
+            .ok_or_else(|| CodegenError::Internal("either: f has no value".to_string()))?;
+        let f_ptr = match f_val {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => {
+                return Err(CodegenError::TypeError(
+                    "either: f must be a closure".to_string(),
+                ))
+            }
+        };
         let left_payload = self.extract_adt_field(either_ptr, 1, 0)?;
         let f_fn_ptr = self.extract_closure_fn_ptr(f_ptr)?;
         let left_result = self
@@ -17860,12 +17806,24 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 ))
             }
         };
+        let left_end = self.current_block("either")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
         // Right → call g(payload)
         self.builder().position_at_end(right_block);
+        let g_val = self
+            .lower_expr(g_expr)?
+            .ok_or_else(|| CodegenError::Internal("either: g has no value".to_string()))?;
+        let g_ptr = match g_val {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => {
+                return Err(CodegenError::TypeError(
+                    "either: g must be a closure".to_string(),
+                ))
+            }
+        };
         let right_payload = self.extract_adt_field(either_ptr, 1, 0)?;
         let g_fn_ptr = self.extract_closure_fn_ptr(g_ptr)?;
         let right_result = self
@@ -17889,6 +17847,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 ))
             }
         };
+        let right_end = self.current_block("either")?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -17899,7 +17858,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "either_result")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
-        phi.add_incoming(&[(&left_as_ptr, left_block), (&right_as_ptr, right_block)]);
+        phi.add_incoming(&[(&left_as_ptr, left_end), (&right_as_ptr, right_end)]);
 
         Ok(Some(phi.as_basic_value()))
     }
@@ -18478,6 +18437,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         list_ptr: PointerValue<'ctx>,
         current_fn: inkwell::values::FunctionValue<'ctx>,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let nil = self.build_nil()?;
+        self.build_reverse_onto(list_ptr, nil, current_fn)
+    }
+
+    /// `reverse list ++ onto`, where `onto` may be a thunk: how a builtin that
+    /// collected its result backwards finishes it.
+    fn build_reverse_onto(
+        &mut self,
+        list_ptr: PointerValue<'ctx>,
+        onto: PointerValue<'ctx>,
+        current_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         let tm = self.type_mapper();
         let ptr_type = tm.ptr_type();
 
@@ -18490,7 +18461,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let rev_body = self.llvm_ctx.append_basic_block(current_fn, "rev_body");
         let rev_exit = self.llvm_ctx.append_basic_block(current_fn, "rev_exit");
 
-        let nil = self.build_nil()?;
         self.builder()
             .build_unconditional_branch(rev_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -18531,7 +18501,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
         // Phi incoming
-        rev_acc.add_incoming(&[(&nil, pre_rev_block), (&rev_new_cons, rev_body)]);
+        rev_acc.add_incoming(&[(&onto, pre_rev_block), (&rev_new_cons, rev_body)]);
         rev_list.add_incoming(&[(&list_ptr, pre_rev_block), (&rev_tail, rev_body)]);
 
         self.builder().position_at_end(rev_exit);
@@ -20637,6 +20607,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         &mut self,
         val_expr: &Expr,
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if let Some(typed) = self.shown_at_checked_type(val_expr) {
+            return self.lower_builtin_print(&typed);
+        }
         if self.shows_as_exception(val_expr) {
             let display = Var {
                 name: Symbol::intern("displayException"),
@@ -21398,6 +21371,49 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether `ty` is a strict, short or lazy `ByteString`.
+    fn is_bytestring_type(ty: &Ty) -> bool {
+        matches!(ty, Ty::Con(c) if matches!(
+            c.name.as_str().rsplit('.').next(),
+            Some("ByteString" | "ShortByteString" | "LazyByteString")
+        ))
+    }
+
+    /// Whether `ty` is a `Text` or a `ByteString`, strict or lazy: compared
+    /// by its contents, through the runtime.
+    fn is_string_object_type(&self, ty: &Ty) -> bool {
+        self.is_text_type(ty) || Self::is_bytestring_type(ty)
+    }
+
+    /// [`Self::is_text_expr`], for a `ByteString` as well.
+    fn is_string_object_expr(&self, expr: &Expr) -> bool {
+        if self.is_text_expr(expr) || Self::is_bytestring_type(&expr.ty()) {
+            return true;
+        }
+        let mut head = expr;
+        let mut args = 0;
+        while let Expr::App(f, _, _) | Expr::TyApp(f, _, _) = head {
+            args += usize::from(matches!(head, Expr::App(..)));
+            head = f.as_ref();
+        }
+        let Expr::Var(v, _) = head else {
+            return false;
+        };
+        let mut result = &v.ty;
+        for _ in 0..args {
+            let Ty::Fun(_, r) = result else {
+                return false;
+            };
+            result = r.as_ref();
+        }
+        Self::is_bytestring_type(result)
+    }
+
+    /// Whether `ty` is the lazy `Text`, a list of strict chunks.
+    fn is_lazy_text_type(ty: &Ty) -> bool {
+        matches!(ty, Ty::Con(c) if c.name.as_str().rsplit('.').next() == Some("LazyText"))
+    }
+
     /// Check if a type is `Data.Text.Text`.
     fn is_text_type(&self, ty: &Ty) -> bool {
         match ty {
@@ -21745,7 +21761,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// dereferenced as a pointer would crash — so this answers 0 whenever the
     /// type is not visible, leaving such a key exactly as it was.
     fn key_kind_of_ty(&self, ty: &Ty) -> u64 {
-        if self.is_text_type(ty) {
+        if self.is_text_type(ty) && !Self::is_lazy_text_type(ty) {
             1
         } else if self.is_string_type(ty) {
             2
@@ -21761,6 +21777,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         } else {
             0
         }
+    }
+
+    /// The block instructions are being added to: the predecessor a `phi`
+    /// names after lowering a branch, which may have added blocks.
+    fn current_block(&self, what: &str) -> CodegenResult<inkwell::basic_block::BasicBlock<'ctx>> {
+        self.builder()
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::Internal(format!("{what}: no insert block")))
     }
 
     /// Whether keys of `ty` are ordered by more than their machine word, and
@@ -21792,9 +21816,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     | "Float"
                     | "Text"
                     | "String"
-                    | "ByteString"
-                    | "LazyText"
-                    | "LazyByteString"
                     | "Natural"
             ),
             _ => false,
@@ -21809,9 +21830,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
         let ptr_type = self.type_mapper().ptr_type();
         let ty = self.compared_key_ty.borrow().clone();
-        let desc = ty
-            .and_then(|t| self.descriptor_from_ty(&t))
-            .unwrap_or_else(|| ptr_type.const_null());
+        let desc = match self.current_key_desc {
+            Some(desc) => desc,
+            None => ty
+                .and_then(|t| self.descriptor_from_ty(&t))
+                .unwrap_or_else(|| ptr_type.const_null()),
+        };
         let cmp = self.functions.get(&VarId::new(1_000_515)).map_or_else(
             || ptr_type.const_null(),
             |f| f.as_global_value().as_pointer_value(),
@@ -21911,9 +21935,29 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// The kind of the keys of the container the builtin being lowered
+    /// returns.
+    fn result_key_kind(&self) -> u64 {
+        if self.current_key_desc.is_some() {
+            return COMPARED_KEY_KIND;
+        }
+        let mut t = &self.current_builtin_ty;
+        while let Ty::Forall(_, body) = t {
+            t = body;
+        }
+        while let Ty::Fun(_, r) = t {
+            t = r;
+        }
+        self.container_key_ty(t)
+            .map_or(0, |k| self.key_kind_of_ty(k))
+    }
+
     /// The key kind for a container operation, read from the key expression
     /// where it says anything and otherwise from the container's own type.
     fn container_key_kind(&self, key: Option<&Expr>, container: Option<&Expr>) -> u64 {
+        if self.current_key_desc.is_some() {
+            return COMPARED_KEY_KIND;
+        }
         if let Some(k) = key {
             if self.is_text_expr(k) {
                 return 1;
@@ -21993,6 +22037,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// The key kind for a list of key/value pairs (`Data.Map.fromList`) or of
     /// keys (`Data.Set.fromList`), read from the list's element type.
     fn assoc_list_key_kind(&self, list: &Expr, pair: bool) -> u64 {
+        if self.current_key_desc.is_some() {
+            return COMPARED_KEY_KIND;
+        }
         // A call (`zip ks vs`) can keep its callee's variables; its
         // arguments' types fill them in.
         let list_ty = match list.ty() {
@@ -31795,7 +31842,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             matches!(t, Ty::Tuple(_))
                 || self.is_list_type(t)
                 || self.is_string_type(t)
-                || self.is_text_type(t)
+                || self.is_string_object_type(t)
                 || self.is_ordered_by_constructors(t)
                 || self.derived_ord_function(t).is_some()
                 || Self::container_of_ty(t).is_some()
@@ -34373,7 +34420,37 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(Some(result))
     }
 
+    /// `expr`, the argument of the `show` or `print` being lowered, at the
+    /// type the checker gave it, when that is a compound type. A method
+    /// selected from a dictionary (`show (pair x)` under `C f`) has no type in
+    /// Core, and what shows a compound value reads its argument's: it showed
+    /// the tuple's address.
+    fn shown_at_checked_type(&self, expr: &Expr) -> Option<Expr> {
+        if matches!(expr, Expr::Cast(..)) {
+            return None;
+        }
+        let Ty::Fun(shown, _) = &self.current_builtin_ty else {
+            return None;
+        };
+        let compound = matches!(shown.as_ref(), Ty::List(_) | Ty::App(..))
+            || matches!(shown.as_ref(), Ty::Tuple(parts) if !parts.is_empty());
+        (compound && Self::is_ground_ty(shown)).then(|| {
+            Expr::Cast(
+                Box::new(expr.clone()),
+                bhc_core::Coercion {
+                    source_ty: Ty::Error,
+                    result_ty: shown.as_ref().clone(),
+                    kind: bhc_core::CoercionKind::Refl,
+                },
+                expr.span(),
+            )
+        })
+    }
+
     fn lower_builtin_show(&mut self, expr: &Expr) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        if let Some(typed) = self.shown_at_checked_type(expr) {
+            return self.lower_builtin_show(&typed);
+        }
         if self.shows_as_exception(expr) {
             return self.lower_builtin_display_exception(expr);
         }
@@ -35059,6 +35136,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if let Some(desc) = self.try_build_container_show_desc(&expr.ty()) {
             return desc;
         }
+        // An argument given the checker's type (`shown_at_checked_type`): its
+        // parts are read from that type, not from the expression.
+        if let Expr::Cast(_, coercion, _) = expr {
+            if matches!(coercion.source_ty, Ty::Error) && Self::is_ground_ty(&coercion.result_ty) {
+                if let Some(desc) = self.descriptor_from_ty(&coercion.result_ty) {
+                    return desc;
+                }
+            }
+        }
         // An exception inside a container (`Left e` from `try`) is an RTS
         // exception object; described as nothing in particular, it was shown
         // as its address.
@@ -35095,12 +35181,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     ShowCoerce::Double
                 } else if self.is_float_type(&ty) {
                     ShowCoerce::Float
-                } else if self.is_text_type(&ty)
-                    || matches!(&ty, Ty::Con(c) if matches!(c.name.as_str(), "ByteString" | "ShortByteString"))
-                {
-                    // A strict ByteString has Text's layout, and shows as the
-                    // same quoted string; inside a tuple or `Just` it was
-                    // shown as its address.
+                } else if self.is_text_type(&ty) {
                     ShowCoerce::Text
                 } else if self.is_string_type(&ty) {
                     ShowCoerce::StringList
@@ -35253,6 +35334,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     /// `child2` is the containers-crate function producing that list.
     /// IntMap/IntSet share the Map/Set representation.
     fn try_build_container_show_desc(&mut self, ty: &Ty) -> Option<PointerValue<'ctx>> {
+        // A ByteString shows its bytes as the characters 0 to 255.
+        if Self::is_bytestring_type(ty) {
+            return Some(self.get_primitive_show_desc(27));
+        }
         let (key_ty, val_ty) = Self::map_or_set_type_args(ty)?;
         let key_desc = key_ty
             .and_then(|k| self.descriptor_from_ty(&k))
@@ -41402,7 +41487,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             Ty::Tuple(_) => true,
             Ty::Var(_) | Ty::Error => false,
             t => {
-                self.is_text_type(t)
+                self.is_string_object_type(t)
                     || self.is_list_type(t)
                     || self.is_string_type(t)
                     || self.is_integer_type(t)
@@ -42577,6 +42662,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             BasicValueEnum::PointerValue(p) => p,
             _ => return Err(CodegenError::TypeError("tails expects a list".to_string())),
         };
+        let list_ptr = self.value_to_ptr(self.build_force(list_ptr.into())?)?;
 
         let ptr_type = self.type_mapper().ptr_type();
         let i64_type = self.type_mapper().i64_type();
@@ -42628,24 +42714,50 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: cons current list pointer onto acc, advance to tail
         self.builder().position_at_end(loop_body);
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
         let new_cons = self.build_cons(
             list_phi.as_basic_value().into_pointer_value().into(),
             acc_phi.as_basic_value(),
+        )?;
+        let finish = self.llvm_ctx.append_basic_block(current_fn, "tails_finish");
+        let lazy = self.split_lazy_tails(
+            "tails",
+            &[],
+            &[list_phi.as_basic_value().into_pointer_value()],
+            None,
+            finish,
         )?;
         self.builder()
             .build_unconditional_branch(loop_header)
             .map_err(|e| CodegenError::Internal(format!("tails: branch: {:?}", e)))?;
 
-        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail, loop_body)]);
-        acc_phi.add_incoming(&[(&nil, entry_block), (&new_cons, loop_body)]);
+        list_phi.add_incoming(&[(&list_ptr, entry_block), (&lazy.tails[0], lazy.cont_block)]);
+        acc_phi.add_incoming(&[(&nil, entry_block), (&new_cons, lazy.cont_block)]);
 
         // Exit: cons the empty list (nil) onto acc, then reverse
         self.builder().position_at_end(loop_exit);
         let final_cons = self.build_cons(nil.into(), acc_phi.as_basic_value())?;
 
-        // Reverse the accumulated list
-        self.build_inline_reverse(final_cons, current_fn)
+        self.builder()
+            .build_unconditional_branch(finish)
+            .map_err(|e| CodegenError::Internal(format!("tails: branch: {:?}", e)))?;
+
+        // Reverse the accumulated list, onto the unevaluated rest if any
+        self.builder().position_at_end(finish);
+        let collected = self
+            .builder()
+            .build_phi(ptr_type, "tails_collected")
+            .map_err(|e| CodegenError::Internal(format!("tails: phi: {:?}", e)))?;
+        collected.add_incoming(&[(&final_cons, loop_exit), (&new_cons, lazy.lazy_block)]);
+        let end = self
+            .builder()
+            .build_phi(ptr_type, "tails_end")
+            .map_err(|e| CodegenError::Internal(format!("tails: phi: {:?}", e)))?;
+        end.add_incoming(&[(&nil, loop_exit), (&lazy.thunk, lazy.lazy_block)]);
+        self.build_reverse_onto(
+            collected.as_basic_value().into_pointer_value(),
+            end.as_basic_value().into_pointer_value(),
+            current_fn,
+        )
     }
 
     /// Lower `inits xs` - return all prefixes of a list, including the empty list.
@@ -46180,16 +46292,26 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let init_val = self
             .lower_expr(init_expr)?
             .ok_or_else(|| CodegenError::Internal("scanl: init has no value".to_string()))?;
-        let init_ptr = self.value_to_ptr(init_val)?;
 
         // Lower the list
         let list_val = self
             .lower_expr(list_expr)?
             .ok_or_else(|| CodegenError::Internal("scanl: list has no value".to_string()))?;
-        let list_ptr = match list_val {
-            BasicValueEnum::PointerValue(p) => p,
-            _ => return Err(CodegenError::TypeError("scanl expects a list".to_string())),
-        };
+        self.scanl_values(func_ptr, init_val, list_val, false)
+    }
+
+    /// `scanl` on lowered values. With `resumed`, the result leaves out the
+    /// initial value: it is the rest of a scan that stopped at an unevaluated
+    /// tail after producing that value (see `split_lazy_tails`).
+    fn scanl_values(
+        &mut self,
+        func_ptr: PointerValue<'ctx>,
+        init_val: BasicValueEnum<'ctx>,
+        list_val: BasicValueEnum<'ctx>,
+        resumed: bool,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let init_ptr = self.value_to_ptr(init_val)?;
+        let list_ptr = self.value_to_ptr(self.build_force(list_val)?)?;
 
         let tm = self.type_mapper();
         let ptr_type = tm.ptr_type();
@@ -46210,7 +46332,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Build the initial reversed result: cons init onto nil
         // (scanl always starts with init, even for empty input)
         let nil = self.build_nil()?;
-        let init_cons = self.build_cons(init_ptr.into(), nil.into())?;
+        let init_cons = if resumed {
+            nil
+        } else {
+            self.build_cons(init_ptr.into(), nil.into())?
+        };
 
         self.builder()
             .build_unconditional_branch(loop_header)
@@ -46251,7 +46377,6 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_body);
         let head_ptr =
             self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
 
         // Call f(func_ptr, acc, head) - 2-arg closure call
         let fn_ptr = self.extract_closure_fn_ptr(func_ptr)?;
@@ -46277,73 +46402,44 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Cons new_acc onto the reversed result
         let new_cons = self.build_cons(new_acc_ptr.into(), result_phi.as_basic_value())?;
+        let lazy = self.split_lazy_tails(
+            SCANL_REST,
+            &[func_ptr, new_acc_ptr],
+            &[list_phi.as_basic_value().into_pointer_value()],
+            None,
+            loop_exit,
+        )?;
 
         self.builder()
             .build_unconditional_branch(loop_header)
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
 
         // Add phi incoming values
-        acc_phi.add_incoming(&[(&init_ptr, entry_block), (&new_acc_ptr, loop_body)]);
-        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail_ptr, loop_body)]);
-        result_phi.add_incoming(&[(&init_cons, entry_block), (&new_cons, loop_body)]);
+        acc_phi.add_incoming(&[(&init_ptr, entry_block), (&new_acc_ptr, lazy.cont_block)]);
+        list_phi.add_incoming(&[(&list_ptr, entry_block), (&lazy.tails[0], lazy.cont_block)]);
+        result_phi.add_incoming(&[(&init_cons, entry_block), (&new_cons, lazy.cont_block)]);
 
         // Exit: reverse the accumulated result
         self.builder().position_at_end(loop_exit);
 
-        // Inline reverse
-        let rev_header = self.llvm_ctx.append_basic_block(current_fn, "rev_header");
-        let rev_body = self.llvm_ctx.append_basic_block(current_fn, "rev_body");
-        let rev_exit = self.llvm_ctx.append_basic_block(current_fn, "rev_exit");
-
-        let nil2 = self.build_nil()?;
-
-        self.builder()
-            .build_unconditional_branch(rev_header)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        self.builder().position_at_end(rev_header);
-        let rev_acc = self
+        let end = self
             .builder()
-            .build_phi(ptr_type, "rev_acc")
+            .build_phi(ptr_type, "scanl_end")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        let rev_list = self
+        end.add_incoming(&[(&nil, loop_header), (&lazy.thunk, lazy.lazy_block)]);
+        let collected = self
             .builder()
-            .build_phi(ptr_type, "rev_list")
+            .build_phi(ptr_type, "scanl_collected")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-
-        let rev_tag = self.extract_adt_tag(rev_list.as_basic_value().into_pointer_value())?;
-        let rev_is_empty = self
-            .builder()
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                rev_tag,
-                tm.i64_type().const_zero(),
-                "rev_is_empty",
-            )
-            .map_err(|e| CodegenError::Internal(format!("cmp: {:?}", e)))?;
-
-        self.builder()
-            .build_conditional_branch(rev_is_empty, rev_exit, rev_body)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        self.builder().position_at_end(rev_body);
-        let rev_head =
-            self.extract_adt_field(rev_list.as_basic_value().into_pointer_value(), 2, 0)?;
-        let rev_tail = self.extract_list_tail(rev_list.as_basic_value().into_pointer_value())?;
-        let rev_new_cons = self.build_cons(rev_head.into(), rev_acc.as_basic_value())?;
-
-        self.builder()
-            .build_unconditional_branch(rev_header)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        rev_acc.add_incoming(&[(&nil2, loop_exit), (&rev_new_cons, rev_body)]);
-        rev_list.add_incoming(&[
-            (&result_phi.as_basic_value(), loop_exit),
-            (&rev_tail, rev_body),
+        collected.add_incoming(&[
+            (&result_phi.as_basic_value(), loop_header),
+            (&new_cons, lazy.lazy_block),
         ]);
-
-        self.builder().position_at_end(rev_exit);
-        Ok(Some(rev_acc.as_basic_value()))
+        self.build_reverse_onto(
+            collected.as_basic_value().into_pointer_value(),
+            end.as_basic_value().into_pointer_value(),
+            current_fn,
+        )
     }
 
     /// Lower `scanr :: (a -> b -> b) -> b -> [a] -> [b]`.
@@ -46507,6 +46603,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             BasicValueEnum::PointerValue(p) => p,
             _ => return Err(CodegenError::TypeError("scanl1 expects a list".to_string())),
         };
+        let list_ptr = self.value_to_ptr(self.build_force(list_ptr.into())?)?;
 
         let ptr_type = self.type_mapper().ptr_type();
         let i64_zero = self.type_mapper().i64_type().const_zero();
@@ -46545,91 +46642,16 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let head_ptr = self.extract_adt_field(list_ptr, 2, 0)?;
         let tail_ptr = self.extract_list_tail(list_ptr)?;
 
-        // Build reversed result starting with head (the init value)
-        let nil2 = self.build_nil()?;
-        let init_cons = self.build_cons(head_ptr.into(), nil2.into())?;
-
-        let ne_entry_block = self
-            .builder()
-            .get_insert_block()
-            .ok_or_else(|| CodegenError::Internal("no current block".to_string()))?;
-
-        let loop_header = self
-            .llvm_ctx
-            .append_basic_block(current_fn, "scanl1_header");
-        let loop_body = self.llvm_ctx.append_basic_block(current_fn, "scanl1_body");
-        let loop_exit = self.llvm_ctx.append_basic_block(current_fn, "scanl1_exit");
-
-        self.builder()
-            .build_unconditional_branch(loop_header)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        self.builder().position_at_end(loop_header);
-        let acc_phi = self
-            .builder()
-            .build_phi(ptr_type, "scanl1_acc")
-            .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        let l_phi = self
-            .builder()
-            .build_phi(ptr_type, "scanl1_list")
-            .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        let result_phi = self
-            .builder()
-            .build_phi(ptr_type, "scanl1_result")
-            .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-
-        let l_tag = self.extract_adt_tag(l_phi.as_basic_value().into_pointer_value())?;
-        let l_empty = self
-            .builder()
-            .build_int_compare(inkwell::IntPredicate::EQ, l_tag, i64_zero, "l_empty")
-            .map_err(|e| CodegenError::Internal(format!("cmp: {:?}", e)))?;
-        self.builder()
-            .build_conditional_branch(l_empty, loop_exit, loop_body)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        // Loop body: new_acc = f(acc, head); cons new_acc onto result
-        self.builder().position_at_end(loop_body);
-        let lh = self.extract_adt_field(l_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let lt = self.extract_list_tail(l_phi.as_basic_value().into_pointer_value())?;
-
-        let fn_ptr = self.extract_closure_fn_ptr(func_ptr)?;
-        let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
-        let new_acc = self
-            .builder()
-            .build_indirect_call(
-                fn_type,
-                fn_ptr,
-                &[func_ptr.into(), acc_phi.as_basic_value().into(), lh.into()],
-                "scanl1_new_acc",
-            )
-            .map_err(|e| CodegenError::Internal(format!("call: {:?}", e)))?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| CodegenError::Internal("scanl1: function returned void".to_string()))?;
-        let new_acc_ptr = self.value_to_ptr(new_acc)?;
-        let new_cons = self.build_cons(new_acc_ptr.into(), result_phi.as_basic_value())?;
-
-        self.builder()
-            .build_unconditional_branch(loop_header)
-            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-
-        acc_phi.add_incoming(&[(&head_ptr, ne_entry_block), (&new_acc_ptr, loop_body)]);
-        l_phi.add_incoming(&[(&tail_ptr, ne_entry_block), (&lt, loop_body)]);
-        result_phi.add_incoming(&[(&init_cons, ne_entry_block), (&new_cons, loop_body)]);
-
-        // Reverse the accumulated result
-        self.builder().position_at_end(loop_exit);
-        let reversed = self
-            .build_inline_reverse(result_phi.as_basic_value().into_pointer_value(), current_fn)?
-            .ok_or_else(|| CodegenError::Internal("scanl1: reverse failed".to_string()))?;
-
+        let scanned = self
+            .scanl_values(func_ptr, head_ptr.into(), tail_ptr.into(), false)?
+            .ok_or_else(|| CodegenError::Internal("scanl1: no scan".to_string()))?;
         self.builder()
             .build_unconditional_branch(merge_block)
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
-        let rev_exit_block = self
+        let scan_exit_block = self
             .builder()
             .get_insert_block()
-            .ok_or_else(|| CodegenError::Internal("no block after reverse".to_string()))?;
+            .ok_or_else(|| CodegenError::Internal("no block after scan".to_string()))?;
 
         // Merge
         self.builder().position_at_end(merge_block);
@@ -46637,7 +46659,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "scanl1_final")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        final_phi.add_incoming(&[(&nil, empty_block), (&reversed, rev_exit_block)]);
+        final_phi.add_incoming(&[(&nil, empty_block), (&scanned, scan_exit_block)]);
 
         Ok(Some(final_phi.as_basic_value()))
     }
@@ -49299,25 +49321,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(loop_exit);
         // The mapped elements are new keys: re-key them by the result's
         // element type (`S.map (`div` 2)` over `Integer`s kept duplicates).
-        let result_kind = {
-            let mut t = &self.current_builtin_ty;
-            while let Ty::Forall(_, body) = t {
-                t = body;
-            }
-            while let Ty::Fun(_, r) = t {
-                t = r;
-            }
-            let t = t.clone();
-            let from_result = self
-                .container_key_ty(&t)
-                .cloned()
-                .map_or(0, |k| self.key_kind_of_ty(&k));
+        let result_kind = match self.result_key_kind() {
             // Else the input set's, right when `f` keeps the element type.
-            if from_result != 0 {
-                from_result
-            } else {
-                self.container_key_kind(None, Some(set_expr))
-            }
+            0 => self.container_key_kind(None, Some(set_expr)),
+            kind => kind,
         };
         let result = acc_phi.as_basic_value().into_pointer_value();
         self.emit_container_canon(result, result_kind, true)?;
@@ -51985,6 +51992,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Convert new key back to i64 for map insert
         let new_key_int = self.value_word_bits(new_key)?;
+        // The results are keys of their own type: `mapKeys (map toUpper)`
+        // must join the keys it makes equal.
+        let kind = self.result_key_kind();
+        let new_key_int = self.canonical_container_key(new_key_int, kind)?;
         let val_ptr = self.value_to_ptr(val)?;
         let acc_ptr = acc_phi.as_basic_value().into_pointer_value();
         let new_map = self
@@ -52001,7 +52012,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         let new_idx = self
             .builder()
-            .build_int_add(idx, tm.i64_type().const_int(1, false), "new_idx")
+            .build_int_add(
+                idx,
+                self.type_mapper().i64_type().const_int(1, false),
+                "new_idx",
+            )
             .map_err(|e| CodegenError::Internal(format!("add failed: {:?}", e)))?;
         self.builder()
             .build_unconditional_branch(loop_header)
@@ -52009,7 +52024,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         acc_phi.add_incoming(&[(&empty_map, entry_block), (&new_map, loop_body)]);
         idx_phi.add_incoming(&[
-            (&tm.i64_type().const_zero(), entry_block),
+            (&self.type_mapper().i64_type().const_zero(), entry_block),
             (&new_idx, loop_body),
         ]);
 
@@ -56505,9 +56520,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             // Unit constructor
             "()" => return Some((0, 0)), // tag=0, arity=0
 
-            // NonEmpty constructor. typeck models `NonEmpty a` as `[a]` (and
-            // `(:|) :: a -> [a] -> [a]`), so `x :| xs` IS a cons cell: the
-            // list builtins, `fmap` and every list pattern read it as one.
+            // NonEmpty's only constructor; under the eager IO model typeck
+            // models `NonEmpty a` as `[a]`, and `x :| xs` IS a cons cell.
+            ":|" if bhc_types::io_closure_mode() => return Some((0, 2)),
             ":|" => return Some((1, 2)), // tag=1, arity=2 (Cons)
 
             // Ordering constructors
@@ -57542,6 +57557,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // value-position references lower to lazy thunks (see
         // `recursive_caf_ids`).
         self.detect_recursive_cafs(&core_module.bindings);
+        self.detect_caf_readers(&core_module.bindings);
         self.detect_bottom_cafs(&core_module.bindings);
 
         // Declare foreign imports (creates C declarations and BHC wrappers)
@@ -57644,6 +57660,85 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             Expr::Tick(_, inner, _) | Expr::Cast(inner, _, _) => Self::is_bottom_expr(inner),
             _ => false,
         }
+    }
+
+    /// Fill `caf_readers`.
+    fn detect_caf_readers(&mut self, bindings: &[Bind]) {
+        let pairs: Vec<(&Var, &Expr)> = bindings
+            .iter()
+            .flat_map(|bind| match bind {
+                Bind::NonRec(var, expr) => vec![(var, expr.as_ref())],
+                Bind::Rec(ps) => ps.iter().map(|(v, e)| (v, e.as_ref())).collect(),
+            })
+            .collect();
+        let values: Vec<(VarId, &Expr)> = pairs
+            .iter()
+            .filter(|(_, e)| self.has_suspendable_field(e))
+            .map(|(v, e)| (v.id, *e))
+            .collect();
+        if values.is_empty() {
+            return;
+        }
+        let functions: FxHashSet<VarId> = pairs
+            .iter()
+            .filter(|(_, e)| self.count_lambda_params(e) > 0)
+            .map(|(v, _)| v.id)
+            .collect();
+        let mut users: FxHashMap<VarId, Vec<VarId>> = FxHashMap::default();
+        for (var, expr) in &pairs {
+            for used in self.free_vars(expr) {
+                users.entry(used).or_default().push(var.id);
+            }
+        }
+        for (id, expr) in values {
+            let mut reaching: FxHashSet<VarId> = FxHashSet::default();
+            let mut pending = vec![id];
+            while let Some(next) = pending.pop() {
+                for user in users.get(&next).into_iter().flatten() {
+                    if reaching.insert(*user) {
+                        pending.push(*user);
+                    }
+                }
+            }
+            let readers: FxHashSet<VarId> = self
+                .free_vars(expr)
+                .into_iter()
+                .filter(|v| functions.contains(v) && reaching.contains(v))
+                .collect();
+            if !readers.is_empty() {
+                self.caf_readers.insert(id, readers);
+            }
+        }
+    }
+
+    /// Whether the list `expr` refers back to the top-level or local value
+    /// being defined, directly or through a function that reads it.
+    fn reads_value_under_construction(&self, expr: &Expr) -> bool {
+        if Self::is_trivial_expr(expr) {
+            return false;
+        }
+        let mentions = |ids: &FxHashSet<VarId>| Self::expr_mentions_any(expr, ids);
+        let top_level = self.current_top_fn.is_some_and(|f| {
+            (self.recursive_caf_ids.contains(&f) && mentions(&self.recursive_caf_ids))
+                || self.caf_readers.get(&f).is_some_and(mentions)
+        });
+        top_level || (!self.rec_value_vars.is_empty() && mentions(&self.rec_value_vars))
+    }
+
+    /// Whether `expr` is a constructor application with a field, at any depth
+    /// of constructors, that is computed and can be stored as a thunk.
+    fn has_suspendable_field(&self, expr: &Expr) -> bool {
+        self.saturated_con_app(expr).is_some_and(|(_, _, args)| {
+            args.iter()
+                .any(|a| self.has_suspendable_field(a) || self.is_suspendable_field(a))
+        })
+    }
+
+    /// A computed field whose value is always a heap object.
+    fn is_suspendable_field(&self, field: &Expr) -> bool {
+        !Self::is_trivial_expr(field)
+            && self.saturated_con_app(field).is_none()
+            && Self::type_is_heap_data(&Self::call_result_ty(field))
     }
 
     fn detect_recursive_cafs(&mut self, bindings: &[Bind]) {
@@ -65167,9 +65262,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 // Since type info may be Error, check structurally if expr is a list
                 // Text is an opaque RTS handle: compare it through the RTS,
                 // not as a pointer and not as a list.
-                if self.is_text_expr(args[0])
-                    || self.is_text_expr(args[1])
-                    || matches!(op_ty, Ty::Fun(a, _) if self.is_text_type(a))
+                if self.is_string_object_expr(args[0])
+                    || self.is_string_object_expr(args[1])
+                    || matches!(op_ty, Ty::Fun(a, _) if self.is_string_object_type(a))
                 {
                     return self.lower_text_comparison(op, args);
                 }
@@ -66085,7 +66180,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         let elem_ty = elem_ty.filter(|t| {
             matches!(t, Ty::Tuple(_))
-                || self.is_text_type(t)
+                || self.is_string_object_type(t)
                 || self.is_list_type(t)
                 || self.is_string_type(t)
                 || self.is_integer_type(t)
@@ -67095,6 +67190,171 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     }
 
     /// [`Self::lower_application`] before the sized-integer narrowing.
+    /// [`Self::lower_builtin`], with an argument the builtin may never use,
+    /// and which cannot be evaluated (`error "empty"`), passed as a thunk.
+    ///
+    /// `foldr f (error "none") xs` raised the error for every `xs`. The
+    /// builtin may also return the argument, so a result that is the thunk is
+    /// forced.
+    fn lower_builtin_lazily(
+        &mut self,
+        name: &str,
+        args: &[&Expr],
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let unused_position = match name {
+            "foldr"
+            | "foldl"
+            | "Data.Map.foldr"
+            | "Data.Map.foldl"
+            | "Data.Map.foldrWithKey"
+            | "Data.Map.foldlWithKey"
+            | "Data.IntMap.foldr"
+            | "Data.Set.foldr"
+            | "Data.Set.foldl"
+            | "flip" => 1,
+            "Data.Map.findWithDefault" | "Data.IntMap.findWithDefault" => 0,
+            "Data.Map.insertWith" | "Data.IntMap.insertWith" => 2,
+            _ => return self.lower_builtin(name, args),
+        };
+        let Some(arg) = args
+            .get(unused_position)
+            .copied()
+            .filter(|a| self.arg_should_thunk(a))
+        else {
+            return self.lower_builtin(name, args);
+        };
+        let thunk = self
+            .lower_lazy(arg)?
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no thunk")))?;
+        let thunk = self.value_to_ptr(thunk)?;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 9_000_000);
+        let var = Var {
+            name: Symbol::intern("$unused"),
+            id: VarId::new(NEXT_ID.fetch_sub(1, Ordering::Relaxed)),
+            ty: arg.ty(),
+            checked_ty: Ty::Error,
+        };
+        self.env.insert(var.id, thunk.into());
+        let stand_in = Expr::Var(var, arg.span());
+        let mut args = args.to_vec();
+        args[unused_position] = &stand_in;
+        let Some(result) = self.lower_builtin(name, &args)? else {
+            return Ok(None);
+        };
+        let result = self.value_to_ptr(result)?;
+        let parent = self
+            .current_block(name)?
+            .get_parent()
+            .ok_or_else(|| CodegenError::Internal(format!("{name}: no function")))?;
+        let force_block = self.llvm_ctx.append_basic_block(parent, "unused_force");
+        let done_block = self.llvm_ctx.append_basic_block(parent, "unused_done");
+        let start = self.current_block(name)?;
+        let err = |e: &dyn std::fmt::Debug| CodegenError::Internal(format!("{name}: {e:?}"));
+        let is_thunk = self
+            .builder()
+            .build_int_compare(inkwell::IntPredicate::EQ, result, thunk, "is_unused")
+            .map_err(|e| err(&e))?;
+        self.builder()
+            .build_conditional_branch(is_thunk, force_block, done_block)
+            .map_err(|e| err(&e))?;
+        self.builder().position_at_end(force_block);
+        let forced = self.build_force(thunk.into())?.into_pointer_value();
+        let force_end = self.current_block(name)?;
+        self.builder()
+            .build_unconditional_branch(done_block)
+            .map_err(|e| err(&e))?;
+        self.builder().position_at_end(done_block);
+        let phi = self
+            .builder()
+            .build_phi(self.type_mapper().ptr_type(), "unused_result")
+            .map_err(|e| err(&e))?;
+        phi.add_incoming(&[(&result, start), (&forced, force_end)]);
+        Ok(Some(phi.as_basic_value()))
+    }
+
+    /// `$keyed desc op args…` (see [`bhc_core::KEYED_CONTAINER_OP`]): the
+    /// operation, its keys compared by the descriptor. `None` for another
+    /// expression.
+    fn lower_keyed_container_op(
+        &mut self,
+        expr: &Expr,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let mut args = Vec::new();
+        let mut head = expr;
+        while let Expr::App(f, a, _) = head {
+            args.push(a.as_ref());
+            head = f.as_ref();
+        }
+        args.reverse();
+        let (Expr::Var(var, _), [desc, op, rest @ ..]) = (head, args.as_slice()) else {
+            return Ok(None);
+        };
+        if var.name.as_str() != bhc_core::KEYED_CONTAINER_OP {
+            return Ok(None);
+        }
+        let Expr::Var(op_var, _) = op else {
+            return Err(CodegenError::Internal(format!(
+                "{}: not an operation",
+                bhc_core::KEYED_CONTAINER_OP
+            )));
+        };
+        let arity = self.builtin_info(op_var.name.as_str()).unwrap_or(0) as usize;
+        if rest.len() < arity {
+            // As a value, or partially applied: saturated inside a lambda.
+            let params = Self::key_op_params(&op_var.ty, rest.len(), arity);
+            let span = expr.span();
+            let call = params.iter().fold(expr.clone(), |f, p| {
+                Expr::App(Box::new(f), Box::new(Expr::Var(p.clone(), span)), span)
+            });
+            let lambda = params
+                .into_iter()
+                .rev()
+                .fold(call, |body, p| Expr::Lam(p, Box::new(body), span));
+            return self.lower_expr(&lambda);
+        }
+        let desc = self
+            .lower_expr(desc)?
+            .ok_or_else(|| CodegenError::Internal("key descriptor: no value".to_string()))?;
+        let desc = self.build_force(desc)?;
+        let call = rest.iter().fold((*op).clone(), |f, a| {
+            Expr::App(Box::new(f), Box::new((*a).clone()), expr.span())
+        });
+        self.next_key_desc = Some(self.value_to_ptr(desc)?);
+        let result = self.lower_expr(&call);
+        self.next_key_desc = None;
+        result
+    }
+
+    /// Parameters `from..to` of a container operation of type `ty`.
+    fn key_op_params(ty: &Ty, from: usize, to: usize) -> Vec<Var> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(usize::MAX - 8_000_000);
+        let mut rest = ty;
+        while let Ty::Forall(_, body) = rest {
+            rest = body;
+        }
+        let mut params = Vec::new();
+        for i in 0..to {
+            let ty = match rest {
+                Ty::Fun(a, r) => {
+                    rest = r.as_ref();
+                    a.as_ref().clone()
+                }
+                _ => Ty::Error,
+            };
+            if i >= from {
+                params.push(Var {
+                    name: Symbol::intern("$key_arg"),
+                    id: VarId::new(NEXT_ID.fetch_sub(1, Ordering::Relaxed)),
+                    ty,
+                    checked_ty: Ty::Error,
+                });
+            }
+        }
+        params
+    }
+
     fn lower_application_unnarrowed(
         &mut self,
         func: &Expr,
@@ -67102,6 +67362,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
         // First, reconstruct the full application to check for special cases
         let full_app = Expr::App(Box::new(func.clone()), Box::new(arg.clone()), func.span());
+
+        if let Some(result) = self.lower_keyed_container_op(&full_app)? {
+            return Ok(Some(result));
+        }
 
         // Check if this is a saturated builtin function
         if let Some((name, builtin_args, head_ty)) = self.is_saturated_builtin(&full_app) {
@@ -67123,15 +67387,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 Expr::Var(var, _) => var.checked_ty.clone(),
                 _ => Ty::Error,
             };
+            let key_desc = self.next_key_desc.take();
+            let saved_key_desc = std::mem::replace(&mut self.current_key_desc, key_desc);
             let saved = std::mem::replace(&mut self.current_builtin_ty, head_ty);
             let saved_checked = std::mem::replace(&mut self.current_builtin_checked_ty, checked_ty);
             let arg_tys = builtin_args.iter().map(|a| a.ty()).collect();
             let saved_arg_tys = std::mem::replace(&mut self.current_builtin_arg_tys, arg_tys);
-            let result = self.lower_builtin(name, &builtin_args);
+            let result = self.lower_builtin_lazily(name, &builtin_args);
             let result_ty = Self::result_after_args(&self.current_builtin_ty, builtin_args.len());
             self.current_builtin_ty = saved;
             self.current_builtin_checked_ty = saved_checked;
             self.current_builtin_arg_tys = saved_arg_tys;
+            self.current_key_desc = saved_key_desc;
             return match result? {
                 Some(v) => Ok(Some(self.narrow_sized_int(&result_ty, v)?)),
                 None => Ok(None),
@@ -68234,7 +68501,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     || (!self.rec_value_vars.is_empty()
                         && self.saturated_con_app(arg_expr).is_none()
                         && Self::type_is_heap_data(&Self::call_result_ty(arg_expr))
-                        && Self::expr_mentions_any(arg_expr, &self.rec_value_vars)));
+                        && Self::expr_mentions_any(arg_expr, &self.rec_value_vars))
+                    // Through a function: `primes = 2 : filter isPrime [3 ..]`.
+                    || (self.is_suspendable_field(arg_expr)
+                        && self
+                            .current_top_fn
+                            .and_then(|f| self.caf_readers.get(&f))
+                            .is_some_and(|readers| Self::expr_mentions_any(arg_expr, readers))));
             if knot || self.arg_should_thunk(arg_expr) {
                 self.lazy_force_result = knot;
                 if let Some(thunk) = self.lower_lazy(arg_expr)? {
@@ -68428,6 +68701,43 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .collect();
                 if bindings.len() > 1
                     && values.len() == 1
+                    && self
+                        .saturated_con_app(bindings[values[0]].1.as_ref())
+                        .is_some()
+                {
+                    // Built by a constructor (`primes = 2 : filter isPrime
+                    // [3 ..]` beside `isPrime`): the cell first, then its
+                    // fields, those that use the functions unevaluated and
+                    // with their own copy of them.
+                    let (var, rhs) = &bindings[values[0]];
+                    let functions: Vec<(Var, Box<Expr>)> = bindings
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != values[0])
+                        .map(|(_, (v, e))| (v.clone(), e.clone()))
+                        .collect();
+                    if let Some((tag, arity, args)) = self.saturated_con_app(rhs.as_ref()) {
+                        let names: FxHashSet<VarId> = functions.iter().map(|(v, _)| v.id).collect();
+                        let fields: Vec<Expr> = args
+                            .iter()
+                            .map(|a| Self::with_local_functions(a, &functions, &names))
+                            .collect();
+                        let field_refs: Vec<&Expr> = fields.iter().collect();
+                        let cell = self.alloc_adt(tag, arity)?;
+                        self.env.insert(var.id, cell.into());
+                        self.fill_cyclic_fields(var, cell, arity, &field_refs)?;
+                        let rest = Expr::Let(
+                            Box::new(Bind::Rec(functions)),
+                            Box::new(body.clone()),
+                            rhs.span(),
+                        );
+                        let result = self.lower_expr(&rest)?;
+                        self.env.remove(&var.id);
+                        return Ok(result);
+                    }
+                }
+                if bindings.len() > 1
+                    && values.len() == 1
                     && !self.rec_rhs_builds_data(bindings[values[0]].1.as_ref())
                     && self
                         .saturated_con_app(bindings[values[0]].1.as_ref())
@@ -68574,6 +68884,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
     ) -> CodegenResult<()> {
         for (i, arg) in args.iter().enumerate() {
             let refers = !Self::is_trivial_expr(arg) && self.free_vars(arg).contains(&var.id);
+            // Stored as a thunk here: one that answers another thunk would be
+            // read as a value.
+            let arg = match arg {
+                Expr::Lazy(inner, _) if refers => inner.as_ref(),
+                _ => *arg,
+            };
             let value = match self.saturated_con_app(arg).filter(|_| refers) {
                 Some((tag, inner_arity, inner_args)) => {
                     let inner = self.alloc_adt(tag, inner_arity)?;
@@ -68590,6 +68906,41 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             }
         }
         Ok(())
+    }
+
+    /// `field` in the scope of `functions`, when it uses one of them
+    /// (`names`). Constructors stay outermost, so that a nested cell
+    /// (`2 : 3 : filter isPrime …`) is still built in place.
+    fn with_local_functions(
+        field: &Expr,
+        functions: &[(Var, Box<Expr>)],
+        names: &FxHashSet<VarId>,
+    ) -> Expr {
+        if !Self::expr_mentions_any(field, names) {
+            return field.clone();
+        }
+        if let Expr::Lazy(inner, span) = field {
+            let inner = Self::with_local_functions(inner, functions, names);
+            return Expr::Lazy(Box::new(inner), *span);
+        }
+        let mut head = field;
+        while let Expr::App(f, _, _) | Expr::TyApp(f, _, _) = head {
+            head = f.as_ref();
+        }
+        if let (Expr::Var(con, _), Expr::App(f, a, span)) = (head, field) {
+            if con.name.as_str() == ":" {
+                return Expr::App(
+                    Box::new(Self::with_local_functions(f, functions, names)),
+                    Box::new(Self::with_local_functions(a, functions, names)),
+                    *span,
+                );
+            }
+        }
+        Expr::Let(
+            Box::new(Bind::Rec(functions.to_vec())),
+            Box::new(field.clone()),
+            field.span(),
+        )
     }
 
     /// `C a1 … an` with `C` a constructor of arity exactly `n`: its tag,
@@ -68747,7 +69098,21 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             self.env.insert(*var_id, elem_val);
         }
 
-        let result = self.lower_expr(rhs)?;
+        // A list that reads itself past its start (`fibs = [0, 1] ++ zipWith
+        // (+) fibs (tail fibs)`): what reads it waits, as in a group.
+        let is_list = matches!(
+            [&var.ty, &rhs.ty()]
+                .into_iter()
+                .find(|ty| !matches!(ty, Ty::Error)),
+            Some(Ty::List(_))
+        ) || matches!(Self::app_head(rhs), Expr::Var(v, _) if v.name.as_str() == "++");
+        let outer_rec_values = self.rec_value_vars.clone();
+        if is_list {
+            self.rec_value_vars.insert(var.id);
+        }
+        let result = self.lower_expr(rhs);
+        self.rec_value_vars = outer_rec_values;
+        let result = result?;
         let has_terminator = self
             .builder()
             .get_insert_block()
@@ -72689,6 +73054,19 @@ fn identity_based_monad_layer(name: &str) -> Option<TransformerLayer> {
     }
 }
 
+/// `(++)` with its arguments exchanged, `\ys xs -> xs ++ ys`: how the rest
+/// of an append is resumed (see `Lowering::split_lazy_tails`, which passes the list it walks
+/// last). No source program can name it.
+const APPEND_REST: &str = "$append_rest";
+
+/// How a `scanl` that stopped at an unevaluated tail is resumed (see
+/// `Lowering::scanl_values`).
+const SCANL_REST: &str = "$scanl_rest";
+
+/// How a `concatMap` that stopped inside an inner list is resumed (see
+/// `Lowering::lower_concat_map_rest`).
+const CONCAT_MAP_REST: &str = "$concat_map_rest";
+
 /// The result of `Lowering::split_lazy_tails`.
 struct LazyTails<'ctx> {
     /// The forced tails, valid in `cont_block`.
@@ -72964,6 +73342,7 @@ pub fn builtin_arity(name: &str) -> Option<u32> {
         "$printf_exp" => Some(3),
         "$printf_fixed" => Some(2),
         "$read_generic" | "$readMaybe_generic" | "$reads_generic" => Some(2),
+        "$reads_prec_generic" => Some(4),
         "$lex" => Some(1),
         "$clz" | "$ctz" | "$popcnt" => Some(1),
         "$lshr" => Some(2),

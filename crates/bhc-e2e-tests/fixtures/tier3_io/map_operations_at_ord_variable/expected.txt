@@ -1,0 +1,10 @@
+Just 1
+fromList [("b",7),("c",2)]
+fromList [("a",7),("b",1),("c",2)]
+fromList [("c",2)]
+fromList [("a",2),("b",3)]
+True
+True
+(fromList ["b","c"],fromList ["a","b","c"])
+fromList [("b",2),("c",2)]
+fromList [("b",2),("c",2)]

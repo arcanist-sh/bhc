@@ -1,0 +1,8 @@
+(Just 'x',Nothing,Just "s")
+[True,False,False]
+Just (Comp [Just True])
+Ping:Ping 1
+quit!:Quit
+Ping:Ping 2
+[Ping 1,Ping 2]
+[Quit]

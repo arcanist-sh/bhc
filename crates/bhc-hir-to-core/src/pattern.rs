@@ -259,17 +259,8 @@ pub fn lower_pat_to_alt_with_fallthrough(
                 };
 
             // For existential constructors, prepend binders for dictionary fields.
-            // Use pre-created dict binders if available (shared with dict scope),
-            // otherwise create fresh ones.
             if existential_dict_count > 0 {
-                let dict_binders = if ctx.existential_dict_binders.is_empty() {
-                    (0..existential_dict_count)
-                        .map(|i| ctx.fresh_var(&format!("$edict_{i}"), Ty::Error, span))
-                        .collect()
-                } else {
-                    std::mem::take(&mut ctx.existential_dict_binders)
-                };
-                let mut combined = dict_binders;
+                let mut combined = crate::existential::dict_binders(ctx, def_ref, span);
                 combined.append(&mut binders);
                 binders = combined;
             }
@@ -406,6 +397,12 @@ pub fn lower_pat_to_alt_with_fallthrough(
             }
 
             binders.reverse();
+
+            // An existential constructor's dictionaries come before its fields.
+            let mut dicts = crate::existential::dict_binders(ctx, def_ref, span);
+            let arity = arity + dicts.len();
+            dicts.append(&mut binders);
+            let binders = dicts;
 
             let tycon = TyCon::new(type_name, Kind::Star);
             let con = DataCon {
@@ -624,6 +621,9 @@ struct ClauseRow {
     /// Every variable the row's ORIGINAL patterns bind, kept through
     /// specialization so its leaf can record where each is bound on its path.
     binders: Vec<DefId>,
+    /// The existential constructors matched on the way here, with the
+    /// variables bound to their dictionaries.
+    dicts: crate::existential::PathDicts,
 }
 
 /// Whether a view pattern occurs anywhere in the pattern. The decision tree
@@ -683,6 +683,8 @@ enum DecisionTree {
         /// all saw the last branch's variable. `Toks xs <> Toks ys` then
         /// referred to a `ys` that only one branch binds (a runtime stub).
         bindings: Vec<(DefId, Var)>,
+        /// The dictionaries the row's existential constructors bring.
+        dicts: crate::existential::PathDicts,
         /// Guard condition (if any).
         guard: Option<hir::Expr>,
         /// Right-hand side.
@@ -782,6 +784,7 @@ pub fn compile_match_to_expr(
                 span: eq.span,
                 row_index: i,
                 binders,
+                dicts: Vec::new(),
             });
         }
     }
@@ -1030,6 +1033,7 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
 
         return DecisionTree::Leaf {
             bindings: current_bindings(ctx, &matrix.rows[0].binders),
+            dicts: matrix.rows[0].dicts.clone(),
             guard: None,
             rhs,
             span: row_span,
@@ -1047,6 +1051,7 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
         let first = &matrix.rows[0];
         return DecisionTree::Leaf {
             bindings: current_bindings(ctx, &first.binders),
+            dicts: first.dicts.clone(),
             guard: first.guard.clone(),
             rhs: first.rhs.clone(),
             span: first.span,
@@ -1178,7 +1183,7 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
                     &matrix,
                     col,
                     head,
-                    &field_vars[dict_count..],
+                    field_vars.split_at(dict_count),
                     group_rows,
                     row_span,
                 );
@@ -1217,7 +1222,7 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
 
                 // Literal branches have no field variables
                 let sub_matrix =
-                    specialize_matrix(ctx, &matrix, col, head, &[], group_rows, row_span);
+                    specialize_matrix(ctx, &matrix, col, head, (&[], &[]), group_rows, row_span);
                 let sub_tree = build_decision_tree(ctx, sub_matrix, row_span);
                 branches.push((AltCon::Lit(core_lit), vec![], sub_tree));
             }
@@ -1256,7 +1261,7 @@ fn specialize_matrix(
     matrix: &MatchMatrix,
     col: usize,
     _head: &PatHead,
-    field_vars: &[Var],
+    (dict_vars, field_vars): (&[Var], &[Var]),
     group_rows: &[&ClauseRow],
     span: Span,
 ) -> MatchMatrix {
@@ -1302,6 +1307,10 @@ fn specialize_matrix(
             new_pats.extend(sub_pats.iter().cloned());
         }
 
+        let mut dicts = row.dicts.clone();
+        if let Some(def_ref) = crate::existential::head_occurrence(ctx, pat) {
+            dicts.push((def_ref.clone(), dict_vars.to_vec()));
+        }
         new_rows.push(ClauseRow {
             pats: new_pats,
             guard: row.guard.clone(),
@@ -1309,6 +1318,7 @@ fn specialize_matrix(
             span: row.span,
             row_index: row.row_index,
             binders: row.binders.clone(),
+            dicts,
         });
     }
 
@@ -1352,6 +1362,7 @@ fn default_matrix(
                 span: row.span,
                 row_index: row.row_index,
                 binders: row.binders.clone(),
+                dicts: row.dicts.clone(),
             }
         })
         .collect();
@@ -1447,6 +1458,7 @@ fn tree_to_core(ctx: &mut LowerContext, tree: DecisionTree) -> LowerResult<core:
     match tree {
         DecisionTree::Leaf {
             bindings,
+            dicts,
             guard,
             rhs,
             span,
@@ -1455,19 +1467,22 @@ fn tree_to_core(ctx: &mut LowerContext, tree: DecisionTree) -> LowerResult<core:
             for (def_id, var) in bindings {
                 ctx.register_var(def_id, var);
             }
-            let core_rhs = lower_expr(ctx, &rhs)?;
-
-            if let Some(guard_expr) = guard {
-                let core_guard = lower_expr(ctx, &guard_expr)?;
-                Ok(make_if(
-                    core_guard,
-                    core_rhs,
-                    make_pattern_error(span),
-                    span,
-                ))
-            } else {
-                Ok(core_rhs)
+            if !dicts.is_empty() {
+                ctx.push_dict_scope();
+                for (def_ref, vars) in &dicts {
+                    crate::existential::register(ctx, def_ref, vars);
+                }
             }
+            let core_rhs = lower_expr(ctx, &rhs);
+            let core_guard = guard.map(|g| lower_expr(ctx, &g)).transpose();
+            if !dicts.is_empty() {
+                ctx.pop_dict_scope();
+            }
+            let core_rhs = core_rhs?;
+            Ok(match core_guard? {
+                Some(core_guard) => make_if(core_guard, core_rhs, make_pattern_error(span), span),
+                None => core_rhs,
+            })
         }
 
         DecisionTree::Switch {
@@ -1481,39 +1496,7 @@ fn tree_to_core(ctx: &mut LowerContext, tree: DecisionTree) -> LowerResult<core:
             let mut alts: Vec<Alt> = Vec::new();
 
             for (con, vars, sub_tree) in branches {
-                // For existential constructors, push dict scope so the
-                // sub-tree's RHS can resolve class method calls via dictionary.
-                let existential_classes = if let AltCon::DataCon(ref dc) = con {
-                    if let Some(info) = ctx.lookup_constructor_by_name(dc.name) {
-                        if info.existential_dict_count > 0 {
-                            info.existential_classes.clone()
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                };
-
-                // For existential constructors, the first N vars (where N =
-                // existential_dict_count) are dictionary fields. Register them
-                // as dicts so method calls in the sub-tree can resolve them.
-                if !existential_classes.is_empty() {
-                    ctx.push_dict_scope();
-                    for (i, class_name) in existential_classes.iter().enumerate() {
-                        if let Some(dict_var) = vars.get(i) {
-                            ctx.register_dict(*class_name, dict_var.clone());
-                        }
-                    }
-                }
-
                 let sub_rhs = tree_to_core(ctx, sub_tree)?;
-
-                if !existential_classes.is_empty() {
-                    ctx.pop_dict_scope();
-                }
 
                 alts.push(Alt {
                     con,
@@ -1870,19 +1853,7 @@ fn compile_equations_linear(
 
         // For existential constructors in patterns, push dict scope
         // so the RHS can resolve class method calls via the dictionary.
-        let existential_classes: Vec<Symbol> = eq
-            .pats
-            .iter()
-            .flat_map(|pat| get_existential_classes_from_pat(ctx, pat))
-            .collect();
-        if !existential_classes.is_empty() {
-            ctx.push_dict_scope();
-            for class_name in &existential_classes {
-                let dict_var =
-                    ctx.fresh_var(&format!("$dict_{}", class_name.as_str()), Ty::Error, span);
-                ctx.register_dict(*class_name, dict_var);
-            }
-        }
+        let dict_scope = crate::existential::open_scope(ctx, &eq.pats, span);
 
         // A guard that FAILS falls through to the next equation — whatever
         // this equation's patterns look like. Restricting that to IRREFUTABLE
@@ -1964,7 +1935,7 @@ fn compile_equations_linear(
             compile_guarded_rhs(ctx, &eq.guards, &eq.rhs, eq.span, guard_failure.clone())?
         };
 
-        if !existential_classes.is_empty() {
+        if dict_scope {
             ctx.pop_dict_scope();
         }
 
@@ -2335,8 +2306,9 @@ fn get_constructor_tag(name: &str, fallback: u32) -> u32 {
         // List constructors
         "[]" => 0,
         ":" => 1,
-        // `NonEmpty`'s `x :| xs` is a cons cell: typeck models `NonEmpty a`
-        // as `[a]`, so its values come from (and go to) list code.
+        // `NonEmpty`'s only constructor; under the eager IO model typeck
+        // models `NonEmpty a` as `[a]`, and `x :| xs` is a cons cell.
+        ":|" if bhc_types::io_closure_mode() => 0,
         ":|" => 1,
 
         // Unit constructor
@@ -2560,21 +2532,6 @@ pub fn lower_pat_with_or_to_alts_with_fallthrough(
     }
 
     Ok(alts)
-}
-
-/// Get existential class names from a pattern (for dictionary scope setup).
-fn get_existential_classes_from_pat(ctx: &LowerContext, pat: &hir::Pat) -> Vec<Symbol> {
-    match pat {
-        hir::Pat::Con(def_ref, _, _) | hir::Pat::RecordCon(def_ref, _, _) => {
-            if let Some(info) = ctx.lookup_constructor_or_by_name(def_ref.def_id) {
-                if info.existential_dict_count > 0 {
-                    return info.existential_classes.clone();
-                }
-            }
-            vec![]
-        }
-        _ => vec![],
-    }
 }
 
 thread_local! {

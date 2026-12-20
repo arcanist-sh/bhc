@@ -263,8 +263,7 @@ fn desugar_stmts_for_comp(
                 )
             };
 
-            let concat_map_sym = Symbol::intern("concatMap");
-            let concat_map = make_var_ref(ctx, concat_map_sym, *qual_span);
+            let concat_map = list_concat_map_ref(ctx, *qual_span);
 
             let app1 = hir::Expr::App(Box::new(concat_map), Box::new(lambda), *qual_span);
             hir::Expr::App(Box::new(app1), Box::new(xs), span)
@@ -533,6 +532,25 @@ fn make_var_ref(ctx: &mut LowerContext, name: Symbol, span: Span) -> hir::Expr {
         ctx.define(def_id, name, crate::context::DefKind::Value, span);
         hir::Expr::Var(ctx.def_ref(def_id, span))
     }
+}
+
+/// The `concatMap` of a list comprehension: `GHC.List`'s, over lists only.
+///
+/// The Prelude's takes any `Foldable`, which would leave the type of the
+/// generator in `[c | c <- "pq"]` open under `OverloadedStrings`; and a
+/// `concatMap` of the program must not be captured.
+fn list_concat_map_ref(ctx: &mut LowerContext, span: Span) -> hir::Expr {
+    let name = Symbol::intern("GHC.List.concatMap");
+    if ctx.lookup_value(name).is_none() {
+        let builtin = ctx.lookup_value(Symbol::intern("builtin$concatMap"));
+        let kind = builtin
+            .and_then(|id| ctx.defs.get(&id))
+            .map_or(crate::context::DefKind::Value, |d| d.kind);
+        let def_id = ctx.fresh_def_id();
+        ctx.define(def_id, name, kind, Span::default());
+        ctx.bind_value(name, def_id);
+    }
+    make_var_ref(ctx, name, span)
 }
 
 /// Create a pattern match failure error expression.

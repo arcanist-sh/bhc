@@ -1872,30 +1872,49 @@ impl<'src> Parser<'src> {
         Ok(Expr::RecordUpd(Box::new(expr), fields, span))
     }
 
-    /// Parse a field binding: `field = expr`, `Mod.field = expr`, or `field` (punning)
-    fn parse_field_bind(&mut self) -> ParseResult<FieldBind> {
+    /// Parse a field's name where the field is set or matched: `field`,
+    /// `Mod.field`, or an operator in parentheses, `(<+>)`.
+    pub(crate) fn parse_field_name(&mut self) -> ParseResult<(Option<ModuleName>, Ident, Span)> {
         let tok = self.current().ok_or(ParseError::UnexpectedEof {
             expected: "field name".to_string(),
         })?;
-
-        let (qualifier, name, span) = match &tok.node.kind {
-            TokenKind::Ident(sym) => (None, Ident::new(*sym), tok.span),
-            TokenKind::QualIdent(qual, sym) => {
-                let module_name = ModuleName {
-                    parts: vec![*qual],
-                    span: tok.span,
-                };
-                (Some(module_name), Ident::new(*sym), tok.span)
+        let span = tok.span;
+        let unqualified = |name: Symbol| (None, Ident::new(name));
+        let qualified = |qual: Symbol, name: Symbol| {
+            let parts = vec![qual];
+            (Some(ModuleName { parts, span }), Ident::new(name))
+        };
+        let (qualifier, name) = match &tok.node.kind {
+            TokenKind::Ident(sym) => unqualified(*sym),
+            TokenKind::QualIdent(qual, sym) => qualified(*qual, *sym),
+            TokenKind::LParen => {
+                let operator = self.tokens.get(self.pos + 1).map(|t| &t.node.kind);
+                if let Some(TokenKind::QualOperator(qual, sym)) = operator {
+                    let field = qualified(*qual, *sym);
+                    self.advance();
+                    self.advance();
+                    let end = self.expect(&TokenKind::RParen)?;
+                    return Ok((field.0, field.1, span.to(end.span)));
+                }
+                let name = self.parse_var_or_op()?;
+                let end = self.tokens[self.pos - 1].span;
+                return Ok((None, name, span.to(end)));
             }
             _ => {
                 return Err(ParseError::Unexpected {
                     found: tok.node.kind.description().to_string(),
                     expected: "field name".to_string(),
-                    span: tok.span,
+                    span,
                 });
             }
         };
         self.advance();
+        Ok((qualifier, name, span))
+    }
+
+    /// Parse a field binding: `field = expr`, `Mod.field = expr`, or `field` (punning)
+    fn parse_field_bind(&mut self) -> ParseResult<FieldBind> {
+        let (qualifier, name, span) = self.parse_field_name()?;
 
         let value = if self.eat(&TokenKind::Eq) {
             Some(self.parse_expr()?)

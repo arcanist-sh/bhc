@@ -29,6 +29,9 @@ enum ValueMonad {
     Function,
     /// `(,) a`, a `Functor` only: its `Applicative` needs a `Monoid a`.
     Pair,
+    /// `s -> (s, a)`, an `Applicative` no source type names
+    /// ([`state_applicative_dict`]).
+    State,
 }
 
 fn value_monad_of(ty: &Ty) -> Option<ValueMonad> {
@@ -75,7 +78,7 @@ pub(crate) fn value_monad_dict_with(
         ValueMonad::Either | ValueMonad::Function => {
             matches!(class, "Functor" | "Applicative" | "Monad")
         }
-        ValueMonad::Pair => class == "Functor",
+        ValueMonad::Pair | ValueMonad::State => class == "Functor",
     };
     if !has_instance {
         return None;
@@ -90,6 +93,31 @@ pub(crate) fn value_monad_dict_with(
         "MonadFail" => Some(b.monad_fail()),
         _ => None,
     }
+}
+
+/// The `Applicative` dictionary of `s -> (s, a)`, the applicative
+/// `mapAccumL` traverses a container with.
+pub(crate) fn state_applicative_dict(ctx: &mut LowerContext, span: Span) -> core::Expr {
+    let mut fresh = |base: &str| ctx.fresh_var(base, Ty::Error, span);
+    let monad = ValueMonad::State;
+    let mut b = Builder {
+        fresh: &mut fresh,
+        span,
+        monad,
+    };
+    b.applicative()
+}
+
+/// `>>=` and `pure` of `s -> (s, a)`, as [`state_applicative_dict`].
+pub(crate) fn state_monad_ops(ctx: &mut LowerContext, span: Span) -> (core::Expr, core::Expr) {
+    let mut fresh = |base: &str| ctx.fresh_var(base, Ty::Error, span);
+    let monad = ValueMonad::State;
+    let mut b = Builder {
+        fresh: &mut fresh,
+        span,
+        monad,
+    };
+    (b.bind(), b.pure())
 }
 
 struct Builder<'a> {
@@ -211,6 +239,15 @@ impl Builder<'_> {
         p: &Var,
         body: impl FnOnce(&mut Self, &Var, &Var) -> core::Expr,
     ) -> core::Expr {
+        self.case_pair_of(self.var(p), body)
+    }
+
+    /// `case e of { (a, x) -> body a x }`.
+    fn case_pair_of(
+        &mut self,
+        e: core::Expr,
+        body: impl FnOnce(&mut Self, &Var, &Var) -> core::Expr,
+    ) -> core::Expr {
         let (a, x) = (self.fresh("a"), self.fresh("x"));
         let rhs = body(self, &a, &x);
         let pair = DataCon {
@@ -224,7 +261,19 @@ impl Builder<'_> {
             binders: vec![a, x],
             rhs,
         };
-        core::Expr::Case(Box::new(self.var(p)), vec![alt], Ty::Error, self.span)
+        core::Expr::Case(Box::new(e), vec![alt], Ty::Error, self.span)
+    }
+
+    /// `\s -> case m s of { (s1, x) -> body s1 x }`.
+    fn state_step(
+        &mut self,
+        m: &Var,
+        body: impl FnOnce(&mut Self, &Var, &Var) -> core::Expr,
+    ) -> core::Expr {
+        let s = self.fresh("s");
+        let run = self.app(self.var(m), self.var(&s));
+        let stepped = self.case_pair_of(run, body);
+        self.lam(s, stepped)
     }
 
     /// `\r -> body r`, a function's reader argument.
@@ -249,6 +298,12 @@ impl Builder<'_> {
 
     fn fmap(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => self.lam2(|b, f, m| {
+                b.state_step(m, |b, s, x| {
+                    let mapped = b.app(b.var(f), b.var(x));
+                    b.tuple(vec![b.var(s), mapped])
+                })
+            }),
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, f, m| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(m), nothing, |b, x| b.just(b.app(b.var(f), b.var(x))))
@@ -273,6 +328,9 @@ impl Builder<'_> {
 
     fn replace(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => {
+                self.lam2(|b, y, m| b.state_step(m, |b, s, _| b.tuple(vec![b.var(s), b.var(y)])))
+            }
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, y, m| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(m), nothing, |b, _| b.just(b.var(y)))
@@ -292,6 +350,11 @@ impl Builder<'_> {
     fn pure(&mut self) -> core::Expr {
         let x = self.fresh("x");
         let body = match self.monad {
+            ValueMonad::State => {
+                let s = self.fresh("s");
+                let pair = self.tuple(vec![self.var(&s), self.var(&x)]);
+                self.lam(s, pair)
+            }
             ValueMonad::Maybe | ValueMonad::Either => self.just(self.var(&x)),
             ValueMonad::List => self.singleton(self.var(&x)),
             ValueMonad::Function => self.reader(|b, _| b.var(&x)),
@@ -302,6 +365,15 @@ impl Builder<'_> {
 
     fn ap(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => self.lam2(|b, mf, mx| {
+                b.state_step(mf, |b, s, f| {
+                    let run = b.app(b.var(mx), b.var(s));
+                    b.case_pair_of(run, |b, s, x| {
+                        let applied = b.app(b.var(f), b.var(x));
+                        b.tuple(vec![b.var(s), applied])
+                    })
+                })
+            }),
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, mf, mx| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(mf), nothing, |b, f| {
@@ -326,6 +398,9 @@ impl Builder<'_> {
     /// `*>` (and `>>`): run the first, keep the second.
     fn then(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => {
+                self.lam2(|b, x, y| b.state_step(x, |b, s, _| b.app(b.var(y), b.var(s))))
+            }
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, x, y| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(x), nothing, |b, _| b.var(y))
@@ -343,6 +418,12 @@ impl Builder<'_> {
     /// `<*`: run both, keep the first.
     fn before(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => self.lam2(|b, mx, my| {
+                b.state_step(mx, |b, s, x| {
+                    let run = b.app(b.var(my), b.var(s));
+                    b.case_pair_of(run, |b, s, _| b.tuple(vec![b.var(s), b.var(x)]))
+                })
+            }),
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, x, y| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(x), nothing, |b, v| {
@@ -365,6 +446,9 @@ impl Builder<'_> {
 
     fn bind(&mut self) -> core::Expr {
         match self.monad {
+            ValueMonad::State => {
+                self.lam2(|b, m, k| b.state_step(m, |b, s, x| b.app2(b.var(k), b.var(x), b.var(s))))
+            }
             ValueMonad::Maybe | ValueMonad::Either => self.lam2(|b, m, k| {
                 let nothing = b.nothing();
                 b.case_maybe(b.var(m), nothing, |b, x| b.app(b.var(k), b.var(x)))

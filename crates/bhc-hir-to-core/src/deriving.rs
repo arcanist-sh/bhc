@@ -38,6 +38,41 @@ pub struct DerivedInstance {
     pub bindings: Vec<Bind>,
 }
 
+/// A constructor's name as it is written before its arguments, or a field's
+/// before its `=`: an operator in parentheses, `(:+:)`.
+fn prefix_name(name: Symbol) -> String {
+    let operator = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '(' | '[');
+    if name.as_str().starts_with(operator) {
+        format!("({})", name.as_str())
+    } else {
+        name.as_str().to_string()
+    }
+}
+
+/// A constructor's name as it is written between its arguments: `` `C` ``.
+fn infix_name(name: Symbol) -> String {
+    if name.as_str().starts_with(':') {
+        name.as_str().to_string()
+    } else {
+        format!("`{}`", name.as_str())
+    }
+}
+
+/// The constructors among `fixities` as the text table the runtime's
+/// `bhc_show_infix_operand` reads: `op prec` per line, sorted.
+pub(crate) fn constructor_fixity_table(fixities: &FxHashMap<Symbol, u8>) -> String {
+    let mut lines: Vec<String> = fixities
+        .iter()
+        .filter(|(op, _)| {
+            let first = op.as_str().chars().next();
+            first.is_some_and(|c| c == ':' || c.is_uppercase())
+        })
+        .map(|(op, prec)| format!("{} {prec}\n", infix_name(*op)))
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
 /// Context for generating derived instances.
 pub struct DerivingContext {
     /// Fresh variable counter.
@@ -1807,16 +1842,11 @@ impl DerivingContext {
 
             let show_expr = if field_count == 0 {
                 // Just the constructor name
-                self.make_string(con.name.as_str(), span)
-            } else if con.name.as_str().starts_with(':') && field_count == 2 {
+                self.make_string(&prefix_name(con.name), span)
+            } else if con.infix && field_count == 2 {
                 // An infix constructor, as base derives it: `l :+: r`, each
                 // operand at the constructor's precedence plus one.
-                let fixities: String = data_def
-                    .cons
-                    .iter()
-                    .filter(|c| c.name.as_str().starts_with(':'))
-                    .map(|c| format!("{} {}\n", c.name.as_str(), self.fixity_of(c.name)))
-                    .collect();
+                let fixities = constructor_fixity_table(&self.fixities);
                 self.generate_show_infix(con.name, &fields, &fixities, span)
             } else if let ConFields::Named(named) = &con.fields {
                 // Record syntax, as GHC derives it (#49)
@@ -1847,7 +1877,7 @@ impl DerivingContext {
         span: Span,
     ) -> core::Expr {
         // Generate: con_name ++ " " ++ show f0 ++ " " ++ show f1 ++ ...
-        let mut result = self.make_string(con_name.as_str(), span);
+        let mut result = self.make_string(&prefix_name(con_name), span);
 
         for field in fields {
             // Append " "
@@ -1901,7 +1931,7 @@ impl DerivingContext {
         };
         let left = operand(self, &fields[0]);
         let right = operand(self, &fields[1]);
-        let middle = self.make_string(&format!(" {} ", con_name.as_str()), span);
+        let middle = self.make_string(&format!(" {} ", infix_name(con_name)), span);
         self.make_append(left, self.make_append(middle, right, span), span)
     }
 
@@ -1914,10 +1944,10 @@ impl DerivingContext {
         fields: &[Var],
         span: Span,
     ) -> core::Expr {
-        let mut result = self.make_string(&format!("{} {{", con_name.as_str()), span);
+        let mut result = self.make_string(&format!("{} {{", prefix_name(con_name)), span);
         for (i, (name, field)) in field_names.iter().zip(fields).enumerate() {
             let sep = if i == 0 { "" } else { ", " };
-            let label = self.make_string(&format!("{sep}{} = ", name.as_str()), span);
+            let label = self.make_string(&format!("{sep}{} = ", prefix_name(*name)), span);
             result = self.make_append(result, label, span);
             let shown = self.make_show_call(field, span);
             result = self.make_append(result, shown, span);
@@ -4014,6 +4044,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("Red"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4023,6 +4054,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Green"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4032,6 +4064,7 @@ mod tests {
                     id: bhc_hir::DefId::new(4),
                     name: Symbol::intern("Blue"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4071,6 +4104,7 @@ mod tests {
                     Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
                     Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
                 ]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -4107,6 +4141,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("First"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4116,6 +4151,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Second"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4125,6 +4161,7 @@ mod tests {
                     id: bhc_hir::DefId::new(4),
                     name: Symbol::intern("Third"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4162,6 +4199,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("Red"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4171,6 +4209,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Green"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4208,6 +4247,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("Red"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4217,6 +4257,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Green"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4226,6 +4267,7 @@ mod tests {
                     id: bhc_hir::DefId::new(4),
                     name: Symbol::intern("Blue"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4272,6 +4314,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("Nothing"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4281,6 +4324,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Just"),
                     fields: ConFields::Positional(vec![Ty::Var(TyVar::new(0, Kind::Star))]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4314,6 +4358,7 @@ mod tests {
                     id: bhc_hir::DefId::new(2),
                     name: Symbol::intern("Red"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4323,6 +4368,7 @@ mod tests {
                     id: bhc_hir::DefId::new(3),
                     name: Symbol::intern("Green"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4332,6 +4378,7 @@ mod tests {
                     id: bhc_hir::DefId::new(4),
                     name: Symbol::intern("Blue"),
                     fields: ConFields::Positional(vec![]),
+                    infix: false,
                     gadt_return_ty: None,
                     existential_vars: vec![],
                     existential_context: vec![],
@@ -4376,6 +4423,7 @@ mod tests {
                 id: bhc_hir::DefId::new(2),
                 name: Symbol::intern("Box"),
                 fields: ConFields::Positional(vec![Ty::Var(TyVar::new(0, Kind::Star))]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -4414,6 +4462,7 @@ mod tests {
                 id: bhc_hir::DefId::new(2),
                 name: Symbol::intern("Unit"),
                 fields: ConFields::Positional(vec![]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -4445,6 +4494,7 @@ mod tests {
                 id: bhc_hir::DefId::new(2),
                 name: Symbol::intern("Box"),
                 fields: ConFields::Positional(vec![Ty::Var(TyVar::new(0, Kind::Star))]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -4483,6 +4533,7 @@ mod tests {
                 id: bhc_hir::DefId::new(2),
                 name: Symbol::intern("Box"),
                 fields: ConFields::Positional(vec![Ty::Var(TyVar::new(0, Kind::Star))]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],

@@ -57,6 +57,8 @@
 
 #![warn(missing_docs)]
 
+pub mod read_shape;
+
 use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;
@@ -490,6 +492,8 @@ pub struct ConDef {
     pub name: Symbol,
     /// The field types.
     pub fields: ConFields,
+    /// Declared infix: ``a :+: b`` or ``a `C` b``.
+    pub infix: bool,
     /// For GADT constructors: the explicit return type (e.g., `Expr Int`).
     pub gadt_return_ty: Option<Ty>,
     /// Existentially quantified type variables (from `forall a.` in data constructor).
@@ -1005,7 +1009,7 @@ pub fn generic_rep(
                 ),
             };
             let record = matches!(c.fields, ConFields::Named(_));
-            let infix = c.name.as_str().starts_with(':');
+            let infix = c.infix;
             let leaves: Vec<Ty> = fields
                 .into_iter()
                 .zip(names)

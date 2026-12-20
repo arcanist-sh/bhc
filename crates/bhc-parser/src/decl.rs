@@ -1761,7 +1761,7 @@ impl<'src> Parser<'src> {
 
     /// Parse a variable name or parenthesized operator.
     /// Handles both `foo` and `(<+>)` style names.
-    fn parse_var_or_op(&mut self) -> ParseResult<Ident> {
+    pub(crate) fn parse_var_or_op(&mut self) -> ParseResult<Ident> {
         if self.eat(&TokenKind::LParen) {
             // Parenthesized operator: (<+>)
             let tok = self.current().ok_or(ParseError::UnexpectedEof {
@@ -2050,6 +2050,7 @@ impl<'src> Parser<'src> {
             doc: None,
             name,
             fields,
+            infix: false,
             existential_vars: vec![],
             existential_context: vec![],
             span,
@@ -2301,6 +2302,7 @@ impl<'src> Parser<'src> {
                     doc: None,
                     name: Ident::new(op),
                     fields: ConFields::Positional(vec![left, right]),
+                    infix: true,
                     existential_vars,
                     existential_context,
                     span,
@@ -2323,6 +2325,7 @@ impl<'src> Parser<'src> {
             doc: None,
             name,
             fields,
+            infix: false,
             existential_vars,
             existential_context,
             span,
@@ -2394,10 +2397,10 @@ impl<'src> Parser<'src> {
     /// list: the separator between fields always follows a type.
     fn parse_field_decl(&mut self) -> ParseResult<Vec<FieldDecl>> {
         let start = self.current_span();
-        let mut names = vec![self.parse_ident()?];
+        let mut names = vec![self.parse_var_or_op()?];
         while self.eat(&TokenKind::Comma) {
             self.skip_doc_comments();
-            names.push(self.parse_ident()?);
+            names.push(self.parse_var_or_op()?);
         }
         self.expect(&TokenKind::DoubleColon)?;
         let ty = self.parse_type()?;
@@ -3811,7 +3814,12 @@ impl<'src> Parser<'src> {
                 }
                 TokenKind::Backtick => {
                     self.advance();
-                    ops.push(self.parse_ident()?);
+                    // A function's name or a constructor's.
+                    let name = match self.current_kind() {
+                        Some(TokenKind::ConId(_)) => self.parse_conid()?,
+                        _ => self.parse_ident()?,
+                    };
+                    ops.push(name);
                     self.expect(&TokenKind::Backtick)?;
                 }
                 _ => {

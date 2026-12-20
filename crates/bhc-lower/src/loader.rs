@@ -906,7 +906,7 @@ pub fn load_module(
     let file_id = FileId::new(0);
     let (mut module, diagnostics) = bhc_parser::parse_module(&source, file_id);
     if let Some(m) = module.as_mut() {
-        crate::add_companion_imports(m);
+        crate::add_companion_imports(m, &source);
     }
 
     // Only fail if module couldn't be parsed at all (match driver behavior —
@@ -1276,6 +1276,8 @@ pub fn register_imported_names(
             module_name.as_str(),
             "Data.Ix"
                 | "GHC.Ix"
+                | "Data.List.NonEmpty"
+                | "Data.Foldable1"
                 | "Data.Array"
                 | "Data.Array.IArray"
                 | "Data.Array.Unboxed"
@@ -1285,6 +1287,8 @@ pub fn register_imported_names(
         // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
         // are its own; the builtin table's were placeholders.
         || module_name == "GHC.Generics"
+        // Functions the container and string tables lack or have as stubs.
+        || crate::library_companions::is_library_companion(&module_name)
         // Type.Reflection's `TypeRep` is its own type-indexed one; the
         // builtin `TypeRep` (Data.Typeable's) is another type.
         || module_name.starts_with("Type.Reflection")

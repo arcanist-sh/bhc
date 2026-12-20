@@ -320,6 +320,7 @@ fn process_imports(
     cache: &mut ModuleCache,
 ) {
     ctx.bare_bytestring_lazy = ast::bare_bytestring_is_lazy(imports);
+    ctx.bare_text_lazy = ast::bare_text_is_lazy(imports);
     ctx.prelude_imports = imports
         .iter()
         .filter(|i| !i.qualified && i.module.to_string() == "Prelude")
@@ -920,6 +921,7 @@ fn register_standard_module_exports(
             "foldl'",
         ],
         "Data.IntMap" | "Data.IntMap.Strict" => &[
+            "!",
             "\\\\",
             "fromListWith",
             "alter",
@@ -6848,9 +6850,7 @@ fn register_standard_module_exports(
             // REAL, correctly-typed, working builtins in `define_builtins`. For
             // these we bind the import alias straight to the primop (see below).
             // Other `has_typed_sigs` modules keep the fresh-stub behavior even
-            // though a same-named builtin may exist: `Data.Text.Lazy`'s primops
-            // carry strict-`Text` result sigs (an alias binding surfaced
-            // "expected LazyText, found Text"), and `Data.Foldable` primops are
+            // though a same-named builtin may exist: `Data.Foldable` primops are
             // reached correctly only through the by-name codegen path a stub
             // dispatch takes — binding the alias to their real DefId crashed at
             // runtime. Widen this set only after verifying the primop end to end.
@@ -6874,6 +6874,9 @@ fn register_standard_module_exports(
                     | "Data.Sequence"
                     | "Data.Text"
                     | "Data.Text.IO"
+                    | "Data.Text.Lazy"
+                    | "Data.ByteString.Lazy"
+                    | "Data.ByteString.Lazy.Char8"
             );
             if ctx.lookup_value(aliased_qualified).is_none() {
                 // Prefer an existing REAL builtin bound under the full module
@@ -6898,7 +6901,39 @@ fn register_standard_module_exports(
                 let builtin_qualified = Symbol::intern(&format!("{builtin_module}.{export}"));
                 let real_builtin = ctx
                     .lookup_value(builtin_qualified)
-                    .filter(|d| prefer_real_builtin && !ctx.is_stub(*d));
+                    .filter(|d| prefer_real_builtin && !ctx.is_stub(*d))
+                    // `Data.ByteString.Lazy.Char8` re-exports the functions of
+                    // `Data.ByteString.Lazy` that do not mention a byte.
+                    .or_else(|| {
+                        let reexported = module_name == "Data.ByteString.Lazy.Char8"
+                            && matches!(
+                                export,
+                                "append"
+                                    | "concat"
+                                    | "drop"
+                                    | "empty"
+                                    | "fromChunks"
+                                    | "fromStrict"
+                                    | "hGetContents"
+                                    | "hPutStr"
+                                    | "interact"
+                                    | "isPrefixOf"
+                                    | "length"
+                                    | "null"
+                                    | "putStr"
+                                    | "readFile"
+                                    | "tail"
+                                    | "take"
+                                    | "toChunks"
+                                    | "toStrict"
+                                    | "writeFile"
+                            );
+                        let name = Symbol::intern(&format!("Data.ByteString.Lazy.{export}"));
+                        reexported
+                            .then(|| ctx.lookup_value(name))
+                            .flatten()
+                            .filter(|d| !ctx.is_stub(*d))
+                    });
                 if let Some(def_id) = real_builtin {
                     ctx.bind_value(aliased_qualified, def_id);
                 } else {
@@ -8885,7 +8920,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
         ast::Expr::RecordCon(con, fields, has_wildcard, span) => {
             let con_name = con.name;
             if let Some(def_id) = resolve_constructor(ctx, con_name, *span) {
-                let con_ref = ctx.def_ref(def_id, *span);
+                let con_ref = ctx.def_ref(def_id, constructor_name_span(con, *span));
                 let mut hir_fields = Vec::with_capacity(fields.len());
                 for f in fields {
                     let value = if let Some(e) = &f.value {
@@ -8933,7 +8968,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             let qualifier = Symbol::intern(&module_name.to_string());
             let con_name = con.name;
             if let Some(def_id) = ctx.resolve_qualified_constructor(qualifier, con_name) {
-                let con_ref = ctx.def_ref(def_id, *span);
+                let con_ref = ctx.def_ref(def_id, constructor_name_span(con, *span));
                 let mut hir_fields = Vec::with_capacity(fields.len());
                 for f in fields {
                     let value = if let Some(e) = &f.value {
@@ -10019,6 +10054,8 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
         ast::Type::Con(ident, _) => {
             let name = if ident.name.as_str() == "ByteString" && ctx.bare_bytestring_lazy {
                 Symbol::intern("LazyByteString")
+            } else if ident.name.as_str() == "Text" && ctx.bare_text_lazy {
+                Symbol::intern("LazyText")
             } else if ident.name.as_str() == "Addr#" {
                 // An address is a `Ptr ()` (see `is_addr_box_con`).
                 return bhc_types::Ty::App(
@@ -10683,11 +10720,19 @@ fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
         id: con_def_id,
         name: con.name.name,
         fields,
+        infix: con.infix,
         gadt_return_ty: None,
         existential_vars,
         existential_context,
         span: con.span,
     }
+}
+
+/// The span of the constructor's name in the record expression `span`: the
+/// checker records the constructor's type there, and the record's at `span`.
+fn constructor_name_span(con: &bhc_intern::Ident, span: Span) -> Span {
+    let len = u32::try_from(con.name.as_str().len()).unwrap_or(1);
+    Span::new(span.lo, (span.lo + len).min(span.hi))
 }
 
 /// Lower a GADT constructor definition.
@@ -10699,14 +10744,26 @@ fn lower_gadt_con_def(ctx: &mut LowerContext, con: &ast::GadtConDecl) -> hir::Co
         .lookup_constructor(con.name.name)
         .expect("GADT constructor should be pre-bound");
 
-    // Decompose the constructor type: strip forall, then peel function arrows
-    let full_ty = &con.ty;
-
-    // Strip forall if present
-    let inner_ty = match full_ty {
-        ast::Type::Forall(_, inner, _) => inner.as_ref(),
-        _ => full_ty,
-    };
+    // Strip any forall, and the context, which the constructor stores.
+    let mut inner_ty = &con.ty;
+    let mut existential_context = Vec::new();
+    loop {
+        inner_ty = match inner_ty {
+            ast::Type::Forall(_, inner, _) | ast::Type::Paren(inner, _) => inner,
+            ast::Type::Constrained(constraints, inner, _) => {
+                for c in constraints {
+                    let args = c.args.iter().map(|t| lower_type(ctx, t)).collect();
+                    existential_context.push(bhc_types::Constraint::new_multi(
+                        c.class.name,
+                        args,
+                        c.span,
+                    ));
+                }
+                inner
+            }
+            _ => break,
+        };
+    }
 
     // Walk the function arrow chain to separate argument types from return type
     let mut arg_types = Vec::new();
@@ -10720,10 +10777,12 @@ fn lower_gadt_con_def(ctx: &mut LowerContext, con: &ast::GadtConDecl) -> hir::Co
     hir::ConDef {
         id: con_def_id,
         name: con.name.name,
+        // As GHC decides it: an operator of two arguments.
+        infix: con.name.name.as_str().starts_with(':') && arg_types.len() == 2,
         fields: hir::ConFields::Positional(arg_types),
         gadt_return_ty: Some(return_ty),
         existential_vars: Vec::new(),
-        existential_context: Vec::new(),
+        existential_context,
         span: con.span,
     }
 }

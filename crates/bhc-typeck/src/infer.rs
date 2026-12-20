@@ -623,15 +623,10 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
 
             for alt in alts {
                 if is_gadt_case {
-                    // Save substitution before each GADT alternative
-                    let saved_subst = ctx.subst.clone();
-
-                    let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
-                    ctx.unify(&alt_ty, &result_ty, *span);
-
-                    // Restore substitution after each alternative
-                    // This keeps GADT type refinements local to each branch
-                    ctx.subst = saved_subst;
+                    ctx.in_gadt_branch(|ctx| {
+                        let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
+                        ctx.unify(&alt_ty, &result_ty, *span);
+                    });
                 } else {
                     let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
                     ctx.unify(&alt_ty, &result_ty, *span);
@@ -679,6 +674,9 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 .map(|i| i.scheme.clone());
             if let Some(s) = scheme {
                 let con_ty = ctx.instantiate(&s);
+                // As for a constructor applied to its fields: what the
+                // dictionaries of an existential one are for.
+                ctx.expr_types.insert(con_ref.span, con_ty.clone());
 
                 // Extract the result type from the constructor type
                 // Con type is: T1 -> T2 -> ... -> Tn -> Result

@@ -8,93 +8,25 @@
 //!
 //! A type gets a description only when every part of it is one the runtime
 //! reader builds correctly: the base types, lists, tuples, `Maybe`, `Either`
-//! and data types of the module being compiled that derive `Read`. Anything
-//! else answers `None` and `read` is lowered as before.
+//! and data types of the module being compiled or of an imported one
+//! that derive `Read`. Anything else answers `None` and `read` is lowered as before.
 
-use bhc_hir::{ConFields, DataDef, NewtypeDef};
+use bhc_hir::read_shape::{ReadShape, ReadShapes};
 use bhc_intern::Symbol;
 use bhc_types::Ty;
 use rustc_hash::FxHashMap;
 
-/// A constructor of a data type that derives `Read`.
-#[derive(Clone, Debug)]
-struct ReadCon {
-    name: Symbol,
-    tag: u32,
-    /// Field names, for a constructor declared with record syntax.
-    record: Option<Vec<Symbol>>,
-    fields: Vec<Ty>,
+/// Whether `name` is an operator constructor the description can carry.
+fn is_operator(name: &str) -> bool {
+    name.starts_with(':') && is_symbolic(name)
 }
 
-/// A data type or newtype that derives `Read`.
-#[derive(Clone, Debug)]
-pub(crate) struct ReadShape {
-    /// The type parameters' variable ids, in order.
-    params: Vec<u32>,
-    cons: Vec<ReadCon>,
-    newtype: bool,
+/// Whether `name` is an operator, as the runtime reader lexes one.
+fn is_symbolic(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| "!#$%&*+./<=>?@\\^|-~:".contains(c))
 }
 
-fn derives_read(deriving: &[bhc_hir::DerivingClause]) -> bool {
-    deriving.iter().any(|c| c.class.as_str() == "Read")
-}
-
-fn read_con(con: &bhc_hir::ConDef, tag: u32) -> Option<ReadCon> {
-    // A GADT or existential constructor has no derived `Read`.
-    if con.gadt_return_ty.is_some() || !con.existential_vars.is_empty() {
-        return None;
-    }
-    let (record, fields) = match &con.fields {
-        ConFields::Positional(tys) => (None, tys.clone()),
-        ConFields::Named(fs) => (
-            Some(fs.iter().map(|f| f.name).collect()),
-            fs.iter().map(|f| f.ty.clone()).collect(),
-        ),
-    };
-    Some(ReadCon {
-        name: con.name,
-        tag,
-        record,
-        fields,
-    })
-}
-
-impl ReadShape {
-    /// The shape of a data type, if it derives `Read`.
-    pub(crate) fn of_data(def: &DataDef) -> Option<Self> {
-        if !derives_read(&def.deriving) || def.is_gadt {
-            return None;
-        }
-        let cons: Option<Vec<ReadCon>> = def
-            .cons
-            .iter()
-            .enumerate()
-            .map(|(tag, con)| read_con(con, tag as u32))
-            .collect();
-        Some(Self {
-            params: def.params.iter().map(|p| p.id).collect(),
-            cons: cons?,
-            newtype: false,
-        })
-    }
-
-    /// The shape of a newtype, if it derives `Read`.
-    pub(crate) fn of_newtype(def: &NewtypeDef) -> Option<Self> {
-        if !derives_read(&def.deriving) {
-            return None;
-        }
-        let con = read_con(&def.con, 0)?;
-        (con.fields.len() == 1).then(|| Self {
-            params: def.params.iter().map(|p| p.id).collect(),
-            cons: vec![con],
-            newtype: true,
-        })
-    }
-}
-
-/// A name the description can carry: an identifier, as the runtime reader
-/// lexes one. Operator constructors (`:+:`) are read infix, which the reader
-/// does not do.
+/// Whether `name` is an identifier, as the runtime reader lexes one.
 fn is_identifier(name: &str, constructor: bool) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -126,10 +58,14 @@ fn substitute(ty: &Ty, subst: &FxHashMap<u32, Ty>) -> Ty {
 }
 
 struct Describer<'a> {
-    shapes: &'a FxHashMap<Symbol, ReadShape>,
+    shapes: &'a ReadShapes,
     /// Data types described so far, by their instantiated type. `None` while
     /// the type's own description is being built (a recursive reference).
     datas: Vec<(Ty, Option<String>)>,
+    /// Whether a type is read by a function of the program's own.
+    is_hole: &'a dyn Fn(&Ty) -> bool,
+    /// The holes' types so far.
+    holes: Vec<Ty>,
 }
 
 impl Describer<'_> {
@@ -158,15 +94,20 @@ impl Describer<'_> {
         self.datas.push((ty.clone(), None));
         let mut text = String::from(if shape.newtype { "(N" } else { "(D" });
         for con in &shape.cons {
-            if !is_identifier(con.name.as_str(), true) {
+            let name = con.name.as_str();
+            if !is_identifier(name, true) && !is_operator(name) {
                 return None;
             }
             text.push_str(&format!(" (C {} {}", con.name.as_str(), con.tag));
-            text.push_str(if con.record.is_some() { " R" } else { " P" });
+            match con.infix {
+                Some(prec) => text.push_str(&format!(" I{prec}")),
+                None if con.record.is_some() => text.push_str(" R"),
+                None => text.push_str(" P"),
+            }
             for (i, field) in con.fields.iter().enumerate() {
                 if let Some(names) = &con.record {
                     let field_name = names[i].as_str();
-                    if !is_identifier(field_name, false) {
+                    if !is_identifier(field_name, false) && !is_symbolic(field_name) {
                         return None;
                     }
                     text.push(' ');
@@ -183,6 +124,14 @@ impl Describer<'_> {
     }
 
     fn ty(&mut self, ty: &Ty) -> Option<String> {
+        if (self.is_hole)(ty) {
+            let index = self.holes.iter().position(|t| t == ty);
+            let index = index.unwrap_or_else(|| {
+                self.holes.push(ty.clone());
+                self.holes.len() - 1
+            });
+            return Some(format!("?{index}"));
+        }
         match ty {
             Ty::List(elem) => self.list(elem),
             Ty::Tuple(elems) if elems.is_empty() => Some("u".to_string()),
@@ -243,22 +192,35 @@ impl Describer<'_> {
 
 /// The description of `ty` for the runtime reader, when every part of it is
 /// one the reader handles.
-pub(crate) fn read_description(shapes: &FxHashMap<Symbol, ReadShape>, ty: &Ty) -> Option<String> {
+pub(crate) fn read_description(shapes: &ReadShapes, ty: &Ty) -> Option<String> {
+    read_description_with_holes(shapes, ty, &|_| false).map(|(text, _)| text)
+}
+
+/// [`read_description`] of a type with parts only the program can read
+/// (`is_hole`): the description, and those parts by hole number.
+pub(crate) fn read_description_with_holes(
+    shapes: &ReadShapes,
+    ty: &Ty,
+    is_hole: &dyn Fn(&Ty) -> bool,
+) -> Option<(String, Vec<Ty>)> {
     let mut describer = Describer {
         shapes,
         datas: Vec::new(),
+        is_hole,
+        holes: Vec::new(),
     };
     let mut text = describer.ty(ty)?;
-    for (_, data) in describer.datas {
+    for (_, data) in std::mem::take(&mut describer.datas) {
         text.push(' ');
         text.push_str(&data?);
     }
-    Some(text)
+    Some((text, describer.holes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bhc_hir::read_shape::ReadCon;
     use bhc_types::{Kind, TyCon, TyVar};
 
     fn con(name: &str) -> Ty {
@@ -270,6 +232,7 @@ mod tests {
         let positional = |name: &str, tag, fields: Vec<Ty>| ReadCon {
             name: Symbol::intern(name),
             tag,
+            infix: name.starts_with(':').then_some(5),
             record: None,
             fields,
         };
@@ -301,6 +264,7 @@ mod tests {
                 cons: vec![ReadCon {
                     name: Symbol::intern("P"),
                     tag: 0,
+                    infix: None,
                     record: Some(vec![Symbol::intern("name"), Symbol::intern("age")]),
                     fields: vec![Ty::List(Box::new(con("Char"))), con("Int")],
                 }],
@@ -352,10 +316,34 @@ mod tests {
     }
 
     #[test]
+    fn infix_constructors_carry_their_precedence() {
+        assert_eq!(
+            describe(&con("Op")).as_deref(),
+            Some("@0 (D (C :+: 0 I5 i i))")
+        );
+    }
+
+    #[test]
+    fn holes_are_numbered_once_each() {
+        let (a, b) = (
+            Ty::Var(TyVar::new(1, Kind::Star)),
+            Ty::Var(TyVar::new(2, Kind::Star)),
+        );
+        let tree = |t: &Ty| Ty::App(Box::new(con("Tree")), Box::new(t.clone()));
+        let ty = Ty::Tuple(vec![a.clone(), tree(&b), Ty::List(Box::new(a.clone()))]);
+        let described =
+            read_description_with_holes(&shapes(), &ty, &|t| matches!(t, Ty::Var(_))).unwrap();
+        assert_eq!(
+            described.0,
+            "(t ?0 @0 (l ?0)) (D (C Leaf 0 P) (C Node 1 P @0 ?1 @0))"
+        );
+        assert_eq!(described.1, vec![a, b]);
+    }
+
+    #[test]
     fn unsupported_parts_give_no_description() {
         assert_eq!(describe(&con("Text")), None);
         assert_eq!(describe(&con("Float")).as_deref(), Some("f"));
-        assert_eq!(describe(&con("Op")), None);
         assert_eq!(describe(&Ty::Var(TyVar::new(1, Kind::Star))), None);
         let list_of_unknown = Ty::List(Box::new(con("Unknown")));
         assert_eq!(describe(&list_of_unknown), None);

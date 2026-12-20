@@ -60,6 +60,14 @@ pub(crate) unsafe fn text_bytes(text: *const u8) -> &'static [u8] {
     std::slice::from_raw_parts(data.add(off), len)
 }
 
+/// The bytes of a Text or ByteString, strict or lazy: `==` and `compare` of
+/// the lazy types come here too.
+pub(crate) unsafe fn any_string_bytes(string: *const u8) -> std::borrow::Cow<'static, [u8]> {
+    object::string_bytes(string, |o| {
+        bhc_prelude::force_heap_object(o.cast_mut()).cast_const()
+    })
+}
+
 /// Get the text as a `&str` (assumes valid UTF-8).
 unsafe fn text_as_str(text: *const u8) -> &'static str {
     str::from_utf8_unchecked(text_bytes(text))
@@ -166,7 +174,7 @@ pub extern "C" fn bhc_text_eq(a: *const u8, b: *const u8) -> i64 {
         return 0;
     }
     unsafe {
-        if text_bytes(a) == text_bytes(b) {
+        if any_string_bytes(a) == any_string_bytes(b) {
             1
         } else {
             0
@@ -210,21 +218,11 @@ pub unsafe extern "C" fn bhc_text_eq_cstr(
 /// as tag values.
 #[no_mangle]
 pub extern "C" fn bhc_text_compare(a: *const u8, b: *const u8) -> i64 {
-    use std::cmp::Ordering;
-    let a_bytes = if a.is_null() {
-        &[]
-    } else {
-        unsafe { text_bytes(a) }
-    };
-    let b_bytes = if b.is_null() {
-        &[]
-    } else {
-        unsafe { text_bytes(b) }
-    };
-    match a_bytes.cmp(b_bytes) {
-        Ordering::Less => 0,    // LT tag = 0
-        Ordering::Equal => 1,   // EQ tag = 1
-        Ordering::Greater => 2, // GT tag = 2
+    // SAFETY: the caller passes two strings of the same type.
+    match unsafe { any_string_bytes(a).cmp(&any_string_bytes(b)) } {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
     }
 }
 

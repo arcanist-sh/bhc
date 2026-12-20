@@ -1,0 +1,7 @@
+True
+False
+EQ
+GT
+True
+(True,LT,False)
+(True,LT,False,"c")

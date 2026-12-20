@@ -141,6 +141,28 @@ pub fn integral_dicts_enabled() -> bool {
     })
 }
 
+/// A type variable `v` of a class method's own signature, as it is named
+/// inside an instance whose head is `head`.
+///
+/// A source type variable's id is its name's symbol, so the `a` of `two ::
+/// Show a => f a -> String` and the `a` of `instance P (Pair a)` are one
+/// variable. Where both are in view (an instance method's body) the method's
+/// takes another id. The type checker, which records the origin of the body's
+/// variables, and the lowering, which registers the method's dictionaries by
+/// type, both name it through this.
+#[must_use]
+pub fn method_var_in_instance(v: &TyVar, head: &[Ty]) -> TyVar {
+    const METHOD_VAR: u32 = 0x4000_0000;
+    let clashes = head
+        .iter()
+        .any(|t| t.free_vars().iter().any(|h| h.id == v.id));
+    if clashes {
+        TyVar::new(v.id ^ METHOD_VAR, v.kind.clone())
+    } else {
+        v.clone()
+    }
+}
+
 /// Whether the numeric class `class` is dictionary-passed at a type
 /// variable: `Num`, `Fractional` when [`fractional_dicts_enabled`], and
 /// `Real`/`Integral` when [`integral_dicts_enabled`].

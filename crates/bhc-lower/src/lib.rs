@@ -46,6 +46,7 @@
 
 mod context;
 mod desugar;
+mod library_companions;
 pub mod loader;
 mod lower;
 mod resolve;
@@ -62,6 +63,7 @@ pub use lower::{builtin_export_alias, lower_module, lower_module_with_cache, Low
 use bhc_ast as ast;
 use bhc_intern::Symbol;
 use bhc_span::Span;
+use library_companions::{Mentioned, LIBRARY_COMPANIONS};
 use thiserror::Error;
 
 /// Errors that can occur during lowering.
@@ -1267,7 +1269,7 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
 ///
 /// Run on every parsed module, before its imports are read, so dependency
 /// discovery, ordering and lowering all see the companion.
-pub fn add_companion_imports(module: &mut ast::Module) {
+pub fn add_companion_imports(module: &mut ast::Module, source: &str) {
     canonicalize_builtin_imports(module);
     strictness::expand_strictness_patterns(module);
     if !bhc_types::io_closure_mode() {
@@ -1395,7 +1397,70 @@ pub fn add_companion_imports(module: &mut ast::Module) {
             });
         }
     }
+    added.extend(library_companion_imports(module, source));
     module.imports.extend(added);
+}
+
+/// The imports of the bundled modules that complete the container and string
+/// modules, each restricted to the names `source` uses.
+fn library_companion_imports(module: &ast::Module, source: &str) -> Vec<ast::ImportDecl> {
+    let own_name = module.name.as_ref().map(ToString::to_string);
+    let mut added = Vec::new();
+    let mut mentioned = None;
+    for import in &module.imports {
+        let name = import.module.to_string();
+        let alias = import.alias.as_ref().unwrap_or(&import.module);
+        let reexported = module.exports.iter().flatten().any(|export| {
+            matches!(export, ast::Export::Module(m, _) if m.to_string() == alias.to_string())
+        });
+        // A companion, written over the module it completes, is not its own
+        // import: a cycle left the importer without its definitions.
+        for (_, companion, names) in LIBRARY_COMPANIONS
+            .iter()
+            .filter(|(b, c, _)| *b == name && own_name.as_deref() != Some(*c))
+        {
+            let var = |ident: bhc_intern::Ident, span| ast::Import::Var(ident, span);
+            let items: Vec<ast::Import> = match &import.spec {
+                Some(ast::ImportSpec::Only(items)) => items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item, ast::Import::Var(id, _) if names.contains(&id.name.as_str()))
+                    })
+                    .cloned()
+                    .collect(),
+                spec => {
+                    let hidden = |n: &str| match spec {
+                        Some(ast::ImportSpec::Hiding(items)) => items.iter().any(
+                            |item| matches!(item, ast::Import::Var(id, _) if id.name.as_str() == n),
+                        ),
+                        _ => false,
+                    };
+                    let mentioned = mentioned.get_or_insert_with(|| Mentioned::in_source(source));
+                    let qualifier = import.qualified.then(|| alias.to_string());
+                    names
+                        .iter()
+                        .filter(|n| !hidden(n))
+                        .filter(|n| reexported || mentioned.mentions(qualifier.as_deref(), n))
+                        .map(|n| var(bhc_intern::Ident::new(Symbol::intern(n)), import.span))
+                        .collect()
+                }
+            };
+            if items.is_empty() {
+                continue;
+            }
+            added.push(ast::ImportDecl {
+                module: ast::ModuleName {
+                    parts: companion.split('.').map(Symbol::intern).collect(),
+                    span: import.module.span,
+                },
+                qualified: import.qualified,
+                alias: Some(alias.clone()),
+                spec: Some(ast::ImportSpec::Only(items)),
+                span: import.span,
+            });
+        }
+    }
+    added
 }
 
 /// Builtin modules whose operations typeck and hir-to-core know by their

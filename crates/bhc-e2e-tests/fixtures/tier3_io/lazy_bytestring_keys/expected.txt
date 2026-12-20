@@ -1,0 +1,6 @@
+"ab"
+[Just "q"]
+fromList [("k",1)]
+(True,True,True)
+(True,True,True,GT)
+(Just 1,True)

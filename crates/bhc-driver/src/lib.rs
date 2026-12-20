@@ -609,6 +609,9 @@ pub struct Compiler {
     /// The operator fixities each module parsed so far exports, for the
     /// modules that import it.
     module_fixities: Arc<std::sync::Mutex<FxHashMap<String, bhc_parser::fixity::Fixities>>>,
+    /// What each module seen so far tells its importers about the types that
+    /// derive `Read`.
+    module_read_shapes: std::sync::Mutex<FxHashMap<Symbol, bhc_hir::read_shape::ReadShapes>>,
 }
 
 /// A class method's declared scheme restricted to its OWN constraints (the
@@ -711,6 +714,7 @@ impl Compiler {
             core_sidecars: std::sync::Mutex::new(FxHashMap::default()),
             type_renames: std::sync::Mutex::new(FxHashMap::default()),
             module_fixities: Arc::default(),
+            module_read_shapes: std::sync::Mutex::default(),
         })
     }
 
@@ -882,6 +886,7 @@ impl Compiler {
                 &lower_ctx.interface_class_method_names(),
             );
             iface.fixities = self.exported_fixities(&module_name);
+            iface.read_shapes = self.record_read_shapes(&hir).1;
             let iface_path = bhc_interface::interface_path(hidir, &module_name);
             if let Some(parent) = iface_path.parent() {
                 std::fs::create_dir_all(parent.as_std_path()).map_err(|e| {
@@ -947,11 +952,7 @@ impl Compiler {
                     .get(i)
                     .map(|cs| {
                         cs.iter()
-                            .filter(|c| {
-                                !bhc_hir_to_core::dictionary::is_builtin_class_name(
-                                    c.class.as_str(),
-                                )
-                            })
+                            .filter(|c| bhc_hir_to_core::existential_constraint_is_stored(c))
                             .cloned()
                             .collect()
                     })
@@ -1601,6 +1602,54 @@ impl Compiler {
             .unwrap_or_default()
     }
 
+    /// The types that derive `Read` in the modules `hir` imports, and what
+    /// `hir` tells its own importers, which is kept for them.
+    fn record_read_shapes(
+        &self,
+        hir: &HirModule,
+    ) -> (
+        bhc_hir::read_shape::ReadShapes,
+        bhc_hir::read_shape::ReadShapes,
+    ) {
+        let mut imported = Vec::new();
+        for import in &hir.imports {
+            if let Some(shapes) = self.read_shapes_of(import.module) {
+                imported.push((import.module, shapes));
+            }
+        }
+        let exported = hir.exported_read_shapes(&imported);
+        if let Ok(mut known) = self.module_read_shapes.lock() {
+            known.insert(hir.name, exported.clone());
+        }
+        let visible = imported.into_iter().flat_map(|(_, s)| s).collect();
+        (visible, exported)
+    }
+
+    /// What `module` tells its importers about its types that derive `Read`:
+    /// as compiled earlier, else as its interface file records it.
+    fn read_shapes_of(&self, module: Symbol) -> Option<bhc_hir::read_shape::ReadShapes> {
+        if let Some(shapes) = self.module_read_shapes.lock().ok()?.get(&module) {
+            return Some(shapes.clone());
+        }
+        let (flat_dirs, packages) = self.collect_package_interfaces();
+        let path = resolve_interface_in(module.as_str(), &flat_dirs, &packages)?;
+        let iface = bhc_interface::ModuleInterface::read_from_file(&path).ok()?;
+        let mut known = self.module_read_shapes.lock().ok()?;
+        known.insert(module, iface.read_shapes.clone());
+        Some(iface.read_shapes)
+    }
+
+    /// The precedences of the constructor operators `hir`'s imports export.
+    fn imported_constructor_fixities(&self, hir: &HirModule) -> FxHashMap<Symbol, u8> {
+        let resolve = self.fixity_resolver();
+        hir.imports
+            .iter()
+            .filter_map(|import| resolve(import.module.as_str()))
+            .flat_map(|fixities| fixities.to_entries())
+            .map(|(op, prec, _)| (Symbol::intern(&op), prec))
+            .collect()
+    }
+
     /// Parse a compilation unit into an AST.
     fn parse(&self, unit: &CompilationUnit, file_id: FileId) -> CompileResult<AstModule> {
         debug!(module = %unit.module_name, "parsing");
@@ -1635,7 +1684,7 @@ impl Compiler {
             });
         if let Some(m) = maybe_module.as_mut() {
             type_identity::rename_heads(m, &renames);
-            bhc_lower::add_companion_imports(m);
+            bhc_lower::add_companion_imports(m, &source);
         }
         // Named as lowering names the HIR module (`Main` without a header).
         let parsed_name = maybe_module
@@ -2112,6 +2161,10 @@ impl Compiler {
             }
         }
 
+        bhc_hir_to_core::set_imported_constructor_facts(
+            self.imported_constructor_fixities(hir),
+            self.record_read_shapes(hir).0,
+        );
         bhc_hir_to_core::set_imported_superclass_args(lower_ctx.interface_superclass_args.clone());
         bhc_hir_to_core::set_imported_class_fundeps(
             lower_ctx
@@ -6809,6 +6862,7 @@ impl Compiler {
                             &lower_ctx.interface_class_method_names(),
                         );
                         iface.fixities = self.exported_fixities(mod_name);
+                        iface.read_shapes = self.record_read_shapes(&hir).1;
                         let iface_path = bhc_interface::interface_path(hidir, mod_name);
                         if let Some(parent) = iface_path.parent() {
                             std::fs::create_dir_all(parent.as_std_path()).ok();
@@ -8866,9 +8920,7 @@ fn hir_con_existentials(
                 let cs: Vec<bhc_types::Constraint> = c
                     .existential_context
                     .iter()
-                    .filter(|c| {
-                        !bhc_hir_to_core::dictionary::is_builtin_class_name(c.class.as_str())
-                    })
+                    .filter(|c| bhc_hir_to_core::existential_constraint_is_stored(c))
                     .cloned()
                     .collect();
                 if !cs.is_empty() {
@@ -9243,6 +9295,7 @@ fn is_bundled_library_module(module: &str) -> bool {
 }
 
 const SOURCE_LIBRARY_MODULES: &[&str] = &[
+    "Data.List.NonEmpty",
     "Control.Monad.STM.Internal",
     "Control.Monad.STM",
     "Control.Concurrent.STM",
@@ -9254,6 +9307,18 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TSem",
     "Data.ByteString.Builder.Prim",
     "Data.ByteString.Builder.Extra",
+    "Data.ByteString.Char8.More",
+    "Data.ByteString.Lazy.Char8.More",
+    "Data.ByteString.Lazy.More",
+    "Data.ByteString.More",
+    "Data.IntMap.More",
+    "Data.IntSet.More",
+    "Data.Map.More",
+    "Data.Sequence.More",
+    "Data.Set.More",
+    "Data.Bool.More",
+    "Data.Text.Lazy.More",
+    "Data.Text.More",
     "Data.ByteString.Short.View",
     "Data.ByteString.Internal.View",
     "Data.Functor.Const",
@@ -9327,6 +9392,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.Ix",
     "Data.Ix",
     "GHC.Arr",
+    "Data.Foldable1",
     "Data.Array.Base",
     "System.Posix.Types",
     "Control.Concurrent.Capabilities",
@@ -9404,6 +9470,54 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Internal/View.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/View.hs"),
+    ),
+    (
+        "Data/ByteString/Char8/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Char8/More.hs"),
+    ),
+    (
+        "Data/ByteString/Lazy/Char8/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Lazy/Char8/More.hs"),
+    ),
+    (
+        "Data/ByteString/Lazy/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Lazy/More.hs"),
+    ),
+    (
+        "Data/ByteString/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/More.hs"),
+    ),
+    (
+        "Data/IntMap/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntMap/More.hs"),
+    ),
+    (
+        "Data/IntSet/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntSet/More.hs"),
+    ),
+    (
+        "Data/Map/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Map/More.hs"),
+    ),
+    (
+        "Data/Sequence/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Sequence/More.hs"),
+    ),
+    (
+        "Data/Bool/More.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bool/More.hs"),
+    ),
+    (
+        "Data/Set/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Set/More.hs"),
+    ),
+    (
+        "Data/Text/Lazy/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Lazy/More.hs"),
+    ),
+    (
+        "Data/Text/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/More.hs"),
     ),
     (
         "Data/ByteString/Short/View.hs",
@@ -9720,6 +9834,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "GHC/Generics.hs",
         include_str!("../../../stdlib/bhc-base/hs/GHC/Generics.hs"),
+    ),
+    (
+        "Data/List/NonEmpty.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/List/NonEmpty.hs"),
+    ),
+    (
+        "Data/Foldable1.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Foldable1.hs"),
     ),
     (
         "GHC/Ix.hs",

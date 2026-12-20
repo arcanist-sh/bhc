@@ -1,0 +1,4 @@
+[Just (12,"x"),Just (-7,""),Just (3," "),Nothing,Nothing,Nothing,Just (9223372036854775807,""),Nothing,Just (-9223372036854775808,""),Just (7,"")]
+[Just (123456789012345678901234567890,"z"),Just (-5,""),Nothing,Just (0,"")]
+[Just (12,"x"),Just (-7,""),Nothing]
+[Just (99999999999999999999," 1"),Nothing]

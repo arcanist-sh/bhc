@@ -190,6 +190,14 @@ fn test_rejected_do_ends_in_let() {
 }
 
 #[test]
+fn test_rejected_pattern_binding_component_types() {
+    expect_rejected(
+        "pattern_binding_component_types.hs",
+        "expected `[Bool]`, found `Int`",
+    );
+}
+
+#[test]
 fn test_rejected_foldable_use_then_another() {
     expect_rejected(
         "foldable_use_then_another.hs",
@@ -5707,4 +5715,107 @@ fn test_tier3_join_and_void_as_values_native() {
         return;
     }
     run_native_test("tier3_io/join_and_void_as_values", Profile::Default);
+}
+
+/// The combinators of `Control.Arrow` at functions, at `Kleisli` and at a state machine with its own instances.
+#[test]
+fn test_tier3_control_arrow_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/control_arrow", Profile::Default);
+}
+
+/// `Control.Category` at functions and at two instances of the program, folded over any `Foldable`.
+#[test]
+fn test_tier3_control_category_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/control_category", Profile::Default);
+}
+
+/// Instances and functions over `MonadPlus m =>`.
+#[test]
+fn test_tier3_monad_plus_instance_context_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_plus_instance_context", Profile::Default);
+}
+
+/// Which pattern bindings force their right-hand side, with and without bangs.
+#[test]
+fn test_tier3_bang_and_lazy_pattern_bindings_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bang_and_lazy_pattern_bindings", Profile::Default);
+}
+
+/// Tuples of lists that refer to each other.
+#[test]
+fn test_tier3_recursive_pattern_bindings_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/recursive_pattern_bindings", Profile::Default);
+}
+
+/// List functions leave the rest of the list alone once they have their answer.
+#[test]
+fn test_tier3_list_functions_stop_early_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/list_functions_stop_early", Profile::Default);
+}
+
+/// `zip`, `find`, `span`, `splitAt`, `isPrefixOf` … on lists with an undefined or infinite rest.
+#[test]
+fn test_tier3_short_circuit_list_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/short_circuit_list_functions", Profile::Default);
+}
+
+/// `stimes` defined by instances and by default, with `Int` and `Integer` counts.
+#[test]
+fn test_tier3_stimes_count_types_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stimes_count_types", Profile::Default);
+}
+
+/// `genericReplicate`, `genericTake` … at a type variable, also in an instance method.
+#[test]
+fn test_tier3_generic_list_functions_at_variables_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/generic_list_functions_at_variables",
+        Profile::Default,
+    );
+}
+
+/// The unchecked methods of `GHC.Ix`.
+#[test]
+fn test_tier3_ghc_ix_unsafe_index_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ghc_ix_unsafe_index", Profile::Default);
 }

@@ -561,6 +561,11 @@ pub struct Lowering<'ctx, 'm> {
     /// E.44: Set of variable IDs that were thunked (lazy let-bindings).
     /// When these variables are looked up, they must be forced via bhc_force.
     thunked_vars: FxHashSet<VarId>,
+    /// The values of the recursive groups whose right-hand sides are being
+    /// lowered (`lower_rec_value_group`). In there each is a thunk that may
+    /// be under evaluation, so it is forced only where a `case` inspects it,
+    /// and a constructor field that mentions one waits.
+    rec_value_vars: FxHashSet<VarId>,
     /// Top-level CAFs in this module whose body is a bottom (`error`,
     /// `undefined`). Only these are worth passing to a callee as a thunk — see
     /// `arg_should_thunk`.
@@ -690,6 +695,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             expected_fn_arity: FxHashMap::default(),
             overloaded_strings: false,
             thunked_vars: FxHashSet::default(),
+            rec_value_vars: FxHashSet::default(),
             bottom_cafs: FxHashSet::default(),
             recursive_caf_ids: FxHashSet::default(),
             caf_public: FxHashMap::default(),
@@ -765,6 +771,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             expected_fn_arity: FxHashMap::default(),
             overloaded_strings: false,
             thunked_vars: FxHashSet::default(),
+            rec_value_vars: FxHashSet::default(),
             bottom_cafs: FxHashSet::default(),
             recursive_caf_ids: FxHashSet::default(),
             caf_public: FxHashMap::default(),
@@ -7954,6 +7961,46 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         Ok(self.build_force(tail.into())?.into_pointer_value())
     }
 
+    /// `second` forced, or `first` itself when that is `[]`: `zip` stops at the
+    /// end of its first list without looking at the other one.
+    fn force_unless_nil(
+        &self,
+        first: PointerValue<'ctx>,
+        second: PointerValue<'ctx>,
+    ) -> CodegenResult<PointerValue<'ctx>> {
+        let llvm = |e| CodegenError::Internal(format!("force_unless_nil: {e:?}"));
+        let start = self
+            .builder()
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::Internal("no current block".to_string()))?;
+        let current_fn = start
+            .get_parent()
+            .ok_or_else(|| CodegenError::Internal("no current function".to_string()))?;
+        let force_block = self.llvm_ctx.append_basic_block(current_fn, "force_second");
+        let done_block = self.llvm_ctx.append_basic_block(current_fn, "second_done");
+        let tag = self.extract_adt_tag(first)?;
+        let zero = self.type_mapper().i64_type().const_zero();
+        let is_nil = self
+            .builder()
+            .build_int_compare(inkwell::IntPredicate::EQ, tag, zero, "first_is_nil")
+            .map_err(llvm)?;
+        self.builder()
+            .build_conditional_branch(is_nil, done_block, force_block)
+            .map_err(llvm)?;
+        self.builder().position_at_end(force_block);
+        let forced = self.build_force(second.into())?;
+        self.builder()
+            .build_unconditional_branch(done_block)
+            .map_err(llvm)?;
+        self.builder().position_at_end(done_block);
+        let phi = self
+            .builder()
+            .build_phi(self.type_mapper().ptr_type(), "second_list")
+            .map_err(llvm)?;
+        phi.add_incoming(&[(&first, start), (&forced, force_block)]);
+        Ok(phi.as_basic_value().into_pointer_value())
+    }
+
     /// In a list transformer's loop, read the tails of the current cells and
     /// split on laziness (#54).
     ///
@@ -8096,6 +8143,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .into_pointer_value();
         let span = bhc_span::Span::default();
         let mut args = Vec::with_capacity(n);
+        let mut first_list = None;
         for i in 0..n {
             let slot = unsafe {
                 self.builder()
@@ -8111,8 +8159,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 .builder()
                 .build_load(ptr_type, slot, "resume_env_val")
                 .map_err(|e| CodegenError::Internal(format!("env load: {:?}", e)))?;
-            if i >= n_fn_args {
+            if i == n_fn_args {
                 val = self.build_force(val)?;
+                first_list = Some(val.into_pointer_value());
+            } else if let Some(first) = first_list {
+                val = self
+                    .force_unless_nil(first, val.into_pointer_value())?
+                    .into();
             }
             let var = Var {
                 name: Symbol::intern("$lazy_resume_arg"),
@@ -11837,8 +11890,13 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let n_val = self
             .lower_expr(n_expr)?
             .ok_or_else(|| CodegenError::Internal("take: n has no value".to_string()))?;
-        let list_val = self
-            .lower_expr(list_expr)?
+        // `take 0 undefined` is `[]`.
+        let lazy_list = if self.arg_should_thunk(list_expr) {
+            self.lower_lazy(list_expr)?
+        } else {
+            self.lower_expr(list_expr)?
+        };
+        let list_val = lazy_list
             .ok_or_else(|| CodegenError::Internal("take: list has no value".to_string()))?;
 
         let n = self.to_int_value(n_val)?;
@@ -11847,7 +11905,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             _ => return Err(CodegenError::TypeError("take expects a list".to_string())),
         };
 
-        let tm = self.type_mapper();
+        let ptr_type = self.type_mapper().ptr_type();
+        let i64_type = self.type_mapper().i64_type();
         let current_fn = self
             .builder()
             .get_insert_block()
@@ -11858,6 +11917,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let collect_header = self
             .llvm_context()
             .append_basic_block(current_fn, "take_collect_header");
+        let collect_next = self
+            .llvm_context()
+            .append_basic_block(current_fn, "take_collect_next");
         let collect_body = self
             .llvm_context()
             .append_basic_block(current_fn, "take_collect_body");
@@ -11886,15 +11948,15 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(collect_header);
         let acc_phi = self
             .builder()
-            .build_phi(tm.ptr_type(), "acc")
+            .build_phi(ptr_type, "acc")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
         let list_phi = self
             .builder()
-            .build_phi(tm.ptr_type(), "list")
+            .build_phi(ptr_type, "list")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
         let count_phi = self
             .builder()
-            .build_phi(tm.i64_type(), "count")
+            .build_phi(i64_type, "count")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
 
         // Check if count <= 0 (taken enough)
@@ -11904,55 +11966,110 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::SLE,
                 count,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "count_le_0",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
 
+        // Enough taken: leave the rest of the list alone. `take 2 (1 : 2 :
+        // undefined)` is `[1,2]`, and the rest may be what is being defined.
+        self.builder()
+            .build_conditional_branch(count_le_0, collect_exit, collect_next)
+            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
+
+        self.builder().position_at_end(collect_next);
         // Check if list is empty
-        let current_list = list_phi.as_basic_value().into_pointer_value();
+        let current_list = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
         let tag = self.extract_adt_tag(current_list)?;
         let is_empty = self
             .builder()
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "is_empty",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
 
-        // Exit if count <= 0 OR list is empty
-        let should_exit = self
-            .builder()
-            .build_or(count_le_0, is_empty, "should_exit")
-            .map_err(|e| CodegenError::Internal(format!("failed to build or: {:?}", e)))?;
         self.builder()
-            .build_conditional_branch(should_exit, collect_exit, collect_body)
+            .build_conditional_branch(is_empty, collect_exit, collect_body)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
         // Collect loop body: cons head onto accumulator (in reverse), advance
         self.builder().position_at_end(collect_body);
         let head_ptr = self.extract_adt_field(current_list, 2, 0)?;
-        let tail_ptr = self.extract_list_tail(current_list)?;
+        let tail_ptr = self.extract_adt_field(current_list, 2, 1)?;
         let new_acc = self.build_cons(head_ptr.into(), acc_phi.as_basic_value())?;
         let new_count = self
             .builder()
-            .build_int_sub(count, tm.i64_type().const_int(1, false), "new_count")
+            .build_int_sub(count, i64_type.const_int(1, false), "new_count")
             .map_err(|e| CodegenError::Internal(format!("failed to sub: {:?}", e)))?;
+        // More to take, and the rest not evaluated yet: leave it for later. It
+        // may be what this very `take` is defining (`c = n : take 2 d`).
+        let more = self
+            .builder()
+            .build_int_compare(
+                inkwell::IntPredicate::SGT,
+                new_count,
+                i64_type.const_zero(),
+                "take_more",
+            )
+            .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
+        let collect_more = self
+            .llvm_context()
+            .append_basic_block(current_fn, "take_collect_more");
+        self.builder()
+            .build_conditional_branch(more, collect_more, collect_header)
+            .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
+        self.builder().position_at_end(collect_more);
+        let rest_count = self.int_to_ptr(new_count)?;
+        let lazy =
+            self.split_lazy_tails("take", &[rest_count], &[current_list], None, collect_exit)?;
         self.builder()
             .build_unconditional_branch(collect_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
-        acc_phi.add_incoming(&[(&nil, entry_block), (&new_acc, collect_body)]);
-        list_phi.add_incoming(&[(&list_ptr, entry_block), (&tail_ptr, collect_body)]);
-        count_phi.add_incoming(&[(&n, entry_block), (&new_count, collect_body)]);
+        acc_phi.add_incoming(&[
+            (&nil, entry_block),
+            (&new_acc, collect_body),
+            (&new_acc, lazy.cont_block),
+        ]);
+        list_phi.add_incoming(&[
+            (&list_ptr, entry_block),
+            (&tail_ptr, collect_body),
+            (&lazy.tails[0], lazy.cont_block),
+        ]);
+        count_phi.add_incoming(&[
+            (&n, entry_block),
+            (&new_count, collect_body),
+            (&new_count, lazy.cont_block),
+        ]);
 
-        // collect_exit: build nil for reverse phase and branch to rev_header
+        // collect_exit: what was collected, reversed onto `[]` or onto the
+        // rest that is still to be taken.
         self.builder().position_at_end(collect_exit);
-        let nil2 = self.build_nil()?;
-        // Save the collected accumulator (will be used as rev_list input)
-        let collected_acc = acc_phi.as_basic_value().into_pointer_value();
+        let collected = self
+            .builder()
+            .build_phi(ptr_type, "take_collected")
+            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
+        collected.add_incoming(&[
+            (&acc_phi.as_basic_value(), collect_header),
+            (&acc_phi.as_basic_value(), collect_next),
+            (&new_acc, lazy.lazy_block),
+        ]);
+        let rest = self
+            .builder()
+            .build_phi(ptr_type, "take_rest")
+            .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
+        rest.add_incoming(&[
+            (&nil, collect_header),
+            (&nil, collect_next),
+            (&lazy.thunk, lazy.lazy_block),
+        ]);
+        let take_end = rest.as_basic_value();
+        let collected_acc = collected.as_basic_value().into_pointer_value();
         self.builder()
             .build_unconditional_branch(rev_header)
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
@@ -11961,11 +12078,11 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         self.builder().position_at_end(rev_header);
         let rev_acc_phi = self
             .builder()
-            .build_phi(tm.ptr_type(), "rev_acc")
+            .build_phi(ptr_type, "rev_acc")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
         let rev_list_phi = self
             .builder()
-            .build_phi(tm.ptr_type(), "rev_list")
+            .build_phi(ptr_type, "rev_list")
             .map_err(|e| CodegenError::Internal(format!("failed to build phi: {:?}", e)))?;
 
         let rev_current = rev_list_phi.as_basic_value().into_pointer_value();
@@ -11975,7 +12092,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 rev_tag,
-                tm.i64_type().const_zero(),
+                i64_type.const_zero(),
                 "rev_is_empty",
             )
             .map_err(|e| CodegenError::Internal(format!("failed to compare: {:?}", e)))?;
@@ -11993,7 +12110,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("failed to build branch: {:?}", e)))?;
 
         // Add phi incoming edges
-        rev_acc_phi.add_incoming(&[(&nil2, collect_exit), (&new_rev_acc, rev_body)]);
+        rev_acc_phi.add_incoming(&[(&take_end, collect_exit), (&new_rev_acc, rev_body)]);
         rev_list_phi.add_incoming(&[(&collected_acc, collect_exit), (&rev_tail, rev_body)]);
 
         // Return result
@@ -15064,11 +15181,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             _ => return Err(CodegenError::TypeError("zipWith expects lists".to_string())),
         };
 
-        let list2_val = self
-            .lower_expr(list2_expr)?
+        // `zip [] undefined` is `[]`.
+        let lazy_list2 = if self.arg_should_thunk(list2_expr) {
+            self.lower_lazy(list2_expr)?
+        } else {
+            self.lower_expr(list2_expr)?
+        };
+        let list2_val = lazy_list2
             .ok_or_else(|| CodegenError::Internal("zipWith: list2 has no value".to_string()))?;
-
         let list2_ptr = match list2_val {
+            BasicValueEnum::PointerValue(p) if self.arg_should_thunk(list2_expr) => {
+                self.force_unless_nil(list1_ptr, p)?
+            }
             BasicValueEnum::PointerValue(p) => p,
             _ => return Err(CodegenError::TypeError("zipWith expects lists".to_string())),
         };
@@ -15281,11 +15405,18 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             _ => return Err(CodegenError::TypeError("zip expects lists".to_string())),
         };
 
-        let list2_val = self
-            .lower_expr(list2_expr)?
+        // `zip [] undefined` is `[]`.
+        let lazy_list2 = if self.arg_should_thunk(list2_expr) {
+            self.lower_lazy(list2_expr)?
+        } else {
+            self.lower_expr(list2_expr)?
+        };
+        let list2_val = lazy_list2
             .ok_or_else(|| CodegenError::Internal("zip: list2 has no value".to_string()))?;
-
         let list2_ptr = match list2_val {
+            BasicValueEnum::PointerValue(p) if self.arg_should_thunk(list2_expr) => {
+                self.force_unless_nil(list1_ptr, p)?
+            }
             BasicValueEnum::PointerValue(p) => p,
             _ => return Err(CodegenError::TypeError("zip expects lists".to_string())),
         };
@@ -40649,7 +40780,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "any_list")
             .map_err(|e| CodegenError::Internal(format!("any: phi: {:?}", e)))?;
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, tag, i64_zero, "is_nil")
@@ -40660,8 +40796,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head, call predicate, check result
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
 
         // Call pred(head)
         let fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
@@ -40792,7 +40928,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "all_list")
             .map_err(|e| CodegenError::Internal(format!("all: phi: {:?}", e)))?;
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, tag, i64_zero, "is_nil")
@@ -40803,8 +40944,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head, call predicate, check result
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
 
         // Call pred(head)
         let fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
@@ -40931,7 +41072,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "and_list")
             .map_err(|e| CodegenError::Internal(format!("and: phi: {:?}", e)))?;
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, tag, i64_zero, "is_nil")
@@ -40942,8 +41088,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head Bool, check its tag
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
         // A Bool constructor, or a comparison's raw 0/1: `and [1 == 1]`
         // read the tag at address 1 and printed nothing.
         let head_tag = self.extract_bool_value(head.into())?;
@@ -41039,7 +41185,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "or_list")
             .map_err(|e| CodegenError::Internal(format!("or: phi: {:?}", e)))?;
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, tag, i64_zero, "is_nil")
@@ -41050,8 +41201,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head Bool, check its tag
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
         // A Bool constructor, or a comparison's raw 0/1: `and [1 == 1]`
         // read the tag at address 1 and printed nothing.
         let head_tag = self.extract_bool_value(head.into())?;
@@ -41665,7 +41816,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(i64_type, "ei_counter")
             .map_err(|e| CodegenError::Internal(format!("elemIndex: phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -41681,8 +41837,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: compare head with val
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
         let head_int = self.scalar_from_word(head, "head_int")?;
         let is_equal = self
             .builder()
@@ -41796,7 +41952,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(i64_type, "fi_counter")
             .map_err(|e| CodegenError::Internal(format!("findIndex: phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -41812,8 +41973,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: call predicate on head
         self.builder().position_at_end(loop_body);
-        let head = self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head = self.extract_adt_field(current, 2, 0)?;
+        let tail = self.extract_adt_field(current, 2, 1)?;
 
         let fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
@@ -41955,7 +42116,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("isPrefixOf: phi: {:?}", e)))?;
 
         // If prefix is exhausted, return True
-        let prefix_tag = self.extract_adt_tag(prefix_phi.as_basic_value().into_pointer_value())?;
+        let prefix = self
+            .build_force(prefix_phi.as_basic_value())?
+            .into_pointer_value();
+        let prefix_tag = self.extract_adt_tag(prefix)?;
         let prefix_empty = self
             .builder()
             .build_int_compare(
@@ -41971,7 +42135,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: check if list is exhausted, then compare heads
         self.builder().position_at_end(loop_body);
-        let list_tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        let list = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let list_tag = self.extract_adt_tag(list)?;
         let list_empty = self
             .builder()
             .build_int_compare(inkwell::IntPredicate::EQ, list_tag, i64_zero, "list_nil")
@@ -41984,12 +42151,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Compare heads
         self.builder().position_at_end(compare_block);
-        let p_head =
-            self.extract_adt_field(prefix_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let p_tail = self.extract_list_tail(prefix_phi.as_basic_value().into_pointer_value())?;
-        let l_head =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let l_tail = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let p_head = self.extract_adt_field(prefix, 2, 0)?;
+        let p_tail = self.extract_adt_field(prefix, 2, 1)?;
+        let l_head = self.extract_adt_field(list, 2, 0)?;
+        let l_tail = self.extract_adt_field(list, 2, 1)?;
 
         let p_int = self.scalar_from_word(p_head, "p_int")?;
         let l_int = self.scalar_from_word(l_head, "l_int")?;
@@ -42829,7 +42994,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "elem_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -42846,9 +43016,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head, compare via ptr_to_int
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         // Comparing the ADDRESSES is only right for a scalar element. `elem
         // "output" names` on a list of strings was always False; walk the
@@ -43102,7 +43271,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "notelem_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -43119,9 +43293,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head, compare via ptr_to_int
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         let head_int = self.scalar_from_word(head_ptr, "head_int")?;
         let is_equal = self
@@ -43366,7 +43539,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "tw_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -43381,9 +43559,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
 
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         let pred_fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
@@ -43548,7 +43725,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "dw_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -43563,9 +43745,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
 
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         let pred_fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
@@ -43612,8 +43793,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "dw_result")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
         result_phi.add_incoming(&[
-            (&list_phi.as_basic_value(), loop_header), // empty list case
-            (&list_phi.as_basic_value(), pred_check_block), // pred became false case
+            (&current, loop_header),      // empty list case
+            (&current, pred_check_block), // pred became false case
         ]);
 
         Ok(Some(result_phi.as_basic_value()))
@@ -43684,7 +43865,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
         // Check if list is empty
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -43701,9 +43887,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: test predicate on head
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         // Call predicate
         let pred_fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
@@ -43761,10 +43946,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "span_rest")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        rest_phi.add_incoming(&[
-            (&list_phi.as_basic_value(), loop_header),
-            (&list_phi.as_basic_value(), pred_check_block),
-        ]);
+        rest_phi.add_incoming(&[(&current, loop_header), (&current, pred_check_block)]);
 
         let prefix_at_exit = self
             .builder()
@@ -43902,7 +44084,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "break_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -43919,9 +44106,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: test predicate
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         let pred_fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
         let fn_type = ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false);
@@ -43977,10 +44163,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .builder()
             .build_phi(ptr_type, "break_rest")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
-        rest_phi.add_incoming(&[
-            (&list_phi.as_basic_value(), loop_header),
-            (&list_phi.as_basic_value(), pred_check_block),
-        ]);
+        rest_phi.add_incoming(&[(&current, loop_header), (&current, pred_check_block)]);
 
         let prefix_at_exit = self
             .builder()
@@ -44121,7 +44304,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             )
             .map_err(|e| CodegenError::Internal(format!("cmp: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Split far enough: the rest of the list is not looked at.
+        let loop_next = self.llvm_ctx.append_basic_block(current_fn, "splitat_next");
+        self.builder()
+            .build_conditional_branch(counter_done, loop_exit, loop_next)
+            .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
+
+        self.builder().position_at_end(loop_next);
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -44131,21 +44324,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                 "is_empty",
             )
             .map_err(|e| CodegenError::Internal(format!("cmp: {:?}", e)))?;
-
-        let should_stop = self
-            .builder()
-            .build_or(counter_done, is_empty, "should_stop")
-            .map_err(|e| CodegenError::Internal(format!("or: {:?}", e)))?;
-
         self.builder()
-            .build_conditional_branch(should_stop, loop_exit, loop_body)
+            .build_conditional_branch(is_empty, loop_exit, loop_body)
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
 
         // Loop body: take one element
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
         let new_cons = self.build_cons(head_ptr.into(), prefix_phi.as_basic_value())?;
         let next_counter = self
             .builder()
@@ -44289,7 +44475,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
         // Check if list is empty (tag == 0 means nil)
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -44306,9 +44497,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head, apply predicate
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         // Call predicate: pred(pred_ptr, head)
         let pred_fn_ptr = self.extract_closure_fn_ptr(pred_ptr)?;
@@ -44437,7 +44627,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "lookup_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -44454,9 +44649,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Loop body: extract head (a pair), then extract key and value from it
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         // head_ptr is a pair (tag=0, arity=2): extract field 0 (key) and field 1 (value)
         let pair_key = self.extract_adt_field(head_ptr, 2, 0)?;
@@ -45582,7 +45776,12 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "del_list")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
 
-        let tag = self.extract_adt_tag(list_phi.as_basic_value().into_pointer_value())?;
+        // Forced here, not when the previous cell is read: the rest of a list
+        // whose answer is already known is never looked at.
+        let current = self
+            .build_force(list_phi.as_basic_value())?
+            .into_pointer_value();
+        let tag = self.extract_adt_tag(current)?;
         let is_empty = self
             .builder()
             .build_int_compare(
@@ -45599,9 +45798,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Body: compare element
         self.builder().position_at_end(loop_body);
-        let head_ptr =
-            self.extract_adt_field(list_phi.as_basic_value().into_pointer_value(), 2, 0)?;
-        let tail_ptr = self.extract_list_tail(list_phi.as_basic_value().into_pointer_value())?;
+        let head_ptr = self.extract_adt_field(current, 2, 0)?;
+        let tail_ptr = self.extract_adt_field(current, 2, 1)?;
 
         let head_int = self.scalar_from_word(head_ptr, "head_int")?;
         let is_match = self
@@ -45615,6 +45813,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
 
         // Found: result = reverse(prefix) ++ tail (skip matched element)
         self.builder().position_at_end(del_found);
+        let found_tail = self.build_force(tail_ptr.into())?;
         self.builder()
             .build_unconditional_branch(del_merge)
             .map_err(|e| CodegenError::Internal(format!("branch: {:?}", e)))?;
@@ -45637,8 +45836,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .build_phi(ptr_type, "del_suffix")
             .map_err(|e| CodegenError::Internal(format!("phi: {:?}", e)))?;
         suffix_phi.add_incoming(&[
-            (&nil, loop_header),    // empty list: no suffix
-            (&tail_ptr, del_found), // found: skip matched, suffix = tail
+            (&nil, loop_header),      // empty list: no suffix
+            (&found_tail, del_found), // found: skip matched, suffix = tail
         ]);
 
         let prefix_at_merge = self
@@ -56947,6 +57146,40 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
     }
 
+    /// Whether a value of type `ty` is always a heap object, so that a thunk
+    /// can stand in for it and forcing it is safe. Unlike the negation of
+    /// [`Self::knot_type_is_opaque`], this leaves out everything that may be
+    /// an immediate: `Bool`, and user types, which may be newtypes of `Int`.
+    fn type_is_heap_data(ty: &Ty) -> bool {
+        match ty {
+            Ty::List(_) => true,
+            Ty::Tuple(elems) => elems.len() >= 2,
+            Ty::App(..) => {
+                let mut head = ty;
+                while let Ty::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, Ty::Con(c) if matches!(
+                    c.name.as_str(),
+                    "[]" | "List" | "Maybe" | "Either" | "Map" | "Set" | "IntMap" | "Seq"
+                ))
+            }
+            _ => false,
+        }
+    }
+
+    /// `case x of C … v … -> v`: one component of a structure, as a pattern
+    /// binding's variable is defined. The component may itself be a thunk.
+    fn is_component_selector(expr: &Expr) -> bool {
+        let Expr::Case(_, alts, _, _) = Self::peel_expr(expr) else {
+            return false;
+        };
+        alts.iter().any(|alt| {
+            matches!(Self::peel_expr(&alt.rhs), Expr::Var(v, _)
+                if alt.binders.iter().any(|b| b.id == v.id))
+        })
+    }
+
     /// Whether evaluating `expr` may call the variable `id`: `id` heads an
     /// application outside any lambda. A reference to `id` as a plain value
     /// (`(,) $instance_query_Inline 0`, the dictionary an instance method
@@ -59406,9 +59639,26 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // Lower the inner expression (this produces the actual computation)
+        // By the time a field that waited for its recursive group runs, the
+        // group's values are built: there they are ordinary lazy variables,
+        // forced when used.
+        let group = if force_result {
+            std::mem::take(&mut self.rec_value_vars)
+        } else {
+            FxHashSet::default()
+        };
+        let forced_here: Vec<VarId> = group
+            .iter()
+            .copied()
+            .filter(|id| self.thunked_vars.insert(*id))
+            .collect();
         self.lazy_depth += 1;
         let lowered = self.lower_expr(inner);
         self.lazy_depth -= 1;
+        for id in &forced_here {
+            self.thunked_vars.remove(id);
+        }
+        self.rec_value_vars.extend(group);
         let mut result = lowered?;
         // A heap result may itself be a thunk (a lazily passed argument the
         // callee returned as is); evaluate through it when asked to.
@@ -67977,9 +68227,14 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             .current_top_fn
             .is_some_and(|f| self.recursive_caf_ids.contains(&f));
         for (i, arg_expr) in args.iter().enumerate() {
-            let knot = in_recursive_caf
-                && !Self::is_trivial_expr(arg_expr)
-                && Self::expr_mentions_any(arg_expr, &self.recursive_caf_ids);
+            let knot = !Self::is_trivial_expr(arg_expr)
+                && ((in_recursive_caf
+                    && Self::expr_mentions_any(arg_expr, &self.recursive_caf_ids))
+                    // The same in a local group: `(c, d) = (n : take 2 d, c)`.
+                    || (!self.rec_value_vars.is_empty()
+                        && self.saturated_con_app(arg_expr).is_none()
+                        && Self::type_is_heap_data(&Self::call_result_ty(arg_expr))
+                        && Self::expr_mentions_any(arg_expr, &self.rec_value_vars)));
             if knot || self.arg_should_thunk(arg_expr) {
                 self.lazy_force_result = knot;
                 if let Some(thunk) = self.lower_lazy(arg_expr)? {
@@ -68044,6 +68299,8 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                         .then(|| std::mem::replace(&mut self.transformer_stack.layers, own_stack));
 
                     // Create a thunk for lazy evaluation
+                    self.lazy_force_result =
+                        Self::type_is_heap_data(&var.ty) && Self::is_component_selector(rhs);
                     let thunk_result = self.lower_lazy(rhs.as_ref());
                     if let Some(old) = saved {
                         self.transformer_stack.layers = old;
@@ -68583,8 +68840,10 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
 
         // Each thunk's body, reading its environment out of the parameter.
+        let outer_rec_values = self.rec_value_vars.clone();
+        self.rec_value_vars.extend(group.iter().copied());
         let current_block = self.builder().get_insert_block();
-        for ((_, rhs), (_, eval_fn, captured, env_size)) in bindings.iter().zip(&thunks) {
+        for ((var, rhs), (_, eval_fn, captured, env_size)) in bindings.iter().zip(&thunks) {
             let entry = self.llvm_context().append_basic_block(*eval_fn, "entry");
             self.builder().position_at_end(entry);
             let old_env = std::mem::take(&mut self.env);
@@ -68615,7 +68874,20 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
                     .map_err(|e| CodegenError::Internal(format!("rec group load: {e:?}")))?;
                 self.env.insert(*var_id, elem_val);
             }
-            let result = self.lower_expr(rhs.as_ref())?;
+            let mut result = self.lower_expr(rhs.as_ref())?;
+            // `d = case $pb of (_, d) -> d` reads a field that may be another
+            // thunk of the group: evaluate through it.
+            if Self::type_is_heap_data(&var.ty) {
+                if let Some(BasicValueEnum::PointerValue(p)) = result {
+                    let open = self
+                        .builder()
+                        .get_insert_block()
+                        .is_some_and(|bb| bb.get_terminator().is_none());
+                    if open {
+                        result = Some(self.build_force(p.into())?);
+                    }
+                }
+            }
             let has_terminator = self
                 .builder()
                 .get_insert_block()
@@ -68632,6 +68904,7 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
             }
             self.env = old_env;
         }
+        self.rec_value_vars = outer_rec_values;
         if let Some(block) = current_block {
             self.builder().position_at_end(block);
         }
@@ -69004,10 +69277,17 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         // Scrutinee is NOT in tail position
         let was_tail = self.in_tail_position;
         self.in_tail_position = false;
-        let scrut_val = self
+        let mut scrut_val = self
             .lower_expr(scrut)?
             .ok_or_else(|| CodegenError::Internal("scrutinee has no value".to_string()))?;
         self.in_tail_position = was_tail;
+        if matches!(Self::peel_expr(scrut), Expr::Var(v, _) if self.rec_value_vars.contains(&v.id))
+            && alts
+                .iter()
+                .any(|alt| matches!(&alt.con, AltCon::DataCon(_)))
+        {
+            scrut_val = self.build_force(scrut_val)?;
+        }
 
         // Check if all alternatives are Default (no actual pattern matching needed)
         // This happens for simple variable patterns like `f n = 42`

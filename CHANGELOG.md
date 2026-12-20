@@ -24,14 +24,40 @@ All notable changes to BHC are recorded here. The format follows
   `Data.ByteString.Internal`; `getNumCapabilities` and relatives from
   `Control.Concurrent`; `<&>`, `$>`, `<$!>` and `<**>`; `mapAndUnzipM`,
   `foldrM` and `foldlM` (closure IO model).
+- `Control.Category` and `Control.Arrow` with their classes, so programs can
+  define their own categories and arrows; `Kleisli`, `ArrowChoice`,
+  `ArrowPlus`, `ArrowApply` and `ArrowLoop` (closure IO model). A knot tied
+  through `loop` at functions still fails with `<<loop>>`.
+
+- `GHC.Ix`, with `unsafeIndex` and `unsafeRangeSize`, also from `GHC.Arr`.
 
 ### Changed
 
-- Interface files (`.bhi`) record operator fixities; their version is 6, so
-  modules compiled by an earlier bhc are compiled again.
+- Interface files (`.bhi`) record operator fixities and the equations of
+  type families; their version is 7, so modules compiled by an earlier bhc are compiled again.
 
 ### Fixed
 
+- Bang patterns force their argument in function clauses, lambdas, `case`,
+  `do` and `let`, and lazy patterns do not; `let (a, b) = …` evaluates its
+  right-hand side only when a variable of it is used. A bang inside a pattern
+  binding (`let (a, !b) = …`) is still ignored.
+- Pattern bindings can be recursive: `let (xs, ys) = (1 : ys, 2 : xs)`.
+- The variables of a pattern binding without a signature have the types of its
+  right-hand side: `(c, d) = (True : d, 3 :: Int)` compiled and crashed.
+- `take`, `splitAt`, `takeWhile`, `span`, `break`, `dropWhile`, `zip`,
+  `zipWith`, `isPrefixOf`, `elem`, `find`, `lookup`, `any`, `all`, `and`, `or`
+  and others no longer evaluate the rest of a list once they have their
+  answer: `take 2 (1 : 2 : undefined)` is `[1,2]`.
+- Instances over `MonadPlus m =>` pass its dictionary.
+- `stimes` in an instance knows its count's type: it took an `Integer` for a
+  machine word, and `genericReplicate` in it did not compile. base's default
+  `stimes` takes a count of any integral type.
+- `type instance` of a type family that another module declares is used.
+- Standalone type families (`type family F a where …`, `type instance F Int =
+  Bool`) reduce in modules that import them from separately compiled ones.
+- A method of an imported class with the same name as a builtin (`first` of
+  `Control.Arrow`) could not call itself inside an instance.
 - A name imported from a module of the program keeps its own type when a
   builtin has the same name (parsec's `optional`, which returns `()`), and a
   name exported without a qualifier is never taken for one from an

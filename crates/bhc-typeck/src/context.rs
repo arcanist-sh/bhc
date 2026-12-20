@@ -10716,8 +10716,12 @@ impl TyCtxt {
             }
             let scheme = if let Some(ref iface_scheme) = def_info.type_scheme {
                 if !iface_scheme.constraints.is_empty() {
+                    // A name a builtin shares is module-qualified here
+                    // (`Control.Arrow.first`); an instance defines the bare
+                    // one. Not found, its body was left without types, and a
+                    // recursive `first f'` inside got no dictionary.
                     self.imported_constrained_schemes
-                        .entry(def_info.name)
+                        .entry(without_module(def_info.name))
                         .or_default()
                         .push(iface_scheme.clone());
                 }
@@ -13122,6 +13126,19 @@ impl TyCtxt {
     fn io_of(&self, t: Ty) -> Ty {
         Ty::App(Box::new(Ty::Con(self.builtins.io_con.clone())), Box::new(t))
     }
+}
+
+/// `first` for `Control.Arrow.first`, `.` for `Control.Category..`: a name
+/// without its module qualifier.
+fn without_module(name: Symbol) -> Symbol {
+    let mut rest = name.as_str();
+    while let Some((module, tail)) = rest.split_once('.') {
+        if tail.is_empty() || !module.starts_with(|c: char| c.is_uppercase()) {
+            break;
+        }
+        rest = tail;
+    }
+    Symbol::intern(rest)
 }
 
 /// `showsPrec :: Int -> T -> ShowS` or `showList :: [T] -> ShowS` of a

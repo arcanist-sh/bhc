@@ -372,6 +372,9 @@ pub struct LowerContext {
     /// Associated type equations of imported instances, `(family, args,
     /// rhs)`: `type PrimState (ST s) = s` from primitive's interface.
     pub interface_assoc_type_eqs: Vec<(Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
+    /// Standalone type family equations already taken from an interface
+    /// (module, family and arguments): one interface can be read twice.
+    pub interface_family_equations: FxHashSet<String>,
     /// Classes loaded from `.bhi` interfaces: (class name, method names,
     /// superclass names). Needed alongside `interface_instances` so hir-to-core
     /// knows which method names belong to an imported class. The superclass
@@ -519,6 +522,7 @@ impl LowerContext {
             interface_constructor_existentials: Vec::new(),
             interface_instances: Vec::new(),
             interface_assoc_type_eqs: Vec::new(),
+            interface_family_equations: FxHashSet::default(),
             interface_default_constraints: FxHashMap::default(),
             interface_default_core_names: FxHashMap::default(),
             capi_stubs: Vec::new(),
@@ -1544,7 +1548,7 @@ impl LowerContext {
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
         for name in [
-            "show", "pure", "trace", "compare", "fmap", "<*>", ">>=", "-",
+            "show", "pure", "trace", "compare", "fmap", "<*>", ">>=", "-", "seq",
         ] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);

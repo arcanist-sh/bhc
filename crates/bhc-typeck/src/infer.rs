@@ -346,8 +346,32 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     // Unify with the pre-registered type
                     ctx.unify(&rhs_ty, expected_ty, binding.span);
 
-                    // Check pattern
+                    // Check pattern. It gives each variable its type anew, so
+                    // tie that to the one the group's recursive uses have
+                    // seen: `(c, d) = (True : d, 3 :: Int)` was accepted, and
+                    // `d` in `(n : take 2 d, c)` kept an unsolved type.
+                    let seen: Vec<(DefId, Ty)> = if binding.sig.is_some() {
+                        Vec::new()
+                    } else {
+                        binding_types[i]
+                            .0
+                            .iter()
+                            .filter_map(|(_, id)| {
+                                let scheme = ctx.env.lookup_def_id(*id)?;
+                                scheme.vars.is_empty().then(|| (*id, scheme.ty.clone()))
+                            })
+                            .collect()
+                    };
                     ctx.check_pattern(&binding.pat, &rhs_ty);
+                    for (id, seen_ty) in seen {
+                        if let Some(ty) = ctx.env.lookup_def_id(id).map(|s| s.ty.clone()) {
+                            // Resolved fully: unifying a variable that is
+                            // bound through another overwrites its type.
+                            let seen_ty = ctx.subst.apply_resolved(&seen_ty);
+                            let ty = ctx.subst.apply_resolved(&ty);
+                            ctx.unify(&seen_ty, &ty, binding.span);
+                        }
+                    }
                 }
 
                 // Step 3: Generalize binding types (update the environment)

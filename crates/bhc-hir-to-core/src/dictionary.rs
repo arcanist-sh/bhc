@@ -514,7 +514,9 @@ impl ClassRegistry {
         }
         // And `Alternative` (spec/BHC-BRIEF-0011 step 3): `instance
         // Alternative f => Semigroup (Alt f a)` chooses with the inner `<|>`.
-        if bhc_types::io_closure_mode() && name == "Alternative" {
+        // `MonadPlus` likewise: `instance MonadPlus m => ArrowZero (Kleisli
+        // m)` fails with the inner `mzero`.
+        if bhc_types::io_closure_mode() && matches!(name, "Alternative" | "MonadPlus") {
             return true;
         }
         // `Typeable`: its dictionary is the type's runtime representation

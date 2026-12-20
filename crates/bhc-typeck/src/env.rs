@@ -646,7 +646,10 @@ impl TypeEnv {
     /// be substituted like a synonym, even when a same-named synonym exists.
     #[must_use]
     pub fn is_assoc_type_name(&self, name: Symbol) -> bool {
-        if self.lookup_assoc_type(name).is_some() || self.type_families.contains_key(&name) {
+        if self.lookup_assoc_type(name).is_some()
+            || self.type_families.contains_key(&name)
+            || self.type_family_instances.contains_key(&name)
+        {
             return true;
         }
         self.instances.values().any(|instances| {
@@ -697,6 +700,11 @@ impl TypeEnv {
                     }
                 }
             }
+        } else if let Some(instances) = self.type_family_instances.get(&family_name) {
+            // `type instance` of a family another module declares.
+            return instances
+                .iter()
+                .find_map(|eq| self.try_match_family_equation(eq, args));
         }
         None
     }

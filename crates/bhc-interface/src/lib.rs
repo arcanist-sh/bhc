@@ -39,7 +39,7 @@ use std::io::{Read, Write};
 use thiserror::Error;
 
 /// Current interface file format version.
-pub const INTERFACE_VERSION: u32 = 6;
+pub const INTERFACE_VERSION: u32 = 7;
 
 /// Magic bytes for interface files.
 pub const INTERFACE_MAGIC: &[u8; 4] = b"BHCI";
@@ -367,6 +367,11 @@ pub struct ModuleInterface {
     /// or `'n'` for `infixl`, `infixr` and `infix`.
     #[serde(default)]
     pub fixities: Vec<(String, u8, char)>,
+    /// The equations of standalone type families, in declaration order: a
+    /// closed family's own (`type family F a where …`) and the module's
+    /// `type instance` declarations.
+    #[serde(default)]
+    pub type_family_equations: Vec<AssocTypeEquation>,
 }
 
 /// A pattern in the restricted shape a pattern synonym's right-hand side
@@ -440,6 +445,7 @@ impl ModuleInterface {
             class_defaults: Vec::new(),
             pattern_synonyms: Vec::new(),
             fixities: Vec::new(),
+            type_family_equations: Vec::new(),
         }
     }
 

@@ -9072,6 +9072,72 @@ fn fixed_int_width(ty: &Ty) -> Option<i64> {
     }
 }
 
+/// `method` of the dictionary of the numeric `class` in scope for the type
+/// variable `ty`: one registered for it, a subclass's (`Num` out of
+/// `Integral`), or the one a method of the instance being lowered takes for
+/// its own constraint (`stimes :: Integral b => …`), which is registered
+/// without its type.
+fn numeric_method_at_var(
+    ctx: &mut LowerContext,
+    class: &str,
+    method: &str,
+    ty: &Ty,
+    span: Span,
+) -> Option<core::Expr> {
+    let (class, method) = (Symbol::intern(class), Symbol::intern(method));
+    let dict = match ctx.lookup_dict_for_var_exact(class, ty) {
+        Some(d) => core::Expr::Var(d, span),
+        None => ctx
+            .lookup_superclass_dict_for_var_exact(class, ty, span)
+            .or_else(|| {
+                ctx.lookup_untyped_dict(class)
+                    .map(|d| core::Expr::Var(d, span))
+            })?,
+    };
+    let dv = ctx.fresh_var("$num_dict", Ty::Error, span);
+    let select = ctx.select_method_from_dict(&dv, class, method, span)?;
+    Some(core::Expr::Let(
+        Box::new(Bind::NonRec(dv, Box::new(dict))),
+        Box::new(select),
+        span,
+    ))
+}
+
+/// The builtin function `n` at type `from -> to`, without a source span:
+/// numeric specialization would give a builtin at an occurrence's span the
+/// occurrence's type (`min` at `[a]`).
+fn builtin_fn_at(n: &str, from: &Ty, to: &Ty) -> core::Expr {
+    let ty = Ty::fun(from.clone(), to.clone());
+    core::Expr::Var(
+        Var {
+            name: Symbol::intern(n),
+            id: VarId::new(0),
+            ty: ty.clone(),
+            checked_ty: ty,
+        },
+        Span::default(),
+    )
+}
+
+/// An `Integer` count clamped into `Int` (no list is longer), not wrapped:
+/// `genericTake (2 ^ 64)` took nothing. Any negative count is as good as -1.
+fn integer_count_to_int(integer: core::Expr, span: Span) -> core::Expr {
+    let con = |n: &str| Ty::Con(TyCon::new(Symbol::intern(n), Kind::Star));
+    let (int_ty, integer_ty) = (con("Int"), con("Integer"));
+    let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
+    let clamp = |f: &str, bound: i64, e: core::Expr| {
+        let lit = core::Expr::Lit(
+            Literal::Integer(i128::from(bound)),
+            integer_ty.clone(),
+            span,
+        );
+        let binary = Ty::fun(integer_ty.clone(), integer_ty.clone());
+        app(app(builtin_fn_at(f, &integer_ty, &binary), lit), e)
+    };
+    let clamped = clamp("min", i64::MAX, clamp("max", -1, integer));
+    app(builtin_fn_at("fromIntegral", &integer_ty, &int_ty), clamped)
+}
+
 /// `Data.List`'s `generic*` functions over the `Int` ones, the count (or the
 /// length) converted from or to the integral type the occurrence is at.
 /// They were bound and typed but had no implementation (split's
@@ -9113,18 +9179,7 @@ fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
             } else {
                 ("Integral", "toInteger")
             };
-            let (class, method) = (Symbol::intern(class), Symbol::intern(method));
-            let dict = match ctx.lookup_dict_for_var_exact(class, t) {
-                Some(d) => core::Expr::Var(d, span),
-                None => ctx.lookup_superclass_dict_for_var_exact(class, t, span)?,
-            };
-            let dv = ctx.fresh_var("$gen_dict", Ty::Error, span);
-            let select = ctx.select_method_from_dict(&dv, class, method, span)?;
-            Some(core::Expr::Let(
-                Box::new(Bind::NonRec(dv, Box::new(dict))),
-                Box::new(select),
-                span,
-            ))
+            Some(numeric_method_at_var(ctx, class, method, t, span)?)
         }
         _ => None,
     };
@@ -9141,40 +9196,11 @@ fn lower_generic_list_fn(ctx: &mut LowerContext, name: Symbol, span: Span) -> Op
         Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star)),
     );
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
-    let typed = |n: &str, from: &Ty, to: &Ty| {
-        let ty = Ty::fun(from.clone(), to.clone());
-        core::Expr::Var(
-            Var {
-                name: Symbol::intern(n),
-                id: VarId::new(0),
-                ty: ty.clone(),
-                checked_ty: ty,
-            },
-            // No source span: numeric specialization would give a builtin at
-            // the occurrence's span the occurrence's type (`min` at `[a]`).
-            Span::default(),
-        )
-    };
-    // An `Integer` count is clamped into `Int` (no list is longer), not
-    // wrapped: `genericTake (2 ^ 64)` took nothing. Any negative count is as
-    // good as -1.
-    let to_int = |e: core::Expr| {
-        let integer = match &conversion {
-            Some(to_integer) => app(to_integer.clone(), e),
-            None if is_con(&["Integer"]) => e,
-            None => return e,
-        };
-        let clamp = |f: &str, bound: i64, e: core::Expr| {
-            let lit = core::Expr::Lit(
-                Literal::Integer(i128::from(bound)),
-                integer_ty.clone(),
-                span,
-            );
-            let binary = Ty::fun(integer_ty.clone(), integer_ty.clone());
-            app(app(typed(f, &integer_ty, &binary), lit), e)
-        };
-        let clamped = clamp("min", i64::MAX, clamp("max", -1, integer));
-        app(typed("fromIntegral", &integer_ty, &int_ty), clamped)
+    let typed = builtin_fn_at;
+    let to_int = |e: core::Expr| match &conversion {
+        Some(to_integer) => integer_count_to_int(app(to_integer.clone(), e), span),
+        None if is_con(&["Integer"]) => integer_count_to_int(e, span),
+        None => e,
     };
     // The function underneath carries the occurrence's type with the count at
     // `Int`, and the binders theirs: `show` and friends read them, and an
@@ -10024,7 +10050,7 @@ fn lower_functor_method_value(
     if !in_scope
         && plus_monad_of(&functor).is_none()
         && !pair
-        && !applied_head_name(&head).is_some_and(|h| h.as_str() == "Either")
+        && applied_head_name(&head).is_none_or(|h| h.as_str() != "Either")
     {
         return None;
     }
@@ -10202,25 +10228,17 @@ fn semigroup_op(ctx: &mut LowerContext, ty: &Ty, span: Span) -> Option<core::Exp
 
 /// base's default `stimes n x`, as `foldr1 (<>) (replicate n x)` over the
 /// `<>` of `ty`'s `Semigroup` instance or of the dictionary in scope for it:
-/// the same value, and like base an error for `n <= 0`. Only for a count
-/// that is a machine word (`Int`, or a type left open, which bhc passes as
-/// one); an `Integer` count is left to the stub.
+/// the same value, and like base an error for `n <= 0`. The count goes
+/// through `toInteger` where it is not an `Int`.
 fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Option<core::Expr> {
     let count_ty = fun_arg(occ)?;
-    if !matches!(&count_ty, Ty::Var(_) | Ty::Error)
-        && !matches!(&count_ty, Ty::Con(c) if c.name.as_str() == "Int")
-    {
-        return None;
-    }
     let op = semigroup_op(ctx, ty, span)?;
     let app = |f: core::Expr, a: core::Expr| core::Expr::App(Box::new(f), Box::new(a), span);
-    let n = ctx.fresh_var("$stimes_n", Ty::Error, span);
+    let n = ctx.fresh_var("$stimes_n", count_ty.clone(), span);
     let x = ctx.fresh_var("$stimes_x", ty.clone(), span);
+    let count = stimes_int_count(ctx, &count_ty, core::Expr::Var(n.clone(), span), span)?;
     let copies = app(
-        app(
-            nullary_var("replicate", span),
-            core::Expr::Var(n.clone(), span),
-        ),
+        app(nullary_var("replicate", span), count),
         core::Expr::Var(x.clone(), span),
     );
     let body = app(app(nullary_var("foldr1", span), op), copies);
@@ -10229,6 +10247,56 @@ fn default_stimes(ctx: &mut LowerContext, occ: &Ty, ty: &Ty, span: Span) -> Opti
         Box::new(core::Expr::Lam(x, Box::new(body), span)),
         span,
     ))
+}
+
+/// The count of a `stimes` as an `Int`. A type left open with no dictionary
+/// in scope is a machine word already.
+fn stimes_int_count(
+    ctx: &mut LowerContext,
+    count_ty: &Ty,
+    count: core::Expr,
+    span: Span,
+) -> Option<core::Expr> {
+    let integer = match count_ty {
+        Ty::Var(_) => match numeric_method_at_var(ctx, "Integral", "toInteger", count_ty, span) {
+            Some(to_integer) => core::Expr::App(Box::new(to_integer), Box::new(count), span),
+            None => return Some(count),
+        },
+        Ty::Con(c) if c.name.as_str() == "Integer" => count,
+        _ if fixed_int_width(count_ty).is_some() || matches!(count_ty, Ty::Error) => {
+            return Some(count)
+        }
+        _ => return None,
+    };
+    Some(integer_count_to_int(integer, span))
+}
+
+/// The dictionary a `stimes` instance method takes for its count
+/// (`Integral b`), at the count type of the use `occ`. A count whose type
+/// was left open is an `Int`.
+fn stimes_count_dict(ctx: &mut LowerContext, occ: &Ty, span: Span) -> Option<core::Expr> {
+    let integral = Symbol::intern("Integral");
+    let count_ty = fun_arg(occ)?;
+    if matches!(count_ty, Ty::Var(_)) {
+        let known = match ctx.lookup_dict_for_var_exact(integral, &count_ty) {
+            Some(d) => Some(core::Expr::Var(d, span)),
+            None => ctx
+                .lookup_superclass_dict_for_var_exact(integral, &count_ty, span)
+                .or_else(|| {
+                    ctx.lookup_untyped_dict(integral)
+                        .map(|d| core::Expr::Var(d, span))
+                }),
+        };
+        if known.is_some() {
+            return known;
+        }
+    }
+    let at = if matches!(count_ty, Ty::Var(_) | Ty::Error) {
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star))
+    } else {
+        count_ty
+    };
+    ctx.resolve_dictionary(&bhc_types::Constraint::new(integral, at, span), span)
 }
 
 /// `sconcat` or `stimes` at a concrete type: the type's `Semigroup`
@@ -10269,6 +10337,10 @@ fn lower_sconcat_stimes(ctx: &mut LowerContext, name: Symbol, span: Span) -> Opt
         // The instance's own, given its context's dictionaries (`instance
         // Semigroup a => Semigroup (Tagged s a)`'s method takes `Semigroup a`).
         if let Some(own) = ctx.instance_own_method(semigroup, Symbol::intern(bare), &ty, span) {
+            if bare == "stimes" && bhc_types::numeric_class_dict_passed("Integral") {
+                let dict = stimes_count_dict(ctx, &occ, span)?;
+                return Some(core::Expr::App(Box::new(own), Box::new(dict), span));
+            }
             return Some(own);
         }
         if bare != "sconcat" {
@@ -16320,6 +16392,9 @@ fn desugar_pattern_bindings(
             out.push(b.clone());
             continue;
         }
+        if b.pat.bound_vars().is_empty() {
+            continue;
+        }
         let pb = ctx.fresh_var("$pb", Ty::Error, b.span);
         // Synthetic DefId range distinct from HIR ids and the 800k/900k
         // interface-synthesis ranges.
@@ -16404,11 +16479,12 @@ fn lower_let_bindings(
     // (`th' = case $pb of (a, _) -> a`), turning the group all-Var so the
     // same SCC machinery applies.
     let desugared_storage: Vec<hir::Binding>;
-    let bindings: &[hir::Binding] = if bindings.len() > 1
-        && bindings.iter().any(|b| !matches!(b.pat, hir::Pat::Var(..)))
-        && bindings
-            .iter()
-            .all(|b| matches!(b.pat, hir::Pat::Var(..)) || !b.pat.bound_vars().is_empty())
+    //
+    // A pattern binding on its own goes the same way: its match waits until
+    // one of its variables is used, and its right-hand side may mention them
+    // (`let (c, d) = f (b, d) in c`, the `loop` of functions). One that binds
+    // nothing is never matched at all.
+    let bindings: &[hir::Binding] = if bindings.iter().any(|b| !matches!(b.pat, hir::Pat::Var(..)))
     {
         desugared_storage = desugar_pattern_bindings(ctx, bindings);
         &desugared_storage

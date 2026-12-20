@@ -49,6 +49,7 @@ mod desugar;
 pub mod loader;
 mod lower;
 mod resolve;
+mod strictness;
 mod th_expand;
 
 pub use context::{
@@ -1268,6 +1269,7 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
 /// discovery, ordering and lowering all see the companion.
 pub fn add_companion_imports(module: &mut ast::Module) {
     canonicalize_builtin_imports(module);
+    strictness::expand_strictness_patterns(module);
     if !bhc_types::io_closure_mode() {
         return;
     }

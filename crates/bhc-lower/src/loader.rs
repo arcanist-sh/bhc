@@ -1275,6 +1275,7 @@ pub fn register_imported_names(
         || matches!(
             module_name.as_str(),
             "Data.Ix"
+                | "GHC.Ix"
                 | "Data.Array"
                 | "Data.Array.IArray"
                 | "Data.Array.Unboxed"
@@ -1312,7 +1313,10 @@ pub fn register_imported_names(
         || module_name == "Data.ByteString.Internal.Create"
         || module_name == "Control.Concurrent.Capabilities"
         || module_name == "Data.Tree"
-        || module_name == "Data.Functor.Classes";
+        || module_name == "Data.Functor.Classes"
+        // The classes; the builtin tables had names only.
+        || module_name == "Control.Category"
+        || module_name == "Control.Arrow";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 

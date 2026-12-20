@@ -438,6 +438,22 @@ pub fn generate_interface(
                     assoc_types,
                 });
             }
+            bhc_ast::Decl::TypeFamilyDecl(family) => {
+                for equation in &family.equations {
+                    iface.type_family_equations.push(crate::AssocTypeEquation {
+                        name: family.name.name.as_str().to_string(),
+                        args: equation.args.iter().map(convert_ast_type).collect(),
+                        rhs: convert_ast_type(&equation.rhs),
+                    });
+                }
+            }
+            bhc_ast::Decl::TypeInstanceDecl(inst) => {
+                iface.type_family_equations.push(crate::AssocTypeEquation {
+                    name: inst.name.name.as_str().to_string(),
+                    args: inst.args.iter().map(convert_ast_type).collect(),
+                    rhs: convert_ast_type(&inst.rhs),
+                });
+            }
             // `deriving instance Monoid Blocks`: HIR->Core emits the methods
             // as `$instance_{method}_{Type}` (see
             // `derive_value_class_via_synonym`), so importers must see the

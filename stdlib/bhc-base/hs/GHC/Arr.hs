@@ -32,7 +32,7 @@ module GHC.Arr
   ) where
 
 import qualified Data.IntMap as IM
-import Data.Ix (Ix (..))
+import GHC.Ix (Ix (..))
 
 infixl 9 !, //
 

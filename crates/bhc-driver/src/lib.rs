@@ -4864,6 +4864,28 @@ impl Compiler {
                     .push((Symbol::intern(&eq.name), args, rhs));
             }
         }
+        Self::register_interface_family_equations(iface, &mut converter, ctx);
+    }
+
+    /// Registers the standalone type family equations of `iface`. An equation
+    /// names its variables itself, so each is converted on its own; one that
+    /// is known already (the interface was read twice) is left out.
+    fn register_interface_family_equations(
+        iface: &bhc_interface::ModuleInterface,
+        converter: &mut bhc_interface::convert::TypeConverter,
+        ctx: &mut LowerContext,
+    ) {
+        for eq in &iface.type_family_equations {
+            let origin = format!("{}:{}:{:?}", iface.header.module_name, eq.name, eq.args);
+            if !ctx.interface_family_equations.insert(origin) {
+                continue;
+            }
+            converter.reset_vars();
+            let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+            let rhs = converter.convert_type(&eq.rhs);
+            ctx.interface_assoc_type_eqs
+                .push((Symbol::intern(&eq.name), args, rhs));
+        }
     }
 
     /// Load `module_name`'s interface and convert it to `ModuleExports`,
@@ -5758,6 +5780,7 @@ impl Compiler {
                     .push((Symbol::intern(&eq.name), args, rhs));
             }
         }
+        Self::register_interface_family_equations(iface, &mut converter, ctx);
 
         // Pattern synonyms travel with their right-hand side, so a use here
         // expands exactly as it does in the defining module. Registering only
@@ -7512,6 +7535,8 @@ impl Compiler {
             "Text.Pandoc.XML.Light.Output",
             // Data extras
             "Data.Bifunctor",
+            "Control.Category",
+            "Control.Arrow",
             "Data.Tree",
             "Data.Containers.ListUtils",
             // Safe
@@ -9299,6 +9324,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Classes",
     "Data.Bifoldable",
     "Data.Bifunctor",
+    "GHC.Ix",
     "Data.Ix",
     "GHC.Arr",
     "Data.Array.Base",
@@ -9544,6 +9570,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/Data/Bifunctor.hs"),
     ),
     (
+        "Control/Category.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Category.hs"),
+    ),
+    (
+        "Control/Arrow.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Arrow.hs"),
+    ),
+    (
         "Data/Bifoldable.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Bifoldable.hs"),
     ),
@@ -9686,6 +9720,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "GHC/Generics.hs",
         include_str!("../../../stdlib/bhc-base/hs/GHC/Generics.hs"),
+    ),
+    (
+        "GHC/Ix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Ix.hs"),
     ),
     (
         "Data/Ix.hs",

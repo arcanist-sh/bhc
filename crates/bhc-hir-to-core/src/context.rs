@@ -3426,6 +3426,17 @@ impl LowerContext {
             .map(|(_, _, v)| v.clone())
     }
 
+    /// The innermost dictionary of `class` registered without its argument
+    /// type, as an instance method's own are.
+    pub(crate) fn lookup_untyped_dict(&self, class: Symbol) -> Option<Var> {
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(c, args, _)| *c == class && args.is_empty())
+            .map(|(_, _, v)| v.clone())
+    }
+
     /// Whether a functor's dictionary in scope is a class's that has
     /// `Applicative` further up: a user class (`(>>-) = (>>=)` as a default
     /// method of `class Monad m => MonadLogic m`), or `Alternative` and
@@ -7481,6 +7492,18 @@ impl LowerContext {
                             method_level.push(Constraint::new(
                                 Symbol::intern("Monoid"),
                                 Ty::Var(bhc_types::TyVar::new_star(u32::MAX - 9)),
+                                method_def.span,
+                            ));
+                        }
+                        // A hand-written `stimes` takes the `Integral b` of
+                        // its count; `lower_sconcat_stimes` passes it.
+                        if instance_def.class.as_str() == "Semigroup"
+                            && method_def.name.as_str() == "stimes"
+                            && bhc_types::numeric_class_dict_passed("Integral")
+                        {
+                            method_level.push(Constraint::new(
+                                Symbol::intern("Integral"),
+                                Ty::Var(bhc_types::TyVar::new_star(u32::MAX - 10)),
                                 method_def.span,
                             ));
                         }

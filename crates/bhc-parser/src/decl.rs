@@ -458,11 +458,15 @@ impl<'src> Parser<'src> {
             // Re-exports by qualified name: `module M (Foo.bar, Foo.Baz(..))`,
             // valid when the entity is in scope only qualified (common in
             // mtl/transformers re-export modules). Export the unqualified entity.
-            TokenKind::QualIdent(_, sym) => {
+            TokenKind::QualIdent(qualifier, sym) => {
+                let module = ModuleName {
+                    parts: vec![*qualifier],
+                    span: tok.span,
+                };
                 let ident = Ident::new(*sym);
                 let span = tok.span;
                 self.advance();
-                Ok(Export::Var(ident, span))
+                Ok(Export::QualVar(module, ident, span))
             }
             TokenKind::QualConId(_, sym) => {
                 let ident = Ident::new(*sym);
@@ -484,6 +488,13 @@ impl<'src> Parser<'src> {
                     expected: "operator".to_string(),
                 })?;
 
+                let qualifier = match &op_tok.node.kind {
+                    TokenKind::QualOperator(qualifier, _) => Some(ModuleName {
+                        parts: vec![*qualifier],
+                        span: op_tok.span,
+                    }),
+                    _ => None,
+                };
                 let ident = match &op_tok.node.kind {
                     TokenKind::Operator(sym) => Ident::new(*sym),
                     TokenKind::ConOperator(sym) => Ident::new(*sym),
@@ -517,7 +528,10 @@ impl<'src> Parser<'src> {
                     return Ok(Export::Type(ident, Some(constrs), span));
                 }
                 let span = start.to(end.span);
-                Ok(Export::Var(ident, span))
+                Ok(match qualifier {
+                    Some(module) => Export::QualVar(module, ident, span),
+                    None => Export::Var(ident, span),
+                })
             }
             _ => Err(ParseError::Unexpected {
                 found: tok.node.kind.description().to_string(),

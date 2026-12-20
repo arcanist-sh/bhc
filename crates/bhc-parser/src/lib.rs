@@ -631,6 +631,7 @@ fn add_library_reexport_imports(module: &mut Module, tokens: &[Spanned<Token>]) 
 fn export_name(export: &bhc_ast::Export) -> Option<&str> {
     match export {
         bhc_ast::Export::Var(i, _)
+        | bhc_ast::Export::QualVar(_, i, _)
         | bhc_ast::Export::Type(i, _, _)
         | bhc_ast::Export::Pattern(i, _) => Some(i.name.as_str()),
         bhc_ast::Export::Module(..) => None,

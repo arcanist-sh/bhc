@@ -32,6 +32,10 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- A name imported from a module of the program keeps its own type when a
+  builtin has the same name (parsec's `optional`, which returns `()`), and a
+  name exported without a qualifier is never taken for one from an
+  `import qualified` (pandoc-types' `(<>)`).
 - `foldM`, `foldM_`, `filterM` and `ap` in a function over any monad
   (`Monad m =>`) returned garbage or crashed at every monad but `IO`; so did
   `void` under `Functor f =>`, and a point-free `filterM p`.

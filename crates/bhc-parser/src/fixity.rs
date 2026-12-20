@@ -161,7 +161,7 @@ pub(crate) fn record_exported(
     let mut exported = HashMap::new();
     for export in module.exports.iter().flatten() {
         match export {
-            Export::Var(name, _) | Export::Pattern(name, _) => {
+            Export::Var(name, _) | Export::QualVar(_, name, _) | Export::Pattern(name, _) => {
                 let name = name.name.as_str();
                 if let Some(fixity) = scope.get(name) {
                     let bare = crate::expr::unqualified(name);

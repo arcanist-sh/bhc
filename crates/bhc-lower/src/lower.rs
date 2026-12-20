@@ -10242,7 +10242,7 @@ fn lower_import(imp: &ast::ImportDecl) -> hir::Import {
 /// Lower an export specification.
 fn lower_export(exp: &ast::Export) -> hir::Export {
     match exp {
-        ast::Export::Var(ident, span) => hir::Export {
+        ast::Export::Var(ident, span) | ast::Export::QualVar(_, ident, span) => hir::Export {
             name: ident.name,
             children: hir::ExportChildren::None,
             span: *span,

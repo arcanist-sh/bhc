@@ -513,6 +513,8 @@ impl std::fmt::Display for ModuleName {
 pub enum Export {
     /// Export a value: `foo`
     Var(Ident, Span),
+    /// Export a value by its qualified name: `M.foo`
+    QualVar(ModuleName, Ident, Span),
     /// Export a type with optional constructors: `Foo(..)` or `Foo(A, B)`
     Type(Ident, Option<Vec<Ident>>, Span),
     /// Export a module: `module Data.List`

@@ -15,6 +15,12 @@ use std::collections::HashMap;
 /// A resolved type synonym: (parameter placeholders, expanded RHS in interface form).
 type AliasMap = HashMap<String, (Vec<String>, Type)>;
 
+/// A module name as written, `Data.Map`.
+fn dotted(module: &bhc_ast::ModuleName) -> String {
+    let parts: Vec<&str> = module.parts.iter().map(|s| s.as_str()).collect();
+    parts.join(".")
+}
+
 /// Generate a module interface from a parsed AST and type-checked module.
 ///
 /// Extracts exported values, types, classes, and instances to produce a
@@ -573,28 +579,30 @@ pub fn generate_interface(
         // Org.Parsing re-exports `QuoteContext (..)` obtained via `import
         // Text.Pandoc.Parsing hiding (..)`, and with no candidates the
         // consumer can only stub the type, losing its (..) children.
-        let import_origin = |name: &str, want_type: bool| -> String {
-            let module_of = |import: &bhc_ast::ImportDecl| -> String {
-                import
-                    .module
-                    .parts
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".")
-            };
+        let import_origin = |name: &str, want_type: bool, qualifier: Option<&str>| -> String {
+            let module_of = |import: &bhc_ast::ImportDecl| -> String { dotted(&import.module) };
             let item_matches = |item: &bhc_ast::Import| match item {
                 bhc_ast::Import::Var(i, _) => !want_type && i.name.as_str() == name,
                 bhc_ast::Import::Type(i, _, _) => want_type && i.name.as_str() == name,
                 bhc_ast::Import::Pattern(_, _) => false,
             };
             let mut candidates: Vec<String> = Vec::new();
-            // A name can be exported under its qualifier (`module M
-            // (C.choice) where import qualified N as C`). The export keeps
-            // only the bare name, so the qualified imports are candidates
-            // too, after those that bring it into scope unqualified.
+            // A name exported under its qualifier (`module M (C.choice) where
+            // import qualified N as C`) comes from the imports with that
+            // qualifier. A bare one never comes from a qualified import:
+            // pandoc-types' `(<>)`, the Prelude's, was recorded as coming from
+            // its `import qualified Data.Text as T`, so every `B.<>` was
+            // `Text`'s. A type's export keeps no qualifier, so for types the
+            // qualified imports stay candidates, after the others.
             let mut qualified: Vec<String> = Vec::new();
             for import in &ast.imports {
+                if let Some(qualifier) = qualifier {
+                    if dotted(import.alias.as_ref().unwrap_or(&import.module)) != qualifier {
+                        continue;
+                    }
+                } else if import.qualified && !want_type {
+                    continue;
+                }
                 match &import.spec {
                     Some(bhc_ast::ImportSpec::Only(items)) => {
                         if items.iter().any(item_matches) {
@@ -682,12 +690,17 @@ pub fn generate_interface(
                         }
                     }
                 }
-                bhc_ast::Export::Var(ident, _) => {
+                bhc_ast::Export::Var(ident, _) | bhc_ast::Export::QualVar(_, ident, _) => {
                     let name = ident.name.as_str();
+                    let qualifier = match exp {
+                        bhc_ast::Export::QualVar(module, _, _) => Some(dotted(module)),
+                        _ => None,
+                    };
                     if !local_values.contains(name) {
-                        iface
-                            .reexports
-                            .insert(name.to_string(), import_origin(name, false));
+                        iface.reexports.insert(
+                            name.to_string(),
+                            import_origin(name, false, qualifier.as_deref()),
+                        );
                     }
                 }
                 bhc_ast::Export::Type(ident, children, _) => {
@@ -702,7 +715,7 @@ pub fn generate_interface(
                         let key = if children.is_none() { "type0" } else { "type" };
                         iface
                             .reexports
-                            .insert(format!("{key}:{name}"), import_origin(name, true));
+                            .insert(format!("{key}:{name}"), import_origin(name, true, None));
                     }
                 }
                 bhc_ast::Export::Pattern(_, _) => {}

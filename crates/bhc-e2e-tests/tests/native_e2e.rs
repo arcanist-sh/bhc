@@ -31,6 +31,8 @@ fn run_native_test(fixture_name: &str, profile: Profile) {
 fn expect_rejected(file: &str, needle: &str) {
     let path = bhc_e2e_tests::fixtures_dir().join("rejected").join(file);
     let output = std::process::Command::new("cargo")
+        // Cargo 1.100 prints lints of its own to stderr, even with --quiet.
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--", "check"])
         .arg(&path)
         .output()
@@ -89,6 +91,7 @@ fn test_rejected_corpus() {
         // target/debug/bhc directly raced their rebuilds of it, and the
         // binary was briefly missing ("No such file or directory").
         let output = std::process::Command::new("cargo")
+            .env("CARGO_BUILD_WARNINGS", "allow")
             .args(["run", "--quiet", "-p", "bhc", "--", "check"])
             .arg(path)
             .output()
@@ -120,6 +123,7 @@ fn expect_build_rejected(file: &str, needle: &str) {
     let path = bhc_e2e_tests::fixtures_dir().join("rejected").join(file);
     let out = tempfile::tempdir().expect("temporary directory");
     let output = std::process::Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--"])
         .arg(&path)
         .arg("-o")
@@ -323,6 +327,7 @@ fn test_pattern_warnings_are_located() {
         .join("patterns.hs");
     let out = tempfile::tempdir().expect("temporary directory");
     let output = std::process::Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--"])
         .arg(&path)
         .arg("-o")
@@ -351,6 +356,7 @@ fn build_warnings_fixture(file: &str, flags: &[&str]) -> (bool, String) {
     let path = bhc_e2e_tests::fixtures_dir().join("warnings").join(file);
     let out = tempfile::tempdir().expect("temporary directory");
     let output = std::process::Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--"])
         .args(flags)
         .arg(&path)
@@ -408,6 +414,7 @@ fn test_json_diagnostics() {
         .join("rejected")
         .join("semigroup_and_ambiguous.hs");
     let output = std::process::Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args([
             "run",
             "--quiet",
@@ -518,6 +525,7 @@ fn test_rejected_messages_are_readable() {
             continue;
         }
         let output = std::process::Command::new("cargo")
+            .env("CARGO_BUILD_WARNINGS", "allow")
             .args(["run", "--quiet", "-p", "bhc", "--", "check"])
             .arg(&path)
             .output()
@@ -551,6 +559,7 @@ fn test_accepted_programs_check() {
     for entry in std::fs::read_dir(&dir).expect("accepted fixtures") {
         let path = entry.expect("fixture").path();
         let output = std::process::Command::new("cargo")
+            .env("CARGO_BUILD_WARNINGS", "allow")
             .args(["run", "--quiet", "-p", "bhc", "--", "check"])
             .arg(&path)
             .output()
@@ -578,6 +587,7 @@ fn test_rejected_class_op_in_signature() {
 fn test_explain_error_codes() {
     let explain = |args: &[&str]| {
         std::process::Command::new("cargo")
+            .env("CARGO_BUILD_WARNINGS", "allow")
             .args(["run", "--quiet", "-p", "bhc", "--", "explain"])
             .args(args)
             .output()

@@ -155,9 +155,9 @@ impl LuResult {
     pub fn p(&self) -> Matrix<f64> {
         let n = self.pivot.len();
         let mut p = Matrix::identity(n);
-        for i in 0..n {
-            if self.pivot[i] != i {
-                p.swap_rows(i, self.pivot[i]);
+        for (i, &row) in self.pivot.iter().enumerate() {
+            if row != i {
+                p.swap_rows(i, row);
             }
         }
         p
@@ -168,7 +168,11 @@ impl LuResult {
     /// det(A) = det(P) * det(L) * det(U) = (-1)^swaps * 1 * prod(U_ii)
     pub fn determinant(&self) -> f64 {
         let n = self.lu.rows();
-        let sign = if self.num_swaps % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if self.num_swaps.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
         let mut det = sign;
         for i in 0..n {
             det *= self.lu[(i, i)];
@@ -187,9 +191,9 @@ impl LuResult {
 
         // Apply permutation: pb = P * b
         let mut pb = b.to_vec();
-        for i in 0..n {
-            if self.pivot[i] != i {
-                pb.swap(i, self.pivot[i]);
+        for (i, &row) in self.pivot.iter().enumerate() {
+            if row != i {
+                pb.swap(i, row);
             }
         }
 

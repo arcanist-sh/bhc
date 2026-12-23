@@ -91,7 +91,7 @@ members = [
 [workspace.package]
 version = "0.2.35"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "BSD-3-Clause"
 repository = "https://github.com/arcanist-sh/bhc"
 homepage = "https://bhc.raskell.io"
@@ -202,9 +202,10 @@ bincode = "1.3"
 # LLVM bindings for code generation
 inkwell = { version = "0.8", features = ["llvm21-1"] }
 
-# WASM runtime for E2E testing
-wasmtime = "28.0"
-wasmtime-wasi = "28.0"
+# WASM runtime for E2E testing. 48 is a long-term support release: it keeps
+# getting security fixes without another major upgrade.
+wasmtime = "48.0"
+wasmtime-wasi = "48.0"
 
 [workspace.lints.rust]
 # `unsafe_code` is intentionally not denied: inheriting crates (gpu/wasm/typeck)

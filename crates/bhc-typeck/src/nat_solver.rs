@@ -492,7 +492,7 @@ impl NatSolver {
 
             // One is a literal - solve for the other if divisible
             (TyNat::Var(v), TyNat::Lit(k)) | (TyNat::Lit(k), TyNat::Var(v)) if *k != 0 => {
-                if n % k == 0 {
+                if n.is_multiple_of(*k) {
                     self.subst.bind(v, TyNat::lit(n / k));
                     Ok(SolveResult::Solved)
                 } else {

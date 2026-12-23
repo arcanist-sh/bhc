@@ -168,7 +168,7 @@ guide.
 
 ## Building from source
 
-You need the Rust toolchain pinned in `rust-toolchain.toml` (1.96.0; `mise install`
+You need the Rust toolchain pinned in `rust-toolchain.toml` (1.100.1; `mise install`
 sets it up) and LLVM 21.
 
 ```bash

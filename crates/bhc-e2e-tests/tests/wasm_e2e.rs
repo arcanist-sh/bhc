@@ -1100,6 +1100,7 @@ fn test_rejected_unimplemented_function_wasm() {
         .join("wasm_unimplemented_function.hs");
     let out = tempfile::tempdir().expect("temporary directory");
     let output = std::process::Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--", "--target=wasi"])
         .arg(&path)
         .arg("-o")

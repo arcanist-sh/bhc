@@ -421,7 +421,7 @@ fn round_to(d: usize, is: &[u8]) -> (u8, Vec<u8>) {
                 (u8::from(x >= 5 && !exactly_half), Vec::new())
             }
             Some((&x, rest)) => {
-                let (c, mut ds) = go(n - 1, x % 2 == 0, rest);
+                let (c, mut ds) = go(n - 1, x.is_multiple_of(2), rest);
                 let i = c + x;
                 if i == 10 {
                     ds.insert(0, 0);
@@ -1192,7 +1192,7 @@ pub unsafe extern "C" fn bhc_force(obj: *mut u8) -> *mut u8 {
         // cannot reach (CPS unwinds the stack).
         if force_text_dbg()
             && !result.is_null()
-            && (result as usize) % 8 == 0
+            && (result as usize).is_multiple_of(8)
             && unsafe { object::tag(result) } == object::BYTES
         {
             let here = bhc_force as *const () as usize;
@@ -1323,7 +1323,7 @@ fn validate_forced(obj: *mut u8) {
     let address = obj as usize;
     let mut seen = VALIDATION.lock().unwrap_or_else(|e| e.into_inner());
     // Below the first page, or not word-aligned: not an object's address.
-    if address < 0x1_0000 || address % object::WORD != 0 {
+    if address < 0x1_0000 || !address.is_multiple_of(object::WORD) {
         seen.scalars += 1;
         return;
     }
@@ -1372,8 +1372,10 @@ unsafe fn pap_call_closure(closure: *mut u8, args: &[*mut u8]) -> *mut u8 {
     if pap_dbg() {
         let here = pap_call_closure as *const () as usize;
         let t = fn_ptr as usize;
-        let plausible =
-            t != 0 && t % 4 == 0 && t > here.saturating_sub(0x400_0000) && t < here + 0x400_0000;
+        let plausible = t != 0
+            && t.is_multiple_of(4)
+            && t > here.saturating_sub(0x400_0000)
+            && t < here + 0x400_0000;
         let arity = unsafe { object::closure_arity(closure) };
         let argdesc: Vec<String> = args
             .iter()
@@ -1383,7 +1385,7 @@ unsafe fn pap_call_closure(closure: *mut u8, args: &[*mut u8]) -> *mut u8 {
                 // else passed where a value belongs is what corrupts the callee.
                 if v == 0 {
                     "null".to_string()
-                } else if v % 8 != 0 {
+                } else if !v.is_multiple_of(8) {
                     format!("{v:#x}!misaligned")
                 } else {
                     format!("{v:#x}")
@@ -1512,7 +1514,7 @@ pub unsafe extern "C" fn bhc_bad_action(obj: *const u8, site: *const c_char) -> 
             .into_owned()
     };
     let mut detail = String::new();
-    if !obj.is_null() && (obj as usize) % 8 == 0 && (obj as usize) > 0xffff {
+    if !obj.is_null() && (obj as usize).is_multiple_of(8) && (obj as usize) > 0xffff {
         let words: Vec<String> = (0..6)
             .map(|i| {
                 let w = unsafe { *(obj.add(i * 8) as *const usize) };
@@ -1545,7 +1547,7 @@ unsafe fn pap_create(closure: *mut u8, args: &[*mut u8]) -> *mut u8 {
         let bad: Vec<String> = args
             .iter()
             .enumerate()
-            .filter(|(_, a)| (**a as usize) % 8 != 0 && !(*a).is_null())
+            .filter(|(_, a)| !(**a as usize).is_multiple_of(8) && !(*a).is_null())
             .map(|(i, a)| format!("arg{i}={:#x}", *a as usize))
             .collect();
         let cfn = unsafe { object::closure_code(closure) };
@@ -2017,7 +2019,7 @@ pub extern "C" fn bhc_rational_from_double(x: f64) -> *mut u8 {
     } else {
         (fraction | (1u64 << 52), exponent - 1075)
     };
-    while mantissa % 2 == 0 && power < 0 {
+    while mantissa.is_multiple_of(2) && power < 0 {
         mantissa /= 2;
         power += 1;
     }
@@ -7462,7 +7464,7 @@ mod tests {
         // sequenced after `error`/`throwIO` no-op until the exception is caught
         // or reported. It must track the thread-local exception state exactly.
         assert!(!bhc_exception_pending());
-        BHC_EXCEPTION.with(|c| c.set(Some(1usize as *mut u8)));
+        BHC_EXCEPTION.with(|c| c.set(Some(std::ptr::dangling_mut::<u8>())));
         assert!(bhc_exception_pending());
         BHC_EXCEPTION.with(|c| c.set(None));
         assert!(!bhc_exception_pending());
@@ -7475,7 +7477,7 @@ mod tests {
         extern "C" fn thrower(_env: *mut u8) -> *mut u8 {
             bhc_throw(bhc_make_some_exception(
                 EXC_TAG_SOME_EXCEPTION,
-                1usize as *mut u8,
+                std::ptr::dangling_mut::<u8>(),
             ))
         }
         extern "C" fn handler(_env: *mut u8, _exc: *mut u8) -> *mut u8 {

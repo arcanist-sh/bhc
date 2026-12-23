@@ -1,14 +1,14 @@
 # bhc distribution channels
 
 Where bhc is published, and what each channel installs. Current release:
-v0.2.22.
+v0.2.35.
 
 ## Recommended
 
 | Channel | Install | Notes |
 |---------|---------|-------|
 | Install script | `curl -fsSL https://arcanist.sh/bhc/install.sh \| sh` | Installs to `~/.bhc`; set `PATH=~/.bhc/bin` and `LIBRARY_PATH=~/.bhc/lib` |
-| hx | `hx toolchain install --bhc 0.2.22` | Then `hx build --backend bhc`, or `[compiler] backend = "bhc"` in `hx.toml` |
+| hx | `hx toolchain install --bhc 0.2.35` | Then `hx build --backend bhc`, or `[compiler] backend = "bhc"` in `hx.toml` |
 | GitHub Releases | [releases](https://github.com/arcanist-sh/bhc/releases) | `.tar.gz` per platform with `bhc`, `bhci`, `bhi` and `lib/libbhc_*.a`, plus `SHA256SUMS.txt` |
 | From source | `cargo build --release -p bhc -p bhc-rts ...` | See [Getting Started](getting-started.md#from-source); needs LLVM 21 |
 

@@ -7464,7 +7464,7 @@ mod tests {
         // sequenced after `error`/`throwIO` no-op until the exception is caught
         // or reported. It must track the thread-local exception state exactly.
         assert!(!bhc_exception_pending());
-        BHC_EXCEPTION.with(|c| c.set(Some(1usize as *mut u8)));
+        BHC_EXCEPTION.with(|c| c.set(Some(std::ptr::dangling_mut::<u8>())));
         assert!(bhc_exception_pending());
         BHC_EXCEPTION.with(|c| c.set(None));
         assert!(!bhc_exception_pending());
@@ -7477,7 +7477,7 @@ mod tests {
         extern "C" fn thrower(_env: *mut u8) -> *mut u8 {
             bhc_throw(bhc_make_some_exception(
                 EXC_TAG_SOME_EXCEPTION,
-                1usize as *mut u8,
+                std::ptr::dangling_mut::<u8>(),
             ))
         }
         extern "C" fn handler(_env: *mut u8, _exc: *mut u8) -> *mut u8 {

@@ -1,13 +1,6 @@
 <div align="center">
 
-<a href="https://arcanist.sh/bhc/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/static/bhc-lockup-dark.svg">
-    <img src=".github/static/bhc-lockup.svg" alt="bhc" height="72">
-  </picture>
-</a>
-
-<h3>A Haskell compiler built to check.</h3>
+<a href="https://arcanist.sh/bhc/"><img src=".github/static/bhc-banner.png" alt="bhc, the Basel Haskell Compiler: a Haskell compiler built to check. Native code via LLVM, WebAssembly for WASI, all 221 Pandoc modules compile, runtime profiles."></a>
 
 <p>
   <a href="https://github.com/arcanist-sh/bhc/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/arcanist-sh/bhc?color=8839ef&label=release&style=flat-square"></a>
@@ -43,6 +36,8 @@ Release archives are built for macOS on Apple silicon and Linux on x86_64.
 With [hx](https://arcanist.sh/hx/), `hx toolchain install --bhc 0.2.22`
 installs bhc next to GHC, and `hx build --backend bhc` builds a Cabal project
 with it.
+
+<p align="center"><img src=".github/static/bhc-session.png" alt="A terminal session: bhc 0.2.35 compiles Main.hs to a native binary, the binary prints its output, and diff against runghc shows the output is identical to GHC 9.8.4." width="760"></p>
 
 ## Where it stands
 
@@ -100,6 +95,17 @@ door: 2
 Just 2
 11
 ```
+
+When a program does not type-check, the error names the span, what was
+expected and what was found, and `bhc explain` describes the error code:
+
+<p align="center"><img src=".github/static/bhc-error.png" alt="bhc reporting error E0001: type mismatch, expected [Char], found Int, with the offending expression in Oops.hs line 7 underlined, and a hint to run bhc explain E0001." width="760"></p>
+
+You can try all of this without installing anything. The
+[playground](https://arcanist.sh/bhc/playground/) runs bhc itself, compiled to
+WebAssembly, in your browser:
+
+<p align="center"><a href="https://arcanist.sh/bhc/playground/"><img src=".github/static/bhc-playground.png" alt="The bhc playground at arcanist.sh: a Fibonacci program, compiled in 65 ms and run in 1 ms in the browser, with its output below." width="760"></a></p>
 
 ## Profiles and targets
 

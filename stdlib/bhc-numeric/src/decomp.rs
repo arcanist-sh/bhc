@@ -155,9 +155,9 @@ impl LuResult {
     pub fn p(&self) -> Matrix<f64> {
         let n = self.pivot.len();
         let mut p = Matrix::identity(n);
-        for i in 0..n {
-            if self.pivot[i] != i {
-                p.swap_rows(i, self.pivot[i]);
+        for (i, &row) in self.pivot.iter().enumerate() {
+            if row != i {
+                p.swap_rows(i, row);
             }
         }
         p
@@ -191,9 +191,9 @@ impl LuResult {
 
         // Apply permutation: pb = P * b
         let mut pb = b.to_vec();
-        for i in 0..n {
-            if self.pivot[i] != i {
-                pb.swap(i, self.pivot[i]);
+        for (i, &row) in self.pivot.iter().enumerate() {
+            if row != i {
+                pb.swap(i, row);
             }
         }
 

@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout bhc
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -45,7 +45,7 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -58,7 +58,7 @@ jobs:
             ${{ runner.os }}-cargo-playground-
 
       - name: Install wasm-bindgen
-        run: cargo install wasm-bindgen-cli --version 0.2.125 --force
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --force
 
       - name: Build playground WASM
         run: cargo build -p bhc-playground --target wasm32-unknown-unknown --release
@@ -71,7 +71,7 @@ jobs:
 
       # The playground is served from arcanist.sh/bhc/playground/ (www.arcanist.sh, static/bhc/playground/)
       - name: Checkout website repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: arcanist-sh/www.arcanist.sh
           path: website

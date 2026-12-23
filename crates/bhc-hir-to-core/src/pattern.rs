@@ -999,7 +999,7 @@ fn build_decision_tree(ctx: &mut LowerContext, matrix: MatchMatrix, span: Span) 
         use std::sync::atomic::{AtomicU64, Ordering};
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let n = CALLS.fetch_add(1, Ordering::Relaxed);
-        if n % 100_000 == 0 {
+        if n.is_multiple_of(100_000) {
             eprintln!(
                 "BHC_MATCH_DEBUG: call #{} rows={} cols={} span={:?}",
                 n,

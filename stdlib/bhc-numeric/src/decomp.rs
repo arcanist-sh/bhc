@@ -168,7 +168,11 @@ impl LuResult {
     /// det(A) = det(P) * det(L) * det(U) = (-1)^swaps * 1 * prod(U_ii)
     pub fn determinant(&self) -> f64 {
         let n = self.lu.rows();
-        let sign = if self.num_swaps % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if self.num_swaps.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
         let mut det = sign;
         for i in 0..n {
             det *= self.lu[(i, i)];

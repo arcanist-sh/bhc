@@ -33,7 +33,7 @@ bhc hello.hs -o hello && ./hello
 ```
 
 Release archives are built for macOS on Apple silicon and Linux on x86_64.
-With [hx](https://arcanist.sh/hx/), `hx toolchain install --bhc 0.2.22`
+With [hx](https://arcanist.sh/hx/), `hx toolchain install --bhc 0.2.35`
 installs bhc next to GHC, and `hx build --backend bhc` builds a Cabal project
 with it.
 

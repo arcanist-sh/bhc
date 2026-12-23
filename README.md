@@ -32,12 +32,12 @@ echo 'main = putStrLn "Hello from bhc!"' > hello.hs
 bhc hello.hs -o hello && ./hello
 ```
 
-<p align="center"><img src=".github/static/bhc-session.png" alt="A terminal session: bhc 0.2.35 compiles Main.hs to a native binary, the binary prints its output, and diff against runghc shows the output is identical to GHC 9.8.4." width="760"></p>
-
 Release archives are built for macOS on Apple silicon and Linux on x86_64.
 With [hx](https://arcanist.sh/hx/), `hx toolchain install --bhc 0.2.22`
 installs bhc next to GHC, and `hx build --backend bhc` builds a Cabal project
 with it.
+
+<p align="center"><img src=".github/static/bhc-session.png" alt="A terminal session: bhc 0.2.35 compiles Main.hs to a native binary, the binary prints its output, and diff against runghc shows the output is identical to GHC 9.8.4." width="760"></p>
 
 ## Where it stands
 

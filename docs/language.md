@@ -3,7 +3,7 @@
 bhc accepts Haskell 2010 plus a large part of the GHC extension surface. This
 page is a short map of what you can rely on today; the complete reference is
 at https://docs.arcanist.sh/bhc/. Every program below was compiled with bhc
-v0.2.22 and a current development build, and its output matches GHC 9.8.2.
+v0.2.35, and its output matches GHC 9.8.4.
 
 ## Editions
 

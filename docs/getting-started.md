@@ -31,7 +31,7 @@ They are also attached to each
 hx can install and drive bhc for a project:
 
 ```bash
-hx toolchain install --bhc 0.2.22
+hx toolchain install --bhc 0.2.35
 hx build --backend bhc
 ```
 
@@ -68,7 +68,7 @@ library archives, and then compiled programs fail to link.
 
 ```bash
 bhc --version
-# bhc 0.2.22
+# bhc 0.2.35
 ```
 
 ## Your first program

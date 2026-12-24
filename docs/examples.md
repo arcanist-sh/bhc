@@ -1,7 +1,7 @@
 # Examples
 
-Each program on this page was compiled with bhc v0.2.22 (release) and a current
-development build, run, and compared byte-for-byte with GHC 9.8.2 (`runghc`).
+Each program on this page was compiled with bhc v0.2.35, run, and compared
+byte-for-byte with GHC 9.8.4 (`runghc`).
 The output shown is the real output. More examples live in the repository's
 [`examples/`](../examples/) folder and in the
 [documentation](https://docs.arcanist.sh/bhc/).

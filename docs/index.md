@@ -7,12 +7,12 @@ the [hx](https://arcanist.sh/hx/) toolchain.
 These pages are a short companion to the source tree. The full user
 documentation lives at **https://docs.arcanist.sh/bhc/**.
 
-## What works today (v0.2.22)
+## What works today (v0.2.35)
 
 - **Native executables** on Apple Silicon macOS and x86_64 Linux.
 - **WebAssembly (WASI)** output with `--target wasm32-wasi`, run with `wasmtime`.
-  In the native/WASM differential sweep, 236 of 243 fixtures produce
-  byte-identical output on both backends.
+  In the native/WASM differential sweep of July 2026, 236 of 243 fixtures
+  produced byte-identical output on both backends.
 - **Real Haskell**: algebraic data types, records, type classes with dictionary
   passing, stock deriving, `Data.Map`, monad transformers such as `StateT`, and
   common GHC extensions (`LambdaCase`, `RecordWildCards`, `TupleSections`, ...).

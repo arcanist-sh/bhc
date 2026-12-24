@@ -87,11 +87,7 @@ fn in_range(pos: Position, range: &Range) -> bool {
         return false;
     }
 
-    if pos.line == range.end.line && pos.character > range.end.character {
-        return false;
-    }
-
-    true
+    pos.line != range.end.line || pos.character <= range.end.character
 }
 
 /// Get the display name for a symbol kind.

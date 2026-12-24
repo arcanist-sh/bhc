@@ -2,7 +2,8 @@
 name = "bhc-e2e-tests"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# wasmtime 48 needs more than the workspace minimum.
+rust-version = "1.95"
 description = "End-to-end tests for the BHC compiler"
 license.workspace = true
 repository.workspace = true

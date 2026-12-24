@@ -189,9 +189,9 @@ mod tests {
         // Far past the point where recent bindings are merged into the map.
         let mut env = Env::new();
         let mut snapshots = Vec::new();
-        for i in 0..200 {
+        for i in 0..200_usize {
             env = env.extend(VarId::new(i % 150), Value::Int(i as i64));
-            if i % 40 == 0 {
+            if i.is_multiple_of(40) {
                 snapshots.push((i, env.clone()));
             }
         }

@@ -606,7 +606,7 @@ mod tests {
                 assert_eq!(ours.insert(key, value), theirs.insert(key, value));
             }
             assert_eq!(ours.len(), theirs.len());
-            if step % 97 == 0 {
+            if step.is_multiple_of(97) {
                 check(&ours.root);
                 assert!(ours.iter().eq(theirs.iter()));
             }

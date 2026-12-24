@@ -124,14 +124,14 @@ pub type FfiResult<T> = Result<T, FfiError>;
 #[must_use]
 pub fn is_aligned<T>(ptr: *const T) -> bool {
     let align = std::mem::align_of::<T>();
-    (ptr as usize) % align == 0
+    (ptr as usize).is_multiple_of(align)
 }
 
 /// Check if a pointer is properly aligned to a specific boundary.
 #[inline]
 #[must_use]
 pub fn is_aligned_to(ptr: *const u8, align: usize) -> bool {
-    (ptr as usize) % align == 0
+    (ptr as usize).is_multiple_of(align)
 }
 
 /// Marker trait for types that can be safely passed to FFI.

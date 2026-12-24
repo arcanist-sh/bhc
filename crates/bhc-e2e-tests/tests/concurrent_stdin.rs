@@ -45,6 +45,7 @@ fn check_other_thread_runs_during_read(source: &str) {
     std::fs::write(&path, source).expect("write the program");
     let binary = work.path().join("main");
     let compile = Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--"])
         .arg(&path)
         .arg("-o")

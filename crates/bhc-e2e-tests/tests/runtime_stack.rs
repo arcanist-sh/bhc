@@ -15,6 +15,7 @@ fn compile_and_run(source: &str) -> Output {
     std::fs::write(&path, source).expect("write the program");
     let binary = work.path().join("main");
     let compile = Command::new("cargo")
+        .env("CARGO_BUILD_WARNINGS", "allow")
         .args(["run", "--quiet", "-p", "bhc", "--", "-O0"])
         .arg(&path)
         .arg("-o")

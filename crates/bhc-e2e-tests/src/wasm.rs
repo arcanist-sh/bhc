@@ -4,9 +4,9 @@ use crate::{E2EError, E2ETestCase, ExecutionOutput, Profile};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use wasmtime::*;
-use wasmtime_wasi::pipe::MemoryOutputPipe;
-use wasmtime_wasi::preview1;
+use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime_wasi::p1;
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
 
 /// Compile a Haskell source file to WASM.
@@ -101,7 +101,7 @@ pub fn run_wasm(
         .stdout(stdout_pipe.clone())
         .stderr(stderr_pipe.clone());
     if let Some(bytes) = stdin {
-        wasi_builder.stdin(wasmtime_wasi::pipe::MemoryInputPipe::new(bytes));
+        wasi_builder.stdin(MemoryInputPipe::new(bytes));
     }
     let wasi_ctx = wasi_builder.build_p1();
 
@@ -118,7 +118,7 @@ pub fn run_wasm(
 
     // Create linker and add WASI
     let mut linker = Linker::new(&engine);
-    preview1::add_to_linker_sync(&mut linker, |ctx| ctx)
+    p1::add_to_linker_sync(&mut linker, |ctx| ctx)
         .map_err(|e| E2EError::ExecutionError(format!("Failed to add WASI to linker: {}", e)))?;
 
     // Instantiate the module

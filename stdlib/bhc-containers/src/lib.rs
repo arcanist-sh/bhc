@@ -384,7 +384,7 @@ unsafe fn enum_key_bytes(p: *const u8) -> Vec<u8> {
 ///
 /// # Safety
 /// For `kind` 1 the key must be a live `Text`, strict or lazy (a lazy one is
-/// interned under [`KIND_LAZY_TEXT`]); for `kind` 2 a `[Char]`
+/// interned under `KIND_LAZY_TEXT`); for `kind` 2 a `[Char]`
 /// cons list; for `kind` 3 a constructor of a type whose field-less
 /// constructors all have tags below the threshold in the kind's upper bits
 /// (pandoc's `Set Extension`). Kinds 0 and 4 (a `Double`, the word being

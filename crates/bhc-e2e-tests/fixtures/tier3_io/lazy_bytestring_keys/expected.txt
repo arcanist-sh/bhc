@@ -4,3 +4,5 @@ fromList [("k",1)]
 (True,True,True)
 (True,True,True,GT)
 (Just 1,True)
+(Nothing,Just 2,True,False)
+fromList [("a",2),("b",3),("k",1)]

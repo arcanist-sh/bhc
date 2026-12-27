@@ -125,6 +125,9 @@ All notable changes to BHC are recorded here. The format follows
   `ByteString`, compared addresses in places; `show` of them printed an
   address, or `\65533` for bytes above 127. `import Data.Text.Lazy (Text)`
   meant the strict `Text`.
+- `lookup`, `member` and `insert` on a `Map` with a lazy `Text` key written
+  in place (`M.lookup (L.pack "k") m`) read the key as a strict `Text`,
+  past the end of the object: a crash on Linux.
 - The bytes of a `ByteString` are `Word8`. They were typed `Int`, so
   arithmetic on them did not wrap and some correct programs were rejected.
 - Constructors with built-in class contexts (`data Shown = forall a. Show a

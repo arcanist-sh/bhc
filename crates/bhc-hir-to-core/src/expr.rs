@@ -3215,10 +3215,28 @@ fn lower_var(ctx: &mut LowerContext, def_ref: &DefRef) -> LowerResult<core::Expr
         if range_arity > 0 && matches!(v.ty, Ty::Error) {
             if let Some(Ty::List(elem)) = ctx.resolved_expr_ty_opt(def_ref.span) {
                 let wanted = ["Double", "Float", "Integer"];
-                if matches!(elem.as_ref(), Ty::Con(c) if wanted.contains(&c.name.as_str())) {
+                // At a type variable the copy made for a concrete type
+                // (`numeric_specialize`) reads it from here.
+                if matches!(elem.as_ref(), Ty::Var(_))
+                    || matches!(elem.as_ref(), Ty::Con(c) if wanted.contains(&c.name.as_str()))
+                {
                     let e = elem.as_ref().clone();
                     v.ty = (0..range_arity)
                         .fold(Ty::List(Box::new(e.clone())), |r, _| Ty::fun(e.clone(), r));
+                }
+            }
+        }
+        // `succ`, `pred` and the range functions written by name, at a floating
+        // type or at a type variable that a copy replaces by one.
+        if (range_arity > 0 || matches!(v.name.as_str(), "succ" | "pred"))
+            && matches!(v.ty, Ty::Error | Ty::Var(_) | Ty::Forall(..))
+        {
+            if let Some(resolved @ Ty::Fun(..)) = ctx.resolved_expr_ty_opt(def_ref.span) {
+                if matches!(&resolved, Ty::Fun(a, _) if matches!(a.as_ref(), Ty::Var(_))
+                    || matches!(a.as_ref(), Ty::Con(c)
+                        if matches!(c.name.as_str(), "Double" | "Float")))
+                {
+                    v.ty = resolved;
                 }
             }
         }

@@ -57,6 +57,18 @@ All notable changes to BHC are recorded here. The format follows
 
 ### Fixed
 
+- `succ` and `pred` at `Double` and `Float`, also inside a polymorphic
+  `Enum a` function, add or subtract one. Ranges written inside such a
+  function (`up a b = [a .. b]` at `0.5`) are still wrong at fractional types.
+- `atan2` follows GHC's definition: `atan2 1 2` differed in the last digit,
+  and the results at infinities and signed zeros differed.
+- `sqrt (2 :: Int)` and `truncate "x"` are reported as `No instance for
+  Floating Int` and `RealFrac [Char]` again, not as missing `Fractional`
+  instances.
+- `Data.Functor.Identity` shows and reads like base's
+  (`Identity 3`), and has `Foldable`, `Traversable`, `IsString` and the
+  numeric, `Enum`, `Semigroup` and `Monoid` instances of its
+  argument.
 - `newtype W a = W a deriving (Num, Fractional, Semigroup, …)`: the instance
   of a newtype over its type parameter is written out, for `Semigroup`,
   `Monoid`, `Num`, `Real`, `Integral`, `Fractional`, `Floating`, `RealFrac`

@@ -4113,16 +4113,56 @@ pub extern "C" fn bhc_show_with_desc(ptr: *const u8, desc: *const ShowTypeDesc) 
 // Math: atan2 for Float and Double
 // ----------------------------------------------------------------------------
 
-/// atan2 for Float
+/// atan2 for Float, by the definition GHC's `RealFloat` uses rather than the C
+/// library's `atan2`: the two differ in the last digit (`atan2 1 2`) and at
+/// infinities, where `atan (y / x)` is NaN.
 #[no_mangle]
 pub extern "C" fn bhc_atan2_float(y: f32, x: f32) -> f32 {
-    y.atan2(x)
+    let negative_zero = |v: f32| v == 0.0 && v.is_sign_negative();
+    if x > 0.0 {
+        (y / x).atan()
+    } else if x == 0.0 && y > 0.0 {
+        std::f32::consts::FRAC_PI_2
+    } else if x < 0.0 && y > 0.0 {
+        std::f32::consts::PI + (y / x).atan()
+    } else if (x <= 0.0 && y < 0.0)
+        || (x < 0.0 && negative_zero(y))
+        || (negative_zero(x) && negative_zero(y))
+    {
+        -bhc_atan2_float(-y, x)
+    } else if y == 0.0 && (x < 0.0 || negative_zero(x)) {
+        std::f32::consts::PI
+    } else if x == 0.0 && y == 0.0 {
+        y
+    } else {
+        x + y
+    }
 }
 
-/// atan2 for Double
+/// atan2 for Double, by the definition GHC's `RealFloat` uses rather than the C
+/// library's `atan2`: the two differ in the last digit (`atan2 1 2`) and at
+/// infinities, where `atan (y / x)` is NaN.
 #[no_mangle]
 pub extern "C" fn bhc_atan2_double(y: f64, x: f64) -> f64 {
-    y.atan2(x)
+    let negative_zero = |v: f64| v == 0.0 && v.is_sign_negative();
+    if x > 0.0 {
+        (y / x).atan()
+    } else if x == 0.0 && y > 0.0 {
+        std::f64::consts::FRAC_PI_2
+    } else if x < 0.0 && y > 0.0 {
+        std::f64::consts::PI + (y / x).atan()
+    } else if (x <= 0.0 && y < 0.0)
+        || (x < 0.0 && negative_zero(y))
+        || (negative_zero(x) && negative_zero(y))
+    {
+        -bhc_atan2_double(-y, x)
+    } else if y == 0.0 && (x < 0.0 || negative_zero(x)) {
+        std::f64::consts::PI
+    } else if x == 0.0 && y == 0.0 {
+        y
+    } else {
+        x + y
+    }
 }
 
 /// Signum for Int
@@ -7434,6 +7474,21 @@ pub extern "C" fn bhc_integer_show(ptr: *const u8) -> *mut c_char {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn atan2_follows_ghc() {
+        use super::bhc_atan2_double;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        assert_eq!(bhc_atan2_double(1.0, 2.0), 0.5f64.atan());
+        assert_eq!(bhc_atan2_double(1.0, 0.0), FRAC_PI_2);
+        assert_eq!(bhc_atan2_double(-1.0, 0.0), -FRAC_PI_2);
+        assert_eq!(bhc_atan2_double(0.0, -1.0), PI);
+        assert_eq!(bhc_atan2_double(-0.0, -1.0), -PI);
+        assert_eq!(bhc_atan2_double(0.0, -0.0), PI);
+        assert!(bhc_atan2_double(-0.0, 0.0).is_sign_negative());
+        assert!(bhc_atan2_double(f64::NAN, 1.0).is_nan());
+        assert!(bhc_atan2_double(f64::INFINITY, f64::INFINITY).is_nan());
+    }
+
     #[test]
     fn haskell_show_escaping() {
         use super::{hs_show_char, hs_show_string};

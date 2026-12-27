@@ -1,0 +1,17 @@
+Identity 3
+Just (Identity (-3))
+Identity 5
+(False,LT)
+(4,"x",1)
+Identity 14
+Identity 0.75
+Identity 1.4142135623730951
+2
+(9,Identity 4)
+(Identity 'b',[Identity 1,Identity 2,Identity 3])
+Identity "abcd"
+Identity ""
+Identity "lit"
+1
+Identity 2
+3

@@ -84,8 +84,8 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                         if matches!(class, "Fractional" | "Floating" | "RealFrac" | "RealFloat")
                             && bhc_types::numeric_class_dict_passed("Fractional")
                         {
-                            ctx.emit_constraint_multi(
-                                Symbol::intern("Fractional"),
+                            ctx.emit_fractional_constraint(
+                                Symbol::intern(class),
                                 vec![operand.as_ref().clone()],
                                 def_ref.span,
                             );

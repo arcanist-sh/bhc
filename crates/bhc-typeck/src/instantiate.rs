@@ -14,7 +14,6 @@
 //! Instantiation also handles type-level naturals and lists for
 //! shape-indexed tensor types.
 
-use bhc_intern::Symbol;
 use bhc_types::{Scheme, Ty, TyList, TyNat};
 use rustc_hash::FxHashMap;
 
@@ -79,7 +78,7 @@ pub fn instantiate(ctx: &mut TyCtxt, scheme: &Scheme) -> Ty {
                 .iter()
                 .map(|t| substitute(t, &subst))
                 .collect();
-            ctx.emit_constraint_multi(Symbol::intern("Fractional"), args, constraint.span);
+            ctx.emit_fractional_constraint(constraint.class, args, constraint.span);
         } else if constraint.class.as_str() == "Storable"
             || (crate::io_closure_mode()
                 && (!crate::infer::is_builtin_class(constraint.class)

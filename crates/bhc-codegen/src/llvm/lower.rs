@@ -38920,6 +38920,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         if self.builtin_at_integer(expr) {
             return self.integer_step(expr, 1);
         }
+        if self.step_at_floating(expr) {
+            return self.floating_step(expr, 1.0);
+        }
         // Check if argument is a user enum type
         if let Some(type_name) = self.infer_adt_type_from_expr(expr) {
             if self.derived_from_enum_fns.contains_key(&type_name)
@@ -38959,6 +38962,9 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         }
         if self.builtin_at_integer(expr) {
             return self.integer_step(expr, -1);
+        }
+        if self.step_at_floating(expr) {
+            return self.floating_step(expr, -1.0);
         }
         // Check if argument is a user enum type
         if let Some(type_name) = self.infer_adt_type_from_expr(expr) {
@@ -39783,6 +39789,42 @@ impl<'ctx, 'm> Lowering<'ctx, 'm> {
         let from = self.to_int_value(from_val)?;
         let one = self.type_mapper().i64_type().const_int(1, false);
         self.call_enum_from_step_int(from, one)
+    }
+
+    /// Whether a `succ`/`pred` steps a `Double` or a `Float`: by the type
+    /// stamped on the builtin, or by its argument's.
+    fn step_at_floating(&self, expr: &Expr) -> bool {
+        let floating = |ty: &Ty| self.is_double_type(ty) || self.is_float_type(ty);
+        matches!(&self.current_builtin_ty, Ty::Fun(a, _) if floating(a)) || floating(&expr.ty())
+    }
+
+    /// `x + step` at `Double` or `Float`. The integer step added one to the
+    /// value's bits.
+    fn floating_step(
+        &mut self,
+        expr: &Expr,
+        step: f64,
+    ) -> CodegenResult<Option<BasicValueEnum<'ctx>>> {
+        let single = matches!(&self.current_builtin_ty, Ty::Fun(a, _) if self.is_float_type(a))
+            || self.is_float_type(&expr.ty());
+        let val = self
+            .lower_expr(expr)?
+            .ok_or_else(|| CodegenError::Internal("succ/pred: no value".to_string()))?;
+        let x = self.coerce_to_f64(val)?;
+        let error = |e| CodegenError::Internal(format!("succ/pred: {e:?}"));
+        let step = self.type_mapper().f64_type().const_float(step);
+        let mut sum = self
+            .builder()
+            .build_float_add(x, step, "float_step")
+            .map_err(error)?;
+        if single {
+            let f32_ty = self.type_mapper().f32_type();
+            sum = self
+                .builder()
+                .build_float_trunc(sum, f32_ty, "float_step_f32")
+                .map_err(error)?;
+        }
+        Ok(Some(sum.into()))
     }
 
     /// Whether a range's bounds count in floating point: the checker typed

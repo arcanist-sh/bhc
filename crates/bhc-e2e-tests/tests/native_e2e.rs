@@ -1521,6 +1521,24 @@ fn test_tier3_floating_at_float_native() {
     run_native_test("tier3_io/floating_at_float", Profile::Default);
 }
 
+// atan2 by GHC's definition, at signed zeros and infinities
+#[test]
+fn test_tier3_atan2_ghc_native() {
+    run_native_test("tier3_io/atan2_ghc", Profile::Default);
+}
+
+// Data.Functor.Identity's Show, Read, Foldable, numeric and other instances
+#[test]
+fn test_tier3_identity_instances_native() {
+    run_native_test("tier3_io/identity_instances", Profile::Default);
+}
+
+// succ and pred at Double and Float, also through an Enum constraint
+#[test]
+fn test_tier3_succ_pred_fractional_native() {
+    run_native_test("tier3_io/succ_pred_fractional", Profile::Default);
+}
+
 // Hand-written Show, Eq and Ord instances for a type with parameters
 #[test]
 fn test_tier3_instance_parameterized_type_native() {

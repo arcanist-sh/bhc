@@ -269,6 +269,10 @@ pub struct TyCtxt {
     /// fractional numbers, which its scheme does not say: each use asks for
     /// `Fractional` there.
     pub(crate) local_fractional_vars: FxHashMap<DefId, Vec<u32>>,
+    /// Where `Fractional` was asked for in place of its subclass `Floating`,
+    /// `RealFrac` or `RealFloat`, which is not dictionary-passed: the class
+    /// an error there names.
+    pub(crate) fractional_asked_as: FxHashMap<bhc_span::Span, Symbol>,
     /// The source names of the module's definitions, for messages about a
     /// `DefId` (an unbound variable printed as `DefId(1234)`, #146).
     pub(crate) def_names: FxHashMap<DefId, Symbol>,
@@ -466,6 +470,7 @@ impl TyCtxt {
             literal_pattern_tys: Vec::new(),
             local_num_abstracted: rustc_hash::FxHashSet::default(),
             local_fractional_vars: FxHashMap::default(),
+            fractional_asked_as: FxHashMap::default(),
             def_names: FxHashMap::default(),
             fractional_operands: Vec::new(),
             exception_try_defs: rustc_hash::FxHashSet::default(),
@@ -572,6 +577,45 @@ impl TyCtxt {
         }
         self.constraints
             .push(Constraint::new_multi(class, args, span));
+    }
+
+    /// Ask for `Fractional` at the type that `class`, `Fractional` itself or a
+    /// subclass that is not dictionary-passed, is needed at.
+    pub(crate) fn emit_fractional_constraint(
+        &mut self,
+        class: Symbol,
+        args: Vec<Ty>,
+        span: bhc_span::Span,
+    ) {
+        if class.as_str() != "Fractional" {
+            self.fractional_asked_as.entry(span).or_insert(class);
+        }
+        self.emit_constraint_multi(Symbol::intern("Fractional"), args, span);
+    }
+
+    /// The class an error about the unsolved `constraint` names: the one the
+    /// program used, where its superclass was asked for instead.
+    fn reported_class(&self, constraint: &Constraint) -> Symbol {
+        if constraint.class.as_str() != "Fractional" {
+            return constraint.class;
+        }
+        self.fractional_asked_as
+            .get(&constraint.span)
+            .copied()
+            .unwrap_or(constraint.class)
+    }
+
+    /// Whether [`Self::check_class_ops_not_at_functions`] will report the
+    /// unsolved `constraint`, asked for in place of a subclass by a use of
+    /// one of that class's methods. Its message says more.
+    fn reported_as_class_op(&self, constraint: &Constraint) -> bool {
+        let class = self.reported_class(constraint);
+        class != constraint.class
+            && self.class_op_uses.iter().any(|(used, operand, span)| {
+                *span == constraint.span
+                    && *used == class.as_str()
+                    && self.is_plainly_not_numeric(used, &self.subst.apply_resolved(operand))
+            })
     }
 
     /// Check if a constraint is satisfied by a given constraint from an
@@ -1074,8 +1118,12 @@ impl TyCtxt {
 
         // Emit errors for unsolved constraints
         for (constraint, _needs_error) in results {
+            if self.reported_as_class_op(&constraint) {
+                continue;
+            }
             let ty = self.subst.apply(&constraint.args[0]);
-            diagnostics::emit_no_instance(self, constraint.class, &ty, constraint.span);
+            let class = self.reported_class(&constraint);
+            diagnostics::emit_no_instance(self, class, &ty, constraint.span);
         }
     }
 
@@ -1181,6 +1229,9 @@ impl TyCtxt {
             // or not: `length 1` asks for `Num [a]`.
             if let [arg] = args.as_slice() {
                 if self.is_non_numeric_constructor(constraint.class, arg) {
+                    if self.reported_as_class_op(&constraint) {
+                        continue;
+                    }
                     let names = signature_variable_names(&arg.free_vars());
                     let shown = crate::diagnostics::pretty_ty(&rename_vars(arg, &names));
                     let shown = if shown.contains(' ') && !shown.starts_with(['[', '(']) {
@@ -1188,7 +1239,7 @@ impl TyCtxt {
                     } else {
                         shown
                     };
-                    let class = constraint.class.as_str();
+                    let class = self.reported_class(&constraint);
                     let diag = Diagnostic::error(format!("No instance for `{class} {shown}`"))
                         .with_code("E0040")
                         .with_label(
@@ -1225,6 +1276,9 @@ impl TyCtxt {
                     && self.env.lookup_class(constraint.class).is_none()
                     && self.env.lookup_instances(constraint.class).is_none();
                 if !class_untracked {
+                    if self.reported_as_class_op(&constraint) {
+                        continue;
+                    }
                     // Concrete constraint that can't be solved — this is a type
                     // error (e.g., Num Bool from `if 42 then ...`)
                     let args_str = args
@@ -1241,7 +1295,7 @@ impl TyCtxt {
                         .join(" ");
                     let diag = Diagnostic::error(format!(
                         "No instance for `{} {}`",
-                        constraint.class.as_str(),
+                        self.reported_class(&constraint).as_str(),
                         args_str
                     ))
                     .with_code("E0040")

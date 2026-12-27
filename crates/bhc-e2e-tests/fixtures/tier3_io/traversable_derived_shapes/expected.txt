@@ -1,0 +1,26 @@
+Right (Shape (Just 2) (Right 4) ("k",6) (fromList [(7,10),(9,8)]) [12,14])
+(Shape (Just (10,1)) (Right (11,2)) ("k",(12,3)) (fromList [(7,(13,5)),(9,(14,4))]) [(15,6),(16,7)],17)
+Left "bad -3"
+Shape (Just "1") (Right "2") ("k","3") (fromList [(7,"5"),(9,"4")]) ["6","7"]
+[1,2,3,5,4,6,7]
+1
+2
+3
+5
+4
+6
+7
+Right (Nest [2,4] [Just 6,Nothing])
+(Nest (Just (0,'a')) (Just (Just (1,'b'))),2)
+(Right (P1 3),Right P0)
+Right (Al [(1,4),(3,8)])
+Right (2 :+: (4 :+: End {val = 6, name = "z"}))
+Just (1 :+: End {val = 2, name = "q"})
+Right (H (Just 2) (Right 4) (0,6) (fromList [("a",10),("b",8)]))
+(H (Just (1,1)) (Right (2,2)) (0,(3,3)) (fromList [("a",(4,5)),("b",(5,4))]),6)
+Right (H Nothing (Left "no") (0,2) (fromList []))
+2
+3
+4
+6
+5

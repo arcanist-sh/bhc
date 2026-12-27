@@ -36,7 +36,7 @@ use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;
 use bhc_types::{Constraint, Kind, Scheme, Subst, Ty, TyCon, TyVar};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Information about an associated type in a class.
 #[derive(Clone, Debug)]
@@ -72,6 +72,10 @@ pub struct ClassInfo {
     /// the reason a multi-parameter one looked its monad superclass up at the
     /// stream type and found nothing.
     pub superclass_params: Vec<Vec<usize>>,
+    /// For each entry in `superclasses`, its argument types, with the class's
+    /// parameter `j` written `class_param_placeholder(j)`: `class KnownNat
+    /// (Size g) => Gen g` records `[[Size #0]]`. Empty when unknown.
+    pub superclass_args: Vec<Vec<Ty>>,
     /// Default method implementations (method name -> `DefId`).
     pub defaults: FxHashMap<Symbol, DefId>,
     /// Associated type declarations.
@@ -179,15 +183,17 @@ pub fn with_functor_from_traversable(constraints: &[Constraint]) -> Vec<Constrai
         if c.class.as_str() != "Traversable" {
             continue;
         }
-        let has_functor = out
-            .iter()
-            .any(|o| o.class.as_str() == "Functor" && o.args == c.args);
-        if !has_functor {
-            out.push(Constraint::new_multi(
-                Symbol::intern("Functor"),
-                c.args.clone(),
-                c.span,
-            ));
+        for superclass in ["Functor", "Foldable"] {
+            let given = out
+                .iter()
+                .any(|o| o.class.as_str() == superclass && o.args == c.args);
+            if !given && (superclass == "Functor" || foldable_dicts_enabled()) {
+                out.push(Constraint::new_multi(
+                    Symbol::intern(superclass),
+                    c.args.clone(),
+                    c.span,
+                ));
+            }
         }
     }
     out
@@ -203,6 +209,9 @@ pub struct ClassRegistry {
     /// whose instance has no methods (newtype-derived in another module) is
     /// given the wrapped number's dictionary: the newtype is erased.
     pub num_newtype_reps: FxHashMap<Symbol, Ty>,
+    /// The newtypes of this module whose `Num` instance is derived: it has
+    /// methods here, which are still the wrapped number's.
+    pub derived_num_newtypes: FxHashSet<Symbol>,
     /// Instances indexed by (class name, instance type hash).
     /// Since we can't use Ty as a key directly, we use a list and linear search.
     pub instances: FxHashMap<Symbol, Vec<InstanceInfo>>,
@@ -258,6 +267,19 @@ pub(crate) fn monad_witness_enabled() -> bool {
     *ON.get_or_init(|| match std::env::var("BHC_MONAD_WITNESS") {
         Ok(v) => !matches!(v.as_str(), "0" | "off" | "false"),
         Err(_) => true,
+    })
+}
+
+/// Whether `Foldable t =>` is passed as a dictionary: the function that lists
+/// a container's elements ([`DictContext::foldable_dict`]), and `Traversable t
+/// =>` as one with its `traverse` ([`DictContext::traversable_dict`]). Without it a
+/// function over any `Foldable` walked every container as a list, and crashed
+/// at a tree. `BHC_FOLDABLE_DICTS=0` opts out.
+pub(crate) fn foldable_dicts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bhc_types::io_closure_mode()
+            && !matches!(std::env::var("BHC_FOLDABLE_DICTS").as_deref(), Ok("0"))
     })
 }
 
@@ -386,17 +408,34 @@ impl ClassRegistry {
     }
 
     /// The builtin number `ty` is a newtype over (see `num_newtype_reps`),
-    /// when its `Num` instance has no methods of its own.
+    /// directly or through further newtypes (`newtype Fd = Fd CInt`), when
+    /// none of them has a `Num` instance with methods of its own.
     #[must_use]
     pub fn num_newtype_rep(&self, ty: &Ty) -> Option<Ty> {
-        let Ty::Con(tc) = ty else {
-            return None;
-        };
-        let rep = self.num_newtype_reps.get(&tc.name)?;
-        let own_methods = self
-            .resolve_instance(Symbol::intern("Num"), ty)
-            .is_some_and(|(inst, _)| !inst.methods.is_empty());
-        (!own_methods).then(|| rep.clone())
+        let mut current = ty.clone();
+        let mut seen: Vec<Symbol> = Vec::new();
+        loop {
+            let Ty::Con(tc) = &current else {
+                return None;
+            };
+            // `newtype T = T T` has no number in it.
+            if seen.contains(&tc.name) {
+                return None;
+            }
+            seen.push(tc.name);
+            let rep = self.num_newtype_reps.get(&tc.name)?.clone();
+            if !self.derived_num_newtypes.contains(&tc.name)
+                && self
+                    .resolve_instance(Symbol::intern("Num"), &current)
+                    .is_some_and(|(inst, _)| !inst.methods.is_empty())
+            {
+                return None;
+            }
+            if builtin_num_type(&rep) {
+                return Some(rep);
+            }
+            current = rep;
+        }
     }
 
     /// The parameter positions of `class` that its functional dependencies
@@ -490,12 +529,23 @@ impl ClassRegistry {
         }
         // And `Alternative` (spec/BHC-BRIEF-0011 step 3): `instance
         // Alternative f => Semigroup (Alt f a)` chooses with the inner `<|>`.
-        if bhc_types::io_closure_mode() && name == "Alternative" {
+        // `MonadPlus` likewise: `instance MonadPlus m => ArrowZero (Kleisli
+        // m)` fails with the inner `mzero`.
+        if bhc_types::io_closure_mode() && matches!(name, "Alternative" | "MonadPlus") {
+            return true;
+        }
+        // `Foldable`: its dictionary lists the container's elements
+        // ([`DictContext::foldable_dict`]).
+        if matches!(name, "Foldable" | "Traversable") && foldable_dicts_enabled() {
             return true;
         }
         // `Typeable`: its dictionary is the type's runtime representation
         // ([`typeable_rep`]), which `cast` and `gcast1` compare (#185).
         if name == "Typeable" {
+            return true;
+        }
+        // `KnownNat`: its dictionary is the number ([`known_nat_value`]).
+        if name == "KnownNat" {
             return true;
         }
         if bhc_types::numeric_class_dict_passed(name) {
@@ -711,12 +761,27 @@ fn instance_heads_agree(inst_tys: &[Ty], tys: &[Ty]) -> bool {
             })
 }
 
+/// Above every other range of variable ids (see `LowerContext::new`).
+const FIRST_DICT_VAR_ID: u32 = 1_000_000_000;
+
+thread_local! {
+    /// Numbers the variables of the dictionaries of one module. Each
+    /// [`DictContext`] counted from 1000 before, so two dictionaries in one
+    /// function had variables of the same id, and the specializer took one's
+    /// parameter for the other's known dictionary.
+    static FRESH_DICT_VAR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Starts the numbering again for the next module, so that a module compiles
+/// to the same code whatever was compiled before it.
+pub(crate) fn reset_fresh_dict_vars() {
+    FRESH_DICT_VAR.with(|next| next.set(0));
+}
+
 /// Context for dictionary construction during lowering.
 pub struct DictContext<'a> {
     /// The class registry.
     pub registry: &'a ClassRegistry,
-    /// Fresh variable counter.
-    fresh_counter: u32,
     /// Generated dictionary bindings to be added to the module.
     pub dict_bindings: Vec<Bind>,
     /// Cache of already-constructed dictionaries (class, type) -> Var.
@@ -773,7 +838,6 @@ impl<'a> DictContext<'a> {
     pub fn new(registry: &'a ClassRegistry) -> Self {
         Self {
             registry,
-            fresh_counter: 1000, // Start high to avoid collisions
             dict_bindings: Vec::new(),
             dict_cache: FxHashMap::default(),
             var_map: None,
@@ -801,7 +865,6 @@ impl<'a> DictContext<'a> {
     pub fn new_with_var_map(registry: &'a ClassRegistry, var_map: FxHashMap<DefId, Var>) -> Self {
         Self {
             registry,
-            fresh_counter: 1000,
             dict_bindings: Vec::new(),
             dict_cache: FxHashMap::default(),
             var_map: Some(var_map),
@@ -954,12 +1017,12 @@ impl<'a> DictContext<'a> {
 
     /// Generate a fresh variable.
     fn fresh_var(&mut self, prefix: &str, ty: Ty, _span: Span) -> Var {
-        let name = Symbol::intern(&format!("{}_{}", prefix, self.fresh_counter));
-        self.fresh_counter += 1;
+        let number = FRESH_DICT_VAR.with(|next| next.replace(next.get() + 1));
+        let name = Symbol::intern(&format!("{prefix}_{number}"));
         let checked_ty = bhc_core::fresh_checked_ty(prefix, &ty);
         Var {
             name,
-            id: VarId::new(self.fresh_counter as usize),
+            id: VarId::new((FIRST_DICT_VAR_ID + number) as usize),
             ty,
             checked_ty,
         }
@@ -968,7 +1031,7 @@ impl<'a> DictContext<'a> {
     /// A type variable for a compiler-generated binder's checked type. Only
     /// its being a variable matters ([`bhc_core::Rep::Polymorphic`]), so one
     /// id serves, far above any the type checker hands out. It must not draw
-    /// on `fresh_counter`: that numbers the variables themselves.
+    /// on [`FRESH_DICT_VAR`]: that numbers the variables themselves.
     fn synthetic_ty_var(slot: u32) -> Ty {
         Ty::Var(TyVar::new(0xFFE0_0000 + slot, Kind::Star))
     }
@@ -1035,8 +1098,28 @@ impl<'a> DictContext<'a> {
             return Some(core::Expr::Var(var.clone(), span));
         }
         if constraint.class.as_str() == "Typeable" {
-            return typeable_rep(&constraint.args[0], &self.scope_dicts, span)
-                .map(|rep| rep.into_expr(span));
+            let scope = typeable_scope_of_vars(&self.scope_dicts, span);
+            return typeable_rep(&constraint.args[0], &scope, span).map(|rep| rep.into_expr(span));
+        }
+        if constraint.class.as_str() == "KnownNat" {
+            return known_nat_value(&constraint.args[0], &self.scope_dicts, span);
+        }
+        if constraint.class.as_str() == "Foldable" && foldable_dicts_enabled() {
+            return Some(self.foldable_dict(&constraint.args[0], span));
+        }
+        if constraint.class.as_str() == "Traversable" && foldable_dicts_enabled() {
+            return Some(self.traversable_dict(&constraint.args[0], span));
+        }
+        if is_builtin_exception_class(self.registry, constraint)
+            && !matches!(constraint.args[0], Ty::Var(_))
+        {
+            let ty = constraint.args[0].clone();
+            let show = self.get_dictionary(
+                &Constraint::new(Symbol::intern("Show"), ty.clone(), span),
+                span,
+            );
+            let scope = typeable_scope_of_vars(&self.scope_dicts, span);
+            return Some(exception_dict(&ty, &scope, show, span));
         }
         if let Some(dict) = self.generic_metadata_dict(constraint, span) {
             return Some(dict);
@@ -1202,6 +1285,312 @@ impl<'a> DictContext<'a> {
 
         self.dict_cache.insert(cache_key, dict_var.clone());
         Some(core::Expr::Var(dict_var, span))
+    }
+
+    /// The `Foldable` dictionary of the container `ty`: the function from a
+    /// container to the list of its elements. Every fold is a fold of that
+    /// list, so the class's other methods need no slot.
+    ///
+    /// A container nothing is known of is taken to be a list, which is what
+    /// the builtin folds do with it.
+    fn foldable_dict(&mut self, ty: &Ty, span: Span) -> core::Expr {
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        if matches!(ty, Ty::Var(_)) {
+            let constraint = Constraint::new(Symbol::intern("Foldable"), ty.clone(), span);
+            if let Some(dict) = self.dict_in_scope_by_head(&constraint, span) {
+                return dict;
+            }
+        }
+        let c = self.fresh_var("$foldable_c", Ty::Error, span);
+        let container = core::Expr::Var(c.clone(), span);
+        let singleton = |x: core::Expr| app(app(named(":"), x), named("[]"));
+        let mut head = ty;
+        while let Ty::App(f, _) = head {
+            head = f;
+        }
+        let name = match head {
+            Ty::Con(tc) => tc.name.as_str(),
+            Ty::Tuple(parts) if parts.len() == 2 => "(,)",
+            _ => "[]",
+        };
+        let sum_shape = match name {
+            "Maybe" => Some(("Nothing", 0, "Just")),
+            "Either" => Some(("Left", 1, "Right")),
+            _ => None,
+        };
+        let list = if let Some((empty, empty_arity, full)) = sum_shape {
+            let ty_con = TyCon::new(Symbol::intern(name), Kind::Star);
+            let x = self.fresh_var("$foldable_x", Ty::Error, span);
+            let ignored: Vec<Var> = (0..empty_arity)
+                .map(|_| self.fresh_var("$foldable_none", Ty::Error, span))
+                .collect();
+            let alt = |con: &str, tag, binders: Vec<Var>, rhs| core::Alt {
+                con: core::AltCon::DataCon(core::DataCon {
+                    name: Symbol::intern(con),
+                    ty_con: ty_con.clone(),
+                    tag,
+                    arity: binders.len() as u32,
+                }),
+                binders,
+                rhs,
+            };
+            let alts = vec![
+                alt(empty, 0, ignored, named("[]")),
+                alt(
+                    full,
+                    1,
+                    vec![x.clone()],
+                    singleton(core::Expr::Var(x, span)),
+                ),
+            ];
+            core::Expr::Case(Box::new(container), alts, Ty::Error, span)
+        } else if name == "(,)" {
+            singleton(app(named("snd"), container))
+        } else if let Some(elems) = crate::expr::runtime_container_elems(name) {
+            app(named(elems), container)
+        } else {
+            self.instance_elements(ty, container.clone(), span)
+                .unwrap_or(container)
+        };
+        core::Expr::Lam(c, Box::new(list), span)
+    }
+
+    /// The elements of `container`, at the type `ty` of a declared or derived
+    /// `Foldable` instance: through its `foldr`, `foldMap` or `toList`.
+    fn instance_elements(
+        &mut self,
+        ty: &Ty,
+        container: core::Expr,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let (method, fold) =
+            self.instance_method_at("Foldable", ty, &["foldr", "foldMap", "toList"], span)?;
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        Some(match method {
+            "foldr" => app(app(app(fold, named(":")), named("[]")), container),
+            "foldMap" => {
+                let monoid = crate::expr::list_monoid_dict(&Ty::List(Box::new(Ty::Error)), span)?;
+                let x = self.fresh_var("$foldable_x", Ty::Error, span);
+                let one = app(
+                    app(named(":"), core::Expr::Var(x.clone(), span)),
+                    named("[]"),
+                );
+                let one = core::Expr::Lam(x, Box::new(one), span);
+                app(app(app(fold, monoid), one), container)
+            }
+            _ => app(fold, container),
+        })
+    }
+
+    /// The first of `methods` that the instance of `class` at `ty` defines,
+    /// applied to the dictionaries of the instance's context.
+    fn instance_method_at(
+        &mut self,
+        class: &str,
+        ty: &Ty,
+        methods: &[&'static str],
+        span: Span,
+    ) -> Option<(&'static str, core::Expr)> {
+        let class = Symbol::intern(class);
+        if matches!(ty, Ty::Var(_)) {
+            return None;
+        }
+        let (instance, subst) = self.registry.resolve_instance(class, ty)?;
+        let (method, def_id) = methods
+            .iter()
+            .find_map(|m| Some((*m, *instance.methods.get(&Symbol::intern(m))?)))?;
+        let wanted: Vec<Constraint> = instance
+            .instance_constraints
+            .iter()
+            .filter(|c| {
+                self.registry
+                    .instance_context_needs_dict_param(class, c.class)
+            })
+            .map(|c| Constraint {
+                class: c.class,
+                args: c.args.iter().map(|a| subst.apply(a)).collect(),
+                span,
+            })
+            .collect();
+        let context: Vec<core::Expr> = wanted
+            .iter()
+            .map(|c| {
+                self.dict_in_scope_by_head(c, span)
+                    .or_else(|| self.get_dictionary(c, span))
+                    .unwrap_or_else(|| {
+                        crate::context::null_dict_placeholder(c.class, &c.args, span)
+                    })
+            })
+            .collect();
+        let applied = apply_constraint_dicts(self.method_reference(def_id, span), &context, span);
+        Some((method, applied))
+    }
+
+    /// The `Traversable` dictionary of `ty`: its `Functor` and `Foldable`
+    /// dictionaries and its `traverse`, which takes the `Applicative`
+    /// dictionary first.
+    fn traversable_dict(&mut self, ty: &Ty, span: Span) -> core::Expr {
+        if matches!(ty, Ty::Var(_)) {
+            let constraint = Constraint::new(Symbol::intern("Traversable"), ty.clone(), span);
+            if let Some(dict) = self.dict_in_scope_by_head(&constraint, span) {
+                return dict;
+            }
+        }
+        let functor = Constraint::new(Symbol::intern("Functor"), ty.clone(), span);
+        let builtin = {
+            let mut fresh = |base: &str| self.fresh_var(base, Ty::Error, span);
+            crate::builtin_dicts::value_monad_dict_with(&mut fresh, &functor, span)
+        };
+        let functor = builtin
+            .or_else(|| self.get_dictionary(&functor, span))
+            .unwrap_or_else(|| {
+                crate::context::null_dict_placeholder(functor.class, &functor.args, span)
+            });
+        let foldable = self.foldable_dict(ty, span);
+        let traverse = match self.instance_method_at("Traversable", ty, &["traverse"], span) {
+            Some((_, traverse)) => traverse,
+            None => self.builtin_traverse(ty, span),
+        };
+        make_dict(vec![functor, foldable, traverse], span)
+    }
+
+    /// `traverse` of a builtin container, as a function of the `Applicative`
+    /// dictionary `d`:
+    ///
+    /// ```text
+    /// \d f c -> foldr (\x r -> (:) <$> f x <*> r) (pure []) c            -- a list
+    /// \d f c -> case c of { Nothing -> pure Nothing; Just x -> Just <$> f x }
+    /// \d f c -> case c of { Left e -> pure (Left e); Right x -> Right <$> f x }
+    /// \d f c -> case c of { (a, x) -> (,) a <$> f x }
+    /// \d f c -> (\ys -> fromList (zip (keys c) ys)) <$> traverse f (elems c)
+    /// ```
+    fn builtin_traverse(&mut self, ty: &Ty, span: Span) -> core::Expr {
+        let named = |name: &str| {
+            core::Expr::Var(
+                Var {
+                    name: Symbol::intern(name),
+                    id: VarId::new(0),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                },
+                span,
+            )
+        };
+        let app = |f: core::Expr, x: core::Expr| core::Expr::App(Box::new(f), Box::new(x), span);
+        let var = |v: &Var| core::Expr::Var(v.clone(), span);
+        let lam = |v: &Var, body: core::Expr| core::Expr::Lam(v.clone(), Box::new(body), span);
+        let dict = self.fresh_var("$trav_d", Ty::Error, span);
+        let f = self.fresh_var("$trav_f", Ty::Error, span);
+        let c = self.fresh_var("$trav_c", Ty::Error, span);
+        // An `Applicative` dictionary is its `Functor`'s, `pure` and `<*>`.
+        let pure = || app(named("$sel_1"), var(&dict));
+        let ap = || app(named("$sel_2"), var(&dict));
+        let fmap = || app(named("$sel_0"), app(named("$sel_0"), var(&dict)));
+        let mut head = ty;
+        while let Ty::App(inner, _) = head {
+            head = inner;
+        }
+        let name = match head {
+            Ty::Con(tc) => tc.name.as_str(),
+            Ty::Tuple(_) => "(,)",
+            _ => "[]",
+        };
+        let x = self.fresh_var("$trav_x", Ty::Error, span);
+        let mapped = |build: core::Expr| app(app(fmap(), build), app(var(&f), var(&x)));
+        let shape = match name {
+            "Maybe" => Some(vec![("Nothing", 0), ("Just", 1)]),
+            "Either" => Some(vec![("Left", 1), ("Right", 1)]),
+            "(,)" => Some(vec![("(,)", 2)]),
+            _ => None,
+        };
+        let body = if let Some(shape) = shape {
+            let ty_con = TyCon::new(Symbol::intern(name), Kind::Star);
+            let last = shape.len() - 1;
+            let alts = shape
+                .into_iter()
+                .enumerate()
+                .map(|(tag, (con, arity))| {
+                    // Every field but the last constructor's last is kept.
+                    let held = if tag == last { arity - 1 } else { arity };
+                    let mut binders: Vec<Var> = (0..held)
+                        .map(|_| self.fresh_var("$trav_k", Ty::Error, span))
+                        .collect();
+                    let kept = binders
+                        .iter()
+                        .fold(named(con), |built, v| app(built, var(v)));
+                    let rhs = if tag == last {
+                        binders.push(x.clone());
+                        mapped(kept)
+                    } else {
+                        app(pure(), kept)
+                    };
+                    core::Alt {
+                        con: core::AltCon::DataCon(core::DataCon {
+                            name: Symbol::intern(con),
+                            ty_con: ty_con.clone(),
+                            tag: tag as u32,
+                            arity: arity as u32,
+                        }),
+                        binders,
+                        rhs,
+                    }
+                })
+                .collect();
+            core::Expr::Case(Box::new(var(&c)), alts, Ty::Error, span)
+        } else {
+            let rest = self.fresh_var("$trav_r", Ty::Error, span);
+            let step = app(app(ap(), mapped(named(":"))), var(&rest));
+            let step = lam(&x, lam(&rest, step));
+            let fold = app(app(named("foldr"), step), app(pure(), named("[]")));
+            match crate::expr::runtime_container_elems(name) {
+                Some(elems @ ("Data.Map.elems" | "Data.IntMap.elems")) => {
+                    let keys = if elems == "Data.Map.elems" {
+                        "Data.Map.keys"
+                    } else {
+                        "Data.IntMap.keys"
+                    };
+                    // Typed at the map's keys, whose order `fromList` takes.
+                    let key = match ty {
+                        Ty::App(_, k) => k.as_ref().clone(),
+                        _ => Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+                    };
+                    let entries = Ty::List(Box::new(Ty::Tuple(vec![key, Ty::Error])));
+                    let map_ty = Ty::App(Box::new(ty.clone()), Box::new(Ty::Error));
+                    let mut from_list = named("Data.Map.fromList");
+                    if let core::Expr::Var(v, _) = &mut from_list {
+                        v.ty = Ty::fun(entries, map_ty);
+                    }
+                    let ys = self.fresh_var("$trav_ys", Ty::Error, span);
+                    let pairs = app(app(named("zip"), app(named(keys), var(&c))), var(&ys));
+                    let refill = lam(&ys, app(from_list, pairs));
+                    app(app(fmap(), refill), app(fold, app(named(elems), var(&c))))
+                }
+                _ => app(fold, var(&c)),
+            }
+        };
+        lam(&dict, lam(&f, lam(&c, body)))
     }
 
     /// `Semigroup (Maybe t)` / `Monoid (Maybe t)` at a concrete `t`, written
@@ -1439,7 +1828,19 @@ impl<'a> DictContext<'a> {
                     let concrete_super_ty = subst.apply(super_ty);
                     let super_constraint =
                         Constraint::new(*superclass, concrete_super_ty.clone(), span);
-                    self.get_dictionary(&super_constraint, span).or_else(|| {
+                    let mut found = self.get_dictionary(&super_constraint, span);
+                    // `Monad Maybe` has no instance to build from: it is
+                    // written out (`class Monad m => C m` at `instance C
+                    // Maybe` had a null `Monad` slot).
+                    if found.is_none() && monad_witness_enabled() {
+                        let mut fresh = |n: &str| self.fresh_var(n, Ty::Error, span);
+                        found = crate::builtin_dicts::value_monad_dict_with(
+                            &mut fresh,
+                            &super_constraint,
+                            span,
+                        );
+                    }
+                    found.or_else(|| {
                         // A multi-parameter superclass is recorded at its LAST
                         // argument alone: `PandocMonad PandocIO`'s `MonadError
                         // PandocError m` slot asked for `MonadError PandocIO`,
@@ -1759,6 +2160,10 @@ impl<'a> DictContext<'a> {
                         final_fields.push(applied);
                     } else if !is_final {
                         final_fields.push(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+                    } else if let Some(e) =
+                        self.monad_plus_default(instance, subst, *method_name, span)
+                    {
+                        final_fields.push(e);
                     } else {
                         let error_msg = format!(
                             "No implementation for method '{}' in instance {} {}",
@@ -1806,6 +2211,9 @@ impl<'a> DictContext<'a> {
                         subst,
                     );
                     apply_constraint_dicts(method_ref, &constraint_dicts, span)
+                } else if let Some(e) = self.monad_plus_default(instance, subst, *method_name, span)
+                {
+                    e
                 } else {
                     let error_msg = format!(
                         "No implementation for method '{}' in instance {} {}",
@@ -1833,6 +2241,33 @@ impl<'a> DictContext<'a> {
             }
             Some(make_dict(fields, span))
         }
+    }
+
+    /// A method a `MonadPlus` instance leaves out (`instance MonadPlus P`):
+    /// base's defaults, `mzero = empty` and `mplus = (<|>)`, from the type's
+    /// `Alternative` dictionary.
+    fn monad_plus_default(
+        &mut self,
+        instance: &InstanceInfo,
+        subst: &Subst,
+        method: Symbol,
+        span: Span,
+    ) -> Option<core::Expr> {
+        if instance.class.as_str() != "MonadPlus" {
+            return None;
+        }
+        let name = match method.as_str() {
+            "mzero" => "empty",
+            "mplus" => "<|>",
+            _ => return None,
+        };
+        let class = Symbol::intern("Alternative");
+        let ty = subst.apply(instance.instance_types.first()?);
+        let dict = self.get_dictionary(&Constraint::new(class, ty, span), span)?;
+        let dict_var = self.fresh_var("$dictAlternative", Ty::Error, span);
+        self.dict_bindings
+            .push(Bind::NonRec(dict_var.clone(), Box::new(dict)));
+        select_method(&dict_var, class, Symbol::intern(name), self.registry, span)
     }
 
     /// Create a reference to a method implementation.
@@ -2073,6 +2508,10 @@ pub fn select_method(
     registry: &ClassRegistry,
     span: Span,
 ) -> Option<core::Expr> {
+    // `Foldable`'s dictionary is one function and has no slots.
+    if class.as_str() == "Foldable" && foldable_dicts_enabled() {
+        return None;
+    }
     let class_info = registry.lookup_class(class)?;
 
     // Calculate the field index
@@ -2624,7 +3063,7 @@ fn missing_method_field(
 /// Create a field selector expression for a tuple.
 ///
 /// This generates a case expression that extracts the field at the given index.
-fn make_field_selector(dict_var: &Var, field_index: usize, span: Span) -> core::Expr {
+pub(crate) fn make_field_selector(dict_var: &Var, field_index: usize, span: Span) -> core::Expr {
     // For now, create a simple selector function application
     // A more complete implementation would generate proper case expressions
     let selector_name = Symbol::intern(&format!("$sel_{field_index}"));
@@ -3401,76 +3840,197 @@ fn eq_dict_fields(dv: &Var, fresh: &mut dyn FnMut(&str) -> Var, span: Span) -> c
     app(app(app(named_var("(,,)", span), eq), ne), v(dv))
 }
 
-/// A type's runtime representation, a `Typeable` dictionary (#185): an
-/// `Int` hash of its structure, a type constructor's being an FNV-1a hash of
-/// its bare name and an application's a mix of its function's and its
-/// argument's. Known at compile time for a type without variables; a type
-/// variable's comes from its `Typeable` dictionary in scope.
+/// A type's runtime representation, a `Typeable` dictionary (#185): its
+/// structure as a string, a type constructor by its bare name and an
+/// application `f x` as `{f x}` (`{[] Char}` for `String`). Equal types have
+/// equal strings, which `cast` compares (`$typerep_eq`), and the bundled
+/// `Data.Typeable` companion renders one as GHC shows a `TypeRep`. Known at
+/// compile time for a type without variables; a type variable's comes from
+/// its `Typeable` dictionary in scope.
 pub(crate) enum TypeRep {
     /// Known now.
-    Static(i64),
+    Static(String),
     /// Computed at run time.
     Dynamic(core::Expr),
 }
 
 impl TypeRep {
-    /// The representation as a Core `Int` expression.
+    /// The representation as a Core `String` expression.
     pub(crate) fn into_expr(self, span: Span) -> core::Expr {
         match self {
-            Self::Static(n) => int_lit(n, span),
+            Self::Static(s) => string_lit(&s, span),
             Self::Dynamic(e) => e,
         }
     }
 }
 
-/// The multiplier mixing a function's representation into an application's.
-pub(crate) const TYPEREP_MIX: i64 = 1_000_003;
-
-fn int_lit(n: i64, span: Span) -> core::Expr {
+fn string_lit(s: &str, span: Span) -> core::Expr {
     core::Expr::Lit(
-        core::Literal::Int(n),
-        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        core::Literal::String(Symbol::intern(s)),
+        Ty::Con(TyCon::new(Symbol::intern("String"), Kind::Star)),
         span,
     )
 }
 
 fn typerep_con(name: &str) -> TypeRep {
-    let name = name.rsplit('.').next().unwrap_or(name);
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in name.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    TypeRep::Static(i64::from(hash))
+    TypeRep::Static(name.rsplit('.').next().unwrap_or(name).to_string())
 }
 
 fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
     match (f, x) {
-        (TypeRep::Static(a), TypeRep::Static(b)) => {
-            TypeRep::Static(a.wrapping_mul(TYPEREP_MIX).wrapping_add(b))
-        }
+        (TypeRep::Static(a), TypeRep::Static(b)) => TypeRep::Static(format!("{{{a} {b}}}")),
         (f, x) => {
-            let var = |n: &str| {
-                core::Expr::Var(
+            let append = |l: core::Expr, r: core::Expr| {
+                let op = core::Expr::Var(
                     Var {
-                        name: Symbol::intern(n),
+                        name: Symbol::intern("++"),
                         id: VarId::new(0),
                         ty: Ty::Error,
                         checked_ty: Ty::Error,
                     },
                     span,
+                );
+                core::Expr::App(
+                    Box::new(core::Expr::App(Box::new(op), Box::new(l), span)),
+                    Box::new(r),
+                    span,
                 )
             };
-            let app =
-                |g: core::Expr, a: core::Expr| core::Expr::App(Box::new(g), Box::new(a), span);
-            // `f * TYPEREP_MIX + x` on words (`$typerep_app`): the arithmetic
-            // builtins would be retyped by numeric specialization.
-            TypeRep::Dynamic(app(
-                app(var("$typerep_app"), f.into_expr(span)),
-                x.into_expr(span),
+            // `"{" ++ f ++ " " ++ x ++ "}"`.
+            let tail = append(
+                string_lit(" ", span),
+                append(x.into_expr(span), string_lit("}", span)),
+            );
+            TypeRep::Dynamic(append(
+                string_lit("{", span),
+                append(f.into_expr(span), tail),
             ))
         }
     }
+}
+
+/// The kind of `ty` as GHC writes it in a `TypeRep` (`*`, `* -> *`), when
+/// known (`(*->*)` without spaces, so it is one name in the encoding):
+/// `Proxy`'s kind argument, which GHC shows (`Proxy * Int`).
+fn kind_shown(ty: &Ty) -> Option<&'static str> {
+    let kind = match ty {
+        Ty::Var(v) => v.kind.clone(),
+        Ty::List(_) | Ty::Tuple(_) | Ty::Fun(_, _) => Kind::Star,
+        _ => {
+            let mut head = ty;
+            let mut args = 0usize;
+            while let Ty::App(f, _) = head {
+                head = f;
+                args += 1;
+            }
+            let Ty::Con(c) = head else { return None };
+            let mut k = c.kind.clone();
+            for _ in 0..args {
+                let Kind::Arrow(_, r) = k else { return None };
+                k = *r;
+            }
+            k
+        }
+    };
+    match kind {
+        Kind::Star => Some("*"),
+        Kind::Arrow(a, r) if *a == Kind::Star && *r == Kind::Star => Some("(*->*)"),
+        _ => None,
+    }
+}
+
+/// The stand-in for a class's parameter `j` in
+/// [`ClassInfo::superclass_args`].
+pub(crate) fn class_param_placeholder(j: usize) -> bhc_types::TyVar {
+    bhc_types::TyVar::new_star(u32::MAX - j as u32)
+}
+
+/// A class declaration's superclass arguments
+/// ([`ClassInfo::superclass_args`]), its parameters replaced by
+/// [`class_param_placeholder`]s.
+pub(crate) fn superclass_arg_templates(class_def: &bhc_hir::ClassDef) -> Vec<Vec<Ty>> {
+    superclass_arg_templates_of(&class_def.params, &class_def.super_args)
+}
+
+/// [`superclass_arg_templates`] from a class's parameters and its
+/// superclasses' argument types.
+pub(crate) fn superclass_arg_templates_of(
+    params: &[bhc_types::TyVar],
+    super_args: &[Vec<Ty>],
+) -> Vec<Vec<Ty>> {
+    let subst: FxHashMap<u32, Ty> = params
+        .iter()
+        .enumerate()
+        .map(|(j, p)| (p.id, Ty::Var(class_param_placeholder(j))))
+        .collect();
+    super_args
+        .iter()
+        .map(|args| args.iter().map(|t| replace_vars(t, &subst)).collect())
+        .collect()
+}
+
+/// The `i`th superclass's single argument of `class`, at the class's
+/// arguments `args`: `KnownNat (Size A)` for `Gen A`. Only for `KnownNat`,
+/// whose argument is commonly a type family of the parameter; other classes
+/// keep the parameter mapping ([`ClassInfo::superclass_params`]).
+pub(crate) fn known_nat_superclass_arg(class: &ClassInfo, i: usize, args: &[Ty]) -> Option<Ty> {
+    if class.superclasses.get(i)?.as_str() != "KnownNat" {
+        return None;
+    }
+    let [template] = class.superclass_args.get(i)?.as_slice() else {
+        return None;
+    };
+    let subst: FxHashMap<u32, Ty> = args
+        .iter()
+        .enumerate()
+        .map(|(j, a)| (class_param_placeholder(j).id, a.clone()))
+        .collect();
+    Some(replace_vars(template, &subst))
+}
+
+fn replace_vars(ty: &Ty, subst: &FxHashMap<u32, Ty>) -> Ty {
+    match ty {
+        Ty::Var(v) => subst.get(&v.id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(replace_vars(f, subst)),
+            Box::new(replace_vars(a, subst)),
+        ),
+        Ty::Fun(a, b) => Ty::Fun(
+            Box::new(replace_vars(a, subst)),
+            Box::new(replace_vars(b, subst)),
+        ),
+        Ty::List(e) => Ty::List(Box::new(replace_vars(e, subst))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| replace_vars(t, subst)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A `KnownNat` dictionary: the type-level number itself, an `Integer`.
+/// A literal type (after reducing type families) is known now; any other
+/// type takes the `KnownNat` dictionary in `scope` recorded at that type.
+pub(crate) fn known_nat_value(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Option<core::Expr> {
+    let ty = crate::reduce_type_families(ty);
+    if let Ty::Nat(bhc_types::TyNat::Lit(n)) = ty {
+        return Some(core::Expr::Lit(
+            core::Literal::Integer(i128::from(n)),
+            Ty::Con(TyCon::new(Symbol::intern("Integer"), Kind::Star)),
+            span,
+        ));
+    }
+    let known_nat = Symbol::intern("KnownNat");
+    scope
+        .iter()
+        .find(|(class, args, _)| {
+            *class == known_nat
+                && args
+                    .first()
+                    .is_some_and(|a| crate::reduce_type_families(a) == ty)
+        })
+        .map(|(_, _, dict)| core::Expr::Var(dict.clone(), span))
 }
 
 /// The representation of `ty` ([`TypeRep`]), with the `Typeable`
@@ -3478,7 +4038,7 @@ fn typerep_app(f: TypeRep, x: TypeRep, span: Span) -> TypeRep {
 /// none.
 pub(crate) fn typeable_rep(
     ty: &Ty,
-    scope: &[(Symbol, Vec<Ty>, Var)],
+    scope: &[(Symbol, Vec<Ty>, core::Expr)],
     span: Span,
 ) -> Option<TypeRep> {
     Some(match ty {
@@ -3486,11 +4046,16 @@ pub(crate) fn typeable_rep(
             "String" => typerep_app(typerep_con("[]"), typerep_con("Char"), span),
             name => typerep_con(name),
         },
-        Ty::App(f, x) => typerep_app(
-            typeable_rep(f, scope, span)?,
-            typeable_rep(x, scope, span)?,
-            span,
-        ),
+        Ty::App(f, x) => {
+            let mut head = typeable_rep(f, scope, span)?;
+            if matches!(f.as_ref(), Ty::Con(c) if c.name.as_str().rsplit('.').next() == Some("Proxy"))
+            {
+                if let Some(kind) = kind_shown(x) {
+                    head = typerep_app(head, typerep_con(kind), span);
+                }
+            }
+            typerep_app(head, typeable_rep(x, scope, span)?, span)
+        }
         Ty::List(e) => typerep_app(typerep_con("[]"), typeable_rep(e, scope, span)?, span),
         Ty::Fun(a, b) => {
             let f = typerep_app(typerep_con("->"), typeable_rep(a, scope, span)?, span);
@@ -3510,25 +4075,107 @@ pub(crate) fn typeable_rep(
         }
         Ty::Var(v) => {
             let typeable = Symbol::intern("Typeable");
-            let mut candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
+            let candidates = scope.iter().filter(|(class, _, _)| *class == typeable);
             let by_var = candidates
                 .clone()
                 .find(|(_, args, _)| matches!(args.first(), Some(Ty::Var(w)) if w.id == v.id));
             let (_, _, dict) = match by_var {
                 Some(found) => found,
-                // One `Typeable` dictionary recorded without its type: that one.
+                // One dictionary recorded without its type (an existential
+                // pattern's, `peel (Async e) = cast e`): that one. Those with
+                // a type are for other variables.
                 None => {
-                    let only = candidates.next()?;
-                    if candidates.next().is_some() || !only.1.is_empty() {
+                    let mut untyped = candidates.filter(|(_, args, _)| args.is_empty());
+                    let only = untyped.next()?;
+                    if untyped.next().is_some() {
                         return None;
                     }
                     only
                 }
             };
-            TypeRep::Dynamic(core::Expr::Var(dict.clone(), span))
+            TypeRep::Dynamic(dict.clone())
         }
         _ => return None,
     })
+}
+
+/// Whether `constraint` is on the builtin `Exception` class, whose
+/// dictionary is [`exception_dict`]'s: the class as registered has no
+/// methods or superclasses.
+pub(crate) fn is_builtin_exception_class(
+    registry: &ClassRegistry,
+    constraint: &Constraint,
+) -> bool {
+    constraint.class.as_str() == "Exception"
+        && constraint.args.len() == 1
+        && registry
+            .lookup_class(constraint.class)
+            .is_some_and(|c| c.methods.is_empty() && c.superclasses.is_empty())
+}
+
+/// The slot of an [`exception_dict`] that holds the type's representation.
+pub(crate) const EXCEPTION_DICT_TYPEREP: usize = 1;
+
+/// The slot of an [`exception_dict`] that holds the type's `Show` dictionary.
+pub(crate) const EXCEPTION_DICT_SHOW: usize = 2;
+
+/// The slot of a `Show` dictionary ([`show_dict_expr`]) that holds the
+/// type's descriptor.
+pub(crate) const SHOW_DICT_DESC: usize = 3;
+
+/// An `Exception` dictionary: the type's handler tag, which `fromException`
+/// through the dictionary compares (`$from_exception_dyn`, HUnit's `catches`
+/// over existential `Handler`s), and its `Typeable` evidence, the class's
+/// superclass in base (safe-exceptions' `asyncExceptionFromException`
+/// `cast`s what it unpacks), and the `Show` dictionary `show`, the other
+/// superclass (`show e` in `instance Show AsyncExceptionWrapper`).
+///
+/// A type without a tag gets one no exception carries: 0 would catch
+/// anything. A type not pinned yet gets a representation equal to no type's.
+pub(crate) fn exception_dict(
+    ty: &Ty,
+    scope: &[(Symbol, Vec<Ty>, core::Expr)],
+    show: Option<core::Expr>,
+    span: Span,
+) -> core::Expr {
+    #[allow(clippy::cast_possible_wrap)]
+    let tag = match bhc_types::exception_type_tag(ty) {
+        0 => -1,
+        tag => tag as i64,
+    };
+    let tag = core::Expr::Lit(
+        core::Literal::Int(tag),
+        Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
+        span,
+    );
+    let rep = typeable_rep(ty, scope, span).unwrap_or_else(|| typerep_con("?"));
+    let show = show.unwrap_or(core::Expr::Lit(core::Literal::Int(0), Ty::Error, span));
+    make_dict(vec![tag, rep.into_expr(span), show], span)
+}
+
+/// [`typeable_rep`]'s scope from dictionary variables in scope.
+pub(crate) fn typeable_scope_of_vars(
+    scope: &[(Symbol, Vec<Ty>, Var)],
+    span: Span,
+) -> Vec<(Symbol, Vec<Ty>, core::Expr)> {
+    let mut evidence: Vec<_> = scope
+        .iter()
+        .map(|(c, args, v)| (*c, args.clone(), core::Expr::Var(v.clone(), span)))
+        .collect();
+    // After the `Typeable` ones: an `Exception`'s.
+    evidence.extend(
+        scope
+            .iter()
+            .filter(|(c, _, _)| c.as_str() == "Exception")
+            .map(|(_, args, v)| {
+                (
+                    Symbol::intern("Typeable"),
+                    args.clone(),
+                    make_field_selector(v, EXCEPTION_DICT_TYPEREP, span),
+                )
+            }),
+    );
+    evidence
 }
 
 #[cfg(test)]
@@ -3559,6 +4206,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3605,6 +4253,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3736,6 +4385,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![AssocTypeInfo {
                 name: Symbol::intern("Element"),
@@ -3803,6 +4453,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -3874,6 +4525,7 @@ mod tests {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };

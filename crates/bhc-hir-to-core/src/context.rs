@@ -88,7 +88,7 @@ pub struct LowerContext {
     /// The data types and newtypes of this module that derive `Read`, by
     /// name: what `read` at one of them is described from
     /// ([`crate::read_desc`]).
-    pub(crate) read_shapes: FxHashMap<Symbol, crate::read_desc::ReadShape>,
+    pub(crate) read_shapes: bhc_hir::read_shape::ReadShapes,
 
     /// Mapping from HIR `DefIds` to Core variables.
     var_map: FxHashMap<DefId, Var>,
@@ -270,6 +270,9 @@ pub struct LowerContext {
     /// and the variables bound from them (see `crate::rank_n`).
     rank_n: FxHashMap<(DefId, usize), bhc_hir::RankNContext>,
     rank_n_binders: FxHashMap<DefId, bhc_hir::RankNContext>,
+    /// The selectors of higher-rank constrained fields
+    /// (`crate::rank_n::collect_selectors`).
+    rank_n_selectors: FxHashMap<DefId, bhc_hir::RankNContext>,
 
     /// Head type constructors of instances that arrived through a module
     /// interface, keyed by class — `(Monad, ParsecT)` when compiling a module
@@ -292,11 +295,9 @@ pub struct LowerContext {
     /// Depth of superclass-dispatched bind operand lowering (see
     /// `select_method_via_superclass` and expr.rs Case 3a').
     superclass_bind_depth: usize,
-
-    /// Pre-created existential dict binder variables.
-    /// Set before lowering a case alternative RHS so that pattern lowering
-    /// can reuse the same vars (instead of creating different fresh ones).
-    pub(crate) existential_dict_binders: Vec<Var>,
+    /// The dictionary variables of each existential constructor occurrence in
+    /// a pattern, by the constructor's span (see [`crate::existential`]).
+    pub(crate) existential_dict_vars: FxHashMap<Span, Vec<Var>>,
 
     /// This module's data types with a stock-derived `Traversable`, by name.
     /// A traversal over one at a known monad is lowered to a generated
@@ -397,6 +398,7 @@ impl LowerContext {
             local_value_defs: FxHashSet::default(),
             rank_n: FxHashMap::default(),
             rank_n_binders: FxHashMap::default(),
+            rank_n_selectors: FxHashMap::default(),
             imported_instance_heads: FxHashSet::default(),
             type_aliases: FxHashMap::default(),
             declared_aliases: FxHashMap::default(),
@@ -405,7 +407,7 @@ impl LowerContext {
             current_instance_context: Vec::new(),
             instance_alias_span: None,
             superclass_bind_depth: 0,
-            existential_dict_binders: Vec::new(),
+            existential_dict_vars: FxHashMap::default(),
             derived_traversables: FxHashMap::default(),
             traversal_specs: FxHashMap::default(),
             traversal_spec_binds: Vec::new(),
@@ -1099,6 +1101,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1129,6 +1132,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Eq")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1152,6 +1156,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1171,6 +1176,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Num")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1188,6 +1194,7 @@ impl LowerContext {
                 method_types: FxHashMap::default(),
                 superclasses: superclasses.iter().map(|c| Symbol::intern(c)).collect(),
                 superclass_params: vec![],
+                superclass_args: Vec::new(),
                 defaults: FxHashMap::default(),
                 assoc_types: vec![],
             };
@@ -1224,6 +1231,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1244,6 +1252,7 @@ impl LowerContext {
                 method_types: FxHashMap::default(),
                 superclasses: vec![],
                 superclass_params: vec![],
+                superclass_args: Vec::new(),
                 defaults: FxHashMap::default(),
                 assoc_types: vec![],
             });
@@ -1399,6 +1408,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1425,6 +1435,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Functor")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1440,6 +1451,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Applicative")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1459,10 +1471,28 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Applicative")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
         self.class_registry.register_class(alternative_class);
+
+        // `traverse` reaches an instance through `lower_user_traversal`; the
+        // class is here for its dictionary's slots, whose superclasses give
+        // `fmap` and the folds under `Traversable t =>`.
+        if crate::dictionary::foldable_dicts_enabled() {
+            self.class_registry.register_class(ClassInfo {
+                name: Symbol::intern("Traversable"),
+                param_count: 1,
+                methods: vec![Symbol::intern("traverse")],
+                method_types: FxHashMap::default(),
+                superclasses: vec![Symbol::intern("Functor"), Symbol::intern("Foldable")],
+                superclass_params: vec![],
+                superclass_args: Vec::new(),
+                defaults: FxHashMap::default(),
+                assoc_types: vec![],
+            });
+        }
 
         // === Register Semigroup / Monoid classes ===
         // Dispatch resolves to named instance methods; `mconcat` with no
@@ -1475,6 +1505,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1490,6 +1521,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Semigroup")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1508,6 +1540,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1829,14 +1862,18 @@ impl LowerContext {
         // === Register MonadPlus class ===
         // Methods: mplus, mzero (dispatched like `empty` above; parsec's
         // `choice ps = foldr (<|>) mzero ps` needs the bare `mzero` resolved
-        // to `$instance_mzero_ParsecT`). Superclass: Monad.
+        // to `$instance_mzero_ParsecT`). Superclasses: Monad and Alternative,
+        // whose `<|>`, `empty`, `many` and `optional` a `MonadPlus m =>`
+        // function uses without naming it (parser-combinators'
+        // `Control.Monad.Combinators`).
         let monad_plus_class = ClassInfo {
             name: Symbol::intern("MonadPlus"),
             param_count: 1,
             methods: vec![Symbol::intern("mplus"), Symbol::intern("mzero")],
             method_types: FxHashMap::default(),
-            superclasses: vec![Symbol::intern("Monad")],
+            superclasses: vec![Symbol::intern("Monad"), Symbol::intern("Alternative")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1854,6 +1891,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1871,6 +1909,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Monad")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1907,6 +1946,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -1922,6 +1962,7 @@ impl LowerContext {
             method_types: FxHashMap::default(),
             superclasses: vec![Symbol::intern("Monad")],
             superclass_params: vec![],
+            superclass_args: Vec::new(),
             defaults: FxHashMap::default(),
             assoc_types: vec![],
         };
@@ -2118,9 +2159,12 @@ impl LowerContext {
         for v in &vars {
             let want = [self.to_signature_vars(&Ty::Var(v.clone()))];
             // Any of the descriptor-backed classes' dictionaries describes
-            // the variable.
-            let mut desc = None;
+            // the variable: one known to be for it first.
+            let mut desc = self.known_var_desc(&want[0], span);
             for class in ["Show", "Ord", "Eq"] {
+                if desc.is_some() {
+                    break;
+                }
                 let class = Symbol::intern(class);
                 let dict = match self.lookup_dict_for(class, &want) {
                     Ok(Some(d)) => Some(d),
@@ -2128,15 +2172,37 @@ impl LowerContext {
                 };
                 if let Some(d) = dict {
                     desc = self.select_method_from_dict(&d, class, Symbol::intern("$desc"), span);
-                    if desc.is_some() {
-                        break;
-                    }
                 }
             }
             descs.push(desc.unwrap_or_else(|| crate::dictionary::type_desc_of(Ty::Error, span)));
         }
         let marked = crate::dictionary::mark_vars(ty, &vars);
         Some(crate::dictionary::desc_resolve(marked, descs, span))
+    }
+
+    /// The descriptor of the type variable `var` (the signature's own) out of
+    /// a dictionary known to be for it, in scope itself or as a superclass
+    /// (`class (Ord k, Show k) => Key k`).
+    pub(crate) fn known_var_desc(&mut self, var: &Ty, span: Span) -> Option<core::Expr> {
+        ["Show", "Ord", "Eq"].into_iter().find_map(|class| {
+            let class = Symbol::intern(class);
+            let dict = self.dict_known_for_var(class, var, span)?;
+            let dv = self.fresh_var("$desc_dict", Ty::Error, span);
+            let desc = self.select_method_from_dict(&dv, class, Symbol::intern("$desc"), span)?;
+            Some(core::Expr::Let(
+                Box::new(Bind::NonRec(dv, Box::new(dict))),
+                Box::new(desc),
+                span,
+            ))
+        })
+    }
+
+    /// Whether a dictionary in scope describes one of `ty`'s type variables.
+    pub(crate) fn described_in_scope(&mut self, ty: &Ty, span: Span) -> bool {
+        ty.free_vars().into_iter().any(|v| {
+            let v = self.to_signature_vars(&Ty::Var(v));
+            self.known_var_desc(&v, span).is_some()
+        })
     }
 
     /// The `Storable` dictionary of a builtin type: its methods, in
@@ -2213,8 +2279,14 @@ impl LowerContext {
 
         // Register all definitions from the lowering pass
         for (_def_id, def_info) in defs {
+            // A list comprehension's `concatMap` has a name of its own only
+            // for its type.
+            let name = match def_info.name.as_str() {
+                "GHC.List.concatMap" => Symbol::intern("concatMap"),
+                _ => def_info.name,
+            };
             let var = Var {
-                name: def_info.name,
+                name,
                 id: VarId::new(def_info.id.index()),
                 ty: Ty::Error, // Types resolved during evaluation,
                 checked_ty: Ty::Error,
@@ -2520,15 +2592,21 @@ impl LowerContext {
     /// Register a data constructor with its metadata.
     pub fn register_constructor(&mut self, def_id: DefId, info: ConstructorInfo) {
         self.ambiguous_con_names = None;
-        if info.is_newtype && info.field_types.len() == 1 {
-            let field = self.expand_type_aliases(&info.field_types[0]);
-            if crate::dictionary::builtin_num_type(&field) {
-                self.class_registry
-                    .num_newtype_reps
-                    .insert(info.type_name, field);
-            }
+        if let (true, [field]) = (info.is_newtype, info.field_types.as_slice()) {
+            self.register_num_newtype_rep(info.type_name, field);
         }
         self.constructor_map.insert(def_id, info);
+    }
+
+    /// Record the number, or the parameterless type that may lead to one, a
+    /// newtype holds (`ClassRegistry::num_newtype_reps`).
+    fn register_num_newtype_rep(&mut self, type_name: Symbol, field: &Ty) {
+        let field = self.expand_type_aliases(field);
+        if matches!(field, Ty::Con(_)) {
+            self.class_registry
+                .num_newtype_reps
+                .insert(type_name, field);
+        }
     }
 
     /// Record an imported constructor's declared field types, keyed by name, so
@@ -2892,11 +2970,6 @@ impl LowerContext {
         }
     }
 
-    /// [`Self::scope_dicts_for_construction`], for the rest of the crate.
-    pub(crate) fn scope_dicts_for_construction_pub(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
-        self.scope_dicts_for_construction()
-    }
-
     /// The dictionaries currently in scope, with the constraint arguments each
     /// is for, in the shape `DictContext` wants for filling superclass slots.
     fn scope_dicts_for_construction(&self) -> Vec<(Symbol, Vec<Ty>, Var)> {
@@ -2906,7 +2979,17 @@ impl LowerContext {
                 if out.iter().any(|(c, _, _)| c == class) {
                     continue; // innermost wins
                 }
-                let args = self.lookup_dict_args(*class).unwrap_or(&[]).to_vec();
+                // The arguments this dictionary was registered with: an
+                // existential pattern's has none, and the enclosing
+                // signature's of the same class are not its.
+                let args = self
+                    .dict_scope_all
+                    .iter()
+                    .flatten()
+                    .find(|(_, _, v)| v.id == var.id)
+                    .map(|(_, args, _)| args.clone())
+                    .or_else(|| self.lookup_dict_args(*class).map(<[Ty]>::to_vec))
+                    .unwrap_or_default();
                 out.push((*class, args, var.clone()));
             }
         }
@@ -2922,6 +3005,57 @@ impl LowerContext {
             }
         }
         out
+    }
+
+    /// The `Typeable` dictionaries in scope for
+    /// [`crate::dictionary::typeable_rep`]: those a binding is constrained by,
+    /// then those selected out of one as a superclass (`Typeable g` of
+    /// `class (…, Typeable g) => SeedGen g`).
+    pub(crate) fn typeable_scope(&self, span: Span) -> Vec<(Symbol, Vec<Ty>, core::Expr)> {
+        let mut scope =
+            crate::dictionary::typeable_scope_of_vars(&self.scope_dicts_for_construction(), span);
+        for (ty, var, path) in self.superclass_dicts_for_var(Symbol::intern("Typeable")) {
+            let expr = superclass_selection(&var, &path, span);
+            scope.push((Symbol::intern("Typeable"), vec![ty], expr));
+        }
+        scope
+    }
+
+    /// The `KnownNat` dictionary for `ty` (in the signature's variables): the
+    /// number when `ty` is a literal, else one in scope, else the superclass
+    /// slot of a dictionary in scope whose class has `KnownNat` at `ty`
+    /// (`size :: Gen g => Int` with `class KnownNat (Size g) => Gen g`).
+    pub(crate) fn known_nat_dict(&self, ty: &Ty, span: Span) -> Option<core::Expr> {
+        let scope = self.scope_dicts_for_construction();
+        if let Some(e) = crate::dictionary::known_nat_value(ty, &scope, span) {
+            return Some(e);
+        }
+        let want = crate::reduce_type_families(ty);
+        for (class, args, var) in &scope {
+            let Some(info) = self.class_registry.lookup_class(*class) else {
+                continue;
+            };
+            for i in 0..info.superclasses.len() {
+                let Some(arg) = crate::dictionary::known_nat_superclass_arg(info, i, args) else {
+                    continue;
+                };
+                if crate::reduce_type_families(&arg) != want {
+                    continue;
+                }
+                let sel = Var {
+                    name: Symbol::intern(&format!("$sel_{i}")),
+                    id: VarId::new(i),
+                    ty: Ty::Error,
+                    checked_ty: Ty::Error,
+                };
+                return Some(core::Expr::App(
+                    Box::new(core::Expr::Var(sel, span)),
+                    Box::new(core::Expr::Var(var.clone(), span)),
+                    span,
+                ));
+            }
+        }
+        None
     }
 
     /// The dictionaries reachable from one in scope by SUPERCLASS selection,
@@ -2957,7 +3091,7 @@ impl LowerContext {
                     let single_param = self
                         .class_registry
                         .lookup_class(sup)
-                        .is_some_and(|c| c.param_count == 1);
+                        .map_or(sup.as_str() == "Foldable", |c| c.param_count == 1);
                     // A DIRECT multi-parameter superclass (`PandocMonad m`'s
                     // `MonadError PandocError m`) is offered too, recorded at
                     // the holder's own argument; consumers match it on their
@@ -3115,6 +3249,11 @@ impl LowerContext {
                     })
             })
         };
+        if let [ty] = want {
+            if let Some(dict) = self.dict_for_exact_var(class_name, ty, span) {
+                return Some(dict);
+            }
+        }
         if let Some(var) = self.lookup_dict(class_name) {
             if args_match(self.lookup_dict_args(class_name)) {
                 return Some(core::Expr::Var(var.clone(), span));
@@ -3149,6 +3288,33 @@ impl LowerContext {
             cur = core::Expr::App(Box::new(core::Expr::Var(sel, span)), Box::new(cur), span);
         }
         Some(cur)
+    }
+
+    /// The in-scope dictionary for `class_name` at this very type variable,
+    /// given or through a superclass: in `(Functor f, Monad m) => …` a
+    /// `Functor m` is the one inside `Monad m`, not `f`'s.
+    pub(crate) fn dict_for_exact_var(
+        &self,
+        class_name: Symbol,
+        ty: &Ty,
+        span: Span,
+    ) -> Option<core::Expr> {
+        let Ty::Var(wanted) = self.to_signature_vars(ty) else {
+            return None;
+        };
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(class, args, _)| {
+                *class == class_name
+                    && matches!(args.as_slice(), [a] if matches!(
+                        self.to_signature_vars(a),
+                        Ty::Var(v) if v.id == wanted.id
+                    ))
+            })
+            .map(|(_, _, var)| core::Expr::Var(var.clone(), span))
+            .or_else(|| self.lookup_superclass_dict_for_var_exact(class_name, ty, span))
     }
 
     /// Register a dictionary along with the constraint arguments it is for.
@@ -3295,6 +3461,59 @@ impl LowerContext {
                     ))
             })
             .map(|(_, _, v)| v.clone())
+    }
+
+    /// The innermost dictionary of `class` registered without its argument
+    /// type, as an instance method's own are.
+    pub(crate) fn lookup_untyped_dict(&self, class: Symbol) -> Option<Var> {
+        self.dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|(c, args, _)| *c == class && args.is_empty())
+            .map(|(_, _, v)| v.clone())
+    }
+
+    /// Whether a functor's dictionary in scope is a class's that has
+    /// `Applicative` further up: a user class (`(>>-) = (>>=)` as a default
+    /// method of `class Monad m => MonadLogic m`), or `Alternative` and
+    /// `MonadPlus` (`maybe empty pure v` under `Alternative m`). The paths by
+    /// class name look only for the method's own class and its usual
+    /// subclasses.
+    pub(crate) fn functor_var_of_subclass_in_scope(&self) -> bool {
+        let functor = Symbol::intern("Functor");
+        self.dict_scope_all
+            .iter()
+            .flatten()
+            .any(|(class, args, _)| {
+                args.len() == 1
+                    && (self.is_user_class(*class)
+                        || matches!(class.as_str(), "Alternative" | "MonadPlus" | "Traversable"))
+                    && self.superclass_field_path(*class, functor, 0).is_some()
+            })
+    }
+
+    /// Whether the dictionaries in scope are for more than one functor type
+    /// variable: `(Monad m, Monad n) => …`, or `(Monad m, MonadPlus f) => …`.
+    /// Then a monad-family method must take the dictionary its own type names,
+    /// not the innermost one.
+    pub(crate) fn several_functor_vars_in_scope(&self) -> bool {
+        let functor = Symbol::intern("Functor");
+        let mut seen: Option<u32> = None;
+        for (class, args, _) in self.dict_scope_all.iter().flatten() {
+            let [arg] = args.as_slice() else { continue };
+            if self.superclass_field_path(*class, functor, 0).is_none() {
+                continue;
+            }
+            let Ty::Var(v) = self.to_signature_vars(arg) else {
+                continue;
+            };
+            match seen {
+                Some(id) if id != v.id => return true,
+                _ => seen = Some(v.id),
+            }
+        }
+        false
     }
 
     /// A `class` dictionary for exactly the type variable `ty` taken through
@@ -3573,41 +3792,42 @@ impl LowerContext {
         &mut self.class_registry
     }
 
-    /// The empty `Exception` dictionary, when the class as registered has no
-    /// methods or superclasses: nothing ever selects from it, so it is the
-    /// same at every type, including one not pinned yet (see
-    /// `resolve_dictionary`).
-    fn builtin_exception_dict(&self, constraint: &Constraint, span: Span) -> Option<core::Expr> {
-        if constraint.class.as_str() != "Exception" || constraint.args.len() != 1 {
+    /// The builtin `Exception` class's dictionary at the constraint's type
+    /// ([`crate::dictionary::exception_dict`]): from scope at a variable that
+    /// has one there, else built, including at a type not pinned yet.
+    fn builtin_exception_dict(
+        &mut self,
+        constraint: &Constraint,
+        span: Span,
+    ) -> Option<core::Expr> {
+        if !crate::dictionary::is_builtin_exception_class(&self.class_registry, constraint) {
             return None;
         }
-        let class = self.class_registry.lookup_class(constraint.class)?;
-        if !class.methods.is_empty() || !class.superclasses.is_empty() {
-            return None;
+        let ty = self.to_signature_vars(&self.expand_type_aliases(&constraint.args[0]));
+        if matches!(ty, Ty::Var(_)) {
+            if let Some(dict) = self.lookup_dict_for_var_exact(constraint.class, &ty) {
+                return Some(core::Expr::Var(dict, span));
+            }
         }
-        // At a known type, the type's exception handler tag: what
-        // `fromException` through the dictionary compares (`$from_exception_dyn`,
-        // HUnit's `catches` over existential `Handler`s). Otherwise `()`,
-        // which nothing selects from.
-        let ty = self.expand_type_aliases(&constraint.args[0]);
-        let tag = bhc_types::exception_type_tag(&ty);
-        if tag != 0 {
-            #[allow(clippy::cast_possible_wrap)]
-            return Some(core::Expr::Lit(
-                core::Literal::Int(tag as i64),
-                Ty::Con(TyCon::new(Symbol::intern("Int"), Kind::Star)),
-                span,
-            ));
-        }
-        Some(core::Expr::Var(
-            Var {
-                name: Symbol::intern("()"),
-                id: VarId::new(0),
-                ty: Ty::Error,
-                checked_ty: Ty::Error,
-            },
-            span,
-        ))
+        let show = Constraint::new(Symbol::intern("Show"), ty.clone(), span);
+        let show = self.show_desc_dict(&show, span);
+        let scope = self.typeable_scope(span);
+        Some(crate::dictionary::exception_dict(&ty, &scope, show, span))
+    }
+
+    /// The `Exception` dictionary in scope for the type variable `ty`: the
+    /// one registered at it, else one registered without a type (an
+    /// existential pattern's, `\(Handler h) -> …`).
+    pub(crate) fn exception_dict_for_var(&self, ty: &Ty) -> Option<Var> {
+        let exception = Symbol::intern("Exception");
+        self.lookup_dict_for_var_exact(exception, ty).or_else(|| {
+            self.dict_scope_all
+                .iter()
+                .rev()
+                .flat_map(|scope| scope.iter().rev())
+                .find(|(c, args, _)| *c == exception && args.is_empty())
+                .map(|(_, _, v)| v.clone())
+        })
     }
 
     /// Try to resolve a dictionary for a constraint.
@@ -3658,6 +3878,11 @@ impl LowerContext {
         } else {
             constraint
         };
+        if let [ty @ Ty::Var(_)] = constraint.args.as_slice() {
+            if let Some(dict) = self.dict_for_exact_var(constraint.class, ty, span) {
+                return Some(dict);
+            }
+        }
         // `Exception`: typeck knows base's own instances (`IOException`,
         // `ErrorCall`, …), the registry does not, and without a dictionary a
         // call to `thr :: Exception e => e -> IO a` lost its argument slot and
@@ -3665,11 +3890,43 @@ impl LowerContext {
         // dictionary is the empty one a user instance gets.
         if constraint.class.as_str() == "Typeable" {
             if let Some(arg) = constraint.args.first() {
-                let scope = self.scope_dicts_for_construction();
+                let scope = self.typeable_scope(span);
                 let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
                 return crate::dictionary::typeable_rep(&arg, &scope, span)
                     .map(|rep| rep.into_expr(span));
             }
+        }
+        if constraint.class.as_str() == "KnownNat" {
+            if let Some(arg) = constraint.args.first() {
+                let arg = self.to_signature_vars(&self.expand_type_aliases(arg));
+                return self.known_nat_dict(&arg, span);
+            }
+        }
+        if matches!(constraint.class.as_str(), "Foldable" | "Traversable")
+            && crate::dictionary::foldable_dicts_enabled()
+        {
+            let ty = self.to_signature_vars(&self.expand_type_aliases(constraint.args.first()?));
+            if matches!(ty, Ty::Var(_)) {
+                if let Some(var) = self.lookup_untyped_dict(constraint.class) {
+                    return Some(core::Expr::Var(var, span));
+                }
+            }
+            let constraint = Constraint::new(constraint.class, ty, span);
+            let mut dict_ctx =
+                DictContext::new_with_var_map(&self.class_registry, self.var_map.clone())
+                    .with_aliases(&self.type_aliases);
+            dict_ctx.set_scope_dicts(self.scope_dicts_for_construction());
+            dict_ctx.set_scope_super_dicts(self.scope_super_dicts_for_construction());
+            let dict = dict_ctx.get_dictionary(&constraint, span)?;
+            return Some(
+                dict_ctx
+                    .take_bindings()
+                    .into_iter()
+                    .rev()
+                    .fold(dict, |body, bind| {
+                        core::Expr::Let(Box::new(bind), Box::new(body), span)
+                    }),
+            );
         }
         if let Some(dict) = self.builtin_exception_dict(constraint, span) {
             return Some(dict);
@@ -4723,12 +4980,7 @@ impl LowerContext {
         if !method_level_dicts_enabled() {
             return false;
         }
-        self.is_user_class(c.class)
-            || (value_class_dicts_enabled()
-                && matches!(c.class.as_str(), "Semigroup" | "Monoid")
-                && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
-                && matches!(c.args.first(), Some(Ty::Var(_))))
+        self.constraint_is_dict_passed(c)
             // Under the closure IO model the monad family is dictionary-passed
             // too (spec/BHC-BRIEF-0005): the transformers library's `lift ::
             // Monad m => m a -> t m a` binds in the inner monad through it.
@@ -4959,32 +5211,64 @@ impl LowerContext {
         if let Some(v) = direct {
             return Some(core::Expr::Var(v, span));
         }
-        let (holder, var) = self.lookup_superclass_dict_for(class, want)?;
-        crate::dictionary::select_superclass(&var, holder, class, &self.class_registry, span)
+        self.superclass_dicts_for_var(class)
+            .into_iter()
+            .filter(|(ty, _, _)| ty == want)
+            .min_by_key(|(_, _, path)| path.len())
+            .map(|(_, var, path)| superclass_selection(&var, &path, span))
+    }
+
+    /// The dictionaries of `class` held by those in scope as superclasses, at
+    /// any depth: the type each is for, the variable in scope and the
+    /// superclass slots to follow, innermost first. `class Monoid v => Measured
+    /// v a` holds a `Semigroup v`, in the first slot of its `Monoid v`.
+    fn superclass_dicts_for_var(&self, class: Symbol) -> Vec<(Ty, Var, Vec<usize>)> {
+        let mut out = Vec::new();
+        for (holder, args, var) in self
+            .dict_scope_all
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+        {
+            let Some(info) = self.class_registry.lookup_class(*holder) else {
+                continue;
+            };
+            for (i, sup) in info.superclasses.iter().enumerate() {
+                // A builtin class does not say which parameter a superclass is
+                // about: it has one.
+                let param = match info.superclass_params.get(i) {
+                    Some(params) => params.first().copied(),
+                    None => (args.len() == 1).then_some(0),
+                };
+                let Some(arg) = param.and_then(|param| args.get(param)) else {
+                    continue;
+                };
+                if *sup == class {
+                    out.push((arg.clone(), var.clone(), vec![i]));
+                    continue;
+                }
+                let single_param = self
+                    .class_registry
+                    .lookup_class(*sup)
+                    .is_some_and(|c| c.param_count == 1);
+                if !single_param {
+                    continue;
+                }
+                if let Some((_, rest)) = self
+                    .superclass_reachable(*sup, 0)
+                    .into_iter()
+                    .find(|(c, _)| *c == class)
+                {
+                    let path = std::iter::once(i).chain(rest).collect();
+                    out.push((arg.clone(), var.clone(), path));
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn constraint_is_dict_passed(&self, c: &Constraint) -> bool {
-        self.is_user_class(c.class)
-            || (crate::dictionary::is_desc_dict_class(c.class.as_str())
-                && crate::dictionary::builtin_show_dicts_enabled()
-                && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (c.class.as_str() == "Read"
-                && crate::dictionary::builtin_show_dicts_enabled()
-                && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
-            // A type's runtime representation, for `cast` (#185).
-            || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (crate::dictionary::monad_witness_enabled()
-                && matches!(
-                    c.class.as_str(),
-                    "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
-                )
-                && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (value_class_dicts_enabled()
-                && matches!(c.class.as_str(), "Semigroup" | "Monoid")
-                && matches!(c.args.first(), Some(Ty::Var(_))))
-            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
-                && matches!(c.args.first(), Some(Ty::Var(_))))
+        self.is_user_class(c.class) || builtin_constraint_is_dict_passed(c)
     }
 
     /// Try to derive an instance for a user-defined typeclass (`DeriveAnyClass`).
@@ -5051,8 +5335,18 @@ impl LowerContext {
         if newtype_def.params.is_empty()
             && clause.class.as_str() == "Num"
             && crate::dictionary::num_dicts_enabled()
-            && crate::dictionary::builtin_num_type(&field)
+            && (crate::dictionary::builtin_num_type(&field)
+                // Over another number with an instance of its own, such as a
+                // newtype (`newtype Fd = Fd CInt deriving Num`).
+                || (!has_type_variables(&field)
+                    && self
+                        .class_registry
+                        .resolve_instance(clause.class, &self.expand_type_aliases(&field))
+                        .is_some()))
         {
+            self.class_registry
+                .derived_num_newtypes
+                .insert(newtype_def.name);
             return self.derive_instance_from_target(deriv_ctx, newtype_def, clause, field, &[]);
         }
         let (last, init) = newtype_def.params.split_last()?;
@@ -5353,6 +5647,7 @@ impl LowerContext {
             method_types,
             superclasses: class_def.supers.clone(),
             superclass_params: class_def.super_params.clone(),
+            superclass_args: crate::dictionary::superclass_arg_templates(class_def),
             defaults,
             assoc_types,
         };
@@ -5414,6 +5709,7 @@ impl LowerContext {
                     method_types: FxHashMap::default(),
                     superclasses: Vec::new(),
                     superclass_params: vec![],
+                    superclass_args: Vec::new(),
                     defaults: FxHashMap::default(),
                     assoc_types: Vec::new(),
                 });
@@ -5446,30 +5742,36 @@ impl LowerContext {
         // Sources m Char` must offer `m` — not `Sources`. Falling back to the
         // first type when the mapping is unknown keeps single-parameter
         // classes working exactly as before.
-        let superclass_instances =
-            if let Some(class_info) = self.class_registry.lookup_class(instance_def.class) {
-                class_info
-                    .superclasses
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        class_info
-                            .superclass_params
-                            .get(i)
-                            .and_then(|params| params.first())
-                            .and_then(|&p| instance_types.get(p))
-                            .cloned()
-                            .unwrap_or_else(|| first_type.clone())
-                    })
-                    .collect()
-            } else {
-                // Builtin class not in registry — fall back to instance constraints
-                instance_def
-                    .constraints
-                    .iter()
-                    .map(|_| first_type.clone())
-                    .collect()
-            };
+        let superclass_instances = if let Some(class_info) =
+            self.class_registry.lookup_class(instance_def.class)
+        {
+            class_info
+                .superclasses
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if let Some(arg) =
+                        crate::dictionary::known_nat_superclass_arg(class_info, i, &instance_types)
+                    {
+                        return arg;
+                    }
+                    class_info
+                        .superclass_params
+                        .get(i)
+                        .and_then(|params| params.first())
+                        .and_then(|&p| instance_types.get(p))
+                        .cloned()
+                        .unwrap_or_else(|| first_type.clone())
+                })
+                .collect()
+        } else {
+            // Builtin class not in registry — fall back to instance constraints
+            instance_def
+                .constraints
+                .iter()
+                .map(|_| first_type.clone())
+                .collect()
+        };
 
         let instance_info = InstanceInfo {
             class: instance_def.class,
@@ -6268,6 +6570,7 @@ impl LowerContext {
                     // or it selects the wrong dictionary field.
                     superclasses: superclass_names.clone(),
                     superclass_params: superclass_param_indices.clone(),
+                    superclass_args: crate::imported_superclass_args(*class_name),
                     defaults,
                     assoc_types: Vec::new(),
                 });
@@ -6293,6 +6596,7 @@ impl LowerContext {
                         method_types: FxHashMap::default(),
                         superclasses: Vec::new(),
                         superclass_params: vec![],
+                        superclass_args: Vec::new(),
                         defaults: FxHashMap::default(),
                         assoc_types: Vec::new(),
                     });
@@ -6333,9 +6637,16 @@ impl LowerContext {
             let superclass_instances: Vec<Ty> =
                 match (types.first(), self.class_registry.lookup_class(*class)) {
                     (Some(first), Some(cls)) => (0..cls.superclasses.len())
-                        .map(|i| match cls.superclass_params.get(i).map(Vec::as_slice) {
-                            Some(&[j]) => types.get(j).unwrap_or(first).clone(),
-                            _ => first.clone(),
+                        .map(|i| {
+                            if let Some(arg) =
+                                crate::dictionary::known_nat_superclass_arg(cls, i, &types)
+                            {
+                                return arg;
+                            }
+                            match cls.superclass_params.get(i).map(Vec::as_slice) {
+                                Some(&[j]) => types.get(j).unwrap_or(first).clone(),
+                                _ => first.clone(),
+                            }
                         })
                         .collect(),
                     _ => Vec::new(),
@@ -6427,22 +6738,15 @@ impl LowerContext {
                 .insert(con.name, field_tys.clone());
 
             // Register constructor metadata
-            // Only count user-defined class constraints for dict fields.
-            // Builtin classes (Show, Eq, etc.) use codegen dispatch, not dicts.
-            let user_existential: Vec<Symbol> = con
-                .existential_context
-                .iter()
-                .filter(|c| self.is_user_class(c.class))
-                .map(|c| c.class)
-                .collect();
-            let existential_dict_count = user_existential.len() as u32;
-            let existential_classes = user_existential;
             let existential_context: Vec<Constraint> = con
                 .existential_context
                 .iter()
-                .filter(|c| self.is_user_class(c.class))
+                .filter(|c| existential_constraint_is_stored(c))
                 .cloned()
                 .collect();
+            let existential_classes: Vec<Symbol> =
+                existential_context.iter().map(|c| c.class).collect();
+            let existential_dict_count = existential_context.len() as u32;
             // Arity includes dict fields for existential constructors
             let total_arity = arity + existential_dict_count;
             self.register_constructor(
@@ -6526,6 +6830,9 @@ impl LowerContext {
             bhc_hir::ConFields::Positional(tys) => tys.clone(),
             bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
         };
+        if let [field] = field_tys.as_slice() {
+            self.register_num_newtype_rep(newtype_def.name, field);
+        }
         self.constructor_field_types
             .insert(newtype_def.con.name, field_tys);
         self.register_constructor(
@@ -6748,6 +7055,12 @@ impl LowerContext {
         self.rank_n_binders.get(&def_id).cloned()
     }
 
+    /// The record for the selector of a higher-rank constrained field, if
+    /// `def_id` is one.
+    pub(crate) fn rank_n_selector(&self, def_id: DefId) -> Option<bhc_hir::RankNContext> {
+        self.rank_n_selectors.get(&def_id).cloned()
+    }
+
     /// The dictionary for `constraint`, from its instance or the
     /// dictionaries in scope, with any bindings its construction needs.
     pub(crate) fn build_dictionary(
@@ -6789,6 +7102,7 @@ impl LowerContext {
 
     /// Lower a HIR module to Core.
     pub fn lower_module(&mut self, module: &HirModule) -> LowerResult<CoreModule> {
+        crate::dictionary::reset_fresh_dict_vars();
         self.module_name = module.name;
         // A synonym this module itself declares is one, whatever its name;
         // a data type of a synonym's name is not.
@@ -6816,6 +7130,7 @@ impl LowerContext {
             .map(|rc| ((rc.owner, rc.arg), rc.clone()))
             .collect();
         self.rank_n_binders = crate::rank_n::collect_binders(module, &self.rank_n);
+        self.rank_n_selectors = crate::rank_n::collect_selectors(&self.rank_n);
 
         // First pass: collect all top-level definitions and create Core variables
         // We use named_var here to preserve the original names for external visibility
@@ -6894,19 +7209,21 @@ impl LowerContext {
         // Second pass: lower all items
         let mut bindings = Vec::new();
         let mut deriv_ctx = DerivingContext::new();
-        let fixities: FxHashMap<Symbol, u8> = module
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fixity(f) => Some(f),
-                _ => None,
-            })
-            .flat_map(|f| f.ops.iter().map(move |op| (*op, f.precedence)))
-            .collect();
-        self.fixity_table = fixities
-            .iter()
-            .map(|(op, prec)| format!("{} {}\n", op.as_str(), prec))
-            .collect();
+        // The imported constructors' fixities, under the module's own.
+        let (mut fixities, imported_shapes) = crate::take_imported_constructor_facts();
+        fixities.extend(module.operator_precedences());
+        self.fixity_table = crate::deriving::constructor_fixity_table(&fixities);
+        // A type of this module that hides an imported one of its name is
+        // read as its own, or not at all.
+        self.read_shapes = imported_shapes;
+        for item in &module.items {
+            match item {
+                Item::Data(d) => drop(self.read_shapes.remove(&d.name)),
+                Item::Newtype(n) => drop(self.read_shapes.remove(&n.name)),
+                _ => {}
+            }
+        }
+        self.read_shapes.extend(module.read_shapes());
         deriv_ctx.set_fixities(fixities);
 
         // Pre-scan which data types derive Eq/Ord (stock-style) so a derived
@@ -6950,15 +7267,9 @@ impl LowerContext {
                 Item::Data(data_def) => {
                     self.register_data_constructors(data_def);
                     self.register_derived_traversable(data_def);
-                    if let Some(shape) = crate::read_desc::ReadShape::of_data(data_def) {
-                        self.read_shapes.insert(data_def.name, shape);
-                    }
                 }
                 Item::Newtype(newtype_def) => {
                     self.register_newtype_constructor(newtype_def);
-                    if let Some(shape) = crate::read_desc::ReadShape::of_newtype(newtype_def) {
-                        self.read_shapes.insert(newtype_def.name, shape);
-                    }
                 }
                 // A data family instance's constructors are registered as a
                 // data type's, under the family's name: unregistered, a
@@ -7229,6 +7540,14 @@ impl LowerContext {
                             .method_level_dict_constraints(instance_def.class, method_def.name)
                             .map(|(_, cs)| cs)
                             .unwrap_or_default();
+                        for c in &mut method_level {
+                            for arg in &mut c.args {
+                                if let Ty::Var(v) = arg {
+                                    *v = bhc_types::method_var_in_instance(v, &instance_def.types);
+                                }
+                            }
+                        }
+                        let own_level = method_level.len();
                         // `lift :: Monad m => m a -> t m a`: the body binds in
                         // the inner monad, so a user transformer's `lift`
                         // takes that `Monad m` first. `select_monad_trans_method`
@@ -7237,16 +7556,32 @@ impl LowerContext {
                         // (typeck checks it at `Applicative f => …`); every
                         // traversal of the type passes it
                         // (`lower_user_traversal`, #66).
+                        // At the variable typeck checked it at: with the
+                        // `Functor` of the container in scope as well
+                        // (`instance Traversable f => Traversable (W f)`),
+                        // a placeholder left `W <$> traverse g x` mapping
+                        // through the container's.
                         if bhc_types::io_closure_mode()
                             && instance_def.class.as_str() == "Traversable"
                             && method_def.name.as_str() == "traverse"
                         {
-                            method_level.push(Constraint::new(
-                                Symbol::intern("Applicative"),
+                            let applicative = Symbol::intern("Applicative");
+                            let checked = self.lookup_scheme(method_def.id).and_then(|scheme| {
+                                scheme
+                                    .constraints
+                                    .iter()
+                                    .find(|c| c.class == applicative)
+                                    .and_then(|c| c.args.first().cloned())
+                            });
+                            let applicative_ty = checked.unwrap_or_else(|| {
                                 Ty::Var(bhc_types::TyVar::new(
                                     u32::MAX - 8,
                                     bhc_types::Kind::star_to_star(),
-                                )),
+                                ))
+                            });
+                            method_level.push(Constraint::new(
+                                applicative,
+                                applicative_ty,
                                 method_def.span,
                             ));
                         }
@@ -7256,12 +7591,28 @@ impl LowerContext {
                         // either IO model (`Monoid` is always dictionary-passed;
                         // gating this on the closure model left the eager
                         // model's method one argument short of its callers).
+                        // `fold` takes it too, though nothing calls an
+                        // instance's own `fold` (`lower_fold_via_monoid`
+                        // folds its elements): its body needs a dictionary
+                        // to compile.
                         if instance_def.class.as_str() == "Foldable"
-                            && method_def.name.as_str() == "foldMap"
+                            && matches!(method_def.name.as_str(), "foldMap" | "fold")
                         {
                             method_level.push(Constraint::new(
                                 Symbol::intern("Monoid"),
                                 Ty::Var(bhc_types::TyVar::new_star(u32::MAX - 9)),
+                                method_def.span,
+                            ));
+                        }
+                        // A hand-written `stimes` takes the `Integral b` of
+                        // its count; `lower_sconcat_stimes` passes it.
+                        if instance_def.class.as_str() == "Semigroup"
+                            && method_def.name.as_str() == "stimes"
+                            && bhc_types::numeric_class_dict_passed("Integral")
+                        {
+                            method_level.push(Constraint::new(
+                                Symbol::intern("Integral"),
+                                Ty::Var(bhc_types::TyVar::new_star(u32::MAX - 10)),
                                 method_def.span,
                             ));
                         }
@@ -7305,12 +7656,17 @@ impl LowerContext {
                         } else {
                             // Instance has user-class constraints — wrap method body
                             // with dict lambdas so dictionary construction can apply them.
+                            let first_own = inst_constraints.len();
                             let all: Vec<Constraint> = inst_constraints
                                 .iter()
                                 .cloned()
                                 .chain(method_level)
                                 .collect();
-                            self.lower_instance_method_with_constraints(method_def, &all)?
+                            self.lower_instance_method_with_constraints(
+                                method_def,
+                                &all,
+                                first_own..first_own + own_level,
+                            )?
                         };
                         self.instance_method_sig_override = None;
                         self.instance_alias_span = None;
@@ -7846,6 +8202,7 @@ impl LowerContext {
         &mut self,
         method_def: &ValueDef,
         inst_constraints: &[Constraint],
+        method_level: std::ops::Range<usize>,
     ) -> LowerResult<Option<Bind>> {
         let var = self
             .lookup_var(method_def.id)
@@ -7874,7 +8231,12 @@ impl LowerContext {
         // ExceptT-over-StateT's bind. Typed, an occurrence at the instance
         // head falls through to the enclosing instance.
         let own_class = self.current_instance_class;
-        for ((class_name, dict_var), c) in dict_vars.iter().zip(inst_constraints) {
+        let traversable_instance = own_class.is_some_and(|c| c.as_str() == "Traversable");
+        for (i, ((class_name, dict_var), c)) in dict_vars.iter().zip(inst_constraints).enumerate() {
+            if method_level.contains(&i) {
+                self.register_method_dict(c, dict_var);
+                continue;
+            }
             // Several constraints of one class (`instance (SumSize a, SumSize
             // b) => …`) are told apart only by their types: registered
             // untyped, `sumSize :: Tagged a` took `b`'s, the last one.
@@ -7886,10 +8248,17 @@ impl LowerContext {
             // Not the Functor/Applicative/Monad family: their instance bodies
             // (`fmap f (R g) = R (fmap f . g)`) use the inner dictionary at
             // occurrences typeck leaves unrecorded, which a typed entry would
-            // refuse.
-            if (Some(*class_name) == own_class || several_of_class)
+            // refuse. With two of one class (`instance (Functor f, Functor g)
+            // => Functor (Two f g)`) there is no choice: untyped, the last
+            // one answered for both, and `fmap` at `f` ran `g`'s.
+            // A `traverse` whose context has a functor (`instance Traversable
+            // f => Traversable (W f)`) runs in another, its own `Applicative`
+            // argument: `W <$> traverse g x` took the container's `fmap`.
+            // These bodies are checked, so their occurrences are recorded.
+            let two_functors = traversable_instance && inst_constraints.len() > 1;
+            if (Some(*class_name) == own_class || several_of_class || two_functors)
                 && !c.args.is_empty()
-                && !self.is_monad_family_class(*class_name)
+                && (two_functors || several_of_class || !self.is_monad_family_class(*class_name))
             {
                 self.register_dict_at(*class_name, c.args.clone(), dict_var.clone());
             } else {
@@ -8441,12 +8810,15 @@ impl LowerContext {
 
         // The method's own constraints come after the class dictionary, the
         // same order an instance's implementation takes them in.
-        let method_level: Vec<(Symbol, Var)> = self
+        let method_level: Vec<(Constraint, Var)> = self
             .method_level_dict_constraints(class_def.name, default_def.name)
             .map(|(_, cs)| cs)
             .unwrap_or_default()
-            .iter()
-            .map(|c| (c.class, self.make_dict_var(c)))
+            .into_iter()
+            .map(|c| {
+                let var = self.make_dict_var(&c);
+                (c, var)
+            })
             .collect();
 
         // A default signature's own constraints (`(Generic a, GDefault
@@ -8467,9 +8839,12 @@ impl LowerContext {
 
         // Push dictionary scope and register the class dictionary
         self.push_dict_scope();
-        self.register_dict(class_def.name, dict_var.clone());
-        for (class, var) in &method_level {
-            self.register_dict(*class, var.clone());
+        // For the class's own parameters, so that a superclass method used bare
+        // (`(>>-) = (>>=)`) finds the dictionary its type names.
+        let params = class_def.params.iter().cloned().map(Ty::Var).collect();
+        self.register_dict_at(class_def.name, params, dict_var.clone());
+        for (c, var) in &method_level {
+            self.register_method_dict(c, var);
         }
         for (c, var) in &signature_level {
             self.register_dict_at(c.class, c.args.clone(), var.clone());
@@ -8496,6 +8871,24 @@ impl LowerContext {
         body = core::Expr::Lam(dict_var, Box::new(body), default_def.span);
 
         Ok(Some(Bind::NonRec(var, Box::new(body))))
+    }
+
+    /// Register the dictionary of a method's own constraint `c`.
+    ///
+    /// A `Show`/`Eq`/`Ord`/`Read`-like one is for its variable alone: in `com
+    /// a b = show (val a) ++ show b` under `Show b`, the first `show` is at
+    /// `Int`. The other classes stay untyped, as an instance's own are.
+    fn register_method_dict(&mut self, c: &Constraint, dict: &Var) {
+        if self.constraint_is_dict_passed(c)
+            && !self.is_user_class(c.class)
+            && !self.is_monad_family_class(c.class)
+            && !matches!(c.class.as_str(), "Semigroup" | "Monoid")
+            && !bhc_types::numeric_class_dict_passed(c.class.as_str())
+        {
+            self.register_dict_at(c.class, c.args.clone(), dict.clone());
+        } else {
+            self.register_dict(c.class, dict.clone());
+        }
     }
 
     /// The class whose default method body is being lowered, if any.
@@ -9202,6 +9595,66 @@ pub(crate) fn null_dict_placeholder(class: Symbol, args: &[Ty], span: Span) -> c
         );
     }
     core::Expr::Lit(core::Literal::Int(0), Ty::Error, span)
+}
+
+/// The dictionary reached from `var` by following superclass slots.
+fn superclass_selection(var: &Var, path: &[usize], span: Span) -> core::Expr {
+    path.iter()
+        .fold(core::Expr::Var(var.clone(), span), |dict, slot| {
+            let selector = Var {
+                name: Symbol::intern(&format!("$sel_{slot}")),
+                id: VarId::new(*slot),
+                ty: Ty::Error,
+                checked_ty: Ty::Error,
+            };
+            core::Expr::App(
+                Box::new(core::Expr::Var(selector, span)),
+                Box::new(dict),
+                span,
+            )
+        })
+}
+
+/// Whether a constraint of a builtin class is passed as a dictionary: the part
+/// of [`LowerContext::constraint_is_dict_passed`] that needs no class
+/// registry.
+fn builtin_constraint_is_dict_passed(c: &Constraint) -> bool {
+    (crate::dictionary::is_desc_dict_class(c.class.as_str())
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (c.class.as_str() == "Read"
+                && crate::dictionary::builtin_show_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (c.class.as_str() == "Storable" && matches!(c.args.first(), Some(Ty::Var(_))))
+            // A type's runtime representation, for `cast` (#185).
+            || (c.class.as_str() == "Typeable" && matches!(c.args.first(), Some(Ty::Var(_))))
+            // The type-level number (`natVal`).
+            || (c.class.as_str() == "KnownNat" && !c.args.is_empty())
+            // The list of a container's elements.
+            || (matches!(c.class.as_str(), "Foldable" | "Traversable")
+                && crate::dictionary::foldable_dicts_enabled()
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (crate::dictionary::monad_witness_enabled()
+                && matches!(
+                    c.class.as_str(),
+                    "Functor" | "Monad" | "Applicative" | "MonadPlus" | "Alternative" | "MonadFail"
+                )
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (value_class_dicts_enabled()
+                && matches!(c.class.as_str(), "Semigroup" | "Monoid")
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+            || (bhc_types::numeric_class_dict_passed(c.class.as_str())
+                && matches!(c.args.first(), Some(Ty::Var(_))))
+}
+
+/// Whether an existential constructor stores a dictionary for this constraint
+/// of its context. The module declaring the constructor and those importing it
+/// decide it alike, or they disagree on where its fields are.
+#[must_use]
+pub fn existential_constraint_is_stored(c: &Constraint) -> bool {
+    !c.args.is_empty()
+        && (!crate::dictionary::is_builtin_class_name(c.class.as_str())
+            || builtin_constraint_is_dict_passed(c))
 }
 
 /// Whether a binding polymorphic in a `Semigroup`/`Monoid` VALUE type takes

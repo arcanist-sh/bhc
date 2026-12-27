@@ -1,0 +1,8 @@
+(P "ababab",P [1,1])
+(Q "xxx",Q "yy")
+(R 15,R 1180591620717411303424)
+(T "ababab",T (Q "zz"))
+(U 15,U 40,U 0)
+(Q "ww","abab")
+(Q "vvv",Q "uuu","ss")
+("ababab",Sum {getSum = 8},Max {getMax = 'c'},Just "kk")

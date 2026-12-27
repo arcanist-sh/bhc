@@ -1,0 +1,10 @@
+[Just 1,Just 2,Nothing]
+(Just Nothing,Just (Just 'x'))
+(Just 'b',[1,2])
+Just 3
+(Just (Just 'a'),[Just True,Nothing])
+(Just (Just 'a',"b"),Just (Nothing,"b"))
+Just ("aaa","b")
+Just (("aaa",""),"b")
+Just ('y',"z")
+Just 97

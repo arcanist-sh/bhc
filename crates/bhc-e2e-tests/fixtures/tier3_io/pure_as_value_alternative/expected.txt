@@ -1,0 +1,5 @@
+(Just 'a',"a")
+Just 'a'
+Just 'a'
+(Just 'a',"b")
+[Just 'a',Just 'b']

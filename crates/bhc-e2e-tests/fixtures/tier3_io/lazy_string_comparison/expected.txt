@@ -1,0 +1,6 @@
+"k\200"
+[Just "k\200"]
+fromList [("k\200",1)]
+("\200\"\n1",["a\200"])
+(True,True,True,GT)
+(Just 1,True,True)

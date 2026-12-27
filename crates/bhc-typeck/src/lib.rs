@@ -660,17 +660,15 @@ pub fn type_check_module_with_imports(
                 .insert(Symbol::intern("Html"), (vec![], markup_unit));
         }
 
-        // Approximate `NonEmpty a` as `[a]`. BHC already models the `:|`
-        // constructor and the `Data.List.NonEmpty` operations as list-valued
-        // (see context.rs `":|"`), so the *type* must agree — otherwise a
-        // signature like `multicolumnDescriptor :: … -> NonEmpty ColWidth -> …`
-        // stays a distinct `NonEmpty` con and clashes with the list values it
-        // receives (`expected NonEmpty, found []`). A real NonEmpty type would
-        // need Foldable-generic reductions; this keeps the approximation coherent.
-        ctx.type_aliases.insert(
-            Symbol::intern("NonEmpty"),
-            (vec![a.clone()], Ty::List(Box::new(Ty::Var(a.clone())))),
-        );
+        // Under the eager IO model there is no bundled `Data.List.NonEmpty`:
+        // its operations and `:|` are the builtin, list-valued ones, so the
+        // type is `[a]` there too. Otherwise it is the module's own type.
+        if !bhc_types::io_closure_mode() {
+            ctx.type_aliases.insert(
+                Symbol::intern("NonEmpty"),
+                (vec![a.clone()], Ty::List(Box::new(Ty::Var(a.clone())))),
+            );
+        }
 
         // Approximate `Seq a` as `[a]`, for the same reason as NonEmpty: the
         // Data.Sequence operations are permissive stubs, and OverloadedLists
@@ -965,6 +963,19 @@ pub fn type_check_module_with_imports(
         }
     }
 
+    // Register standalone type families, before the instances: registering
+    // an instance infers its method bodies, whose types may use a family.
+    for item in &hir.items {
+        if let bhc_hir::Item::TypeFamily(tf) = item {
+            ctx.register_type_family(tf);
+        }
+    }
+    for item in &hir.items {
+        if let bhc_hir::Item::TypeFamilyInst(inst) = item {
+            ctx.register_type_family_instance(inst);
+        }
+    }
+
     // Register type classes and instances
     for item in &hir.items {
         if let bhc_hir::Item::Class(class) = item {
@@ -975,18 +986,6 @@ pub fn type_check_module_with_imports(
     for item in &hir.items {
         if let bhc_hir::Item::Instance(instance) = item {
             ctx.register_instance(instance);
-        }
-    }
-
-    // Register standalone type families
-    for item in &hir.items {
-        if let bhc_hir::Item::TypeFamily(tf) = item {
-            ctx.register_type_family(tf);
-        }
-    }
-    for item in &hir.items {
-        if let bhc_hir::Item::TypeFamilyInst(inst) = item {
-            ctx.register_type_family_instance(inst);
         }
     }
 

@@ -1430,6 +1430,26 @@ unsafe fn pap_call_closure(closure: *mut u8, args: &[*mut u8]) -> *mut u8 {
     }
 }
 
+/// A two-argument closure applied to both its arguments, whether its code
+/// takes them together or one at a time.
+///
+/// # Safety
+///
+/// `closure` must be a function of two arguments, or a thunk of one.
+pub(crate) unsafe fn apply_closure_2(closure: *mut u8, a: *mut u8, b: *mut u8) -> *mut u8 {
+    // SAFETY: the caller guarantees a function value; a one-argument code
+    // answers with the function of the second argument.
+    unsafe {
+        let closure = bhc_force(closure);
+        if object::closure_arity(closure) == 1 {
+            let rest = bhc_force(pap_call_closure(closure, &[a]));
+            pap_call_closure(rest, &[b])
+        } else {
+            pap_call_closure(closure, &[a, b])
+        }
+    }
+}
+
 /// Shared body of the resume functions: read the captured callee + args from
 /// the PAP env and issue the saturated call with the new args appended.
 ///
@@ -1851,6 +1871,8 @@ fn rational_parts(r: *const u8) -> (i64, i64) {
     if r.is_null() {
         rts_abort("Rational operation on null pointer");
     }
+    // An operand can be a thunk (`go (n - 1) (acc + 1 / n)`).
+    let r = unsafe { bhc_force(r.cast_mut()) };
     unsafe { (object::field(r, 0) as i64, object::field(r, 1) as i64) }
 }
 
@@ -2072,6 +2094,40 @@ pub extern "C" fn bhc_rational_round(r: *mut u8, mode: i64) -> i64 {
         _ => n / d,
     };
     q as i64
+}
+
+/// `r ^ n` (`fractional` 0) or `r ^^ n` (1), which a negative exponent
+/// inverts.
+#[no_mangle]
+pub extern "C" fn bhc_rational_pow(r: *mut u8, n: i64, fractional: i64) -> *mut u8 {
+    let (num, den) = rational_parts(r);
+    if n < 0 && fractional == 0 {
+        let text = CString::new("Negative exponent").unwrap_or_default();
+        bhc_throw(bhc_make_some_exception(
+            EXC_TAG_ERROR_CALL,
+            text.into_raw().cast(),
+        ));
+        return rational_make_normalized(0, 1);
+    }
+    let (mut base, mut left) = ((num, den), n.unsigned_abs());
+    let mut power = (1i64, 1i64);
+    while left > 0 {
+        if left & 1 == 1 {
+            power = (power.0.wrapping_mul(base.0), power.1.wrapping_mul(base.1));
+        }
+        left >>= 1;
+        if left > 0 {
+            base = (base.0.wrapping_mul(base.0), base.1.wrapping_mul(base.1));
+        }
+    }
+    if n >= 0 {
+        return rational_make_normalized(power.0, power.1);
+    }
+    if power.0 == 0 {
+        throw_arith("Ratio has zero denominator");
+        return rational_make_normalized(0, 1);
+    }
+    rational_make_normalized(power.1, power.0)
 }
 
 /// Rational reciprocal: (a/b) -> (b/a)
@@ -2906,27 +2962,20 @@ unsafe fn show_elem(ptr: *const u8, type_tag: i64) -> String {
     }
 }
 
-/// Read the characters of a `Data.Text.Text`.
+/// Read the characters of a `Text` or `ByteString`, strict or lazy.
 ///
 /// Reads the header through `bhc_rts_alloc::object`, so `show` can render a
 /// Text without the runtime depending on the text library.
 unsafe fn bhc_text_show_str(text: *const u8) -> String {
-    if text.is_null() {
-        return String::new();
-    }
-    // SAFETY: the caller guarantees a `Text`.
-    let (data, off, len) = unsafe {
-        (
-            object::bytes_buffer(text),
-            object::bytes_offset(text),
-            object::bytes_len(text),
-        )
-    };
-    if data.is_null() || len > (1 << 30) {
-        return String::new();
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(data.add(off), len) };
-    String::from_utf8_lossy(bytes).into_owned()
+    // SAFETY: the caller guarantees a string of one of these types.
+    let bytes = unsafe { string_bytes(text) };
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The bytes of a `Text` or `ByteString`, strict or lazy, forced where needed.
+unsafe fn string_bytes(text: *const u8) -> std::borrow::Cow<'static, [u8]> {
+    // SAFETY: the caller guarantees a string of one of these types.
+    unsafe { object::string_bytes(text, |o| bhc_force(o.cast_mut()).cast_const()) }
 }
 
 /// Show a `Data.Text.Text` — the string it holds, in quotes.
@@ -3028,6 +3077,41 @@ pub unsafe extern "C" fn bhc_string_eq_cstr(list_ptr: *const u8, pat: *const c_c
     }
     let got = unsafe { read_char_list(list_ptr) };
     i64::from(got == want)
+}
+
+/// Compare two Haskell `String`s (`cast`'s `Typeable` representations,
+/// hir-to-core's `typeable_rep`). Each is forced first and read as a `Char`
+/// list, or as a C string when it is not a list cell (see
+/// [`bhc_string_eq_cstr`]).
+///
+/// Returns 1 when the two are equal, 0 otherwise.
+///
+/// # Safety
+///
+/// Each pointer must be null, a `Char` list (or a thunk of one) or a
+/// NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_string_eq(a: *mut u8, b: *mut u8) -> i64 {
+    unsafe fn read(ptr: *mut u8) -> Option<String> {
+        unsafe {
+            let ptr = bhc_force(ptr);
+            if ptr.is_null() {
+                return Some(String::new());
+            }
+            match object::tag(ptr) {
+                0 => Some(String::new()),
+                1 => Some(read_char_list(ptr)),
+                _ => CStr::from_ptr(ptr as *const c_char)
+                    .to_str()
+                    .ok()
+                    .map(str::to_string),
+            }
+        }
+    }
+    match unsafe { (read(a), read(b)) } {
+        (Some(x), Some(y)) => i64::from(x == y),
+        _ => 0,
+    }
 }
 
 /// Show String - wraps a `[Char]` list in quotes: "\"hello\""
@@ -3148,6 +3232,14 @@ pub extern "C" fn bhc_show_unit(_unit_ptr: *const u8) -> *mut c_char {
 ///      shown by `bhc_show_exception`, never parenthesized.
 ///   23=Adt whose hand-written `Show` instance defines only `show`: as 14,
 ///   but never parenthesized, as base's default `showsPrec` gives it
+///   24=a type constructor short of its last argument (`Maybe`, `Either e`):
+///      `child1` is the descriptor of the full type with a hole (tag 25) in
+///      that argument's place. Only ever a type argument.
+///   25=the hole of the enclosing tag 24.
+///   26=a type parameter applied to a type (`f a` in `Show (f a) => Show
+///      (Reverse f a)`): `child1` describes the constructor (tag 18 until
+///      filled) and `child2` the argument. `resolve_show_desc` applies it.
+///   27=a `ByteString`, strict or lazy: its bytes are the characters 0 to 255.
 #[repr(C)]
 pub struct ShowTypeDesc {
     /// Type tag (see table above).
@@ -3238,6 +3330,12 @@ unsafe fn show_any(ptr: *const u8, desc: &ShowTypeDesc) -> String {
                 hs_show_string(&s)
             }
             6 => "()".to_string(),
+            27 => hs_show_string(
+                &string_bytes(ptr)
+                    .iter()
+                    .map(|b| char::from(*b))
+                    .collect::<String>(),
+            ),
             8 => {
                 // Text: an opaque handle, shown like the String it holds.
                 let s = bhc_text_show_str(ptr);
@@ -3455,6 +3553,15 @@ unsafe fn show_either_recursive(
     }
 }
 
+/// What [`fill_show_desc`] puts in a descriptor.
+#[derive(Clone, Copy)]
+enum DescFill {
+    /// Type-argument placeholders (tag 18), from a null-terminated array.
+    Targs(*const *const ShowTypeDesc),
+    /// The hole of a partly applied type (tag 25).
+    Hole(*const ShowTypeDesc),
+}
+
 /// A copy of `desc` with every type-argument placeholder (tag 18) replaced by
 /// the descriptor in `targs` (a null-terminated array; null means none are
 /// known, and placeholders stay). Unchanged sub-descriptors are shared;
@@ -3463,14 +3570,63 @@ unsafe fn resolve_show_desc(
     desc: *const ShowTypeDesc,
     targs: *const *const ShowTypeDesc,
 ) -> *const ShowTypeDesc {
-    unsafe fn resolve_array(
+    if targs.is_null() {
+        return desc;
+    }
+    unsafe { fill_show_desc(desc, DescFill::Targs(targs)) }
+}
+
+/// The length of a null-terminated descriptor array (0 for null).
+unsafe fn desc_array_len(array: *const *const ShowTypeDesc) -> usize {
+    let mut n = 0;
+    unsafe {
+        while !array.is_null() && !(*array.add(n)).is_null() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The descriptor of a type constructor applied to one more argument.
+unsafe fn apply_show_desc(
+    constructor: *const ShowTypeDesc,
+    arg: *const ShowTypeDesc,
+) -> *const ShowTypeDesc {
+    unsafe {
+        let c = &*constructor;
+        let (tag, child1, child2) = match c.tag {
+            24 => return fill_show_desc(c.child1, DescFill::Hole(arg)),
+            19 => {
+                let args = c.child2 as *const *const ShowTypeDesc;
+                let mut all: Vec<*const ShowTypeDesc> =
+                    (0..desc_array_len(args)).map(|i| *args.add(i)).collect();
+                all.push(arg);
+                all.push(std::ptr::null());
+                let all = Box::leak(all.into_boxed_slice()).as_ptr();
+                (19, c.child1, all as *const ShowTypeDesc)
+            }
+            _ => (26, constructor, arg),
+        };
+        Box::leak(Box::new(ShowTypeDesc {
+            tag,
+            child1,
+            child2,
+            eq_fn: c.eq_fn,
+            cmp_fn: c.cmp_fn,
+        }))
+    }
+}
+
+/// A copy of `desc` with the placeholders `fill` names replaced.
+unsafe fn fill_show_desc(desc: *const ShowTypeDesc, fill: DescFill) -> *const ShowTypeDesc {
+    unsafe fn fill_array(
         array: *const *const ShowTypeDesc,
         len: usize,
-        targs: *const *const ShowTypeDesc,
+        fill: DescFill,
         terminate: bool,
     ) -> *const *const ShowTypeDesc {
         let mut out: Vec<*const ShowTypeDesc> = (0..len)
-            .map(|i| unsafe { resolve_show_desc(*array.add(i), targs) })
+            .map(|i| unsafe { fill_show_desc(*array.add(i), fill) })
             .collect();
         if terminate {
             out.push(std::ptr::null());
@@ -3478,42 +3634,58 @@ unsafe fn resolve_show_desc(
         Box::leak(out.into_boxed_slice()).as_ptr()
     }
     unsafe {
-        if desc.is_null() || targs.is_null() {
+        if desc.is_null() {
             return desc;
         }
         let d = &*desc;
         let (child1, child2) = match d.tag {
             18 => {
+                let DescFill::Targs(targs) = fill else {
+                    return desc;
+                };
                 let index = d.child1 as usize;
-                let mut n = 0;
-                while !(*targs.add(n)).is_null() {
-                    n += 1;
-                }
-                return if index < n { *targs.add(index) } else { desc };
+                return if index < desc_array_len(targs) {
+                    *targs.add(index)
+                } else {
+                    desc
+                };
             }
-            10 | 11 => (resolve_show_desc(d.child1, targs), d.child2),
+            25 => {
+                return match fill {
+                    DescFill::Hole(arg) => arg,
+                    DescFill::Targs(_) => desc,
+                }
+            }
+            // Its hole is its own, not the one being filled.
+            24 => match fill {
+                DescFill::Hole(_) => return desc,
+                DescFill::Targs(_) => (fill_show_desc(d.child1, fill), d.child2),
+            },
+            26 => {
+                return apply_show_desc(
+                    fill_show_desc(d.child1, fill),
+                    fill_show_desc(d.child2, fill),
+                )
+            }
+            10 | 11 | 16 | 17 => (fill_show_desc(d.child1, fill), d.child2),
             12 | 13 => (
-                resolve_show_desc(d.child1, targs),
-                resolve_show_desc(d.child2, targs),
+                fill_show_desc(d.child1, fill),
+                fill_show_desc(d.child2, fill),
             ),
             15 => {
                 let count = d.child2 as usize;
                 let comps = d.child1 as *const *const ShowTypeDesc;
                 (
-                    resolve_array(comps, count, targs, false) as *const ShowTypeDesc,
+                    fill_array(comps, count, fill, false) as *const ShowTypeDesc,
                     d.child2,
                 )
             }
-            16 | 17 => (resolve_show_desc(d.child1, targs), d.child2),
             19 => {
                 let args = d.child2 as *const *const ShowTypeDesc;
-                let mut n = 0;
-                while !args.is_null() && !(*args.add(n)).is_null() {
-                    n += 1;
-                }
+                let n = desc_array_len(args);
                 (
                     d.child1,
-                    resolve_array(args, n, targs, true) as *const ShowTypeDesc,
+                    fill_array(args, n, fill, true) as *const ShowTypeDesc,
                 )
             }
             _ => return desc,
@@ -3740,7 +3912,7 @@ unsafe fn compare_any_with(
             5 => read_char_list(a).cmp(&read_char_list(b)),
             6 => Ordering::Equal,
             7 => nullary_tag(a, 2).cmp(&nullary_tag(b, 2)),
-            8 => bhc_text_show_str(a).cmp(&bhc_text_show_str(b)),
+            8 | 27 => string_bytes(a).cmp(&string_bytes(b)),
             9 => integer(a).cmp(integer(b)),
             10 => compare_lists(a, b, &*desc.child1, eq_only),
             11 => {
@@ -3941,16 +4113,56 @@ pub extern "C" fn bhc_show_with_desc(ptr: *const u8, desc: *const ShowTypeDesc) 
 // Math: atan2 for Float and Double
 // ----------------------------------------------------------------------------
 
-/// atan2 for Float
+/// atan2 for Float, by the definition GHC's `RealFloat` uses rather than the C
+/// library's `atan2`: the two differ in the last digit (`atan2 1 2`) and at
+/// infinities, where `atan (y / x)` is NaN.
 #[no_mangle]
 pub extern "C" fn bhc_atan2_float(y: f32, x: f32) -> f32 {
-    y.atan2(x)
+    let negative_zero = |v: f32| v == 0.0 && v.is_sign_negative();
+    if x > 0.0 {
+        (y / x).atan()
+    } else if x == 0.0 && y > 0.0 {
+        std::f32::consts::FRAC_PI_2
+    } else if x < 0.0 && y > 0.0 {
+        std::f32::consts::PI + (y / x).atan()
+    } else if (x <= 0.0 && y < 0.0)
+        || (x < 0.0 && negative_zero(y))
+        || (negative_zero(x) && negative_zero(y))
+    {
+        -bhc_atan2_float(-y, x)
+    } else if y == 0.0 && (x < 0.0 || negative_zero(x)) {
+        std::f32::consts::PI
+    } else if x == 0.0 && y == 0.0 {
+        y
+    } else {
+        x + y
+    }
 }
 
-/// atan2 for Double
+/// atan2 for Double, by the definition GHC's `RealFloat` uses rather than the C
+/// library's `atan2`: the two differ in the last digit (`atan2 1 2`) and at
+/// infinities, where `atan (y / x)` is NaN.
 #[no_mangle]
 pub extern "C" fn bhc_atan2_double(y: f64, x: f64) -> f64 {
-    y.atan2(x)
+    let negative_zero = |v: f64| v == 0.0 && v.is_sign_negative();
+    if x > 0.0 {
+        (y / x).atan()
+    } else if x == 0.0 && y > 0.0 {
+        std::f64::consts::FRAC_PI_2
+    } else if x < 0.0 && y > 0.0 {
+        std::f64::consts::PI + (y / x).atan()
+    } else if (x <= 0.0 && y < 0.0)
+        || (x < 0.0 && negative_zero(y))
+        || (negative_zero(x) && negative_zero(y))
+    {
+        -bhc_atan2_double(-y, x)
+    } else if y == 0.0 && (x < 0.0 || negative_zero(x)) {
+        std::f64::consts::PI
+    } else if x == 0.0 && y == 0.0 {
+        y
+    } else {
+        x + y
+    }
 }
 
 /// Signum for Int
@@ -4689,6 +4901,29 @@ pub extern "C" fn bhc_exception_from_value(value: *mut u8) -> *mut u8 {
         .contains_key(&(value as usize));
     if known {
         value
+    } else {
+        bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
+    }
+}
+
+/// `toException value` where the type is a variable, from its `Exception`
+/// dictionary: `value` itself when it already is an exception object, else
+/// `value` wrapped with its type's handler tag and show descriptor. A type
+/// with no tag (`type_tag` negative) is wrapped as an untyped exception.
+#[no_mangle]
+pub extern "C" fn bhc_to_exception(
+    type_tag: i64,
+    desc: *const ShowTypeDesc,
+    value: *mut u8,
+) -> *mut u8 {
+    let known = exception_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(value as usize));
+    if known {
+        value
+    } else if type_tag >= EXC_TAG_USER_BASE {
+        bhc_make_user_exception(type_tag, value, desc)
     } else {
         bhc_make_some_exception(EXC_TAG_SOME_EXCEPTION, value)
     }
@@ -7240,6 +7475,21 @@ pub extern "C" fn bhc_integer_show(ptr: *const u8) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn atan2_follows_ghc() {
+        use super::bhc_atan2_double;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        assert_eq!(bhc_atan2_double(1.0, 2.0), 0.5f64.atan());
+        assert_eq!(bhc_atan2_double(1.0, 0.0), FRAC_PI_2);
+        assert_eq!(bhc_atan2_double(-1.0, 0.0), -FRAC_PI_2);
+        assert_eq!(bhc_atan2_double(0.0, -1.0), PI);
+        assert_eq!(bhc_atan2_double(-0.0, -1.0), -PI);
+        assert_eq!(bhc_atan2_double(0.0, -0.0), PI);
+        assert!(bhc_atan2_double(-0.0, 0.0).is_sign_negative());
+        assert!(bhc_atan2_double(f64::NAN, 1.0).is_nan());
+        assert!(bhc_atan2_double(f64::INFINITY, f64::INFINITY).is_nan());
+    }
+
+    #[test]
     fn haskell_show_escaping() {
         use super::{hs_show_char, hs_show_string};
         // Expected values are GHC's `show` output.
@@ -7947,6 +8197,39 @@ pub unsafe extern "C" fn bhc_unbox(word: *const u8) -> i64 {
             }
             _ => word as i64,
         }
+    }
+}
+
+/// The value of a word that is a suspended computation, or a scalar's own
+/// bits, or any other object, when the code at hand cannot know which.
+///
+/// Generated code suspends an argument of type `f a` that calls back into the
+/// function being defined (`fmap g (go (n - 1))`): for a parser that is what
+/// makes the recursion finite. At `newtype K a b = K a` the same word is
+/// where an `Int` would be, and reading the thunk as one gave its address.
+///
+/// A word is taken for a thunk when it points into the heap at an object
+/// with a thunk's header. An `Int` equal to the address of a live thunk
+/// would be mistaken for it; built for boxed values the question does not
+/// arise (#94).
+///
+/// # Safety
+///
+/// `word` may be anything; if it is the address of a thunk, forcing it runs
+/// Haskell code.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_force_word(word: *mut u8) -> *mut u8 {
+    let address = word as usize;
+    if address & 7 != 0 || !crate::bump::in_chunk(address) {
+        return word;
+    }
+    // SAFETY: an aligned address within a chunk is readable.
+    match unsafe { object::tag(word) } {
+        BHC_TAG_THUNK | BHC_TAG_BLACKHOLE | BHC_TAG_INDIRECTION => {
+            // SAFETY: the header is a thunk's. Its value may be a thunk too.
+            unsafe { bhc_force_word(bhc_force(word)) }
+        }
+        _ => word,
     }
 }
 

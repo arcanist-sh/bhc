@@ -1,0 +1,9 @@
+Proxy * Int
+Proxy * (Maybe [Bool])
+(Int,[Char])
+Maybe Char
+Map Int Char
+Int -> Int
+Either Int (Maybe Char)
+Either Int
+(True,False)

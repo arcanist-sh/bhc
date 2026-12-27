@@ -548,3 +548,104 @@ fn imported_derived_instances() {
         )
     );
 }
+
+/// A `KnownNat` superclass over an associated type, and `@g` in an instance
+/// of an imported class, compiled module by module (random's `SeedGen` and
+/// `instance SeedGen g => Uniform (Seed g)`). The superclass slot of an
+/// imported instance was a placeholder; the family's `16` did not survive
+/// the interface; and `seedSize @g` in the instance took the `g` every
+/// signature of the module shares, binding it, so `Size g` in `seedSize`
+/// no longer reduced.
+#[test]
+fn known_nat_superclass_and_scoped_type_application_across_modules() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cls.hs"),
+        concat!(
+            "module Cls (Uniform (..)) where\n",
+            "\n",
+            "class Uniform a where\n",
+            "  uniformM :: Monad m => g -> m a\n",
+        ),
+    )
+    .expect("write Cls.hs");
+    std::fs::write(
+        root.join("Gen.hs"),
+        concat!(
+            "{-# LANGUAGE AllowAmbiguousTypes, DataKinds, ScopedTypeVariables #-}\n",
+            "{-# LANGUAGE TypeApplications, TypeFamilies, UndecidableInstances #-}\n",
+            "module Gen (Gen (..), Seed (..), seedSize, genName) where\n",
+            "\n",
+            "import Cls (Uniform (..))\n",
+            "import Data.Kind (Type)\n",
+            "import Data.Typeable (Proxy (..), Typeable, typeOf)\n",
+            "import GHC.TypeLits (KnownNat, Nat, natVal)\n",
+            "\n",
+            "class (KnownNat (Size g), Typeable (g :: Type)) => Gen g where\n",
+            "  type Size g :: Nat\n",
+            "\n",
+            "instance Gen Bool where\n",
+            "  type Size Bool = 16\n",
+            "\n",
+            "instance Gen Char where\n",
+            "  type Size Char = Size Bool\n",
+            "\n",
+            "newtype Seed g = Seed [Int]\n",
+            "\n",
+            "instance Gen g => Uniform (Seed g) where\n",
+            "  uniformM _ = return (Seed (replicate (seedSize @g) 0))\n",
+            "\n",
+            "seedSize :: forall g. Gen g => Int\n",
+            "seedSize = fromInteger (natVal (Proxy @(Size g)))\n",
+            "\n",
+            "genName :: forall g. Gen g => String\n",
+            "genName = show (typeOf (Proxy @g))\n",
+        ),
+    )
+    .expect("write Gen.hs");
+    std::fs::write(
+        root.join("Main.hs"),
+        concat!(
+            "{-# LANGUAGE DataKinds, TypeApplications #-}\n",
+            "module Main where\n",
+            "\n",
+            "import Cls (Uniform (..))\n",
+            "import Data.Proxy (Proxy (..))\n",
+            "import Gen\n",
+            "import GHC.TypeLits (natVal)\n",
+            "\n",
+            "main :: IO ()\n",
+            "main = do\n",
+            "  putStrLn (genName @Bool)\n",
+            "  print (seedSize @Bool, seedSize @Char)\n",
+            "  print (natVal (Proxy @(Size Char)))\n",
+            "  Seed xs <- uniformM () :: IO (Seed Char)\n",
+            "  print (length xs)\n",
+        ),
+    )
+    .expect("write Main.hs");
+    std::fs::create_dir(root.join("o")).expect("odir");
+    let dirs = ["--odir", "o", "--hidir", "o", "--package-db", "o"];
+    for module in ["Cls.hs", "Gen.hs", "Main.hs"] {
+        bhc(root, &[&["-c", module], &dirs[..]].concat());
+    }
+    bhc(
+        root,
+        &[
+            "o/Cls.o",
+            "o/Gen.o",
+            "o/Main.o",
+            "-o",
+            "prog",
+            "--package-db",
+            "o",
+        ],
+    );
+    let run = Command::new(root.join("prog")).output().expect("prog runs");
+    assert!(run.status.success(), "prog failed: {run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "Proxy * Bool\n(16,16)\n16\n16\n"
+    );
+}

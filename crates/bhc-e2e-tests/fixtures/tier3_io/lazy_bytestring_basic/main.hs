@@ -31,14 +31,14 @@ main = do
     putStrLn (showInt (BS.length back))
 
     -- length of empty
-    putStrLn (showInt (BL.length BL.empty))
+    putStrLn (showInt (fromIntegral $ BL.length BL.empty))
 
     -- length of non-empty
-    putStrLn (showInt (BL.length lazy1))
+    putStrLn (showInt (fromIntegral $ BL.length lazy1))
 
     -- head
-    putStrLn (showInt (BL.head lazy1))
+    putStrLn (showInt (fromIntegral $ BL.head lazy1))
 
     -- append
     let lazy2 = BL.append lazy1 (BL.fromStrict (BS.singleton 33))
-    putStrLn (showInt (BL.length lazy2))
+    putStrLn (showInt (fromIntegral $ BL.length lazy2))

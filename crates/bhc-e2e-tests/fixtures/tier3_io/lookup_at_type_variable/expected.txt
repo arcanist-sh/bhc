@@ -1,0 +1,4 @@
+[("a",'x'),("b",'x')]
+(Just 2,False,Just 1,[[(Just "p",1)],[(Just "q",2),(Just "q",2)],[(Nothing,3)]])
+(Just "y",False,[("a","x"),("b","z")])
+[Just 2,Nothing]

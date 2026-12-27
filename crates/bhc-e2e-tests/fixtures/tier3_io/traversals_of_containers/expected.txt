@@ -1,0 +1,21 @@
+[1,2,3]
+Just (N (N L 1 L) 2 (N L 3 L))
+Nothing
+1
+2
+3
+N (N L 2 L) 3 (N L 4 L)
+(6,N (N L 0 L) 2 (N L 9 L))
+(6,N (N L 5 L) 6 (N L 0 L))
+"123"
+[1,1,2,2,3,3]
+"123"
+("3","ab")
+(4,Just "4")
+(9,fromList [(1,"4"),(2,"5")])
+Right (N (N L 1 L) 2 (N L 3 L))
+(Just [1,2],[Just 1,Just 2])
+1
+2
+3
+(True,True,Just 2,3,Just 6)

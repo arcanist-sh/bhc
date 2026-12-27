@@ -248,10 +248,31 @@ pub extern "C" fn bhc_container_key_comparator(cmp: *const u8, desc: *const u8) 
     });
 }
 
-/// Read the active bytes of a `BhcText`.
-unsafe fn text_key_bytes(text: *const u8) -> Vec<u8> {
+/// The key kind a lazy `Text` is interned under. Compiled code passes kind 1
+/// for it where it reads the kind from the key expression (`M.lookup (L.pack
+/// "k") m`), and a strict `Text` of the same content is another object, so
+/// the two must not share a canonical pointer.
+const KIND_LAZY_TEXT: i64 = 6;
+
+/// Read the bytes of a `Text` key, and whether it is a strict one.
+///
+/// A lazy `Text` is a list of chunks, not a `BhcText`. Read as one, its
+/// buffer, offset and length were the first chunk, the rest of the list and
+/// the word after the object: a crash on Linux, and elsewhere keys that met
+/// or missed by what that word held.
+unsafe fn text_key_bytes(text: *const u8) -> (Vec<u8>, bool) {
     use bhc_rts_alloc::object;
-    // SAFETY: the caller guarantees a `Text`.
+    // SAFETY: the caller guarantees a `Text`, strict or lazy, whose first
+    // word tells them apart, or a thunk for one.
+    if unsafe { object::tag(text) } != object::BYTES {
+        let force =
+            |o: *const u8| unsafe { bhc_prelude::force_heap_object(o.cast_mut()).cast_const() };
+        let value = force(text);
+        let strict = !value.is_null() && unsafe { object::tag(value) } == object::BYTES;
+        let bytes = unsafe { object::string_bytes(value, force) };
+        return (bytes.into_owned(), strict);
+    }
+    // SAFETY: a strict `Text`.
     let (data, off, len) = unsafe {
         (
             object::bytes_buffer(text),
@@ -260,9 +281,12 @@ unsafe fn text_key_bytes(text: *const u8) -> Vec<u8> {
         )
     };
     if data.is_null() || len > (1 << 30) {
-        return Vec::new();
+        return (Vec::new(), true);
     }
-    unsafe { std::slice::from_raw_parts(data.add(off), len) }.to_vec()
+    (
+        unsafe { std::slice::from_raw_parts(data.add(off), len) }.to_vec(),
+        true,
+    )
 }
 
 /// Read the bytes of a `[Char]` cons list. Layout: nil = `[0]`,
@@ -359,7 +383,8 @@ unsafe fn enum_key_bytes(p: *const u8) -> Vec<u8> {
 /// boxed-key map is in key order.
 ///
 /// # Safety
-/// For `kind` 1 the key must be a live `BhcText`; for `kind` 2 a `[Char]`
+/// For `kind` 1 the key must be a live `Text`, strict or lazy (a lazy one is
+/// interned under `KIND_LAZY_TEXT`); for `kind` 2 a `[Char]`
 /// cons list; for `kind` 3 a constructor of a type whose field-less
 /// constructors all have tags below the threshold in the kind's upper bits
 /// (pandoc's `Set Extension`). Kinds 0 and 4 (a `Double`, the word being
@@ -392,9 +417,17 @@ pub unsafe extern "C" fn bhc_container_key(kind: i64, raw: i64) -> i64 {
         return raw;
     }
     let ptr = raw as *const u8;
+    let mut kind = kind;
     let bytes = match kind & ENUM_KIND_MASK {
         4 => double_key_bytes(raw),
-        1 => unsafe { text_key_bytes(ptr) },
+        1 => {
+            // SAFETY: kind 1 is a `Text`.
+            let (bytes, strict) = unsafe { text_key_bytes(ptr) };
+            if !strict {
+                kind = KIND_LAZY_TEXT;
+            }
+            bytes
+        }
         2 => unsafe { char_list_key_bytes(ptr) },
         3 => {
             // Tags below the threshold are the type's field-less

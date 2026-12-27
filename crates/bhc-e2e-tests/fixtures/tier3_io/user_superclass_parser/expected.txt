@@ -1,0 +1,5 @@
+Right [(),()]
+Left "bad no eof"
+Left "first no eof"
+Just 3
+ab

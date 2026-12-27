@@ -139,7 +139,9 @@ pub(crate) fn renames(modules: &[(String, Module)]) -> FxHashMap<String, ModuleR
                 Some(items) => {
                     for item in items {
                         match item {
-                            Export::Type(t, _, _) | Export::Var(t, _) => {
+                            Export::Type(t, _, _)
+                            | Export::Var(t, _)
+                            | Export::QualVar(_, t, _) => {
                                 // The export keeps no qualifier: any meaning
                                 // of the name that is in scope.
                                 let bare = scope.get(&(None, t.name));

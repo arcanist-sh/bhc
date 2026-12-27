@@ -1,0 +1,6 @@
+[Just 2,Nothing,Just 4]
+Just [11,21,20,40]
+[Just 'x']
+Prod Just 2 [2,3]
+Prod Just 11 [11,21,12,22]
+Prod Just 6 [1,1,2,2]

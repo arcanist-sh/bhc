@@ -44,7 +44,9 @@ pub enum DefKind {
     Class,
     /// A type variable.
     TyVar,
-    /// A pattern variable.
+    /// A local variable: one a pattern binds, or the name of a `let` or
+    /// `where` binding. Never a builtin, whatever its name (a local `sum` or
+    /// `try` took the Prelude's type and constraints), and never exported.
     PatVar,
     /// A stub value (external package function not yet implemented).
     StubValue,
@@ -273,6 +275,9 @@ pub struct LowerContext {
     /// The module's higher-rank constrained arguments, collected as its
     /// constructors and signatures are lowered (`hir::Module::rank_n_contexts`).
     pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
+    /// The type synonyms in scope that stand for a type with a context
+    /// (`type Lens s a = forall f. Functor f => …`).
+    pub qualified_synonyms: crate::qualified_synonyms::QualifiedSynonyms,
     /// The type synonyms the module being lowered declares.
     pub local_type_alias_names: FxHashSet<Symbol>,
     /// The modules each imported type synonym comes from.
@@ -370,6 +375,9 @@ pub struct LowerContext {
     /// Associated type equations of imported instances, `(family, args,
     /// rhs)`: `type PrimState (ST s) = s` from primitive's interface.
     pub interface_assoc_type_eqs: Vec<(Symbol, Vec<bhc_types::Ty>, bhc_types::Ty)>,
+    /// Standalone type family equations already taken from an interface
+    /// (module, family and arguments): one interface can be read twice.
+    pub interface_family_equations: FxHashSet<String>,
     /// Classes loaded from `.bhi` interfaces: (class name, method names,
     /// superclass names). Needed alongside `interface_instances` so hir-to-core
     /// knows which method names belong to an imported class. The superclass
@@ -389,6 +397,11 @@ pub struct LowerContext {
     /// improve constraints on imported classes (`MonadState ?s (StateT Int
     /// IO)` gives `?s := Int`).
     pub interface_class_fundeps: FxHashMap<Symbol, Vec<ClassFunDep>>,
+    /// The superclass argument types of the classes in `interface_classes`,
+    /// with the class's parameters: `class KnownNat (Size g) => Gen g` gives
+    /// `([g], [[Size g]])`.
+    pub interface_superclass_args:
+        FxHashMap<Symbol, (Vec<bhc_types::TyVar>, Vec<Vec<bhc_types::Ty>>)>,
     /// The own constraints of imported classes' default implementations
     /// (DefaultSignatures), by (class, method), with the class's parameter
     /// variables they are written in (BHC-BRIEF-0010).
@@ -425,6 +438,8 @@ pub struct LowerContext {
     /// Whether this module's bare `ByteString` is the lazy one
     /// ([`bhc_ast::bare_bytestring_is_lazy`]).
     pub bare_bytestring_lazy: bool,
+    /// Whether a bare `Text` is the lazy one ([`bhc_ast::bare_text_is_lazy`]).
+    pub bare_text_lazy: bool,
     /// Qualified imports: maps "Module.name" to the unqualified name for resolution
     qualified_names: FxHashMap<Symbol, Symbol>,
     /// Type signatures: maps function name to its declared type
@@ -442,7 +457,30 @@ impl Default for LowerContext {
     }
 }
 
+/// The constructors of builtin types that `module` exports.
+fn builtin_module_constructors(module: &str) -> &'static [&'static str] {
+    match module {
+        "Data.Either" => &["Left", "Right"],
+        "Data.Maybe" => &["Just", "Nothing"],
+        "Data.Bool" => &["True", "False"],
+        "Data.Ord" => &["LT", "EQ", "GT"],
+        "Prelude" => &[
+            "Left", "Right", "Just", "Nothing", "True", "False", "LT", "EQ", "GT",
+        ],
+        _ => &[],
+    }
+}
+
 impl LowerContext {
+    /// Whether `def_id` is what the plain `name` means in this module, and
+    /// that is the Prelude's function.
+    #[must_use]
+    pub fn is_prelude_binding(&self, def_id: DefId, name: Symbol) -> bool {
+        crate::lower::is_prelude_export(name.as_str())
+            && self.lookup_value(name) == Some(def_id)
+            && self.prelude_in_scope(name)
+    }
+
     /// Whether the module's imports bring the Prelude's `name` into scope
     /// unqualified: always without an explicit `import Prelude`, otherwise
     /// when one of them lists it or does not hide it.
@@ -487,6 +525,7 @@ impl LowerContext {
         let root_scope = Scope::new(ScopeId::new(0), None);
         Self {
             rank_n_contexts: Vec::new(),
+            qualified_synonyms: FxHashMap::default(),
             local_type_alias_names: FxHashSet::default(),
             alias_modules: FxHashMap::default(),
             current_module_name: None,
@@ -512,11 +551,13 @@ impl LowerContext {
             interface_constructor_existentials: Vec::new(),
             interface_instances: Vec::new(),
             interface_assoc_type_eqs: Vec::new(),
+            interface_family_equations: FxHashSet::default(),
             interface_default_constraints: FxHashMap::default(),
             interface_default_core_names: FxHashMap::default(),
             capi_stubs: Vec::new(),
             interface_classes: Vec::new(),
             interface_class_fundeps: FxHashMap::default(),
+            interface_superclass_args: FxHashMap::default(),
             interface_record_field_types: FxHashMap::default(),
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -526,6 +567,7 @@ impl LowerContext {
             lazy_text_qualifiers: rustc_hash::FxHashSet::default(),
             lazy_bytestring_qualifiers: rustc_hash::FxHashSet::default(),
             bare_bytestring_lazy: false,
+            bare_text_lazy: false,
             qualified_names: FxHashMap::default(),
             type_signatures: FxHashMap::default(),
             class_param_counts: FxHashMap::default(),
@@ -1535,7 +1577,18 @@ impl LowerContext {
         // The builtins that desugarings refer to, under names no source can
         // spell, so a user definition of the same name cannot capture them
         // (see `builtin_ref`).
-        for name in ["show", "pure", "trace", "compare", "fmap", "<*>", "-"] {
+        for name in [
+            "show",
+            "pure",
+            "trace",
+            "compare",
+            "fmap",
+            "<*>",
+            ">>=",
+            "-",
+            "seq",
+            "concatMap",
+        ] {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -2327,7 +2380,10 @@ impl LowerContext {
         // As the `builtin$` aliases above, but taken once every fixed-DefId
         // builtin is bound: `foldMap` is rebound to its Foldable DefId
         // (10809) after the aliases above are made.
-        for name in ["foldMap", "Data.Map.toList"] {
+        for name in ["foldMap", "foldr", "traverse", "Data.Map.toList", "map"]
+            .into_iter()
+            .chain(crate::derive_wrapped::methods())
+        {
             if let Some(def_id) = self.lookup_value(Symbol::intern(name)) {
                 self.bind_value(Symbol::intern(&format!("builtin${name}")), def_id);
             }
@@ -3109,6 +3165,18 @@ impl LowerContext {
             self.lazy_bytestring_qualifiers.insert(alias);
         }
         self.import_aliases.insert(alias, module);
+        // The constructors of the builtin types, which the modules' tables
+        // don't list: `E.Left` under `import qualified Data.Either as E`.
+        for name in builtin_module_constructors(module.as_str()) {
+            let name = Symbol::intern(name);
+            let qualified = Symbol::intern(&format!("{}.{}", alias.as_str(), name.as_str()));
+            if let (None, Some(def_id)) = (
+                self.lookup_constructor(qualified),
+                self.lookup_constructor(name),
+            ) {
+                self.bind_constructor(qualified, def_id);
+            }
+        }
     }
 
     /// Record that the imported type synonym `alias` comes from `module`.

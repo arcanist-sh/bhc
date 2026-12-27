@@ -330,6 +330,10 @@ pub struct CompiledModuleInfo {
     /// an importer that sees the name defined twice qualifies it by this
     /// module instead of leaving the bare name to the wrong definition.
     pub reexport_origins: FxHashMap<bhc_intern::Symbol, String>,
+    /// The higher-rank constrained arguments and fields of the exported
+    /// functions and constructors, its own and the re-exported ones; owners
+    /// and fields are by this module's DefIds, as in `exports`.
+    pub rank_n_contexts: Vec<bhc_hir::RankNContext>,
 }
 
 /// Accumulates compilation artifacts across modules during multi-module compilation.
@@ -606,6 +610,12 @@ pub struct Compiler {
     core_sidecars: std::sync::Mutex<FxHashMap<String, Vec<u8>>>,
     /// Renames of same-named types, by source path (see [`type_identity`]).
     type_renames: std::sync::Mutex<FxHashMap<Utf8PathBuf, type_identity::ModuleRenames>>,
+    /// The operator fixities each module parsed so far exports, for the
+    /// modules that import it.
+    module_fixities: Arc<std::sync::Mutex<FxHashMap<String, bhc_parser::fixity::Fixities>>>,
+    /// What each module seen so far tells its importers about the types that
+    /// derive `Read`.
+    module_read_shapes: std::sync::Mutex<FxHashMap<Symbol, bhc_hir::read_shape::ReadShapes>>,
 }
 
 /// A class method's declared scheme restricted to its OWN constraints (the
@@ -707,6 +717,8 @@ impl Compiler {
             callbacks: Arc::new(NoopCallbacks),
             core_sidecars: std::sync::Mutex::new(FxHashMap::default()),
             type_renames: std::sync::Mutex::new(FxHashMap::default()),
+            module_fixities: Arc::default(),
+            module_read_shapes: std::sync::Mutex::default(),
         })
     }
 
@@ -870,13 +882,19 @@ impl Compiler {
                     .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                     .collect(),
             );
-            let iface = bhc_interface::generate::generate_interface(
-                &module_name,
+            let written_out = bhc_lower::qualified_synonyms::module_written_out(
+                &lower_ctx.qualified_synonyms,
                 &ast,
+            );
+            let mut iface = bhc_interface::generate::generate_interface(
+                &module_name,
+                written_out.as_ref().unwrap_or(&ast),
                 &typed,
                 &class_params,
                 &lower_ctx.interface_class_method_names(),
             );
+            iface.fixities = self.exported_fixities(&module_name);
+            iface.read_shapes = self.record_read_shapes(&hir).1;
             let iface_path = bhc_interface::interface_path(hidir, &module_name);
             if let Some(parent) = iface_path.parent() {
                 std::fs::create_dir_all(parent.as_std_path()).map_err(|e| {
@@ -942,11 +960,7 @@ impl Compiler {
                     .get(i)
                     .map(|cs| {
                         cs.iter()
-                            .filter(|c| {
-                                !bhc_hir_to_core::dictionary::is_builtin_class_name(
-                                    c.class.as_str(),
-                                )
-                            })
+                            .filter(|c| bhc_hir_to_core::existential_constraint_is_stored(c))
                             .cloned()
                             .collect()
                     })
@@ -1567,6 +1581,83 @@ impl Compiler {
             .any(|line| line.contains("LANGUAGE") && line.contains("CPP"))
     }
 
+    /// The operator fixities of an imported module: as parsed earlier in this
+    /// compilation, else as its interface file records them.
+    fn fixity_resolver(&self) -> impl Fn(&str) -> Option<bhc_parser::fixity::Fixities> + 'static {
+        let known = Arc::clone(&self.module_fixities);
+        let (flat_dirs, packages) = self.collect_package_interfaces();
+        move |module| {
+            if let Some(fixities) = known.lock().ok()?.get(module) {
+                return Some(fixities.clone());
+            }
+            let path = resolve_interface_in(module, &flat_dirs, &packages)?;
+            let iface = bhc_interface::ModuleInterface::read_from_file(&path).ok()?;
+            let fixities = bhc_parser::fixity::Fixities::from_entries(&iface.fixities);
+            known
+                .lock()
+                .ok()?
+                .insert(module.to_string(), fixities.clone());
+            Some(fixities)
+        }
+    }
+
+    /// The fixities `module` exports, as an interface file stores them.
+    fn exported_fixities(&self, module: &str) -> Vec<(String, u8, char)> {
+        self.module_fixities
+            .lock()
+            .ok()
+            .and_then(|known| known.get(module).map(|f| f.to_entries()))
+            .unwrap_or_default()
+    }
+
+    /// The types that derive `Read` in the modules `hir` imports, and what
+    /// `hir` tells its own importers, which is kept for them.
+    fn record_read_shapes(
+        &self,
+        hir: &HirModule,
+    ) -> (
+        bhc_hir::read_shape::ReadShapes,
+        bhc_hir::read_shape::ReadShapes,
+    ) {
+        let mut imported = Vec::new();
+        for import in &hir.imports {
+            if let Some(shapes) = self.read_shapes_of(import.module) {
+                imported.push((import.module, shapes));
+            }
+        }
+        let exported = hir.exported_read_shapes(&imported);
+        if let Ok(mut known) = self.module_read_shapes.lock() {
+            known.insert(hir.name, exported.clone());
+        }
+        let visible = imported.into_iter().flat_map(|(_, s)| s).collect();
+        (visible, exported)
+    }
+
+    /// What `module` tells its importers about its types that derive `Read`:
+    /// as compiled earlier, else as its interface file records it.
+    fn read_shapes_of(&self, module: Symbol) -> Option<bhc_hir::read_shape::ReadShapes> {
+        if let Some(shapes) = self.module_read_shapes.lock().ok()?.get(&module) {
+            return Some(shapes.clone());
+        }
+        let (flat_dirs, packages) = self.collect_package_interfaces();
+        let path = resolve_interface_in(module.as_str(), &flat_dirs, &packages)?;
+        let iface = bhc_interface::ModuleInterface::read_from_file(&path).ok()?;
+        let mut known = self.module_read_shapes.lock().ok()?;
+        known.insert(module, iface.read_shapes.clone());
+        Some(iface.read_shapes)
+    }
+
+    /// The precedences of the constructor operators `hir`'s imports export.
+    fn imported_constructor_fixities(&self, hir: &HirModule) -> FxHashMap<Symbol, u8> {
+        let resolve = self.fixity_resolver();
+        hir.imports
+            .iter()
+            .filter_map(|import| resolve(import.module.as_str()))
+            .flat_map(|fixities| fixities.to_entries())
+            .map(|(op, prec, _)| (Symbol::intern(&op), prec))
+            .collect()
+    }
+
     /// Parse a compilation unit into an AST.
     fn parse(&self, unit: &CompilationUnit, file_id: FileId) -> CompileResult<AstModule> {
         debug!(module = %unit.module_name, "parsing");
@@ -1593,12 +1684,15 @@ impl Compiler {
             .and_then(|r| r.get(&unit.path).cloned())
             .unwrap_or_default();
         let references = renames.references.iter().map(|(k, v)| (*k, *v)).collect();
-        let (mut maybe_module, diagnostics) = bhc_parser::with_type_renames(references, || {
-            bhc_parser::parse_module(&source, file_id)
-        });
+        let ((mut maybe_module, diagnostics), fixities) =
+            bhc_parser::fixity::with_imported_fixities(self.fixity_resolver(), || {
+                bhc_parser::with_type_renames(references, || {
+                    bhc_parser::parse_module(&source, file_id)
+                })
+            });
         if let Some(m) = maybe_module.as_mut() {
             type_identity::rename_heads(m, &renames);
-            bhc_lower::add_companion_imports(m);
+            bhc_lower::add_companion_imports(m, &source);
         }
         // Named as lowering names the HIR module (`Main` without a header).
         let parsed_name = maybe_module
@@ -1614,6 +1708,9 @@ impl Compiler {
                         .join(".")
                 },
             );
+        if let Ok(mut known) = self.module_fixities.lock() {
+            known.insert(parsed_name.clone(), fixities);
+        }
         let module_flags = maybe_module
             .as_ref()
             .map(pragma_warning_flags)
@@ -2061,7 +2158,22 @@ impl Compiler {
                     .entry(*def_id)
                     .or_insert_with(|| scheme.clone());
             } else if matches!(def_info.kind, bhc_lower::DefKind::Value) {
-                if let Some(scheme) = scheme_by_name.get(&def_info.name) {
+                // Nor does the Prelude's own function take the scheme of a class
+                // method that shares its name: with `import qualified
+                // Control.Category as Cat`, the plain `g . f` inside an
+                // `instance Cat.Category T` became the instance's own `.` and
+                // called itself forever.
+                let homonym = |scheme: &&&bhc_types::Scheme| {
+                    lower_ctx.is_prelude_binding(*def_id, def_info.name)
+                        && scheme
+                            .constraints
+                            .iter()
+                            .any(|c| !is_prelude_class(c.class.as_str()))
+                };
+                if let Some(scheme) = scheme_by_name
+                    .get(&def_info.name)
+                    .filter(|scheme| !homonym(scheme))
+                {
                     // Only fills defs typeck gave no scheme (locals always
                     // have one in `typed.def_schemes`, so `or_insert` keeps
                     // them authoritative).
@@ -2072,6 +2184,11 @@ impl Compiler {
             }
         }
 
+        bhc_hir_to_core::set_imported_constructor_facts(
+            self.imported_constructor_fixities(hir),
+            self.record_read_shapes(hir).0,
+        );
+        bhc_hir_to_core::set_imported_superclass_args(lower_ctx.interface_superclass_args.clone());
         bhc_hir_to_core::set_imported_class_fundeps(
             lower_ctx
                 .interface_class_fundeps
@@ -3015,6 +3132,21 @@ impl Compiler {
                 .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                 .collect(),
         );
+        let written_out =
+            bhc_lower::qualified_synonyms::module_written_out(&lower_ctx.qualified_synonyms, &ast);
+        let rank_n_contexts = {
+            let exported: FxHashSet<bhc_hir::DefId> = exports
+                .values
+                .values()
+                .copied()
+                .chain(exports.constructors.values().map(|c| c.def_id))
+                .collect();
+            hir.rank_n_contexts
+                .iter()
+                .filter(|rc| exported.contains(&rc.owner))
+                .cloned()
+                .collect()
+        };
         let compiled_info = CompiledModuleInfo {
             module_name: module_name.to_string(),
             symbols: compiled_symbols,
@@ -3025,7 +3157,7 @@ impl Compiler {
             con_existentials: hir_con_existentials(&hir),
             interface: Some(Box::new(bhc_interface::generate::generate_interface(
                 module_name,
-                &ast,
+                written_out.as_ref().unwrap_or(&ast),
                 &typed,
                 &lower_ctx
                     .all_class_param_counts()
@@ -3036,6 +3168,7 @@ impl Compiler {
             ))),
             reexport_core_names,
             reexport_origins,
+            rank_n_contexts,
         };
 
         Ok((object_path, compiled_info))
@@ -3497,18 +3630,51 @@ impl Compiler {
                 let Some(compiled) = reg.modules.get(export.name.as_str()) else {
                     continue;
                 };
+                // X's DefIds belong to X's own compilation. Where this module
+                // has the same item in scope, its own DefId is the one that
+                // finds the item's type and origin in `lower_ctx`: X's would
+                // find nothing, or an unrelated definition of that number.
+                let own_value = |name: Symbol, theirs: bhc_hir::DefId| {
+                    let origin = compiled
+                        .reexport_origins
+                        .get(&name)
+                        .map_or(export.name.as_str(), String::as_str);
+                    lower_ctx
+                        .lookup_value(name)
+                        .filter(|id| {
+                            lower_ctx
+                                .imported_value_origins
+                                .get(id)
+                                .is_some_and(|o| o == origin)
+                        })
+                        .unwrap_or(theirs)
+                };
                 for (&name, &def_id) in &compiled.exports.values {
-                    exports.values.entry(name).or_insert(def_id);
+                    exports
+                        .values
+                        .entry(name)
+                        .or_insert_with(|| own_value(name, def_id));
                 }
                 for (&name, &def_id) in &compiled.exports.types {
                     exports.types.entry(name).or_insert(def_id);
                 }
-                for (name, con_info) in &compiled.exports.constructors {
-                    exports
+                for (&name, con_info) in &compiled.exports.constructors {
+                    let def_id = exports
                         .constructors
-                        .entry(*name)
-                        .or_insert_with(|| con_info.clone());
-                    exports.values.entry(*name).or_insert(con_info.def_id);
+                        .entry(name)
+                        .or_insert_with(|| {
+                            let mut info = con_info.clone();
+                            if let Some(own) = lower_ctx.lookup_constructor(name).filter(|id| {
+                                lower_ctx.defs.get(id).is_some_and(|d| {
+                                    d.type_con_name == Some(con_info.type_con_name)
+                                })
+                            }) {
+                                info.def_id = own;
+                            }
+                            info
+                        })
+                        .def_id;
+                    exports.values.entry(name).or_insert(def_id);
                 }
             }
         }
@@ -3971,6 +4137,7 @@ impl Compiler {
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
+                    rank_n_contexts: Vec::new(),
                 }),
             });
         }
@@ -3986,6 +4153,7 @@ impl Compiler {
             interface: None,
             reexport_core_names: FxHashMap::default(),
             reexport_origins: FxHashMap::default(),
+            rank_n_contexts: Vec::new(),
         })
     }
 
@@ -4308,6 +4476,27 @@ impl Compiler {
             }
             remapped_exports.constructors = new_constructors;
 
+            if !info.rank_n_contexts.is_empty() {
+                let mut renamed: FxHashMap<bhc_hir::DefId, bhc_hir::DefId> = info
+                    .exports
+                    .values
+                    .iter()
+                    .filter_map(|(n, old)| Some((*old, *remapped_exports.values.get(n)?)))
+                    .collect();
+                // After the values: a constructor is exported as a value too,
+                // and its calls use the constructor's own DefId.
+                renamed.extend(info.exports.constructors.iter().filter_map(|(n, old)| {
+                    Some((old.def_id, remapped_exports.constructors.get(n)?.def_id))
+                }));
+                ctx.rank_n_contexts
+                    .extend(info.rank_n_contexts.iter().filter_map(|rc| {
+                        Some(bhc_hir::RankNContext {
+                            owner: *renamed.get(&rc.owner)?,
+                            field: rc.field.and_then(|(n, id)| Some((n, *renamed.get(&id)?))),
+                            ..rc.clone()
+                        })
+                    }));
+            }
             cache.insert(sym, remapped_exports);
         }
 
@@ -4330,10 +4519,20 @@ impl Compiler {
                 .unwrap_or_default();
             let mut names: Vec<&String> = registry.modules.keys().collect();
             names.sort();
+            let unrelated = unrelated_instance_modules(
+                ast,
+                registry
+                    .modules
+                    .values()
+                    .filter_map(|info| info.interface.as_deref()),
+            );
             for name in names {
                 let Some(iface) = registry.modules[name].interface.as_deref() else {
                     continue;
                 };
+                if unrelated.contains(name) {
+                    continue;
+                }
                 let known_classes: FxHashSet<Symbol> =
                     ctx.interface_classes.iter().map(|c| c.0).collect();
                 let known_symbols: FxHashSet<(Symbol, String)> = ctx
@@ -4377,6 +4576,17 @@ impl Compiler {
                 .collect::<Vec<_>>()
                 .join(".");
             if let Some(info) = registry.modules.get(&name) {
+                // A synonym with a context, from the module that defines it:
+                // `name` may only re-export it.
+                for exported_type in registry
+                    .modules
+                    .values()
+                    .filter_map(|m| m.interface.as_deref())
+                    .flat_map(|iface| &iface.types)
+                    .filter(|t| info.exports.types.contains_key(&Symbol::intern(&t.name)))
+                {
+                    register_qualified_synonym(&mut ctx, exported_type);
+                }
                 ctx.interface_type_aliases
                     .extend(info.type_aliases.iter().cloned());
                 for (alias, _, _) in &info.type_aliases {
@@ -4618,7 +4828,7 @@ impl Compiler {
                     .join(".")
             })
             .unwrap_or_default();
-        self.register_db_instances_globally(&flat_dirs, &packages, &current_module, ctx);
+        self.register_db_instances_globally(&flat_dirs, &packages, &current_module, ast, ctx);
     }
 
     /// Register class dictionary layouts, instance metadata, and
@@ -4632,6 +4842,7 @@ impl Compiler {
         flat_dirs: &[Utf8PathBuf],
         packages: &[ConfPackage],
         current_module: &str,
+        ast: &bhc_ast::Module,
         ctx: &mut LowerContext,
     ) {
         // Collect candidate .bhi paths: recursive walks of the flat dirs and
@@ -4679,15 +4890,18 @@ impl Compiler {
             .map(|(class, types, _, _)| format!("{class:?}|{types:?}"))
             .collect();
 
-        for path in &paths {
-            let Some(utf8_path) = Utf8PathBuf::from_path_buf(path.clone()).ok() else {
+        let interfaces: Vec<bhc_interface::ModuleInterface> = paths
+            .iter()
+            .filter_map(|path| Utf8PathBuf::from_path_buf(path.clone()).ok())
+            .filter_map(|path| bhc_interface::ModuleInterface::read_from_file(&path).ok())
+            .collect();
+        let unrelated = unrelated_instance_modules(ast, interfaces.iter());
+        for iface in &interfaces {
+            if unrelated.contains(&iface.header.module_name) {
                 continue;
-            };
-            let Ok(iface) = bhc_interface::ModuleInterface::read_from_file(&utf8_path) else {
-                continue;
-            };
+            }
             Self::register_interface_class_data(
-                &iface,
+                iface,
                 current_module,
                 ctx,
                 &known_classes,
@@ -4747,6 +4961,7 @@ impl Compiler {
                 }
             }
             record_default_constraints(ctx, class, &mut converter);
+            record_superclass_args(ctx, class, &mut converter);
             let superclass_names: Vec<Symbol> = class
                 .superclasses
                 .iter()
@@ -4821,6 +5036,28 @@ impl Compiler {
                 ctx.interface_assoc_type_eqs
                     .push((Symbol::intern(&eq.name), args, rhs));
             }
+        }
+        Self::register_interface_family_equations(iface, &mut converter, ctx);
+    }
+
+    /// Registers the standalone type family equations of `iface`. An equation
+    /// names its variables itself, so each is converted on its own; one that
+    /// is known already (the interface was read twice) is left out.
+    fn register_interface_family_equations(
+        iface: &bhc_interface::ModuleInterface,
+        converter: &mut bhc_interface::convert::TypeConverter,
+        ctx: &mut LowerContext,
+    ) {
+        for eq in &iface.type_family_equations {
+            let origin = format!("{}:{}:{:?}", iface.header.module_name, eq.name, eq.args);
+            if !ctx.interface_family_equations.insert(origin) {
+                continue;
+            }
+            converter.reset_vars();
+            let args = eq.args.iter().map(|t| converter.convert_type(t)).collect();
+            let rhs = converter.convert_type(&eq.rhs);
+            ctx.interface_assoc_type_eqs
+                .push((Symbol::intern(&eq.name), args, rhs));
         }
     }
 
@@ -5275,6 +5512,7 @@ impl Compiler {
                             })
                             .collect();
                         let body_ty = converter.convert_type(body);
+                        register_qualified_synonym(ctx, exported_type);
                         ctx.interface_type_aliases
                             .push((type_name, param_vars, body_ty));
                         ctx.note_alias_module(type_name, Symbol::intern(module_name));
@@ -5347,8 +5585,9 @@ impl Compiler {
                                 // An `Integer` field likewise: a fresh variable
                                 // left `print (toModifiedJulianDay d)` unable to
                                 // tell the bignum from a machine int.
-                                if !ty_has_vars(&ty)
-                                    && (ty_mentions_text(&ty) || ty_is_integer(&ty))
+                                if ty_has_forall(&ty)
+                                    || (!ty_has_vars(&ty)
+                                        && (ty_mentions_text(&ty) || ty_is_integer(&ty)))
                                 {
                                     let record = bhc_types::Ty::Con(bhc_types::TyCon::new(
                                         type_name,
@@ -5399,7 +5638,9 @@ impl Compiler {
                                 field_tys.push(converted);
                                 continue;
                             }
-                            if ty_mentions_any(&converted, &con_param_vars) {
+                            if ty_mentions_any(&converted, &con_param_vars)
+                                || ty_has_forall(&converted)
+                            {
                                 accessor_schemes[i] = Some(bhc_types::Scheme::poly(
                                     con_param_vars.clone(),
                                     converted.clone(),
@@ -5647,6 +5888,7 @@ impl Compiler {
                 .map(|m| Symbol::intern(&m.name))
                 .collect();
             record_default_constraints(ctx, class, &mut converter);
+            record_superclass_args(ctx, class, &mut converter);
             record_default_core_names(ctx, class_name, &defaulted_names, module_name);
             // See the flat-dir loader: instance heads split by this count.
             ctx.register_class_param_count(class_name, class.params.len().max(1));
@@ -5715,6 +5957,7 @@ impl Compiler {
                     .push((Symbol::intern(&eq.name), args, rhs));
             }
         }
+        Self::register_interface_family_equations(iface, &mut converter, ctx);
 
         // Pattern synonyms travel with their right-hand side, so a use here
         // expands exactly as it does in the defining module. Registering only
@@ -5728,6 +5971,7 @@ impl Compiler {
             ctx.register_pattern_synonym(name, args, Self::interface_pat_to_ast(&ps.pattern));
         }
 
+        register_higher_rank_arguments(ctx, iface, &exports);
         exports
     }
 
@@ -6672,6 +6916,7 @@ impl Compiler {
                         interface: None,
                         reexport_core_names: FxHashMap::default(),
                         reexport_origins: FxHashMap::default(),
+                        rank_n_contexts: Vec::new(),
                     },
                 );
             }
@@ -6735,13 +6980,19 @@ impl Compiler {
                                 .map(|(q, n)| (q.as_str().to_string(), n.as_str().to_string()))
                                 .collect(),
                         );
-                        let iface = bhc_interface::generate::generate_interface(
-                            mod_name,
+                        let written_out = bhc_lower::qualified_synonyms::module_written_out(
+                            &lower_ctx.qualified_synonyms,
                             &ast,
+                        );
+                        let mut iface = bhc_interface::generate::generate_interface(
+                            mod_name,
+                            written_out.as_ref().unwrap_or(&ast),
                             &typed,
                             &class_params,
                             &lower_ctx.interface_class_method_names(),
                         );
+                        iface.fixities = self.exported_fixities(mod_name);
+                        iface.read_shapes = self.record_read_shapes(&hir).1;
                         let iface_path = bhc_interface::interface_path(hidir, mod_name);
                         if let Some(parent) = iface_path.parent() {
                             std::fs::create_dir_all(parent.as_std_path()).ok();
@@ -6885,6 +7136,7 @@ impl Compiler {
                     interface: None,
                     reexport_core_names: FxHashMap::default(),
                     reexport_origins: FxHashMap::default(),
+                    rank_n_contexts: Vec::new(),
                 },
             );
 
@@ -7468,6 +7720,8 @@ impl Compiler {
             "Text.Pandoc.XML.Light.Output",
             // Data extras
             "Data.Bifunctor",
+            "Control.Category",
+            "Control.Arrow",
             "Data.Tree",
             "Data.Containers.ListUtils",
             // Safe
@@ -7842,6 +8096,7 @@ impl Compiler {
                                     interface: None,
                                     reexport_core_names: FxHashMap::default(),
                                     reexport_origins: FxHashMap::default(),
+                                    rank_n_contexts: Vec::new(),
                                 },
                             );
                         }
@@ -8279,6 +8534,74 @@ fn collect_files_with_extension(
     }
 }
 
+/// The type constructor `ty` is an application of, if it is one.
+fn interface_type_head(ty: &bhc_interface::Type) -> Option<&str> {
+    match ty {
+        bhc_interface::Type::Con(name) => Some(name),
+        bhc_interface::Type::App(f, _) => interface_type_head(f),
+        _ => None,
+    }
+}
+
+/// The modules of `interfaces` whose instances must not be seen by the module
+/// `ast`: it does not import them, directly or through other modules, and
+/// they have an instance for a type named like one `ast` defines. Instances
+/// are looked up by the type's name, so `instance Foldable Tree` of the
+/// bundled `Data.Tree` was used for a module's own `Tree`.
+fn unrelated_instance_modules<'a>(
+    ast: &bhc_ast::Module,
+    interfaces: impl Iterator<Item = &'a bhc_interface::ModuleInterface>,
+) -> FxHashSet<String> {
+    let own_types: FxHashSet<&str> = ast
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            bhc_ast::Decl::DataDecl(d) => Some(d.name.name.as_str()),
+            bhc_ast::Decl::Newtype(d) => Some(d.name.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if own_types.is_empty() {
+        return FxHashSet::default();
+    }
+    let by_name: FxHashMap<&str, &bhc_interface::ModuleInterface> = interfaces
+        .map(|iface| (iface.header.module_name.as_str(), iface))
+        .collect();
+    let mut pending: Vec<String> = ast
+        .imports
+        .iter()
+        .map(|import| {
+            let parts: Vec<&str> = import.module.parts.iter().map(|p| p.as_str()).collect();
+            parts.join(".")
+        })
+        .collect();
+    let mut reached: FxHashSet<String> = FxHashSet::default();
+    while let Some(module) = pending.pop() {
+        if let Some(iface) = by_name.get(module.as_str()) {
+            pending.extend(
+                iface
+                    .dependencies
+                    .iter()
+                    .map(|d| d.module.clone())
+                    .filter(|d| !reached.contains(d)),
+            );
+        }
+        reached.insert(module);
+    }
+    by_name
+        .iter()
+        .filter(|(module, iface)| {
+            !reached.contains(**module)
+                && iface.instances.iter().any(|inst| {
+                    inst.types
+                        .iter()
+                        .any(|ty| interface_type_head(ty).is_some_and(|t| own_types.contains(t)))
+                })
+        })
+        .map(|(module, _)| (*module).to_string())
+        .collect()
+}
+
 /// The Core name of an imported class-body default: module-qualified when
 /// its method name is also a codegen builtin (as for an imported value), else
 /// the bare name. Its extern (`interface_symbols`) and the variable
@@ -8596,7 +8919,7 @@ fn newtype_con_scheme(nt: &bhc_hir::NewtypeDef) -> Option<bhc_types::Scheme> {
         bhc_hir::ConFields::Named(fields) if fields.len() == 1 => fields[0].ty.clone(),
         _ => return None,
     };
-    if nt.params.is_empty() || !ty_mentions_any(&field, &nt.params) {
+    if nt.params.is_empty() || !(ty_mentions_any(&field, &nt.params) || ty_has_forall(&field)) {
         return None;
     }
     let kind = nt.params.iter().fold(bhc_types::Kind::Star, |k, _| {
@@ -8678,9 +9001,170 @@ fn parameterless_con_scheme(
     Some(bhc_types::Scheme::poly(quantified, ty))
 }
 
+/// An interface type as the source type it was written as.
+fn interface_type_to_ast(ty: &bhc_interface::Type) -> bhc_ast::Type {
+    use bhc_ast::Type as A;
+    use bhc_interface::Type as I;
+    let span = bhc_span::Span::default();
+    let ident = |n: &str| bhc_intern::Ident::new(Symbol::intern(n));
+    let var = |n: &str| bhc_ast::TyVar {
+        name: ident(n),
+        span,
+    };
+    let on = |t: &I| Box::new(interface_type_to_ast(t));
+    match ty {
+        I::Var(n) => A::Var(var(n), span),
+        I::Con(n) => A::Con(ident(n), span),
+        I::App(f, x) => A::App(on(f), on(x), span),
+        I::Fun(a, b) => A::Fun(on(a), on(b), span),
+        I::Tuple(ts) => A::Tuple(ts.iter().map(interface_type_to_ast).collect(), span),
+        I::List(t) => A::List(on(t), span),
+        I::Nat(n) => A::NatLit(*n, span),
+        I::Forall(vars, context, body) => {
+            let mut inner = on(body);
+            if !context.is_empty() {
+                let context = context
+                    .iter()
+                    .map(|c| bhc_ast::Constraint {
+                        class: ident(&c.class),
+                        args: c.args.iter().map(interface_type_to_ast).collect(),
+                        span,
+                    })
+                    .collect();
+                inner = Box::new(A::Constrained(context, inner, span));
+            }
+            A::Forall(vars.iter().map(|v| var(v)).collect(), inner, span)
+        }
+    }
+}
+
+/// Bring an imported synonym with a context (`type Lens s a = forall f.
+/// Functor f => …`) into scope for `bhc_lower::qualified_synonyms`.
+fn register_qualified_synonym(ctx: &mut LowerContext, exported_type: &bhc_interface::ExportedType) {
+    let Some(bhc_interface::TypeDefinition::TypeSynonym(body)) = &exported_type.definition else {
+        return;
+    };
+    let body = interface_type_to_ast(body);
+    if bhc_lower::qualified_synonyms::has_context(&body) {
+        ctx.qualified_synonyms.insert(
+            Symbol::intern(&exported_type.name),
+            bhc_lower::qualified_synonyms::QualifiedSynonym {
+                params: exported_type
+                    .params
+                    .iter()
+                    .map(|p| Symbol::intern(p))
+                    .collect(),
+                body,
+            },
+        );
+    }
+}
+
+/// Record the higher-rank constrained parameters and fields an imported
+/// module exports (`over :: (forall f. Functor f => …) -> …`): calls here
+/// abstract those arguments over their dictionaries, as the module itself
+/// does (`bhc_hir::RankNContext`).
+fn register_higher_rank_arguments(
+    ctx: &mut LowerContext,
+    iface: &bhc_interface::ModuleInterface,
+    exports: &ModuleExports,
+) {
+    let mut converter = bhc_interface::convert::TypeConverter::new(95000);
+    let mut record = |owner, arg, ty: &bhc_interface::Type, field| {
+        converter.reset_vars();
+        if let Some((vars, constraints, ty)) = converter.qualified_argument(ty) {
+            ctx.rank_n_contexts.push(bhc_hir::RankNContext {
+                owner,
+                arg,
+                vars,
+                constraints,
+                ty,
+                field,
+            });
+        }
+    };
+    for value in &iface.values {
+        let Some(&owner) = exports.values.get(&Symbol::intern(&value.name)) else {
+            continue;
+        };
+        let mut ty = &value.signature.ty;
+        let mut arg = 0;
+        while let bhc_interface::Type::Fun(from, to) = ty {
+            record(owner, arg, from, None);
+            arg += 1;
+            ty = to;
+        }
+    }
+    for exported_type in &iface.types {
+        let constructors = match &exported_type.definition {
+            Some(bhc_interface::TypeDefinition::Data(cons)) => cons.as_slice(),
+            Some(bhc_interface::TypeDefinition::Newtype(con)) => std::slice::from_ref(con),
+            _ => continue,
+        };
+        for con in constructors {
+            let Some(info) = exports.constructors.get(&Symbol::intern(&con.name)) else {
+                continue;
+            };
+            for (i, ty) in con.fields.iter().enumerate() {
+                let field = con.field_names.as_ref().and_then(|names| {
+                    let name = Symbol::intern(names.get(i)?);
+                    Some((name, *exports.values.get(&name)?))
+                });
+                record(info.def_id, i, ty, field);
+            }
+        }
+    }
+}
+
+/// Whether a `forall` occurs in `ty`: a polymorphic field's type is kept as
+/// it is declared, so that each use of the field has its own type.
+fn ty_has_forall(ty: &bhc_types::Ty) -> bool {
+    use bhc_types::Ty;
+    match ty {
+        Ty::Forall(..) => true,
+        Ty::App(a, b) | Ty::Fun(a, b) => ty_has_forall(a) || ty_has_forall(b),
+        Ty::List(t) => ty_has_forall(t),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_forall),
+        _ => false,
+    }
+}
+
 /// Record an imported class's default-signature constraints (BHC-BRIEF-0010)
 /// for hir-to-core, with the class's parameters converted by the same
 /// converter so the constraints are written in them.
+/// Record an imported class's superclass argument types
+/// (`LowerContext::interface_superclass_args`), for hir-to-core to find a
+/// `KnownNat (Size g)` superclass's argument.
+fn record_superclass_args(
+    ctx: &mut LowerContext,
+    class: &bhc_interface::ExportedClass,
+    converter: &mut bhc_interface::convert::TypeConverter,
+) {
+    if class.superclasses.is_empty() {
+        return;
+    }
+    let params: Vec<bhc_types::TyVar> = class
+        .params
+        .iter()
+        .filter_map(
+            |p| match converter.convert_type(&bhc_interface::Type::Var(p.clone())) {
+                bhc_types::Ty::Var(v) => Some(v),
+                _ => None,
+            },
+        )
+        .collect();
+    if params.len() != class.params.len() {
+        return;
+    }
+    let args = class
+        .superclasses
+        .iter()
+        .map(|c| c.args.iter().map(|t| converter.convert_type(t)).collect())
+        .collect();
+    ctx.interface_superclass_args
+        .insert(Symbol::intern(&class.name), (params, args));
+}
+
 fn record_default_constraints(
     ctx: &mut LowerContext,
     class: &bhc_interface::ExportedClass,
@@ -8725,7 +9209,6 @@ fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc
         || con.gadt_return_ty.is_some()
         || !con.existential_vars.is_empty()
         || !con.existential_context.is_empty()
-        || data.params.is_empty()
     {
         return None;
     }
@@ -8733,7 +9216,10 @@ fn data_con_scheme(data: &bhc_hir::DataDef, con: &bhc_hir::ConDef) -> Option<bhc
         bhc_hir::ConFields::Positional(tys) => tys.clone(),
         bhc_hir::ConFields::Named(fs) => fs.iter().map(|f| f.ty.clone()).collect(),
     };
-    if !fields.iter().any(|f| ty_mentions_any(f, &data.params)) {
+    if !fields
+        .iter()
+        .any(|f| ty_mentions_any(f, &data.params) || ty_has_forall(f))
+    {
         return None;
     }
     let kind = data.params.iter().fold(bhc_types::Kind::Star, |k, p| {
@@ -8764,9 +9250,7 @@ fn hir_con_existentials(
                 let cs: Vec<bhc_types::Constraint> = c
                     .existential_context
                     .iter()
-                    .filter(|c| {
-                        !bhc_hir_to_core::dictionary::is_builtin_class_name(c.class.as_str())
-                    })
+                    .filter(|c| bhc_hir_to_core::existential_constraint_is_stored(c))
                     .cloned()
                     .collect();
                 if !cs.is_empty() {
@@ -8825,7 +9309,7 @@ fn ty_mentions_text(ty: &bhc_types::Ty) -> bool {
 /// matching `Plain xs` had no type, so pandoc-types' `walkBlockM` could not
 /// tell its seven `Walkable` dictionaries apart and took the last.
 fn pinnable_field(ty: &bhc_types::Ty) -> bool {
-    !ty_has_vars(ty)
+    !ty_has_vars(ty) || ty_has_forall(ty)
 }
 
 /// Expand a parameterless interface type synonym (`Attr`), once.
@@ -9141,6 +9625,7 @@ fn is_bundled_library_module(module: &str) -> bool {
 }
 
 const SOURCE_LIBRARY_MODULES: &[&str] = &[
+    "Data.List.NonEmpty",
     "Control.Monad.STM.Internal",
     "Control.Monad.STM",
     "Control.Concurrent.STM",
@@ -9152,6 +9637,18 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Control.Concurrent.STM.TSem",
     "Data.ByteString.Builder.Prim",
     "Data.ByteString.Builder.Extra",
+    "Data.ByteString.Char8.More",
+    "Data.ByteString.Lazy.Char8.More",
+    "Data.ByteString.Lazy.More",
+    "Data.ByteString.More",
+    "Data.IntMap.More",
+    "Data.IntSet.More",
+    "Data.Map.More",
+    "Data.Sequence.More",
+    "Data.Set.More",
+    "Data.Bool.More",
+    "Data.Text.Lazy.More",
+    "Data.Text.More",
     "Data.ByteString.Short.View",
     "Data.ByteString.Internal.View",
     "Data.Functor.Const",
@@ -9165,6 +9662,7 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "GHC.PrimOps",
     "GHC.IsList",
     "Data.Data.Rep",
+    "Data.Typeable.Rep",
     "Data.Proxy",
     "Foreign.StablePtr",
     "GHC.PrimState",
@@ -9221,7 +9719,16 @@ const SOURCE_LIBRARY_MODULES: &[&str] = &[
     "Data.Functor.Classes",
     "Data.Bifoldable",
     "Data.Bifunctor",
+    "GHC.Ix",
     "Data.Ix",
+    "GHC.Arr",
+    "Data.Foldable1",
+    "Data.Array.Base",
+    "System.Posix.Types",
+    "Control.Concurrent.Capabilities",
+    "Data.ByteString.Internal.Create",
+    "Data.Functor.Reverse",
+    "Control.Applicative.Backwards",
     "Data.Array",
     "Data.Array.IArray",
     "Data.Array.Unboxed",
@@ -9293,6 +9800,54 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
     (
         "Data/ByteString/Internal/View.hs",
         include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/View.hs"),
+    ),
+    (
+        "Data/ByteString/Char8/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Char8/More.hs"),
+    ),
+    (
+        "Data/ByteString/Lazy/Char8/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Lazy/Char8/More.hs"),
+    ),
+    (
+        "Data/ByteString/Lazy/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Lazy/More.hs"),
+    ),
+    (
+        "Data/ByteString/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/More.hs"),
+    ),
+    (
+        "Data/IntMap/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntMap/More.hs"),
+    ),
+    (
+        "Data/IntSet/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/IntSet/More.hs"),
+    ),
+    (
+        "Data/Map/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Map/More.hs"),
+    ),
+    (
+        "Data/Sequence/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Sequence/More.hs"),
+    ),
+    (
+        "Data/Bool/More.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Bool/More.hs"),
+    ),
+    (
+        "Data/Set/More.hs",
+        include_str!("../../../stdlib/bhc-containers/hs/Data/Set/More.hs"),
+    ),
+    (
+        "Data/Text/Lazy/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/Lazy/More.hs"),
+    ),
+    (
+        "Data/Text/More.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/Text/More.hs"),
     ),
     (
         "Data/ByteString/Short/View.hs",
@@ -9459,6 +10014,14 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/Data/Bifunctor.hs"),
     ),
     (
+        "Control/Category.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Category.hs"),
+    ),
+    (
+        "Control/Arrow.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Arrow.hs"),
+    ),
+    (
         "Data/Bifoldable.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Bifoldable.hs"),
     ),
@@ -9547,6 +10110,10 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/Data/Data/Rep.hs"),
     ),
     (
+        "Data/Typeable/Rep.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Typeable/Rep.hs"),
+    ),
+    (
         "Data/Proxy.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Proxy.hs"),
     ),
@@ -9599,8 +10166,48 @@ const SOURCE_LIBRARY: &[(&str, &str)] = &[
         include_str!("../../../stdlib/bhc-base/hs/GHC/Generics.hs"),
     ),
     (
+        "Data/List/NonEmpty.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/List/NonEmpty.hs"),
+    ),
+    (
+        "Data/Foldable1.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Foldable1.hs"),
+    ),
+    (
+        "GHC/Ix.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Ix.hs"),
+    ),
+    (
         "Data/Ix.hs",
         include_str!("../../../stdlib/bhc-base/hs/Data/Ix.hs"),
+    ),
+    (
+        "GHC/Arr.hs",
+        include_str!("../../../stdlib/bhc-base/hs/GHC/Arr.hs"),
+    ),
+    (
+        "Data/Array/Base.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Data/Array/Base.hs"),
+    ),
+    (
+        "System/Posix/Types.hs",
+        include_str!("../../../stdlib/bhc-base/hs/System/Posix/Types.hs"),
+    ),
+    (
+        "Control/Concurrent/Capabilities.hs",
+        include_str!("../../../stdlib/bhc-base/hs/Control/Concurrent/Capabilities.hs"),
+    ),
+    (
+        "Data/ByteString/Internal/Create.hs",
+        include_str!("../../../stdlib/bhc-text/hs/Data/ByteString/Internal/Create.hs"),
+    ),
+    (
+        "Data/Functor/Reverse.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Data/Functor/Reverse.hs"),
+    ),
+    (
+        "Control/Applicative/Backwards.hs",
+        include_str!("../../../stdlib/bhc-transformers/hs/Control/Applicative/Backwards.hs"),
     ),
     (
         "Data/Array.hs",
@@ -9958,6 +10565,34 @@ fn installed_runtime_dirs() -> Vec<Utf8PathBuf> {
         .filter(|dir| dir.join("libbhc_rts.a").is_file())
         .filter_map(|dir| Utf8PathBuf::from_path_buf(dir).ok())
         .collect()
+}
+
+/// Whether `class` is one of the classes the Prelude exports (or a superclass
+/// or relative of one that its functions' types mention).
+fn is_prelude_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Eq" | "Ord"
+            | "Show"
+            | "Read"
+            | "Enum"
+            | "Bounded"
+            | "Num"
+            | "Real"
+            | "Integral"
+            | "Fractional"
+            | "Floating"
+            | "RealFrac"
+            | "RealFloat"
+            | "Functor"
+            | "Applicative"
+            | "Monad"
+            | "MonadFail"
+            | "Foldable"
+            | "Traversable"
+            | "Semigroup"
+            | "Monoid"
+    )
 }
 
 #[cfg(test)]

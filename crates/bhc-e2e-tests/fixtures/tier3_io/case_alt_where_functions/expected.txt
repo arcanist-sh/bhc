@@ -1,0 +1,5 @@
+[]
+[Right "a!b",Left 3,Right "",Left 9,Right "!c"]
+[Left 3,Left 9,Right "",Right "ab",Right "c"]
+[Right "c",Left 9,Right "",Left 3,Right "ab"]
+[Right "",Right "ab",Left 9,Right "c",Left 3]

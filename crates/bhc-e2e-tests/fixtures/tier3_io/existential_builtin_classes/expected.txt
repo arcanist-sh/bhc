@@ -1,0 +1,9 @@
+'x'[1,2]
+(True,True)'x'"b"
+'c'True
+Just 'c'/"s"
+int3boolTrue
+()'x'
+'a'
+"b"
+3

@@ -39,7 +39,7 @@ use std::io::{Read, Write};
 use thiserror::Error;
 
 /// Current interface file format version.
-pub const INTERFACE_VERSION: u32 = 5;
+pub const INTERFACE_VERSION: u32 = 9;
 
 /// Magic bytes for interface files.
 pub const INTERFACE_MAGIC: &[u8; 4] = b"BHCI";
@@ -111,6 +111,13 @@ pub enum Type {
     Tuple(Vec<Type>),
     /// List type.
     List(Box<Type>),
+    /// A type-level natural number (`16` in `type SeedSize SMGen = 16`).
+    Nat(u64),
+    /// `forall vars. context => type`: the type of a higher-rank argument or
+    /// field, or what a type synonym stands for (`type Lens s a = forall f.
+    /// Functor f => …`). A signature's own quantifiers are in its
+    /// [`TypeSignature`].
+    Forall(Vec<String>, Vec<Constraint>, Box<Type>),
 }
 
 impl Type {
@@ -361,6 +368,19 @@ pub struct ModuleInterface {
     /// Exported `pattern` declarations, right-hand side included.
     #[serde(default)]
     pub pattern_synonyms: Vec<ExportedPatternSynonym>,
+    /// The fixities of exported operators: name, precedence, and `'l'`, `'r'`
+    /// or `'n'` for `infixl`, `infixr` and `infix`.
+    #[serde(default)]
+    pub fixities: Vec<(String, u8, char)>,
+    /// The equations of standalone type families, in declaration order: a
+    /// closed family's own (`type family F a where …`) and the module's
+    /// `type instance` declarations.
+    #[serde(default)]
+    pub type_family_equations: Vec<AssocTypeEquation>,
+    /// The types an importer can `read` through a derived instance: the
+    /// module's own, those it exports again, and the types they hold.
+    #[serde(default)]
+    pub read_shapes: bhc_hir::read_shape::ReadShapes,
 }
 
 /// A pattern in the restricted shape a pattern synonym's right-hand side
@@ -433,6 +453,9 @@ impl ModuleInterface {
             instance_methods: Vec::new(),
             class_defaults: Vec::new(),
             pattern_synonyms: Vec::new(),
+            fixities: Vec::new(),
+            type_family_equations: Vec::new(),
+            read_shapes: bhc_hir::read_shape::ReadShapes::default(),
         }
     }
 

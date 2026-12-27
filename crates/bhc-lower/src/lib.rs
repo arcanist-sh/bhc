@@ -45,10 +45,15 @@
 #![warn(missing_docs)]
 
 mod context;
+mod derive_traversable;
+mod derive_wrapped;
 mod desugar;
+mod library_companions;
 pub mod loader;
 mod lower;
+pub mod qualified_synonyms;
 mod resolve;
+mod strictness;
 mod th_expand;
 
 pub use context::{
@@ -61,6 +66,7 @@ pub use lower::{builtin_export_alias, lower_module, lower_module_with_cache, Low
 use bhc_ast as ast;
 use bhc_intern::Symbol;
 use bhc_span::Span;
+use library_companions::{Mentioned, LIBRARY_COMPANIONS};
 use thiserror::Error;
 
 /// Errors that can occur during lowering.
@@ -917,8 +923,51 @@ const MARSHAL_ARRAY: &[&str] = &[
     "advancePtr",
 ];
 
+/// What the bundled `Data.Typeable.Rep` gives `Data.Typeable` and
+/// `Data.Data`.
+const TYPEABLE_REP: &[&str] = &[
+    "TypeRep",
+    "typeOf",
+    "typeRep",
+    "showsTypeRep",
+    "typeRepArgs",
+    "typeRepTyCon",
+    "splitTyConApp",
+    "rnfTypeRep",
+    "TyCon",
+    "tyConName",
+];
+
+/// The names of `Data.ByteString.Internal.Create`.
+const BYTESTRING_CREATE: &[&str] = &[
+    "mallocByteString",
+    "create",
+    "createUptoN",
+    "createAndTrim",
+    "createAndTrim'",
+    "unsafeCreate",
+    "unsafeCreateUptoN",
+    "toForeignPtr",
+    "toForeignPtr0",
+    "fromForeignPtr",
+    "fromForeignPtr0",
+    "w2c",
+    "c2w",
+    "isSpaceWord8",
+    "isSpaceChar8",
+];
+
+/// The names of `Control.Concurrent.Capabilities`.
+const CAPABILITIES: &[&str] = &[
+    "getNumCapabilities",
+    "setNumCapabilities",
+    "getNumProcessors",
+    "threadCapability",
+    "rtsSupportsBoundThreads",
+];
+
 /// The bundled modules an import of a builtin module also brings in, for
-/// the names the builtin's table lacks: `(builtin, companion, its types)`.
+/// the names the builtin's table lacks: `(builtin, companion, its names)`.
 const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "GHC.Exts",
@@ -972,6 +1021,9 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     // re-exports: Data.Proxy's, not the builtin table's stub.
     ("Data.Typeable", "Data.Proxy", &["Proxy"]),
     ("Data.Data", "Data.Proxy", &["Proxy"]),
+    // `TypeRep`, `typeOf`, `typeRep`, rendered as GHC shows them.
+    ("Data.Typeable", "Data.Typeable.Rep", TYPEABLE_REP),
+    ("Data.Data", "Data.Typeable.Rep", TYPEABLE_REP),
     (
         "Data.Data",
         "Data.Data.Rep",
@@ -1018,9 +1070,23 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     (
         "Control.Monad",
         "Control.Monad.Lift",
-        &["liftM3", "liftM4", "liftM5"],
+        &[
+            "liftM2",
+            "liftM3",
+            "liftM4",
+            "liftM5",
+            "mfilter",
+            "mapAndUnzipM",
+            "<$!>",
+        ],
     ),
-    ("Control.Applicative", "Control.Monad.Lift", &["liftA3"]),
+    ("Data.Foldable", "Control.Monad.Lift", &["foldrM", "foldlM"]),
+    (
+        "Control.Applicative",
+        "Control.Monad.Lift",
+        &["liftA3", "<**>"],
+    ),
+    ("Data.Functor", "Control.Monad.Lift", &["<&>", "$>", "<$!>"]),
     ("Data.Bits", "Data.Bits.Sized", &["toIntegralSized"]),
     ("GHC.IORef", "GHC.IORef.Atomic", &["atomicModifyIORef2Lazy"]),
     ("Control.Exception", "Control.Exception.Assert", &["assert"]),
@@ -1037,6 +1103,17 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
     ("GHC.IO", "GHC.IO.Unmask", &["unsafeUnmask"]),
     ("System.IO", "System.IO.Fix", &["fixIO"]),
     ("Control.Concurrent", "Control.Concurrent.Yield", &["yield"]),
+    (
+        "Control.Concurrent",
+        "Control.Concurrent.Capabilities",
+        CAPABILITIES,
+    ),
+    ("GHC.Conc", "Control.Concurrent.Capabilities", CAPABILITIES),
+    (
+        "Data.ByteString.Internal",
+        "Data.ByteString.Internal.Create",
+        BYTESTRING_CREATE,
+    ),
     ("GHC.Types", "GHC.Types.Spec", &["SPEC"]),
     ("GHC.Exts", "GHC.Types.Spec", &["SPEC"]),
     ("Data.Ord", "Data.Ord.Down", &["Down", "getDown"]),
@@ -1195,8 +1272,9 @@ const COMPANION_IMPORTS: &[(&str, &str, &[&str])] = &[
 ///
 /// Run on every parsed module, before its imports are read, so dependency
 /// discovery, ordering and lowering all see the companion.
-pub fn add_companion_imports(module: &mut ast::Module) {
+pub fn add_companion_imports(module: &mut ast::Module, source: &str) {
     canonicalize_builtin_imports(module);
+    strictness::expand_strictness_patterns(module);
     if !bhc_types::io_closure_mode() {
         return;
     }
@@ -1322,7 +1400,70 @@ pub fn add_companion_imports(module: &mut ast::Module) {
             });
         }
     }
+    added.extend(library_companion_imports(module, source));
     module.imports.extend(added);
+}
+
+/// The imports of the bundled modules that complete the container and string
+/// modules, each restricted to the names `source` uses.
+fn library_companion_imports(module: &ast::Module, source: &str) -> Vec<ast::ImportDecl> {
+    let own_name = module.name.as_ref().map(ToString::to_string);
+    let mut added = Vec::new();
+    let mut mentioned = None;
+    for import in &module.imports {
+        let name = import.module.to_string();
+        let alias = import.alias.as_ref().unwrap_or(&import.module);
+        let reexported = module.exports.iter().flatten().any(|export| {
+            matches!(export, ast::Export::Module(m, _) if m.to_string() == alias.to_string())
+        });
+        // A companion, written over the module it completes, is not its own
+        // import: a cycle left the importer without its definitions.
+        for (_, companion, names) in LIBRARY_COMPANIONS
+            .iter()
+            .filter(|(b, c, _)| *b == name && own_name.as_deref() != Some(*c))
+        {
+            let var = |ident: bhc_intern::Ident, span| ast::Import::Var(ident, span);
+            let items: Vec<ast::Import> = match &import.spec {
+                Some(ast::ImportSpec::Only(items)) => items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item, ast::Import::Var(id, _) if names.contains(&id.name.as_str()))
+                    })
+                    .cloned()
+                    .collect(),
+                spec => {
+                    let hidden = |n: &str| match spec {
+                        Some(ast::ImportSpec::Hiding(items)) => items.iter().any(
+                            |item| matches!(item, ast::Import::Var(id, _) if id.name.as_str() == n),
+                        ),
+                        _ => false,
+                    };
+                    let mentioned = mentioned.get_or_insert_with(|| Mentioned::in_source(source));
+                    let qualifier = import.qualified.then(|| alias.to_string());
+                    names
+                        .iter()
+                        .filter(|n| !hidden(n))
+                        .filter(|n| reexported || mentioned.mentions(qualifier.as_deref(), n))
+                        .map(|n| var(bhc_intern::Ident::new(Symbol::intern(n)), import.span))
+                        .collect()
+                }
+            };
+            if items.is_empty() {
+                continue;
+            }
+            added.push(ast::ImportDecl {
+                module: ast::ModuleName {
+                    parts: companion.split('.').map(Symbol::intern).collect(),
+                    span: import.module.span,
+                },
+                qualified: import.qualified,
+                alias: Some(alias.clone()),
+                spec: Some(ast::ImportSpec::Only(items)),
+                span: import.span,
+            });
+        }
+    }
+    added
 }
 
 /// Builtin modules whose operations typeck and hir-to-core know by their

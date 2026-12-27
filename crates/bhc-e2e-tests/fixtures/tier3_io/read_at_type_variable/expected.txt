@@ -1,0 +1,14 @@
+3
+[T 3,U {f = True}]
+(Nothing,Just 4,Just 2.5)
+Just [1,2]
+('a',Just "b")
+T 5
+T 1
+[Just (Just (-3)),Nothing]
+Nothing
+Just [H,H]
+([H,H],Just (1,H))
+Just (B (Just 'x') [H])
+[([Just 1]," tail")]
+[(7," rest")]

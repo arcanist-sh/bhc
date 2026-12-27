@@ -1,0 +1,11 @@
+pair lazy
+bang pair forced
+bang var forced
+wild lazy
+just wild lazy
+nested forced
+nested used forced
+two lazy
+two bang forced
+bang wild forced
+as lazy

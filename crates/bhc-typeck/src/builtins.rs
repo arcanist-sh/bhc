@@ -148,7 +148,65 @@ impl Default for Builtins {
     }
 }
 
+/// The type named by the constructor `name`, of kind `*`.
+fn named_ty(name: &str) -> Ty {
+    Ty::Con(TyCon::new(Symbol::intern(name), Kind::Star))
+}
+
 impl Builtins {
+    /// `asum :: (Foldable t, Alternative f) => t (f a) -> f a`, and `msum`'s
+    /// type. The scheme carries no constraints: the evidence is found from
+    /// the occurrence's type (`lower_choice_over_container` in
+    /// hir-to-core), as for `guard`.
+    fn choice_scheme(&self) -> Scheme {
+        let constructor = || Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+        let t = TyVar::new(BUILTIN_TYVAR_M, constructor());
+        let f = TyVar::new(BUILTIN_TYVAR_F, constructor());
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let action = Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
+        let container = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(action.clone()));
+        Scheme::poly(vec![t, f, a], Ty::fun(container, action))
+    }
+
+    /// A scheme `forall m a. body`, the body given `m a` and `a`: `mzero` and
+    /// its like. The type must name `m`, or nothing says whose instance a use
+    /// takes (`return mzero` at `(Monad m, MonadPlus f) => m (f a)`).
+    fn monad_value_scheme(body: impl FnOnce(Ty, Ty) -> Ty) -> Scheme {
+        let m = TyVar::new(
+            BUILTIN_TYVAR_M,
+            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+        );
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
+        let ty = body(m_a, Ty::Var(a.clone()));
+        Scheme::poly(vec![m, a], ty)
+    }
+
+    /// `(>=>) :: (a -> m b) -> (b -> m c) -> a -> m c`, or `(<=<)` with its
+    /// first two arguments swapped.
+    fn kleisli_scheme(swapped: bool) -> Scheme {
+        let m = TyVar::new(
+            BUILTIN_TYVAR_M,
+            Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+        );
+        let a = TyVar::new_star(BUILTIN_TYVAR_A);
+        let b = TyVar::new_star(BUILTIN_TYVAR_B);
+        let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+        let arrow = |from: &TyVar, to: &TyVar| {
+            Ty::fun(
+                Ty::Var(from.clone()),
+                Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(to.clone()))),
+            )
+        };
+        let (first, second) = if swapped {
+            (arrow(&b, &c), arrow(&a, &b))
+        } else {
+            (arrow(&a, &b), arrow(&b, &c))
+        };
+        let ty = Ty::fun(first, Ty::fun(second, arrow(&a, &c)));
+        Scheme::poly(vec![m, a, b, c], ty)
+    }
+
     /// Create the built-in types.
     #[must_use]
     pub fn new() -> Self {
@@ -862,14 +920,8 @@ impl Builtins {
             }),
             // Alternative operators (polymorphic for parser support)
             ("<|>", {
-                // (<|>) :: Alternative f => f a -> f a -> f a (polymorphic: a -> a -> a)
-                Scheme::poly(
-                    vec![a.clone()],
-                    Ty::fun(
-                        Ty::Var(a.clone()),
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
-                    ),
-                )
+                // (<|>) :: Alternative f => f a -> f a -> f a
+                Self::monad_value_scheme(|f_a, _| Ty::fun(f_a.clone(), Ty::fun(f_a.clone(), f_a)))
             }),
             ("empty", {
                 // empty :: Alternative f => f a (polymorphic: a)
@@ -1057,26 +1109,25 @@ impl Builtins {
                 )
             }),
             ("sequence", {
-                // sequence :: Monad m => [m a] -> m [a] (polymorphic in the
-                // monad, NOT IO-specialized — `sequence :: [Maybe a] -> Maybe
-                // [a]`, as in JATS's `case sequence ws of Just ..`, forced
-                // `Maybe ~ IO`).
-                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
-                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
-                let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
-                let list_m_a = Ty::List(Box::new(m_a));
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let m_list_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(list_a));
-                Scheme::poly(vec![m.clone(), a.clone()], Ty::fun(list_m_a, m_list_a))
+                // sequence :: (Traversable t, Monad m) => t (m a) -> m (t a)
+                let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, star_to_star.clone());
+                let t = TyVar::new(0xFFFD_0002, star_to_star);
+                let at = |f: &TyVar, x: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(x));
+                let a_ty = Ty::Var(a.clone());
+                let from = at(&t, at(&m, a_ty.clone()));
+                let to = at(&m, at(&t, a_ty));
+                Scheme::poly(vec![m, t, a.clone()], Ty::fun(from, to))
             }),
             ("sequence_", {
-                // sequence_ :: Monad m => [m a] -> m () (polymorphic, not IO).
-                let m_kind = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
-                let m = TyVar::new(BUILTIN_TYVAR_M, m_kind);
-                let m_a = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(a.clone())));
-                let list_m_a = Ty::List(Box::new(m_a));
-                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
-                Scheme::poly(vec![m.clone(), a.clone()], Ty::fun(list_m_a, m_unit))
+                // sequence_ :: (Foldable t, Monad m) => t (m a) -> m ()
+                let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, star_to_star.clone());
+                let t = TyVar::new(0xFFFD_0002, star_to_star);
+                let at = |f: &TyVar, x: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(x));
+                let from = at(&t, at(&m, Ty::Var(a.clone())));
+                let to = at(&m, Ty::unit());
+                Scheme::poly(vec![m, t, a.clone()], Ty::fun(from, to))
             }),
             ("when", {
                 // when :: Monad m => Bool -> m () -> m () (polymorphic)
@@ -1149,18 +1200,18 @@ impl Builtins {
                 )
             }),
             ("foldM_", {
-                // foldM_ :: (b -> a -> IO b) -> b -> [a] -> IO ()
-                let io_b = Ty::App(
-                    Box::new(Ty::Con(self.io_con.clone())),
-                    Box::new(Ty::Var(b.clone())),
-                );
-                let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
-                let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+                // foldM_ :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()
+                let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+                let m = TyVar::new(BUILTIN_TYVAR_M, star_to_star.clone());
+                let t = TyVar::new(BUILTIN_TYVAR_TRAV, star_to_star);
+                let m_b = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::Var(b.clone())));
+                let t_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                let m_unit = Ty::App(Box::new(Ty::Var(m.clone())), Box::new(Ty::unit()));
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
+                    vec![t, m, a.clone(), b.clone()],
                     Ty::fun(
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(Ty::Var(a.clone()), io_b)),
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(list_a, io_unit)),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(Ty::Var(a.clone()), m_b)),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(t_a, m_unit)),
                     ),
                 )
             }),
@@ -3318,11 +3369,13 @@ impl Builtins {
                     Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 );
                 let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
-                // `f b`, not `f (Maybe a)`: Text.Parsec's `optional` (`f ()`)
-                // shares the name.
+                let maybe_a = Ty::App(
+                    Box::new(Ty::Con(self.maybe_con.clone())),
+                    Box::new(Ty::Var(a.clone())),
+                );
                 Scheme::poly(
-                    vec![f.clone(), a.clone(), b.clone()],
-                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                    vec![f.clone(), a.clone()],
+                    Ty::fun(f_of(Ty::Var(a.clone())), f_of(maybe_a)),
                 )
             }),
             ("some", {
@@ -3420,26 +3473,8 @@ impl Builtins {
                 let list_bool = Ty::List(Box::new(self.bool_ty.clone()));
                 Scheme::mono(Ty::fun(list_bool, self.bool_ty.clone()))
             }),
-            ("asum", {
-                // asum :: (Foldable t, Alternative f) => t (f a) -> f a
-                // Specialized to list of Maybe: [Maybe a] -> Maybe a
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
-                );
-                let list_maybe = Ty::List(Box::new(maybe_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_maybe, maybe_a))
-            }),
-            ("msum", {
-                // msum :: (Foldable t, MonadPlus m) => t (m a) -> m a
-                // Same as asum for MonadPlus
-                let maybe_a = Ty::App(
-                    Box::new(Ty::Con(self.maybe_con.clone())),
-                    Box::new(Ty::Var(a.clone())),
-                );
-                let list_maybe = Ty::List(Box::new(maybe_a.clone()));
-                Scheme::poly(vec![a.clone()], Ty::fun(list_maybe, maybe_a))
-            }),
+            ("asum", self.choice_scheme()),
+            ("msum", self.choice_scheme()),
             // Data.Traversable — registered via fixed DefIds 12000-12005 below
             // Common type constructors used as functions
             ("Just", {
@@ -3814,8 +3849,9 @@ impl Builtins {
                 )
             }),
             ("userError", {
-                // userError :: String -> IOException (modeled as String -> String)
-                Scheme::mono(Ty::fun(self.string_ty.clone(), self.string_ty.clone()))
+                // userError :: String -> IOError
+                let io_exception = TyCon::new(Symbol::intern("IOException"), Kind::Star);
+                Scheme::mono(Ty::fun(self.string_ty.clone(), Ty::Con(io_exception)))
             }),
             ("ioError", {
                 // ioError :: IOError -> IO a
@@ -3968,41 +4004,8 @@ impl Builtins {
                 )
             }),
             // Accumulating maps
-            ("mapAccumL", {
-                // mapAccumL :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
-                let _list_b = Ty::List(Box::new(Ty::Var(b.clone())));
-                let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let pair_ac = Ty::Tuple(vec![
-                    Ty::Var(a.clone()),
-                    Ty::List(Box::new(Ty::Var(b.clone()))),
-                ]);
-                let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
-                    Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(c.clone()), pair_ab)),
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(list_c, pair_ac)),
-                    ),
-                )
-            }),
-            ("mapAccumR", {
-                // mapAccumR :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
-                let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
-                let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
-                let pair_ac = Ty::Tuple(vec![
-                    Ty::Var(a.clone()),
-                    Ty::List(Box::new(Ty::Var(b.clone()))),
-                ]);
-                let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
-                    Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(c.clone()), pair_ab)),
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(list_c, pair_ac)),
-                    ),
-                )
-            }),
+            ("mapAccumL", map_accum_scheme(&a, &b)),
+            ("mapAccumR", map_accum_scheme(&a, &b)),
             ("unfoldr", {
                 // unfoldr :: (b -> Maybe (a, b)) -> b -> [a]
                 let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
@@ -5541,12 +5544,12 @@ impl Builtins {
             ),
             (
                 "Data.ByteString.singleton",
-                Scheme::mono(Ty::fun(self.int_ty.clone(), self.bytestring_ty.clone())),
+                Scheme::mono(Ty::fun(self.word8_ty.clone(), self.bytestring_ty.clone())),
             ),
             (
                 "Data.ByteString.pack",
                 Scheme::mono(Ty::fun(
-                    Ty::List(Box::new(self.int_ty.clone())),
+                    Ty::List(Box::new(self.word8_ty.clone())),
                     self.bytestring_ty.clone(),
                 )),
             ),
@@ -5554,7 +5557,7 @@ impl Builtins {
                 "Data.ByteString.unpack",
                 Scheme::mono(Ty::fun(
                     self.bytestring_ty.clone(),
-                    Ty::List(Box::new(self.int_ty.clone())),
+                    Ty::List(Box::new(self.word8_ty.clone())),
                 )),
             ),
             (
@@ -5567,11 +5570,11 @@ impl Builtins {
             ),
             (
                 "Data.ByteString.head",
-                Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.word8_ty.clone())),
             ),
             (
                 "Data.ByteString.last",
-                Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.bytestring_ty.clone(), self.word8_ty.clone())),
             ),
             (
                 "Data.ByteString.tail",
@@ -5597,7 +5600,7 @@ impl Builtins {
             (
                 "Data.ByteString.cons",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    self.word8_ty.clone(),
                     Ty::fun(self.bytestring_ty.clone(), self.bytestring_ty.clone()),
                 )),
             ),
@@ -5605,7 +5608,7 @@ impl Builtins {
                 "Data.ByteString.snoc",
                 Scheme::mono(Ty::fun(
                     self.bytestring_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.bytestring_ty.clone()),
+                    Ty::fun(self.word8_ty.clone(), self.bytestring_ty.clone()),
                 )),
             ),
             (
@@ -5632,7 +5635,7 @@ impl Builtins {
             (
                 "Data.ByteString.elem",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    self.word8_ty.clone(),
                     Ty::fun(self.bytestring_ty.clone(), self.bool_ty.clone()),
                 )),
             ),
@@ -5640,7 +5643,7 @@ impl Builtins {
                 "Data.ByteString.index",
                 Scheme::mono(Ty::fun(
                     self.bytestring_ty.clone(),
-                    Ty::fun(self.int_ty.clone(), self.int_ty.clone()),
+                    Ty::fun(self.int_ty.clone(), self.word8_ty.clone()),
                 )),
             ),
             (
@@ -5721,7 +5724,7 @@ impl Builtins {
             ),
             (
                 "Data.Text.Lazy.length",
-                Scheme::mono(Ty::fun(self.lazy_text_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.lazy_text_ty.clone(), named_ty("Int64"))),
             ),
             (
                 "Data.Text.Lazy.append",
@@ -5765,14 +5768,14 @@ impl Builtins {
             (
                 "Data.Text.Lazy.take",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Int64"),
                     Ty::fun(self.lazy_text_ty.clone(), self.lazy_text_ty.clone()),
                 )),
             ),
             (
                 "Data.Text.Lazy.drop",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Int64"),
                     Ty::fun(self.lazy_text_ty.clone(), self.lazy_text_ty.clone()),
                 )),
             ),
@@ -5809,12 +5812,12 @@ impl Builtins {
             ),
             (
                 "Data.ByteString.Lazy.length",
-                Scheme::mono(Ty::fun(self.lazy_bs_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.lazy_bs_ty.clone(), named_ty("Int64"))),
             ),
             (
                 "Data.ByteString.Lazy.pack",
                 Scheme::mono(Ty::fun(
-                    Ty::List(Box::new(self.int_ty.clone())),
+                    Ty::List(Box::new(self.word8_ty.clone())),
                     self.lazy_bs_ty.clone(),
                 )),
             ),
@@ -5834,7 +5837,7 @@ impl Builtins {
             ),
             (
                 "Data.ByteString.Lazy.head",
-                Scheme::mono(Ty::fun(self.lazy_bs_ty.clone(), self.int_ty.clone())),
+                Scheme::mono(Ty::fun(self.lazy_bs_ty.clone(), self.word8_ty.clone())),
             ),
             (
                 "Data.ByteString.Lazy.tail",
@@ -5843,14 +5846,14 @@ impl Builtins {
             (
                 "Data.ByteString.Lazy.take",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Int64"),
                     Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
                 )),
             ),
             (
                 "Data.ByteString.Lazy.drop",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Int64"),
                     Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
                 )),
             ),
@@ -5887,7 +5890,7 @@ impl Builtins {
             (
                 "Data.ByteString.Lazy.filter",
                 Scheme::mono(Ty::fun(
-                    Ty::fun(self.int_ty.clone(), self.bool_ty.clone()),
+                    Ty::fun(self.word8_ty.clone(), self.bool_ty.clone()),
                     Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
                 )),
             ),
@@ -5904,7 +5907,7 @@ impl Builtins {
             (
                 "Data.ByteString.Lazy.hPutStr",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Handle"),
                     Ty::fun(
                         self.lazy_bs_ty.clone(),
                         Ty::App(
@@ -5917,7 +5920,7 @@ impl Builtins {
             (
                 "Data.ByteString.Lazy.hGetContents",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Handle"),
                     Ty::App(
                         Box::new(Ty::Con(self.io_con.clone())),
                         Box::new(self.lazy_bs_ty.clone()),
@@ -5946,7 +5949,7 @@ impl Builtins {
             (
                 "Data.ByteString.Lazy.Char8.take",
                 Scheme::mono(Ty::fun(
-                    self.int_ty.clone(),
+                    named_ty("Int64"),
                     Ty::fun(self.lazy_bs_ty.clone(), self.lazy_bs_ty.clone()),
                 )),
             ),
@@ -6070,26 +6073,19 @@ impl Builtins {
                 vars.extend(args.iter().cloned());
                 Scheme::poly(vars, Ty::fun(f, rest))
             }),
-            (
-                "mzero",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            ("mzero", Self::monad_value_scheme(|m_a, _| m_a)),
             (
                 "mplus",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
+                Self::monad_value_scheme(|m_a, _| Ty::fun(m_a.clone(), Ty::fun(m_a.clone(), m_a))),
             ),
             (
                 "mfilter",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
+                Self::monad_value_scheme(|m_a, a| {
+                    Ty::fun(Ty::fun(a, self.bool_ty.clone()), Ty::fun(m_a.clone(), m_a))
+                }),
             ),
-            (
-                ">=>",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
-            (
-                "<=<",
-                Scheme::poly(vec![a.clone(), b.clone()], Ty::Var(a.clone())),
-            ),
+            (">=>", Self::kleisli_scheme(false)),
+            ("<=<", Self::kleisli_scheme(true)),
             // `liftA`/`liftA2`/`liftA3` had `forall a b. a` — a type that says
             // nothing, so their OPERANDS stayed unconstrained: in `liftA2 (<>)
             // one two` the `(<>)` had a variable type, no Semigroup dictionary
@@ -7283,42 +7279,38 @@ impl Builtins {
                 Box::new(Ty::Var(fold_m.clone())),
                 Box::new(Ty::Var(b.clone())),
             );
-            let io_b = Ty::App(
-                Box::new(Ty::Con(self.io_con.clone())),
-                Box::new(Ty::Var(b.clone())),
-            );
             let list_a2 = Ty::List(Box::new(Ty::Var(a.clone())));
             env.register_value(
                 DefId::new(11001),
                 Symbol::intern("foldM"),
                 Scheme::poly(
-                    vec![fold_t, fold_m, a.clone(), b.clone()],
+                    vec![fold_t.clone(), fold_m.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(b.clone()),
                             Ty::fun(Ty::Var(a.clone()), fold_m_b.clone()),
                         ),
-                        Ty::fun(Ty::Var(b.clone()), Ty::fun(fold_t_a, fold_m_b)),
+                        Ty::fun(
+                            Ty::Var(b.clone()),
+                            Ty::fun(fold_t_a.clone(), fold_m_b.clone()),
+                        ),
                     ),
                 ),
             );
 
-            // foldM_ :: (b -> a -> IO b) -> b -> [a] -> IO ()
-            let io_unit = Ty::App(Box::new(Ty::Con(self.io_con.clone())), Box::new(Ty::unit()));
+            // foldM_ :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()
+            let fold_m_unit = Ty::App(Box::new(Ty::Var(fold_m.clone())), Box::new(Ty::unit()));
             env.register_value(
                 DefId::new(11002),
                 Symbol::intern("foldM_"),
                 Scheme::poly(
-                    vec![a.clone(), b.clone()],
+                    vec![fold_t.clone(), fold_m.clone(), a.clone(), b.clone()],
                     Ty::fun(
                         Ty::fun(
                             Ty::Var(b.clone()),
-                            Ty::fun(Ty::Var(a.clone()), io_b.clone()),
+                            Ty::fun(Ty::Var(a.clone()), fold_m_b.clone()),
                         ),
-                        Ty::fun(
-                            Ty::Var(b.clone()),
-                            Ty::fun(list_a2.clone(), io_unit.clone()),
-                        ),
+                        Ty::fun(Ty::Var(b.clone()), Ty::fun(fold_t_a.clone(), fold_m_unit)),
                     ),
                 ),
             );
@@ -7764,21 +7756,27 @@ impl Builtins {
             env.register_value(
                 DefId::new(11251),
                 Symbol::intern("Data.ByteString.singleton"),
-                Scheme::mono(Ty::fun(int_ty.clone(), bs_ty.clone())),
+                Scheme::mono(Ty::fun(self.word8_ty.clone(), bs_ty.clone())),
             );
 
             // [Int] -> ByteString (pack)
             env.register_value(
                 DefId::new(11252),
                 Symbol::intern("Data.ByteString.pack"),
-                Scheme::mono(Ty::fun(Ty::List(Box::new(int_ty.clone())), bs_ty.clone())),
+                Scheme::mono(Ty::fun(
+                    Ty::List(Box::new(self.word8_ty.clone())),
+                    bs_ty.clone(),
+                )),
             );
 
             // ByteString -> [Int] (unpack)
             env.register_value(
                 DefId::new(11253),
                 Symbol::intern("Data.ByteString.unpack"),
-                Scheme::mono(Ty::fun(bs_ty.clone(), Ty::List(Box::new(int_ty.clone())))),
+                Scheme::mono(Ty::fun(
+                    bs_ty.clone(),
+                    Ty::List(Box::new(self.word8_ty.clone())),
+                )),
             );
 
             // ByteString -> Bool (null)
@@ -7797,7 +7795,14 @@ impl Builtins {
                 env.register_value(
                     DefId::new(id),
                     Symbol::intern(name),
-                    Scheme::mono(Ty::fun(bs_ty.clone(), int_ty.clone())),
+                    Scheme::mono(Ty::fun(
+                        bs_ty.clone(),
+                        if name == "Data.ByteString.length" {
+                            int_ty.clone()
+                        } else {
+                            self.word8_ty.clone()
+                        },
+                    )),
                 );
             }
 
@@ -7829,7 +7834,7 @@ impl Builtins {
                 DefId::new(11261),
                 Symbol::intern("Data.ByteString.cons"),
                 Scheme::mono(Ty::fun(
-                    int_ty.clone(),
+                    self.word8_ty.clone(),
                     Ty::fun(bs_ty.clone(), bs_ty.clone()),
                 )),
             );
@@ -7840,7 +7845,7 @@ impl Builtins {
                 Symbol::intern("Data.ByteString.snoc"),
                 Scheme::mono(Ty::fun(
                     bs_ty.clone(),
-                    Ty::fun(int_ty.clone(), bs_ty.clone()),
+                    Ty::fun(self.word8_ty.clone(), bs_ty.clone()),
                 )),
             );
 
@@ -7864,7 +7869,7 @@ impl Builtins {
                 DefId::new(11266),
                 Symbol::intern("Data.ByteString.elem"),
                 Scheme::mono(Ty::fun(
-                    int_ty.clone(),
+                    self.word8_ty.clone(),
                     Ty::fun(bs_ty.clone(), bool_ty.clone()),
                 )),
             );
@@ -7875,7 +7880,7 @@ impl Builtins {
                 Symbol::intern("Data.ByteString.index"),
                 Scheme::mono(Ty::fun(
                     bs_ty.clone(),
-                    Ty::fun(int_ty.clone(), int_ty.clone()),
+                    Ty::fun(int_ty.clone(), self.word8_ty.clone()),
                 )),
             );
 
@@ -7988,7 +7993,6 @@ impl Builtins {
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
-            let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
             let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
             let eq_closure = Ty::fun(
                 Ty::Var(a.clone()),
@@ -8095,41 +8099,16 @@ impl Builtins {
             );
 
             // mapAccumL :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
-            let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
-            let pair_a_listb = Ty::Tuple(vec![
-                Ty::Var(a.clone()),
-                Ty::List(Box::new(Ty::Var(b.clone()))),
-            ]);
-            let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
             env.register_value(
                 DefId::new(11408),
                 Symbol::intern("mapAccumL"),
-                Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
-                    Ty::fun(
-                        Ty::fun(
-                            Ty::Var(a.clone()),
-                            Ty::fun(Ty::Var(c.clone()), pair_ab.clone()),
-                        ),
-                        Ty::fun(
-                            Ty::Var(a.clone()),
-                            Ty::fun(list_c.clone(), pair_a_listb.clone()),
-                        ),
-                    ),
-                ),
+                map_accum_scheme(&a, &b),
             );
-
-            // mapAccumR :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
+            // mapAccumR, at the same type
             env.register_value(
                 DefId::new(11409),
                 Symbol::intern("mapAccumR"),
-                Scheme::poly(
-                    vec![a.clone(), b.clone(), c.clone()],
-                    Ty::fun(
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(c.clone()), pair_ab)),
-                        Ty::fun(Ty::Var(a.clone()), Ty::fun(list_c, pair_a_listb)),
-                    ),
-                ),
+                map_accum_scheme(&a, &b),
             );
         }
 
@@ -8137,7 +8116,6 @@ impl Builtins {
         {
             let a = TyVar::new_star(BUILTIN_TYVAR_A);
             let b = TyVar::new_star(BUILTIN_TYVAR_B);
-            let c = TyVar::new_star(BUILTIN_TYVAR_B + 1);
             let d = TyVar::new_star(BUILTIN_TYVAR_B + 2);
             // The applicative/traversal functor is polymorphic, not IO:
             // `traverse :: Applicative f => (a -> f b) -> t a -> f (t b)`.
@@ -8235,11 +8213,15 @@ impl Builtins {
                     ),
                 ),
             );
-            // sequenceA_ :: Applicative f => c -> f ()
+            // sequenceA_ :: (Foldable t, Applicative f) => t (f a) -> f ()
+            let f_a = Ty::App(Box::new(Ty::Var(f.clone())), Box::new(Ty::Var(a.clone())));
             env.register_value(
                 DefId::new(12005),
                 Symbol::intern("sequenceA_"),
-                Scheme::poly(vec![f.clone(), c.clone()], Ty::fun(Ty::Var(c), io_unit)),
+                Scheme::poly(
+                    vec![f, t.clone(), a],
+                    Ty::fun(Ty::App(Box::new(Ty::Var(t)), Box::new(f_a)), io_unit),
+                ),
             );
         }
 
@@ -10637,6 +10619,21 @@ const BUILTIN_TYVAR_S: u32 = 0xFFFF_0007; // For state type variable
 const BUILTIN_TYVAR_T: u32 = 0xFFFF_0008; // For transformer type constructor variable
 const BUILTIN_TYVAR_E: u32 = 0xFFFF_0009; // For error type variable (ExceptT)
 const BUILTIN_TYVAR_W: u32 = 0xFFFF_000A; // For writer output type variable (WriterT)
+
+/// `mapAccumL`/`mapAccumR :: Traversable t => (s -> a -> (s, b)) -> s -> t a
+/// -> (s, t b)`. hir-to-core hands the builtin, which walks lists, the
+/// container's list, and puts the results back in its shape.
+pub(crate) fn map_accum_scheme(s: &TyVar, b: &TyVar) -> Scheme {
+    let a = TyVar::new_star(BUILTIN_TYVAR_B + 1);
+    let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+    let t = TyVar::new(0xFFFD_0002, star_to_star);
+    let var = |v: &TyVar| Ty::Var(v.clone());
+    let at = |x: &TyVar| Ty::App(Box::new(var(&t)), Box::new(var(x)));
+    let step = Ty::fun(var(s), Ty::fun(var(&a), Ty::Tuple(vec![var(s), var(b)])));
+    let result = Ty::Tuple(vec![var(s), at(b)]);
+    let ty = Ty::fun(step, Ty::fun(var(s), Ty::fun(at(&a), result)));
+    Scheme::poly(vec![s.clone(), b.clone(), a, t.clone()], ty)
+}
 
 #[cfg(test)]
 mod tests {

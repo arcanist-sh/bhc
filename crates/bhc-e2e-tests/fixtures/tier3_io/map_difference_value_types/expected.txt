@@ -1,0 +1,7 @@
+fromList [("bob",41)]
+fromList [("ann",30),("cy",7)]
+fromList [("ann","Ann"),("cy","Cy")]
+fromList [("ann","Ann30"),("cy","Cy7")]
+fromList [("ann",("Ann",30)),("cy",("Cy",7))]
+fromList [("bob",41)]
+fromList [(1,'a')]

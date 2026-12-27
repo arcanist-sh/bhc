@@ -1,0 +1,13 @@
+"abc"
+3
+"aabbcc"
+'a'
+'b'
+'c'
+'a'
+'b'
+'c'
+"abc"
+fromList [(1,'a')]
+fromList [(1,'a')]
+fromList [(1,'b')]

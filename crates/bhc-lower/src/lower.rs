@@ -96,6 +96,24 @@ pub fn lower_module_with_cache(
         })
         .collect();
 
+    // A type declared here hides an imported synonym of its name.
+    for decl in &module.decls {
+        let name = match decl {
+            ast::Decl::DataDecl(d) => d.name.name,
+            ast::Decl::Newtype(n) => n.name.name,
+            ast::Decl::ClassDecl(c) => c.name.name,
+            _ => continue,
+        };
+        ctx.qualified_synonyms.remove(&name);
+    }
+    crate::qualified_synonyms::collect(
+        &mut ctx.qualified_synonyms,
+        module.decls.iter().filter_map(|d| match d {
+            ast::Decl::TypeAlias(a) => Some((a.name.name, a.params.as_slice(), &a.ty)),
+            _ => None,
+        }),
+    );
+
     // Determine if we should inject an implicit Prelude import.
     // Skip if:
     // 1. The module is the Prelude itself
@@ -245,6 +263,8 @@ pub fn lower_module_with_cache(
         let new_items = lower_decl(ctx, decl)?;
         items.extend(new_items);
     }
+    crate::derive_traversable::expand(ctx, &mut items);
+    crate::derive_wrapped::expand(ctx, &mut items);
 
     // Lower imports
     let imports = module.imports.iter().map(lower_import).collect();
@@ -320,6 +340,7 @@ fn process_imports(
     cache: &mut ModuleCache,
 ) {
     ctx.bare_bytestring_lazy = ast::bare_bytestring_is_lazy(imports);
+    ctx.bare_text_lazy = ast::bare_text_is_lazy(imports);
     ctx.prelude_imports = imports
         .iter()
         .filter(|i| !i.qualified && i.module.to_string() == "Prelude")
@@ -732,6 +753,11 @@ pub fn builtin_export_alias(module: &str, export: &str) -> Option<&'static str> 
         }
         ("Data.IntMap" | "Data.IntMap.Strict", "foldlWithKey'") => "Data.IntMap.foldlWithKey",
         ("Data.Set" | "Data.Set.Internal", "foldl'") => "Data.Set.foldl",
+        // The containers' `m1 \\ m2` is `difference m1 m2`.
+        ("Data.Map" | "Data.Map.Strict" | "Data.Map.Lazy", "\\\\") => "Data.Map.difference",
+        ("Data.IntMap" | "Data.IntMap.Strict", "\\\\") => "Data.IntMap.difference",
+        ("Data.IntSet", "\\\\") => "Data.IntSet.difference",
+        ("Data.Set" | "Data.Set.Internal", "\\\\") => "Data.Set.difference",
         ("Data.ByteString.Lazy", "foldrChunks") => "Data.ByteString.Lazy.Internal.foldrChunks",
         ("Data.ByteString.Lazy", "foldlChunks") => "Data.ByteString.Lazy.Internal.foldlChunks",
         ("Data.ByteString.Lazy.Internal", "fromChunks") => "Data.ByteString.Lazy.fromChunks",
@@ -763,6 +789,7 @@ fn register_standard_module_exports(
         | "Data.Map.Lazy"
         | "Data.Map.Strict.Internal"
         | "Data.Map.Internal" => &[
+            "\\\\",
             "split",
             "insertWithKey",
             "insertLookupWithKey",
@@ -856,6 +883,7 @@ fn register_standard_module_exports(
             "lookupGE",
         ],
         "Data.Set" | "Data.Set.Internal" => &[
+            "\\\\",
             "split",
             "splitMember",
             "minView",
@@ -913,6 +941,8 @@ fn register_standard_module_exports(
             "foldl'",
         ],
         "Data.IntMap" | "Data.IntMap.Strict" => &[
+            "!",
+            "\\\\",
             "fromListWith",
             "alter",
             "foldrWithKey",
@@ -993,6 +1023,7 @@ fn register_standard_module_exports(
             "foldlWithKey'",
         ],
         "Data.IntSet" => &[
+            "\\\\",
             "toAscList",
             "fromDistinctAscList",
             "fromAscList",
@@ -6738,14 +6769,12 @@ fn register_standard_module_exports(
                     "Data.Foldable",
                     "sum" | "product" | "maximum" | "minimum" | "elem" | "notElem" | "any" | "all"
                     | "and" | "or" | "concat" | "concatMap" | "find" | "foldl1" | "foldr1"
-                    | "maximumBy" | "minimumBy",
+                    | "maximumBy" | "minimumBy" | "foldl" | "foldr",
                 ) => Some(export),
                 // `length` and `null` are the Prelude's builtins:
                 // `Data.Foldable.length` had no implementation, and
                 // primitive's `length ary` (under `import Data.Foldable as
-                // Foldable`) failed to compile. (Not `foldr`: the Prelude's is
-                // typed at lists, pandoc's `F.foldr (>>>) Cat.id` at any
-                // Foldable.)
+                // Foldable`) failed to compile.
                 ("Data.Foldable", "null" | "length") => Some(export),
                 // `foldr'` is `foldr` with the accumulator forced as it goes:
                 // the same result whenever either terminates. Like `foldr`,
@@ -6841,9 +6870,7 @@ fn register_standard_module_exports(
             // REAL, correctly-typed, working builtins in `define_builtins`. For
             // these we bind the import alias straight to the primop (see below).
             // Other `has_typed_sigs` modules keep the fresh-stub behavior even
-            // though a same-named builtin may exist: `Data.Text.Lazy`'s primops
-            // carry strict-`Text` result sigs (an alias binding surfaced
-            // "expected LazyText, found Text"), and `Data.Foldable` primops are
+            // though a same-named builtin may exist: `Data.Foldable` primops are
             // reached correctly only through the by-name codegen path a stub
             // dispatch takes — binding the alias to their real DefId crashed at
             // runtime. Widen this set only after verifying the primop end to end.
@@ -6867,6 +6894,9 @@ fn register_standard_module_exports(
                     | "Data.Sequence"
                     | "Data.Text"
                     | "Data.Text.IO"
+                    | "Data.Text.Lazy"
+                    | "Data.ByteString.Lazy"
+                    | "Data.ByteString.Lazy.Char8"
             );
             if ctx.lookup_value(aliased_qualified).is_none() {
                 // Prefer an existing REAL builtin bound under the full module
@@ -6891,7 +6921,39 @@ fn register_standard_module_exports(
                 let builtin_qualified = Symbol::intern(&format!("{builtin_module}.{export}"));
                 let real_builtin = ctx
                     .lookup_value(builtin_qualified)
-                    .filter(|d| prefer_real_builtin && !ctx.is_stub(*d));
+                    .filter(|d| prefer_real_builtin && !ctx.is_stub(*d))
+                    // `Data.ByteString.Lazy.Char8` re-exports the functions of
+                    // `Data.ByteString.Lazy` that do not mention a byte.
+                    .or_else(|| {
+                        let reexported = module_name == "Data.ByteString.Lazy.Char8"
+                            && matches!(
+                                export,
+                                "append"
+                                    | "concat"
+                                    | "drop"
+                                    | "empty"
+                                    | "fromChunks"
+                                    | "fromStrict"
+                                    | "hGetContents"
+                                    | "hPutStr"
+                                    | "interact"
+                                    | "isPrefixOf"
+                                    | "length"
+                                    | "null"
+                                    | "putStr"
+                                    | "readFile"
+                                    | "tail"
+                                    | "take"
+                                    | "toChunks"
+                                    | "toStrict"
+                                    | "writeFile"
+                            );
+                        let name = Symbol::intern(&format!("Data.ByteString.Lazy.{export}"));
+                        reexported
+                            .then(|| ctx.lookup_value(name))
+                            .flatten()
+                            .filter(|d| !ctx.is_stub(*d))
+                    });
                 if let Some(def_id) = real_builtin {
                     ctx.bind_value(aliased_qualified, def_id);
                 } else {
@@ -7030,13 +7092,15 @@ fn register_standard_module_exports(
             // `Data.Colour.Chan.sum`, written as `Data.List.sum` over
             // channels), the scope already holds that; the builtin is found
             // by name instead. Only for Prelude modules' re-exports.
-            let builtin_now = ctx
-                .lookup_value(unqualified)
-                .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT)
+            //
+            // Found by name first: under `import Data.Set ((\\))` the bare
+            // `\\` is a builtin too, but Set's, and `L.\\` was that one.
+            let builtin_now = matches!(module_name, "Data.List" | "Prelude")
+                .then(|| ctx.builtin_values.get(&unqualified).copied())
+                .flatten()
                 .or_else(|| {
-                    matches!(module_name, "Data.List" | "Prelude")
-                        .then(|| ctx.builtin_values.get(&unqualified).copied())
-                        .flatten()
+                    ctx.lookup_value(unqualified)
+                        .filter(|d| bhc_index::Idx::index(*d) < crate::context::BUILTIN_DEF_LIMIT)
                 });
             if ctx.lookup_value(aliased_qualified).is_none() {
                 if let Some(def_id) = prelude_bound.or(builtin_now) {
@@ -7584,8 +7648,9 @@ fn lower_pattern_binding(
             // Lower the pattern
             let hir_pat = lower_pat(ctx, pat);
 
-            // Lower the RHS
-            let hir_rhs = lower_rhs(ctx, &clause.rhs);
+            // Lower the RHS, with the binding's own `where` (prettyprinter's
+            // `(peeked, popped) = (mk "a", mk "b") where mk x = ...`)
+            let hir_rhs = lower_clause_rhs_with_wheres(ctx, clause);
 
             // Create the binding
             let binding = hir::Binding {
@@ -7739,7 +7804,8 @@ fn lower_fun_bind(ctx: &mut LowerContext, fun_bind: &ast::FunBind) -> LowerResul
 /// argument types along the signature's arrows, under its own `forall` and
 /// context.
 fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Type) {
-    let mut ty = sig;
+    let written_out = crate::qualified_synonyms::written_out(&ctx.qualified_synonyms, sig);
+    let mut ty = written_out.as_ref().unwrap_or(sig);
     while let ast::Type::Paren(inner, _)
     | ast::Type::Forall(_, inner, _)
     | ast::Type::Constrained(_, inner, _) = ty
@@ -7748,7 +7814,7 @@ fn record_rank_n_params(ctx: &mut LowerContext, owner: hir::DefId, sig: &ast::Ty
     }
     let mut i = 0;
     while let ast::Type::Fun(arg, rest, _) = ty {
-        record_rank_n_context(ctx, owner, i, arg);
+        record_rank_n_context(ctx, owner, i, arg, None);
         i += 1;
         ty = rest;
     }
@@ -7820,7 +7886,7 @@ fn lower_clause_in(
                     } else {
                         // Regular function binding
                         let def_id = ctx.fresh_def_id();
-                        ctx.define(def_id, fb.name.name, DefKind::Value, fb.span);
+                        ctx.define(def_id, fb.name.name, DefKind::PatVar, fb.span);
                         ctx.bind_value(fb.name.name, def_id);
                     }
                 }
@@ -7985,283 +8051,9 @@ fn lower_clause_in(
             let bindings: Vec<hir::Binding> = clause
                 .wheres
                 .iter()
-                .filter_map(|d| {
-                    if let ast::Decl::FunBind(fb) = d {
-                        // Check for pattern binding (special name $patbind)
-                        if fb.name.name.as_str() == "$patbind"
-                            && fb.clauses.len() == 1
-                            && fb.clauses[0].pats.len() == 1
-                        {
-                            // Pattern binding: (x, y) = expr
-                            let pat = lower_pat(ctx, &fb.clauses[0].pats[0]);
-                            let rhs_expr = lower_clause_rhs_with_wheres(ctx, &fb.clauses[0]);
-                            return Some(hir::Binding {
-                                pat,
-                                sig: None,
-                                rhs: rhs_expr,
-                                span: fb.span,
-                            });
-                        }
-
-                        // Look up the DefId that was bound for this where binding
-                        let def_id = ctx
-                            .lookup_value(fb.name.name)
-                            .expect("where binding should be bound");
-
-                        // For simple bindings (no parameters)
-                        if fb.clauses.len() == 1 && fb.clauses[0].pats.is_empty() {
-                            let inner_clause = &fb.clauses[0];
-                            let rhs_expr = if inner_clause.wheres.is_empty() {
-                                lower_rhs(ctx, &inner_clause.rhs)
-                            } else {
-                                lower_body_with_wheres(
-                                    ctx,
-                                    &inner_clause.rhs,
-                                    &inner_clause.wheres,
-                                    fb.span,
-                                )
-                            };
-                            return Some(hir::Binding {
-                                pat: hir::Pat::Var(fb.name.name, def_id, fb.span),
-                                sig: None,
-                                rhs: rhs_expr,
-                                span: fb.span,
-                            });
-                        }
-
-                        // For function bindings with parameters, lower to a lambda
-                        // f x y = expr  =>  f = \x -> \y -> expr
-                        if fb.clauses.len() == 1 {
-                            let clause = &fb.clauses[0];
-                            // Enter scope and bind pattern variables
-                            ctx.enter_scope();
-                            for p in &clause.pats {
-                                bind_pattern(ctx, p);
-                            }
-                            let mut pats: Vec<hir::Pat> = Vec::new();
-                            for p in &clause.pats {
-                                pats.push(lower_pat(ctx, p));
-                            }
-
-                            // Handle nested where bindings
-                            let body = if clause.wheres.is_empty() {
-                                lower_rhs(ctx, &clause.rhs)
-                            } else {
-                                lower_body_with_wheres(ctx, &clause.rhs, &clause.wheres, fb.span)
-                            };
-
-                            ctx.exit_scope();
-                            // Create a lambda expression
-                            let lam = hir::Expr::Lam(pats, Box::new(body), fb.span);
-                            return Some(hir::Binding {
-                                pat: hir::Pat::Var(fb.name.name, def_id, fb.span),
-                                sig: None,
-                                rhs: lam,
-                                span: fb.span,
-                            });
-                        }
-
-                        // For multi-clause functions, create a lambda with case
-                        // f 0 = a; f n = b  =>  f = \x -> case x of { 0 -> a; n -> b }
-                        if !fb.clauses.is_empty() && !fb.clauses[0].pats.is_empty() {
-                            let arity = fb.clauses[0].pats.len();
-                            // Create fresh variables for the lambda parameters
-                            let mut param_names = Vec::new();
-                            let mut param_pats = Vec::new();
-                            for i in 0..arity {
-                                let name = Symbol::intern(&format!("_arg{i}"));
-                                let param_def_id = ctx.fresh_def_id();
-                                // A lambda parameter is a pattern variable: as a
-                                // `Value` the type checker pre-registered it with a
-                                // polymorphic placeholder scheme, so each use got a
-                                // fresh type and the clauses' constructor patterns
-                                // never fixed the parameter's type (pandoc's local
-                                // `getLevel (Header …) = …` stayed `t -> Min Int`).
-                                ctx.define(param_def_id, name, DefKind::PatVar, fb.span);
-                                ctx.bind_value(name, param_def_id);
-                                param_names.push((name, param_def_id));
-                                param_pats.push(hir::Pat::Var(name, param_def_id, fb.span));
-                            }
-
-                            // Build case alternatives from clauses
-                            let mut alts = Vec::new();
-                            for clause in &fb.clauses {
-                                // Enter a scope for this alternative's pattern bindings
-                                ctx.enter_scope();
-
-                                // First bind all pattern variables
-                                for p in &clause.pats {
-                                    bind_pattern(ctx, p);
-                                }
-
-                                // Create a tuple pattern from clause patterns
-                                let pat = if clause.pats.len() == 1 {
-                                    lower_pat(ctx, &clause.pats[0])
-                                } else {
-                                    // Create a tuple pattern for multi-argument case
-                                    let tuple_def_id =
-                                        ensure_tuple_constructor(ctx, clause.pats.len(), fb.span);
-                                    let tuple_ref = ctx.def_ref(tuple_def_id, fb.span);
-                                    hir::Pat::Con(
-                                        tuple_ref,
-                                        clause.pats.iter().map(|p| lower_pat(ctx, p)).collect(),
-                                        fb.span,
-                                    )
-                                };
-
-                                // Handle per-clause where bindings
-                                let mut clause_guards = Vec::new();
-                                let body = if clause.wheres.is_empty() {
-                                    let (body, guards) = lower_alt_rhs_and_guards(ctx, &clause.rhs);
-                                    clause_guards = guards;
-                                    body
-                                } else {
-                                    ctx.enter_scope();
-                                    // Pre-bind where names
-                                    for wd in &clause.wheres {
-                                        if let ast::Decl::FunBind(wfb) = wd {
-                                            if wfb.name.name.as_str() == "$patbind"
-                                                && wfb.clauses.len() == 1
-                                                && wfb.clauses[0].pats.len() == 1
-                                            {
-                                                bind_pattern(ctx, &wfb.clauses[0].pats[0]);
-                                            } else {
-                                                let wd_id = ctx.fresh_def_id();
-                                                ctx.define(
-                                                    wd_id,
-                                                    wfb.name.name,
-                                                    DefKind::Value,
-                                                    wfb.span,
-                                                );
-                                                ctx.bind_value(wfb.name.name, wd_id);
-                                            }
-                                        }
-                                    }
-                                    let rhs_expr = lower_rhs(ctx, &clause.rhs);
-                                    // Lower where bindings
-                                    let wbs: Vec<hir::Binding> = clause
-                                        .wheres
-                                        .iter()
-                                        .filter_map(|wd| {
-                                            if let ast::Decl::FunBind(wfb) = wd {
-                                                if wfb.name.name.as_str() == "$patbind"
-                                                    && wfb.clauses.len() == 1
-                                                    && wfb.clauses[0].pats.len() == 1
-                                                {
-                                                    let wpat =
-                                                        lower_pat(ctx, &wfb.clauses[0].pats[0]);
-                                                    let wrhs = lower_clause_rhs_with_wheres(
-                                                        ctx,
-                                                        &wfb.clauses[0],
-                                                    );
-                                                    return Some(hir::Binding {
-                                                        pat: wpat,
-                                                        sig: None,
-                                                        rhs: wrhs,
-                                                        span: wfb.span,
-                                                    });
-                                                }
-                                                let wd_id = ctx
-                                                    .lookup_value(wfb.name.name)
-                                                    .expect("where binding should be bound");
-                                                if wfb.clauses.len() == 1
-                                                    && wfb.clauses[0].pats.is_empty()
-                                                {
-                                                    let wrhs = lower_clause_rhs_with_wheres(
-                                                        ctx,
-                                                        &wfb.clauses[0],
-                                                    );
-                                                    return Some(hir::Binding {
-                                                        pat: hir::Pat::Var(
-                                                            wfb.name.name,
-                                                            wd_id,
-                                                            wfb.span,
-                                                        ),
-                                                        sig: None,
-                                                        rhs: wrhs,
-                                                        span: wfb.span,
-                                                    });
-                                                }
-                                                // For where-bindings with parameters, lower to lambda
-                                                if wfb.clauses.len() == 1 {
-                                                    let wc = &wfb.clauses[0];
-                                                    ctx.enter_scope();
-                                                    for wp in &wc.pats {
-                                                        bind_pattern(ctx, wp);
-                                                    }
-                                                    let wpats: Vec<hir::Pat> = wc
-                                                        .pats
-                                                        .iter()
-                                                        .map(|wp| lower_pat(ctx, wp))
-                                                        .collect();
-                                                    let wbody =
-                                                        lower_clause_rhs_with_wheres(ctx, wc);
-                                                    ctx.exit_scope();
-                                                    let wlam = hir::Expr::Lam(
-                                                        wpats,
-                                                        Box::new(wbody),
-                                                        wfb.span,
-                                                    );
-                                                    return Some(hir::Binding {
-                                                        pat: hir::Pat::Var(
-                                                            wfb.name.name,
-                                                            wd_id,
-                                                            wfb.span,
-                                                        ),
-                                                        sig: None,
-                                                        rhs: wlam,
-                                                        span: wfb.span,
-                                                    });
-                                                }
-                                            }
-                                            None
-                                        })
-                                        .collect();
-                                    ctx.exit_scope();
-                                    hir::Expr::Let(wbs, Box::new(rhs_expr), clause.span)
-                                };
-                                ctx.exit_scope();
-                                alts.push(hir::CaseAlt {
-                                    pat,
-                                    guards: clause_guards,
-                                    rhs: body,
-                                    span: clause.span,
-                                });
-                            }
-
-                            // Create the scrutinee (tuple of params or single param)
-                            let scrutinee = if param_names.len() == 1 {
-                                hir::Expr::Var(hir::DefRef {
-                                    def_id: param_names[0].1,
-                                    span: fb.span,
-                                })
-                            } else {
-                                hir::Expr::Tuple(
-                                    param_names
-                                        .iter()
-                                        .map(|(_, def_id)| {
-                                            hir::Expr::Var(hir::DefRef {
-                                                def_id: *def_id,
-                                                span: fb.span,
-                                            })
-                                        })
-                                        .collect(),
-                                    fb.span,
-                                )
-                            };
-
-                            let case_expr = hir::Expr::Case(Box::new(scrutinee), alts, fb.span);
-
-                            let lam = hir::Expr::Lam(param_pats, Box::new(case_expr), fb.span);
-                            return Some(hir::Binding {
-                                pat: hir::Pat::Var(fb.name.name, def_id, fb.span),
-                                sig: None,
-                                rhs: lam,
-                                span: fb.span,
-                            });
-                        }
-                    }
-                    None
+                .filter_map(|d| match d {
+                    ast::Decl::FunBind(fb) => lower_local_fun_bind(ctx, fb),
+                    _ => None,
                 })
                 .collect();
             let mut bindings = bindings;
@@ -8304,7 +8096,10 @@ fn lower_clause_in(
 /// `where` binding keeps its multi-clause functions (pandoc-types'
 /// `dropAtMostWhile p n = go 0 where go acc (l:ls) | … ; go acc l = …` had its
 /// `go` dropped and ran as a stub).
-fn lower_local_fun_bind(ctx: &mut LowerContext, fb: &ast::FunBind) -> Option<hir::Binding> {
+pub(crate) fn lower_local_fun_bind(
+    ctx: &mut LowerContext,
+    fb: &ast::FunBind,
+) -> Option<hir::Binding> {
     // Check for pattern binding (special name $patbind)
     if fb.name.name.as_str() == "$patbind" && fb.clauses.len() == 1 && fb.clauses[0].pats.len() == 1
     {
@@ -8408,8 +8203,7 @@ fn lower_local_fun_bind(ctx: &mut LowerContext, fb: &ast::FunBind) -> Option<hir
             let (clause_body, clause_guards) = if clause.wheres.is_empty() {
                 lower_alt_rhs_and_guards(ctx, &clause.rhs)
             } else {
-                let body = lower_body_with_wheres(ctx, &clause.rhs, &clause.wheres, fb.span);
-                (body, Vec::new())
+                lower_alt_with_wheres(ctx, clause, fb.span)
             };
             ctx.exit_scope();
             alts.push(hir::CaseAlt {
@@ -8451,7 +8245,6 @@ fn lower_local_fun_bind(ctx: &mut LowerContext, fb: &ast::FunBind) -> Option<hir
     None
 }
 
-/// Lower a right-hand side.
 /// Lower a function body that has where-clause bindings.
 /// Enters a scope, pre-binds where names, lowers the body, wraps in Let.
 fn lower_body_with_wheres(
@@ -8460,43 +8253,63 @@ fn lower_body_with_wheres(
     wheres: &[ast::Decl],
     span: Span,
 ) -> hir::Expr {
+    let (rhs_expr, bindings) = lower_in_wheres(ctx, wheres, |ctx| lower_rhs(ctx, rhs));
+    hir::Expr::Let(bindings, Box::new(rhs_expr), span)
+}
+
+/// A local multi-clause function's clause that has a `where`, as
+/// [`lower_alt_rhs_and_guards`]. The guards are tested outside the RHS and
+/// need the `where` bindings too.
+fn lower_alt_with_wheres(
+    ctx: &mut LowerContext,
+    clause: &ast::Clause,
+    span: Span,
+) -> (hir::Expr, Vec<hir::Guard>) {
+    let ((body, mut guards), bindings) = lower_in_wheres(ctx, &clause.wheres, |ctx| {
+        lower_alt_rhs_and_guards(ctx, &clause.rhs)
+    });
+    for guard in &mut guards {
+        let cond = std::mem::replace(&mut guard.cond, hir::Expr::Tuple(Vec::new(), guard.span));
+        guard.cond = hir::Expr::Let(bindings.clone(), Box::new(cond), guard.span);
+    }
+    (hir::Expr::Let(bindings, Box::new(body), span), guards)
+}
+
+/// What `lower` makes of a body in the scope of the `where` declarations,
+/// with their bindings.
+fn lower_in_wheres<T>(
+    ctx: &mut LowerContext,
+    wheres: &[ast::Decl],
+    lower: impl FnOnce(&mut LowerContext) -> T,
+) -> (T, Vec<hir::Binding>) {
     ctx.enter_scope();
     // Pre-bind nested where names
-    for nested_decl in wheres {
-        if let ast::Decl::FunBind(nested_fb) = nested_decl {
-            if nested_fb.name.name.as_str() == "$patbind"
-                && nested_fb.clauses.len() == 1
-                && nested_fb.clauses[0].pats.len() == 1
-            {
-                bind_pattern(ctx, &nested_fb.clauses[0].pats[0]);
-            } else {
-                let nested_def_id = ctx.fresh_def_id();
-                ctx.define(
-                    nested_def_id,
-                    nested_fb.name.name,
-                    DefKind::Value,
-                    nested_fb.span,
-                );
-                ctx.bind_value(nested_fb.name.name, nested_def_id);
-            }
+    for decl in wheres {
+        let ast::Decl::FunBind(fb) = decl else {
+            continue;
+        };
+        if fb.name.name.as_str() == "$patbind"
+            && fb.clauses.len() == 1
+            && fb.clauses[0].pats.len() == 1
+        {
+            bind_pattern(ctx, &fb.clauses[0].pats[0]);
+        } else {
+            let def_id = ctx.fresh_def_id();
+            ctx.define(def_id, fb.name.name, DefKind::PatVar, fb.span);
+            ctx.bind_value(fb.name.name, def_id);
         }
     }
-    let rhs_expr = lower_rhs(ctx, rhs);
-    // Lower nested where bindings
-    let nested_bindings: Vec<hir::Binding> = wheres
+    let lowered = lower(ctx);
+    let mut bindings: Vec<hir::Binding> = wheres
         .iter()
-        .filter_map(|d| {
-            if let ast::Decl::FunBind(nested_fb) = d {
-                lower_local_fun_bind(ctx, nested_fb)
-            } else {
-                None
-            }
+        .filter_map(|d| match d {
+            ast::Decl::FunBind(fb) => lower_local_fun_bind(ctx, fb),
+            _ => None,
         })
         .collect();
-    let mut nested_bindings = nested_bindings;
-    attach_local_sigs(ctx, wheres, &mut nested_bindings);
+    attach_local_sigs(ctx, wheres, &mut bindings);
     ctx.exit_scope();
-    hir::Expr::Let(nested_bindings, Box::new(rhs_expr), span)
+    (lowered, bindings)
 }
 
 /// Attach each local (`where`/`let`) type signature to its binding.
@@ -9059,7 +8872,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
                     } else {
                         // Regular function binding
                         let def_id = ctx.fresh_def_id();
-                        ctx.define(def_id, fb.name.name, DefKind::Value, fb.span);
+                        ctx.define(def_id, fb.name.name, DefKind::PatVar, fb.span);
                         ctx.bind_value(fb.name.name, def_id);
                     }
                 }
@@ -9128,7 +8941,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
         ast::Expr::RecordCon(con, fields, has_wildcard, span) => {
             let con_name = con.name;
             if let Some(def_id) = resolve_constructor(ctx, con_name, *span) {
-                let con_ref = ctx.def_ref(def_id, *span);
+                let con_ref = ctx.def_ref(def_id, constructor_name_span(con, *span));
                 let mut hir_fields = Vec::with_capacity(fields.len());
                 for f in fields {
                     let value = if let Some(e) = &f.value {
@@ -9176,7 +8989,7 @@ fn lower_expr(ctx: &mut LowerContext, expr: &ast::Expr) -> hir::Expr {
             let qualifier = Symbol::intern(&module_name.to_string());
             let con_name = con.name;
             if let Some(def_id) = ctx.resolve_qualified_constructor(qualifier, con_name) {
-                let con_ref = ctx.def_ref(def_id, *span);
+                let con_ref = ctx.def_ref(def_id, constructor_name_span(con, *span));
                 let mut hir_fields = Vec::with_capacity(fields.len());
                 for f in fields {
                     let value = if let Some(e) = &f.value {
@@ -9356,30 +9169,8 @@ fn lower_alt(
         bind_pattern(ctx, &alt.pat);
         let pat = lower_pat(ctx, &alt.pat);
 
-        // Handle where bindings (they scope over the RHS)
-        if !alt.wheres.is_empty() {
-            ctx.enter_scope();
-            // Pre-bind all where clause names
-            for where_decl in &alt.wheres {
-                if let ast::Decl::FunBind(fb) = where_decl {
-                    if fb.name.name.as_str() == "$patbind"
-                        && fb.clauses.len() == 1
-                        && fb.clauses[0].pats.len() == 1
-                    {
-                        // Pattern binding: bind all variables in the pattern
-                        bind_pattern(ctx, &fb.clauses[0].pats[0]);
-                    } else {
-                        // Regular function binding
-                        let def_id = ctx.fresh_def_id();
-                        ctx.define(def_id, fb.name.name, DefKind::Value, fb.span);
-                        ctx.bind_value(fb.name.name, def_id);
-                    }
-                }
-            }
-        }
-
-        // Lower the RHS (where clause bindings are now in scope)
-        let rhs_expr = match (&alt.rhs, guard_fallback) {
+        // The `where` bindings scope over the RHS and its guards
+        let lower_alt_rhs = |ctx: &mut LowerContext| match (&alt.rhs, guard_fallback) {
             (ast::Rhs::Guarded(guards, gspan), Some(fallback)) => desugar::desugar_guarded_rhs_or(
                 ctx,
                 guards,
@@ -9390,87 +9181,17 @@ fn lower_alt(
             ),
             (rhs, _) => lower_rhs(ctx, rhs),
         };
-
-        // Wrap in let if there are where bindings
-        let final_rhs = if alt.wheres.is_empty() {
-            rhs_expr
+        let rhs = if alt.wheres.is_empty() {
+            lower_alt_rhs(ctx)
         } else {
-            let bindings: Vec<hir::Binding> = alt
-                .wheres
-                .iter()
-                .filter_map(|d| {
-                    if let ast::Decl::FunBind(fb) = d {
-                        // Check for pattern binding (special name $patbind)
-                        if fb.name.name.as_str() == "$patbind"
-                            && fb.clauses.len() == 1
-                            && fb.clauses[0].pats.len() == 1
-                        {
-                            // Pattern binding: (x, y) = expr or (x :| xs) = expr
-                            let pat = lower_pat(ctx, &fb.clauses[0].pats[0]);
-                            let rhs = lower_clause_rhs_with_wheres(ctx, &fb.clauses[0]);
-                            return Some(hir::Binding {
-                                pat,
-                                sig: None,
-                                rhs,
-                                span: fb.span,
-                            });
-                        }
-
-                        // Look up the DefId that was bound for this where binding
-                        let def_id = ctx
-                            .lookup_value(fb.name.name)
-                            .expect("where binding should be bound");
-
-                        // For simple bindings (no parameters)
-                        if fb.clauses.len() == 1 && fb.clauses[0].pats.is_empty() {
-                            let rhs = lower_clause_rhs_with_wheres(ctx, &fb.clauses[0]);
-                            return Some(hir::Binding {
-                                pat: hir::Pat::Var(fb.name.name, def_id, fb.span),
-                                sig: None,
-                                rhs,
-                                span: fb.span,
-                            });
-                        }
-
-                        // For function bindings with parameters, lower to a lambda
-                        if fb.clauses.len() == 1 {
-                            let clause = &fb.clauses[0];
-                            ctx.enter_scope();
-                            for p in &clause.pats {
-                                bind_pattern(ctx, p);
-                            }
-                            let mut pats: Vec<hir::Pat> = Vec::new();
-                            for p in &clause.pats {
-                                pats.push(lower_pat(ctx, p));
-                            }
-                            let body = lower_rhs(ctx, &clause.rhs);
-                            ctx.exit_scope();
-
-                            let lam = hir::Expr::Lam(pats, Box::new(body), fb.span);
-                            return Some(hir::Binding {
-                                pat: hir::Pat::Var(fb.name.name, def_id, fb.span),
-                                sig: None,
-                                rhs: lam,
-                                span: fb.span,
-                            });
-                        }
-
-                        // Multi-clause where bindings would need more work
-                        None
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            ctx.exit_scope();
-            hir::Expr::Let(bindings, Box::new(rhs_expr), alt.span)
+            let (rhs, bindings) = lower_in_wheres(ctx, &alt.wheres, lower_alt_rhs);
+            hir::Expr::Let(bindings, Box::new(rhs), alt.span)
         };
 
         hir::CaseAlt {
             pat,
             guards: vec![],
-            rhs: final_rhs,
+            rhs,
             span: alt.span,
         }
     })
@@ -9863,6 +9584,8 @@ fn desugar_base_helper(
             | "subtract"
             | "state"
             | "foldMapWithKey"
+            | ">=>"
+            | "<=<"
     ) {
         return None;
     }
@@ -9882,7 +9605,10 @@ fn desugar_base_helper(
         None => ctx.lookup_value(name)?,
     };
     let info = ctx.lookup_def(def_id)?;
-    if matches!(helper, "comparing" | "on" | "liftA2" | "subtract" | "state") {
+    if matches!(
+        helper,
+        "comparing" | "on" | "liftA2" | "subtract" | "state" | ">=>" | "<=<"
+    ) {
         // `comparing` is a real builtin, but its codegen compared the keys as
         // machine integers (and its scheme fixed them to `Int`): `sortBy
         // (comparing area)` with a `Double` key was a type error. As in base,
@@ -9971,6 +9697,31 @@ fn desugar_base_helper(
                 ),
             ),
         ),
+        // `(>=>) f g x = f x >>= g`, passed as a value (monad-loops'
+        // `foldr (>=>) return fs`); applied infix it is rewritten in place.
+        ">=>" | "<=<" => {
+            let (first, second) = if helper == ">=>" {
+                ("kleisli$f", "kleisli$g")
+            } else {
+                ("kleisli$g", "kleisli$f")
+            };
+            lam(
+                "kleisli$f",
+                lam(
+                    "kleisli$g",
+                    lam(
+                        "kleisli$arg",
+                        app(
+                            app(
+                                method("builtin$>>=", 0),
+                                app(var(first), var("kleisli$arg")),
+                            ),
+                            var(second),
+                        ),
+                    ),
+                ),
+            )
+        }
         // `subtract x y = y - x`, at any `Num` (its builtin was `Int`-only:
         // `map (subtract 1.5) ds` did not type-check).
         "subtract" => lam(
@@ -10230,7 +9981,8 @@ fn lower_lit(lit: &ast::Lit) -> hir::Lit {
 /// constraints are extracted and placed in the scheme. Free type variables
 /// in the type are quantified over.
 fn lower_type_to_scheme(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::Scheme {
-    match ty {
+    let written_out = crate::qualified_synonyms::written_out(&ctx.qualified_synonyms, ty);
+    match written_out.as_ref().unwrap_or(ty) {
         ast::Type::Constrained(constraints, inner, _span) => {
             // Flatten nested contexts: `C1 a => C2 a => T` (two `=>`, as in
             // indentWith's `(Stream ..) => HasReaderOptions st => ..`) must
@@ -10324,6 +10076,8 @@ pub(crate) fn lower_type(ctx: &mut LowerContext, ty: &ast::Type) -> bhc_types::T
         ast::Type::Con(ident, _) => {
             let name = if ident.name.as_str() == "ByteString" && ctx.bare_bytestring_lazy {
                 Symbol::intern("LazyByteString")
+            } else if ident.name.as_str() == "Text" && ctx.bare_text_lazy {
+                Symbol::intern("LazyText")
             } else if ident.name.as_str() == "Addr#" {
                 // An address is a `Ptr ()` (see `is_addr_box_con`).
                 return bhc_types::Ty::App(
@@ -10547,7 +10301,7 @@ fn lower_import(imp: &ast::ImportDecl) -> hir::Import {
 /// Lower an export specification.
 fn lower_export(exp: &ast::Export) -> hir::Export {
     match exp {
-        ast::Export::Var(ident, span) => hir::Export {
+        ast::Export::Var(ident, span) | ast::Export::QualVar(_, ident, span) => hir::Export {
             name: ident.name,
             children: hir::ExportChildren::None,
             span: *span,
@@ -10911,7 +10665,13 @@ fn rank_n_context(
 
 /// Record argument `arg` of `owner` in the module's higher-rank constrained
 /// arguments when its type is one.
-fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, ty: &ast::Type) {
+fn record_rank_n_context(
+    ctx: &mut LowerContext,
+    owner: hir::DefId,
+    arg: usize,
+    ty: &ast::Type,
+    field: Option<(Symbol, hir::DefId)>,
+) {
     if let Some((vars, constraints, ty)) = rank_n_context(ctx, ty) {
         ctx.rank_n_contexts.push(hir::RankNContext {
             owner,
@@ -10919,6 +10679,7 @@ fn record_rank_n_context(ctx: &mut LowerContext, owner: hir::DefId, arg: usize, 
             vars,
             constraints,
             ty,
+            field,
         });
     }
 }
@@ -10928,15 +10689,19 @@ fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
     let con_def_id = ctx
         .lookup_constructor(con.name.name)
         .expect("constructor should be pre-bound");
+    let mut written_out = con.clone();
+    crate::qualified_synonyms::fields_written_out(&ctx.qualified_synonyms, &mut written_out);
+    let con = &written_out;
     match &con.fields {
         ast::ConFields::Positional(tys) => {
             for (i, t) in tys.iter().enumerate() {
-                record_rank_n_context(ctx, con_def_id, i, t);
+                record_rank_n_context(ctx, con_def_id, i, t, None);
             }
         }
         ast::ConFields::Record(fields) => {
             for (i, f) in fields.iter().enumerate() {
-                record_rank_n_context(ctx, con_def_id, i, &f.ty);
+                let field = ctx.lookup_value(f.name.name).map(|id| (f.name.name, id));
+                record_rank_n_context(ctx, con_def_id, i, &f.ty, field);
             }
         }
     }
@@ -10988,11 +10753,19 @@ fn lower_con_def(ctx: &mut LowerContext, con: &ast::ConDecl) -> hir::ConDef {
         id: con_def_id,
         name: con.name.name,
         fields,
+        infix: con.infix,
         gadt_return_ty: None,
         existential_vars,
         existential_context,
         span: con.span,
     }
+}
+
+/// The span of the constructor's name in the record expression `span`: the
+/// checker records the constructor's type there, and the record's at `span`.
+fn constructor_name_span(con: &bhc_intern::Ident, span: Span) -> Span {
+    let len = u32::try_from(con.name.as_str().len()).unwrap_or(1);
+    Span::new(span.lo, (span.lo + len).min(span.hi))
 }
 
 /// Lower a GADT constructor definition.
@@ -11004,14 +10777,26 @@ fn lower_gadt_con_def(ctx: &mut LowerContext, con: &ast::GadtConDecl) -> hir::Co
         .lookup_constructor(con.name.name)
         .expect("GADT constructor should be pre-bound");
 
-    // Decompose the constructor type: strip forall, then peel function arrows
-    let full_ty = &con.ty;
-
-    // Strip forall if present
-    let inner_ty = match full_ty {
-        ast::Type::Forall(_, inner, _) => inner.as_ref(),
-        _ => full_ty,
-    };
+    // Strip any forall, and the context, which the constructor stores.
+    let mut inner_ty = &con.ty;
+    let mut existential_context = Vec::new();
+    loop {
+        inner_ty = match inner_ty {
+            ast::Type::Forall(_, inner, _) | ast::Type::Paren(inner, _) => inner,
+            ast::Type::Constrained(constraints, inner, _) => {
+                for c in constraints {
+                    let args = c.args.iter().map(|t| lower_type(ctx, t)).collect();
+                    existential_context.push(bhc_types::Constraint::new_multi(
+                        c.class.name,
+                        args,
+                        c.span,
+                    ));
+                }
+                inner
+            }
+            _ => break,
+        };
+    }
 
     // Walk the function arrow chain to separate argument types from return type
     let mut arg_types = Vec::new();
@@ -11025,10 +10810,12 @@ fn lower_gadt_con_def(ctx: &mut LowerContext, con: &ast::GadtConDecl) -> hir::Co
     hir::ConDef {
         id: con_def_id,
         name: con.name.name,
+        // As GHC decides it: an operator of two arguments.
+        infix: con.name.name.as_str().starts_with(':') && arg_types.len() == 2,
         fields: hir::ConFields::Positional(arg_types),
         gadt_return_ty: Some(return_ty),
         existential_vars: Vec::new(),
-        existential_context: Vec::new(),
+        existential_context,
         span: con.span,
     }
 }
@@ -11418,12 +11205,24 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         .map(|c| {
             c.args
                 .iter()
-                .filter_map(|t| match t {
-                    ast::Type::Var(tv, _) => param_indices.get(&tv.name.name).copied(),
-                    _ => None,
+                .filter_map(|mut t| {
+                    // `Typeable (g :: Type)` keeps the parentheses.
+                    while let ast::Type::Paren(inner, _) = t {
+                        t = inner;
+                    }
+                    match t {
+                        ast::Type::Var(tv, _) => param_indices.get(&tv.name.name).copied(),
+                        _ => None,
+                    }
                 })
                 .collect()
         })
+        .collect();
+
+    let super_args: Vec<Vec<bhc_types::Ty>> = class
+        .context
+        .iter()
+        .map(|c| c.args.iter().map(|t| lower_type(ctx, t)).collect())
         .collect();
 
     // Extract method signatures
@@ -11508,6 +11307,7 @@ fn lower_class_decl(ctx: &mut LowerContext, class: &ast::ClassDecl) -> LowerResu
         fundeps,
         supers,
         super_params,
+        super_args,
         methods,
         defaults,
         assoc_types,

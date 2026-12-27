@@ -159,7 +159,7 @@ fn test_rejected_method_without_instance() {
 fn test_rejected_unimplemented_function() {
     expect_build_rejected(
         "unimplemented_function.hs",
-        "`Data.Text.scanr` is not implemented by bhc; the program cannot be compiled",
+        "`readProcess` is not implemented by bhc; the program cannot be compiled",
     );
 }
 
@@ -190,6 +190,14 @@ fn test_rejected_do_ends_in_let() {
     expect_rejected(
         "do_ends_in_let.hs",
         "the last statement in a `do` block must be an expression",
+    );
+}
+
+#[test]
+fn test_rejected_pattern_binding_component_types() {
+    expect_rejected(
+        "pattern_binding_component_types.hs",
+        "expected `[Bool]`, found `Int`",
     );
 }
 
@@ -620,6 +628,16 @@ fn test_rejected_standard_class_operations() {
     expect_rejected(file, "No instance for `Integral Double`");
     expect_rejected(file, "No instance for `RealFrac Int`");
     expect_rejected(file, "No instance for `RealFloat Integer`");
+}
+
+/// The arrow notation bhc does not translate is refused rather than
+/// mistranslated.
+#[test]
+fn test_rejected_arrow_notation() {
+    expect_rejected(
+        "arrow_command_application.hs",
+        "expected an arrow command that bhc supports",
+    );
 }
 
 // =============================================================================
@@ -1501,6 +1519,24 @@ fn test_tier3_standard_enum_numeric_native() {
 #[test]
 fn test_tier3_floating_at_float_native() {
     run_native_test("tier3_io/floating_at_float", Profile::Default);
+}
+
+// atan2 by GHC's definition, at signed zeros and infinities
+#[test]
+fn test_tier3_atan2_ghc_native() {
+    run_native_test("tier3_io/atan2_ghc", Profile::Default);
+}
+
+// Data.Functor.Identity's Show, Read, Foldable, numeric and other instances
+#[test]
+fn test_tier3_identity_instances_native() {
+    run_native_test("tier3_io/identity_instances", Profile::Default);
+}
+
+// succ and pred at Double and Float, also through an Enum constraint
+#[test]
+fn test_tier3_succ_pred_fractional_native() {
+    run_native_test("tier3_io/succ_pred_fractional", Profile::Default);
 }
 
 // Hand-written Show, Eq and Ord instances for a type with parameters
@@ -5223,6 +5259,27 @@ fn test_tier3_typeable_cast_native() {
     run_native_test("tier3_io/typeable_cast", Profile::Default);
 }
 
+/// Closure IO model only (eager mode has no `Proxy`/`proxy#`): `natVal` and
+/// `natVal'` at literals, type families, `KnownNat` constraints and a
+/// `KnownNat` superclass over an associated type.
+#[test]
+fn test_tier3_known_nat_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/known_nat", Profile::Default);
+}
+
+/// Closure IO model only (eager mode has no `Proxy`): `typeOf` and `typeRep`
+/// render as GHC's `Show TypeRep`, with `Proxy`'s kind argument.
+#[test]
+fn test_tier3_typeable_rendering_native() {
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/typeable_rendering", Profile::Default);
+}
+
 /// Empty declarations in an explicit-brace class or instance body.
 #[test]
 fn test_tier2_brace_empty_decls_native() {
@@ -5306,4 +5363,1100 @@ fn test_tier3_bytestring_ps_native() {
         return;
     }
     run_native_test("tier3_io/bytestring_ps", Profile::Default);
+}
+
+/// Local names that shadow Prelude and Control.Exception ones (`try`).
+#[test]
+fn test_tier3_local_shadows_prelude_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/local_shadows_prelude", Profile::Default);
+}
+
+/// `fold` at a newtype with its own `foldr`, and Integral-counted repetition.
+#[test]
+fn test_tier3_foldable_newtype_fold_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_newtype_fold", Profile::Default);
+}
+
+/// `fromException`/`toException` from an `Exception` constraint reach an existential wrapper.
+#[test]
+fn test_tier3_exception_constraint_cast_native() {
+    run_native_test("tier3_io/exception_constraint_cast", Profile::Default);
+}
+
+/// `genericTake`/`genericDrop`/`genericIndex`/`genericLength` at any numeric type.
+#[test]
+fn test_tier3_generic_list_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/generic_list_functions", Profile::Default);
+}
+
+/// A pattern binding sees its own `where`.
+#[test]
+fn test_tier3_patbind_where_native() {
+    run_native_test("tier3_io/patbind_where", Profile::Default);
+}
+
+/// Data.ByteString.Internal `create`, `createAndTrim`, `mallocByteString`, `unsafeCreate`.
+#[test]
+fn test_tier3_bytestring_internal_create_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_internal_create", Profile::Default);
+}
+
+/// Arithmetic of a numeric newtype over another one wraps to the inner type.
+#[test]
+fn test_tier3_nested_num_newtypes_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/nested_num_newtypes", Profile::Default);
+}
+
+/// Integral and conversion methods of nested numeric newtypes.
+#[test]
+fn test_tier3_nested_num_newtypes_integral_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/nested_num_newtypes_integral", Profile::Default);
+}
+
+/// Data.Functor.Reverse folds from the other end.
+#[test]
+fn test_tier3_functor_reverse_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/functor_reverse", Profile::Default);
+}
+
+/// Instance contexts over an applied variable, `Show (f a) => Show (Rv f a)`.
+#[test]
+fn test_tier3_instance_context_applied_var_native() {
+    run_native_test("tier3_io/instance_context_applied_var", Profile::Default);
+}
+
+/// `(Monad m, MonadPlus f) =>`: each method takes the dictionary of its own type.
+#[test]
+fn test_tier3_monad_and_monadplus_vars_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_and_monadplus_vars", Profile::Default);
+}
+
+/// A class with a user superclass next to `Monad`, infix method definitions.
+#[test]
+fn test_tier3_user_superclass_parser_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/user_superclass_parser", Profile::Default);
+}
+
+/// `Alternative m =>` combinators at a user parser and at `Maybe`.
+#[test]
+fn test_tier3_alternative_combinators_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/alternative_combinators", Profile::Default);
+}
+
+/// A standalone type family in a class method; class defaults that are superclass methods.
+#[test]
+fn test_tier3_family_in_method_type_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/family_in_method_type", Profile::Default);
+}
+
+/// `>=>`, `mfilter` and `mzero` at a type variable.
+#[test]
+fn test_tier3_kleisli_monadplus_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/kleisli_monadplus", Profile::Default);
+}
+
+/// Two monads, or two applicatives, in one signature.
+#[test]
+fn test_tier3_two_monads_in_scope_native() {
+    run_native_test("tier3_io/two_monads_in_scope", Profile::Default);
+}
+
+/// Operators of base and containers keep their fixities.
+#[test]
+fn test_tier3_base_operator_fixities_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/base_operator_fixities", Profile::Default);
+}
+
+/// `(Functor f, Monad m) =>`: `fmap` at `m` goes through `Monad m`.
+#[test]
+fn test_tier3_functor_and_monad_vars_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/functor_and_monad_vars", Profile::Default);
+}
+
+/// A function constrained by `Functor` alone gets its dictionary.
+#[test]
+fn test_tier3_functor_constraint_dict_native() {
+    run_native_test("tier3_io/functor_constraint_dict", Profile::Default);
+}
+
+/// Two functor variables, one dictionary each.
+#[test]
+fn test_tier3_two_functor_vars_native() {
+    run_native_test("tier3_io/two_functor_vars", Profile::Default);
+}
+
+/// Class defaults written as bare superclass methods.
+#[test]
+fn test_tier3_class_default_superclass_method_native() {
+    run_native_test("tier3_io/class_default_superclass_method", Profile::Default);
+}
+
+/// A copy of a function at `Integer` still calls its helper at `Word64`.
+#[test]
+fn test_tier3_numeric_copy_occurrence_type_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/numeric_copy_occurrence_type", Profile::Default);
+}
+
+/// Operator fixities declared in another module, and `module Ops (module Ops)`.
+#[test]
+fn test_tier2_multimodule_fixities_native() {
+    run_native_test("tier2_functions/multimodule_fixities", Profile::Default);
+}
+
+/// `%` from Data.Ratio has a `Ratio` result, so `/` on it is exact.
+#[test]
+fn test_tier3_ratio_arithmetic_native() {
+    run_native_test("tier3_io/ratio_arithmetic", Profile::Default);
+}
+
+/// `Ratio Int` and functions over `Ratio a`.
+#[test]
+fn test_tier3_ratio_at_int_native() {
+    run_native_test("tier3_io/ratio_at_int", Profile::Default);
+}
+
+/// Lazy, bang and list patterns at the start of a top-level definition.
+#[test]
+fn test_tier3_toplevel_pattern_starts_native() {
+    run_native_test("tier3_io/toplevel_pattern_starts", Profile::Default);
+}
+
+/// `>=>` passed as a value.
+#[test]
+fn test_tier3_kleisli_as_value_native() {
+    run_native_test("tier3_io/kleisli_as_value", Profile::Default);
+}
+
+/// Local functions calling each other at another type than their own.
+#[test]
+fn test_tier3_local_mutual_polymorphic_native() {
+    run_native_test("tier3_io/local_mutual_polymorphic", Profile::Default);
+}
+
+/// `pure` passed as a value under an `Alternative` constraint.
+#[test]
+fn test_tier3_pure_as_value_alternative_native() {
+    run_native_test("tier3_io/pure_as_value_alternative", Profile::Default);
+}
+
+/// A `do` block's local function whose clauses have guards and a `where`.
+#[test]
+fn test_tier3_do_let_clause_where_native() {
+    run_native_test("tier3_io/do_let_clause_where", Profile::Default);
+}
+
+/// Every form of local function in a `do` block's `let`.
+#[test]
+fn test_tier3_do_let_local_functions_native() {
+    run_native_test("tier3_io/do_let_local_functions", Profile::Default);
+}
+
+/// Local functions with several clauses in the `where` of a `case` alternative.
+#[test]
+fn test_tier3_case_alt_where_functions_native() {
+    run_native_test("tier3_io/case_alt_where_functions", Profile::Default);
+}
+
+/// `L.insert`, `L.union` and `L.\\` stay `Data.List`'s when the bare names are `Data.Set`'s.
+#[test]
+fn test_tier3_set_and_list_operators_native() {
+    run_native_test("tier3_io/set_and_list_operators", Profile::Default);
+}
+
+/// `Data.Map.difference`, `intersection` and `intersectionWith` over maps of different value types.
+#[test]
+fn test_tier3_map_difference_value_types_native() {
+    run_native_test("tier3_io/map_difference_value_types", Profile::Default);
+}
+
+/// `<|>`, `many` and `optional` under `MonadPlus m =>`, and `optional` at `Maybe` and lists.
+#[test]
+fn test_tier3_alternative_under_monad_plus_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/alternative_under_monad_plus", Profile::Default);
+}
+
+/// `flip`, `uncurry`, `foldl` and others as values, given a composed function.
+#[test]
+fn test_tier3_builtins_with_composed_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/builtins_with_composed_functions",
+        Profile::Default,
+    );
+}
+
+/// A permutation parser over existential branches, as parser-combinators writes it.
+#[test]
+fn test_tier3_existential_permutation_parser_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/existential_permutation_parser", Profile::Default);
+}
+
+/// The functions of `Control.Monad` at a hand-written parser.
+#[test]
+fn test_tier3_monad_functions_at_a_parser_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_functions_at_a_parser", Profile::Default);
+}
+
+/// Monad transformers with `pure = T . return . Just` and `fmap = liftM`.
+#[test]
+fn test_tier3_hand_written_transformers_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/hand_written_transformers", Profile::Default);
+}
+
+/// `<*>`, `<*`, `>>=`, `void` … passed as values at `Maybe`, lists, `Either` and pairs.
+#[test]
+fn test_tier3_functor_operations_as_values_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/functor_operations_as_values", Profile::Default);
+}
+
+/// Functions over any functor or monad, at `Either`, functions and pairs.
+#[test]
+fn test_tier3_either_function_pair_dictionaries_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/either_function_pair_dictionaries",
+        Profile::Default,
+    );
+}
+
+/// Operator sections, tuple sections and `\case` at different types in one module.
+#[test]
+fn test_tier3_section_argument_types_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/section_argument_types", Profile::Default);
+}
+
+/// Every traversal of `Control.Monad` and `Data.Foldable` in a `Monad m =>` function.
+#[test]
+fn test_tier3_traversals_over_any_monad_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversals_over_any_monad", Profile::Default);
+}
+
+/// `foldrM`, `foldlM`, `foldM_`, `mapAndUnzipM`, `when` and `sequenceA_` at several monads.
+#[test]
+fn test_tier3_monadic_folds_over_containers_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monadic_folds_over_containers", Profile::Default);
+}
+
+/// `foldM` over a `Map`, a `Set` and a `Maybe`.
+#[test]
+fn test_tier3_fold_m_over_map_and_set_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/fold_m_over_map_and_set", Profile::Default);
+}
+
+/// `void`, `join`, `ap` and `liftM` as values over any functor or monad.
+#[test]
+fn test_tier3_join_and_void_as_values_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/join_and_void_as_values", Profile::Default);
+}
+
+/// The combinators of `Control.Arrow` at functions, at `Kleisli` and at a state machine with its own instances.
+#[test]
+fn test_tier3_control_arrow_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/control_arrow", Profile::Default);
+}
+
+/// `Control.Category` at functions and at two instances of the program, folded over any `Foldable`.
+#[test]
+fn test_tier3_control_category_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/control_category", Profile::Default);
+}
+
+/// Instances and functions over `MonadPlus m =>`.
+#[test]
+fn test_tier3_monad_plus_instance_context_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/monad_plus_instance_context", Profile::Default);
+}
+
+/// Which pattern bindings force their right-hand side, with and without bangs.
+#[test]
+fn test_tier3_bang_and_lazy_pattern_bindings_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bang_and_lazy_pattern_bindings", Profile::Default);
+}
+
+/// Tuples of lists that refer to each other.
+#[test]
+fn test_tier3_recursive_pattern_bindings_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/recursive_pattern_bindings", Profile::Default);
+}
+
+/// List functions leave the rest of the list alone once they have their answer.
+#[test]
+fn test_tier3_list_functions_stop_early_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/list_functions_stop_early", Profile::Default);
+}
+
+/// `zip`, `find`, `span`, `splitAt`, `isPrefixOf` … on lists with an undefined or infinite rest.
+#[test]
+fn test_tier3_short_circuit_list_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/short_circuit_list_functions", Profile::Default);
+}
+
+/// `stimes` defined by instances and by default, with `Int` and `Integer` counts.
+#[test]
+fn test_tier3_stimes_count_types_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/stimes_count_types", Profile::Default);
+}
+
+/// `genericReplicate`, `genericTake` … at a type variable, also in an instance method.
+#[test]
+fn test_tier3_generic_list_functions_at_variables_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/generic_list_functions_at_variables",
+        Profile::Default,
+    );
+}
+
+/// The unchecked methods of `GHC.Ix`.
+#[test]
+fn test_tier3_ghc_ix_unsafe_index_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/ghc_ix_unsafe_index", Profile::Default);
+}
+
+/// `traverse`, `mapM`, `for` and `sequence` at `Map` and `IntMap`.
+#[test]
+fn test_tier3_traversals_of_maps_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversals_of_maps", Profile::Default);
+}
+
+/// `sequence`, `mapAccumL`, `mapAccumR` and `concatMap` at containers other than lists.
+#[test]
+fn test_tier3_traversals_of_containers_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversals_of_containers", Profile::Default);
+}
+
+/// Derived `Read` of operator constructors, in lists and in parentheses.
+#[test]
+fn test_tier3_derived_read_operators_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/derived_read_operators", Profile::Default);
+}
+
+/// Derived `Read` and `Show` of constructors declared infix.
+#[test]
+fn test_tier3_derived_read_infix_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/derived_read_infix", Profile::Default);
+}
+
+/// `Data.List.NonEmpty` with a `NonEmpty` type of its own.
+#[test]
+fn test_tier3_nonempty_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/nonempty_functions", Profile::Default);
+}
+
+/// `Data.Foldable1`, with a hand-written instance.
+#[test]
+fn test_tier3_foldable1_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable1", Profile::Default);
+}
+
+/// A program's own `concatMap` and `fromString`, beside comprehensions over strings.
+#[test]
+fn test_tier3_own_names_for_builtins_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/own_names_for_builtins", Profile::Default);
+}
+
+/// A `foldMap` with two recursive calls.
+#[test]
+fn test_tier3_foldmap_recursive_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldmap_recursive", Profile::Default);
+}
+
+/// `mapM`, `for` and `sequence` at `Map`s in `Maybe`, `Either` and `State`.
+#[test]
+fn test_tier3_traversals_at_monads_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversals_at_monads", Profile::Default);
+}
+
+/// `++` leaves an unevaluated second list alone.
+#[test]
+fn test_tier3_append_lazy_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/append_lazy", Profile::Default);
+}
+
+/// Lists defined by functions that read them, like `primes`.
+#[test]
+fn test_tier3_recursive_list_values_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/recursive_list_values", Profile::Default);
+}
+
+/// Dictionaries of a class method's own `Show`, `Eq`, `Ord` and `Read` constraints.
+#[test]
+fn test_tier3_method_own_constraints_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/method_own_constraints", Profile::Default);
+}
+
+/// `show` at `Int` beside a `Show b` dictionary.
+#[test]
+fn test_tier3_show_known_type_beside_variable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/show_known_type_beside_variable", Profile::Default);
+}
+
+/// `show` of a tuple, list or `Maybe` that a class method returns.
+#[test]
+fn test_tier3_show_compound_method_result_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/show_compound_method_result", Profile::Default);
+}
+
+/// `read`, `readMaybe` and `reads` at a type variable and at types containing one.
+#[test]
+fn test_tier3_read_at_type_variable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/read_at_type_variable", Profile::Default);
+}
+
+/// Derived `Read`/`Show` of an imported type, and an imported class whose
+/// methods have constraints of their own and share a builtin's name.
+#[test]
+fn test_tier2_multimodule_methods_and_read_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/multimodule_methods_and_read",
+        Profile::Default,
+    );
+}
+
+/// Record fields named by operators: declared, set, matched, shown and read.
+#[test]
+fn test_tier3_operator_record_fields_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/operator_record_fields", Profile::Default);
+}
+
+/// Constructors that hold a value with its `Show`, `Eq` or `Ord` evidence.
+#[test]
+fn test_tier3_existential_builtin_classes_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/existential_builtin_classes", Profile::Default);
+}
+
+/// GADT constructors with built-in class contexts.
+#[test]
+fn test_tier3_gadt_builtin_classes_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/gadt_builtin_classes", Profile::Default);
+}
+
+/// `cast` from the type a constructor hides.
+#[test]
+fn test_tier3_existential_typeable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/existential_typeable", Profile::Default);
+}
+
+/// Methods of multi-parameter classes passed as values.
+#[test]
+fn test_tier3_class_method_as_value_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/class_method_as_value", Profile::Default);
+}
+
+/// `mempty` and `<>` through the superclass of a class with a functional dependency.
+#[test]
+fn test_tier3_fundep_monoid_superclass_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/fundep_monoid_superclass", Profile::Default);
+}
+
+/// `show`, `==` and `compare` of compound values through superclass evidence.
+#[test]
+fn test_tier3_superclass_show_ord_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/superclass_show_ord", Profile::Default);
+}
+
+/// `lookup` at a key known only by its `Eq` evidence.
+#[test]
+fn test_tier3_lookup_at_type_variable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lookup_at_type_variable", Profile::Default);
+}
+
+/// Lazy `ByteString` values as map keys, compared and shown.
+#[test]
+fn test_tier3_lazy_bytestring_keys_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lazy_bytestring_keys", Profile::Default);
+}
+
+/// `==`, `compare` and `show` of lazy strings.
+#[test]
+fn test_tier3_lazy_string_comparison_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lazy_string_comparison", Profile::Default);
+}
+
+/// Ordering operators at strict and lazy `ByteString`.
+#[test]
+fn test_tier3_bytestring_ordering_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_ordering", Profile::Default);
+}
+
+/// The bytes of a `ByteString` are `Word8`, and wrap like it.
+#[test]
+fn test_tier3_bytestring_word8_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_word8", Profile::Default);
+}
+
+/// The functions of the four `Data.ByteString` modules.
+#[test]
+fn test_tier3_bytestring_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_functions", Profile::Default);
+}
+
+/// The functions of `Data.Map`, `Data.Set` and their `Int` versions.
+#[test]
+fn test_tier3_container_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/container_functions", Profile::Default);
+}
+
+/// `readInt` and `readInteger`, with overflow and signs.
+#[test]
+fn test_tier3_bytestring_read_int_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/bytestring_read_int", Profile::Default);
+}
+
+/// Maps and sets whose key type is known only by its `Ord` evidence.
+#[test]
+fn test_tier3_containers_at_ord_variable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/containers_at_ord_variable", Profile::Default);
+}
+
+/// Each keyed operation of `Data.Map` and `Data.Set` under `Ord k =>`.
+#[test]
+fn test_tier3_map_operations_at_ord_variable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/map_operations_at_ord_variable", Profile::Default);
+}
+
+/// `mapKeys` joins the keys it makes equal.
+#[test]
+fn test_tier3_map_keys_function_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/map_keys_function", Profile::Default);
+}
+
+/// An `error` a library function does not use is not raised.
+#[test]
+fn test_tier3_unused_error_arguments_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/unused_error_arguments", Profile::Default);
+}
+
+/// Functions with `Foldable t =>` at trees, maps, pairs, `Maybe` and newtypes.
+#[test]
+fn test_tier3_foldable_evidence_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_evidence", Profile::Default);
+}
+
+/// `mapM_`, `for_`, `traverse_`, `sequence_` and `foldM` over a container known only by its `Foldable` evidence.
+#[test]
+fn test_tier3_foldable_monadic_traversals_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_monadic_traversals", Profile::Default);
+}
+
+/// The `Data.Foldable` functions under `Foldable t =>`.
+#[test]
+fn test_tier3_foldable_functions_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_functions", Profile::Default);
+}
+
+/// `Foldable` evidence for an instance that has a context of its own.
+#[test]
+fn test_tier3_foldable_instance_context_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_instance_context", Profile::Default);
+}
+
+/// `xor` of `Data.Bits` beside the `xor` of `Data.List.NonEmpty`.
+#[test]
+fn test_tier3_primop_named_like_import_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/primop_named_like_import", Profile::Default);
+}
+
+/// `proc` notation over functions: application, `do`, `let`, `if`, `case` and operators between commands.
+#[test]
+fn test_tier3_arrow_notation_forms_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/arrow_notation_forms", Profile::Default);
+}
+
+/// `proc` notation over `Kleisli` and user-defined arrows.
+#[test]
+fn test_tier3_arrow_notation_arrows_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/arrow_notation_arrows", Profile::Default);
+}
+
+/// `.` and `id` of the Prelude inside an instance of `Category`.
+#[test]
+fn test_tier3_category_instance_prelude_compose_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier3_io/category_instance_prelude_compose",
+        Profile::Default,
+    );
+}
+
+/// Constructors through an alias of `Data.Maybe`, `Data.Ord`, `Data.Bool` and `Prelude`.
+#[test]
+fn test_tier3_qualified_constructor_aliases_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/qualified_constructor_aliases", Profile::Default);
+}
+
+/// Derived `Traversable` over each kind of field.
+#[test]
+fn test_tier3_traversable_derived_shapes_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversable_derived_shapes", Profile::Default);
+}
+
+/// Derived `Functor`, `Foldable` and `Traversable` of types with container variables.
+#[test]
+fn test_tier3_derived_container_variables_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/derived_container_variables", Profile::Default);
+}
+
+/// Functions and classes with `Traversable t =>`.
+#[test]
+fn test_tier3_traversable_evidence_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/traversable_evidence", Profile::Default);
+}
+
+/// Instances with two `Functor`, `Applicative` or `Monad` constraints.
+#[test]
+fn test_tier3_two_functor_contexts_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/two_functor_contexts", Profile::Default);
+}
+
+/// `Foldable` functions at an instance with a context.
+#[test]
+fn test_tier3_foldable_instance_context_uses_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/foldable_instance_context_uses", Profile::Default);
+}
+
+/// `traverse` and `mapM` at types whose derived instance is imported.
+#[test]
+fn test_tier2_multimodule_derived_traversable_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/multimodule_derived_traversable",
+        Profile::Default,
+    );
+}
+
+/// Type synonyms with a context (`type Lens s a = forall f. Functor f => …`) in signatures.
+#[test]
+fn test_tier3_lens_synonyms_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/lens_synonyms", Profile::Default);
+}
+
+/// The selector of a field of type `forall a. Show a => a -> String`.
+#[test]
+fn test_tier3_rank_n_constrained_selector_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_constrained_selector", Profile::Default);
+}
+
+/// Records with `forall` fields: construction, update, selectors and patterns.
+#[test]
+fn test_tier3_rank_n_record_fields_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_record_fields", Profile::Default);
+}
+
+/// Records of polymorphic operations, and numeric lambdas for `forall a. Num a =>` arguments.
+#[test]
+fn test_tier3_rank_n_operation_records_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_operation_records", Profile::Default);
+}
+
+/// Functions with a constraint given for a higher-rank argument.
+#[test]
+fn test_tier3_rank_n_evidence_arguments_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/rank_n_evidence_arguments", Profile::Default);
+}
+
+/// A recursive function at a newtype functor, unwrapped: the value, not its thunk.
+#[test]
+fn test_tier3_newtype_functor_unwrapped_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/newtype_functor_unwrapped", Profile::Default);
+}
+
+/// Functions over newtypes that return an argument as it is.
+#[test]
+fn test_tier3_newtype_returned_thunks_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier3_io/newtype_returned_thunks", Profile::Default);
+}
+
+/// A lens library, a class of lenses over it and their use, in three modules.
+#[test]
+fn test_tier2_multimodule_lens_library_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test("tier2_functions/multimodule_lens_library", Profile::Default);
+}
+
+/// The selectors of imported `forall` fields, of a newtype and of a record.
+#[test]
+fn test_tier2_multimodule_forall_fields_native() {
+    // Needs the closure IO model.
+    if std::env::var("BHC_IO_MODEL").as_deref() == Ok("eager") {
+        return;
+    }
+    run_native_test(
+        "tier2_functions/multimodule_forall_fields",
+        Profile::Default,
+    );
 }

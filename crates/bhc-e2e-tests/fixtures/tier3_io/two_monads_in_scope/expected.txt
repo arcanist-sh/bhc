@@ -1,0 +1,12 @@
+[Just (1,'x'),Just (2,'x')]
+Just [('x',1),('x',2)]
+[Just (1,'x'),Just (2,'x')]
+Just [('x',1),('x',2)]
+[Just 6,Just 10]
+Just "a"
+[Just 'a',Just 'b']
+[Just 'a',Just 'b']
+Just "qq"
+Just "z"
+[Just 'z']
+Just ('i',True)

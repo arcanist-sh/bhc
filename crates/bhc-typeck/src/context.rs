@@ -233,6 +233,9 @@ pub struct TyCtxt {
 
     /// Inferred types for expressions, keyed by source `Span` (spec/BHC-BRIEF-0002).
     pub(crate) expr_types: FxHashMap<Span, Ty>,
+    /// The types inside GADT branches that only the branch's refinements
+    /// settle (see [`Self::in_gadt_branch`]).
+    branch_expr_types: FxHashMap<Span, Ty>,
 
     /// Type schemes for definitions (`DefId` -> Scheme).
     pub(crate) def_schemes: FxHashMap<DefId, Scheme>,
@@ -262,6 +265,14 @@ pub struct TyCtxt {
     /// `infer::abstract_local_num_constraints`: each use emits them at its
     /// instantiated types, as the constraints were pending before.
     pub(crate) local_num_abstracted: rustc_hash::FxHashSet<DefId>,
+    /// The type variables of a local function that its body computes with as
+    /// fractional numbers, which its scheme does not say: each use asks for
+    /// `Fractional` there.
+    pub(crate) local_fractional_vars: FxHashMap<DefId, Vec<u32>>,
+    /// Where `Fractional` was asked for in place of its subclass `Floating`,
+    /// `RealFrac` or `RealFloat`, which is not dictionary-passed: the class
+    /// an error there names.
+    pub(crate) fractional_asked_as: FxHashMap<bhc_span::Span, Symbol>,
     /// The source names of the module's definitions, for messages about a
     /// `DefId` (an unbound variable printed as `DefId(1234)`, #146).
     pub(crate) def_names: FxHashMap<DefId, Symbol>,
@@ -450,6 +461,7 @@ impl TyCtxt {
             builtins: Builtins::default(),
             file_id,
             expr_types: FxHashMap::default(),
+            branch_expr_types: FxHashMap::default(),
             def_schemes: FxHashMap::default(),
             dollar_def: None,
             numeric_conversion_defs: rustc_hash::FxHashSet::default(),
@@ -457,6 +469,8 @@ impl TyCtxt {
             class_op_uses: Vec::new(),
             literal_pattern_tys: Vec::new(),
             local_num_abstracted: rustc_hash::FxHashSet::default(),
+            local_fractional_vars: FxHashMap::default(),
+            fractional_asked_as: FxHashMap::default(),
             def_names: FxHashMap::default(),
             fractional_operands: Vec::new(),
             exception_try_defs: rustc_hash::FxHashSet::default(),
@@ -563,6 +577,45 @@ impl TyCtxt {
         }
         self.constraints
             .push(Constraint::new_multi(class, args, span));
+    }
+
+    /// Ask for `Fractional` at the type that `class`, `Fractional` itself or a
+    /// subclass that is not dictionary-passed, is needed at.
+    pub(crate) fn emit_fractional_constraint(
+        &mut self,
+        class: Symbol,
+        args: Vec<Ty>,
+        span: bhc_span::Span,
+    ) {
+        if class.as_str() != "Fractional" {
+            self.fractional_asked_as.entry(span).or_insert(class);
+        }
+        self.emit_constraint_multi(Symbol::intern("Fractional"), args, span);
+    }
+
+    /// The class an error about the unsolved `constraint` names: the one the
+    /// program used, where its superclass was asked for instead.
+    fn reported_class(&self, constraint: &Constraint) -> Symbol {
+        if constraint.class.as_str() != "Fractional" {
+            return constraint.class;
+        }
+        self.fractional_asked_as
+            .get(&constraint.span)
+            .copied()
+            .unwrap_or(constraint.class)
+    }
+
+    /// Whether [`Self::check_class_ops_not_at_functions`] will report the
+    /// unsolved `constraint`, asked for in place of a subclass by a use of
+    /// one of that class's methods. Its message says more.
+    fn reported_as_class_op(&self, constraint: &Constraint) -> bool {
+        let class = self.reported_class(constraint);
+        class != constraint.class
+            && self.class_op_uses.iter().any(|(used, operand, span)| {
+                *span == constraint.span
+                    && *used == class.as_str()
+                    && self.is_plainly_not_numeric(used, &self.subst.apply_resolved(operand))
+            })
     }
 
     /// Check if a constraint is satisfied by a given constraint from an
@@ -1006,6 +1059,7 @@ impl TyCtxt {
 
         // Take constraints to avoid borrow conflicts
         let mut constraints = std::mem::take(&mut self.constraints);
+        self.add_numeric_instance_contexts(&mut constraints);
 
         // Sort constraints so more-specific numeric classes (Fractional, Floating)
         // are solved before less-specific ones (Num, Integral). This ensures that
@@ -1033,7 +1087,7 @@ impl TyCtxt {
             let args: Vec<Ty> = constraint
                 .args
                 .iter()
-                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply(t)))
+                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply_resolved(t)))
                 .collect();
 
             // Try to solve the constraint
@@ -1064,8 +1118,12 @@ impl TyCtxt {
 
         // Emit errors for unsolved constraints
         for (constraint, _needs_error) in results {
+            if self.reported_as_class_op(&constraint) {
+                continue;
+            }
             let ty = self.subst.apply(&constraint.args[0]);
-            diagnostics::emit_no_instance(self, constraint.class, &ty, constraint.span);
+            let class = self.reported_class(&constraint);
+            diagnostics::emit_no_instance(self, class, &ty, constraint.span);
         }
     }
 
@@ -1090,6 +1148,7 @@ impl TyCtxt {
 
         // Extract only the new constraints (leave earlier ones in place)
         let mut new_constraints: Vec<Constraint> = self.constraints.drain(start_idx..).collect();
+        self.add_numeric_instance_contexts(&mut new_constraints);
 
         // Sort so more-specific numeric classes (Fractional) are solved before
         // less-specific ones (Num), preventing premature defaulting to Int.
@@ -1114,7 +1173,7 @@ impl TyCtxt {
             let args: Vec<Ty> = constraint
                 .args
                 .iter()
-                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply(t)))
+                .map(|t| crate::unify::try_reduce_type_family(self, &self.subst.apply_resolved(t)))
                 .collect();
 
             // Try to solve the constraint
@@ -1170,6 +1229,9 @@ impl TyCtxt {
             // or not: `length 1` asks for `Num [a]`.
             if let [arg] = args.as_slice() {
                 if self.is_non_numeric_constructor(constraint.class, arg) {
+                    if self.reported_as_class_op(&constraint) {
+                        continue;
+                    }
                     let names = signature_variable_names(&arg.free_vars());
                     let shown = crate::diagnostics::pretty_ty(&rename_vars(arg, &names));
                     let shown = if shown.contains(' ') && !shown.starts_with(['[', '(']) {
@@ -1177,7 +1239,7 @@ impl TyCtxt {
                     } else {
                         shown
                     };
-                    let class = constraint.class.as_str();
+                    let class = self.reported_class(&constraint);
                     let diag = Diagnostic::error(format!("No instance for `{class} {shown}`"))
                         .with_code("E0040")
                         .with_label(
@@ -1214,6 +1276,9 @@ impl TyCtxt {
                     && self.env.lookup_class(constraint.class).is_none()
                     && self.env.lookup_instances(constraint.class).is_none();
                 if !class_untracked {
+                    if self.reported_as_class_op(&constraint) {
+                        continue;
+                    }
                     // Concrete constraint that can't be solved — this is a type
                     // error (e.g., Num Bool from `if 42 then ...`)
                     let args_str = args
@@ -1230,7 +1295,7 @@ impl TyCtxt {
                         .join(" ");
                     let diag = Diagnostic::error(format!(
                         "No instance for `{} {}`",
-                        constraint.class.as_str(),
+                        self.reported_class(&constraint).as_str(),
                         args_str
                     ))
                     .with_code("E0040")
@@ -1255,6 +1320,60 @@ impl TyCtxt {
         }
 
         unsolved
+    }
+
+    /// Add what the instances that solve numeric `constraints` ask of type
+    /// variables in their turn: `W 1 / W 4` needs `Fractional (W a)`, and
+    /// through `instance Fractional a => Fractional (W a)` needs `Fractional
+    /// a`. Without it `a` had only the literals' `Num` and defaulted to
+    /// `Int`. Rigid variables are left out: what is known of them is given.
+    fn add_numeric_instance_contexts(&self, constraints: &mut Vec<Constraint>) {
+        let numeric = |class: Symbol| {
+            matches!(
+                class.as_str(),
+                "Num" | "Real" | "Integral" | "Fractional" | "Floating" | "RealFrac" | "RealFloat"
+            )
+        };
+        // An instance's context is smaller than its head; the bound is for
+        // `UndecidableInstances`.
+        const MAX_ADDED: usize = 1000;
+        let asked = constraints.len();
+        let mut next = 0;
+        while next < constraints.len() && constraints.len() < asked + MAX_ADDED {
+            let constraint = &constraints[next];
+            next += 1;
+            let [arg] = constraint.args.as_slice() else {
+                continue;
+            };
+            if !numeric(constraint.class) {
+                continue;
+            }
+            let arg = self.subst.apply_resolved(arg);
+            if !matches!(arg, Ty::App(..)) || arg.free_vars().is_empty() {
+                continue;
+            }
+            let (class, span) = (constraint.class, constraint.span);
+            let Some((instance, subst)) = self
+                .env
+                .resolve_instance_multi(class, std::slice::from_ref(&arg))
+            else {
+                continue;
+            };
+            let added: Vec<Constraint> = instance
+                .context
+                .iter()
+                .filter(|c| numeric(c.class) && c.args.len() == 1)
+                .map(|c| {
+                    let arg = self.subst.apply_resolved(&subst.apply(&c.args[0]));
+                    Constraint::new_multi(c.class, vec![arg], span)
+                })
+                .filter(|c| match &c.args[0] {
+                    Ty::Var(v) => !self.rigid_vars.contains(&v.id),
+                    other => !other.free_vars().is_empty(),
+                })
+                .collect();
+            constraints.extend(added);
+        }
     }
 
     /// Try to solve a constraint recursively, checking instance contexts.
@@ -2270,10 +2389,9 @@ impl TyCtxt {
                     Scheme::poly(vars, con_ty)
                 }
 
-                // NonEmpty constructor
-                ":|" => {
-                    // (:|) :: a -> [a] -> NonEmpty a
-                    // For now, approximate as a -> [a] -> [a]
+                // `NonEmpty`'s constructor where there is no bundled
+                // `Data.List.NonEmpty` and the type is a list (`lib.rs`).
+                ":|" if !bhc_types::io_closure_mode() => {
                     let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
                     Scheme::poly(
                         vec![a.clone()],
@@ -3324,6 +3442,15 @@ impl TyCtxt {
             } else {
                 raw_name
             };
+            // The ByteString the module at hand is about.
+            let lazy_bytes = raw_name.starts_with("Data.ByteString.Lazy.");
+            let bytes_ty = || {
+                if lazy_bytes {
+                    self.builtins.lazy_bs_ty.clone()
+                } else {
+                    self.builtins.bytestring_ty.clone()
+                }
+            };
             // An `IntMap` function the IntMap schemes below do not list takes
             // `Data.Map`'s scheme at `Int` keys: hir-to-core lowers it as the
             // `Map` one (the two share a runtime representation).
@@ -3697,19 +3824,25 @@ impl TyCtxt {
                     let t_list_a = Ty::App(Box::new(Ty::Var(t.clone())), Box::new(list_a.clone()));
                     Scheme::poly(vec![a.clone(), t], Ty::fun(t_list_a, list_a))
                 }
-                // concatMap :: (a -> [b]) -> [a] -> [b]. List-only: a list
-                // comprehension's generator desugars to it, and the list type
-                // is what fixes `x <- "pq"` (OverloadedStrings) as a String.
-                "concatMap" => {
-                    let list_a = Ty::List(Box::new(Ty::Var(a.clone())));
+                // concatMap :: Foldable t => (a -> [b]) -> t a -> [b]. A list
+                // comprehension's generator desugars to `GHC.List`'s, over
+                // lists only: the list type is what fixes `x <- "pq"`
+                // (OverloadedStrings) as a String.
+                "concatMap" | "GHC.List.concatMap" => {
+                    let t = TyVar::new(0xFFFD_0002, Kind::star_to_star());
                     let list_b = Ty::List(Box::new(Ty::Var(b.clone())));
-                    Scheme::poly(
-                        vec![a.clone(), b.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), list_b.clone()),
-                            Ty::fun(list_a, list_b),
-                        ),
-                    )
+                    let f = Ty::fun(Ty::Var(a.clone()), list_b.clone());
+                    let (vars, xs) = if name == "concatMap" {
+                        let t_a =
+                            Ty::App(Box::new(Ty::Var(t.clone())), Box::new(Ty::Var(a.clone())));
+                        (vec![a.clone(), b.clone(), t], t_a)
+                    } else {
+                        (
+                            vec![a.clone(), b.clone()],
+                            Ty::List(Box::new(Ty::Var(a.clone()))),
+                        )
+                    };
+                    Scheme::poly(vars, Ty::fun(f, Ty::fun(xs, list_b)))
                 }
                 // id :: a -> a
                 "id" => Scheme::poly(
@@ -4707,10 +4840,10 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), io_b),
                     )
                 }
-                // userError :: String -> IOError  (stub: String -> String)
+                // userError :: String -> IOError
                 "userError" => Scheme::mono(Ty::fun(
                     self.builtins.string_ty.clone(),
-                    self.builtins.string_ty.clone(),
+                    Ty::Con(TyCon::new(Symbol::intern("IOException"), Kind::Star)),
                 )),
                 // fail :: String -> m a  (stub: String -> IO a)
                 "fail" => {
@@ -5742,87 +5875,63 @@ impl TyCtxt {
                 "Data.ByteString.empty" => Scheme::mono(self.builtins.bytestring_ty.clone()),
                 // Data.ByteString: Int -> ByteString
                 "Data.ByteString.singleton" => Scheme::mono(Ty::fun(
-                    self.builtins.int_ty.clone(),
+                    self.builtins.word8_ty.clone(),
                     self.builtins.bytestring_ty.clone(),
                 )),
                 // Data.ByteString.Char8: Char-oriented interfaces
                 "Data.ByteString.Char8.pack" | "Data.ByteString.Lazy.Char8.pack" => {
                     // pack :: String -> ByteString (Char8 uses [Char] not [Word8])
-                    Scheme::mono(Ty::fun(
-                        self.builtins.string_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(self.builtins.string_ty.clone(), bytes_ty()))
                 }
                 "Data.ByteString.Char8.unpack" | "Data.ByteString.Lazy.Char8.unpack" => {
                     // unpack :: ByteString -> String
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.string_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(bytes_ty(), self.builtins.string_ty.clone()))
                 }
                 "Data.ByteString.Char8.head"
                 | "Data.ByteString.Char8.last"
                 | "Data.ByteString.Lazy.Char8.head"
                 | "Data.ByteString.Lazy.Char8.last" => {
                     // head/last :: ByteString -> Char
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.char_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(bytes_ty(), self.builtins.char_ty.clone()))
                 }
                 "Data.ByteString.Char8.index" => {
                     // index :: ByteString -> Int -> Char
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
+                        bytes_ty(),
                         Ty::fun(self.builtins.int_ty.clone(), self.builtins.char_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.singleton" | "Data.ByteString.Lazy.Char8.singleton" => {
                     // singleton :: Char -> ByteString
-                    Scheme::mono(Ty::fun(
-                        self.builtins.char_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ))
+                    Scheme::mono(Ty::fun(self.builtins.char_ty.clone(), bytes_ty()))
                 }
                 "Data.ByteString.Char8.cons" | "Data.ByteString.Lazy.Char8.cons" => {
                     // cons :: Char -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         self.builtins.char_ty.clone(),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.snoc" | "Data.ByteString.Lazy.Char8.snoc" => {
                     // snoc :: ByteString -> Char -> ByteString. It shared
                     // `cons`'s scheme, which rejected every correct use.
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        Ty::fun(
-                            self.builtins.char_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        bytes_ty(),
+                        Ty::fun(self.builtins.char_ty.clone(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.map" | "Data.ByteString.Lazy.Char8.map" => {
                     // map :: (Char -> Char) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.char_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.filter" | "Data.ByteString.Lazy.Char8.filter" => {
                     // filter :: (Char -> Bool) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.elem"
@@ -5832,10 +5941,7 @@ impl TyCtxt {
                     // elem :: Char -> ByteString -> Bool
                     Scheme::mono(Ty::fun(
                         self.builtins.char_ty.clone(),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bool_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), self.builtins.bool_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.find" | "Data.ByteString.Lazy.Char8.find" => {
@@ -5846,7 +5952,7 @@ impl TyCtxt {
                     );
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(self.builtins.bytestring_ty.clone(), maybe_char),
+                        Ty::fun(bytes_ty(), maybe_char),
                     ))
                 }
                 "Data.ByteString.Char8.foldr"
@@ -5861,10 +5967,7 @@ impl TyCtxt {
                                 self.builtins.char_ty.clone(),
                                 Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
                             ),
-                            Ty::fun(
-                                Ty::Var(a.clone()),
-                                Ty::fun(self.builtins.bytestring_ty.clone(), Ty::Var(a.clone())),
-                            ),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(bytes_ty(), Ty::Var(a.clone()))),
                         ),
                     )
                 }
@@ -5880,10 +5983,7 @@ impl TyCtxt {
                                 Ty::Var(a.clone()),
                                 Ty::fun(self.builtins.char_ty.clone(), Ty::Var(a.clone())),
                             ),
-                            Ty::fun(
-                                Ty::Var(a.clone()),
-                                Ty::fun(self.builtins.bytestring_ty.clone(), Ty::Var(a.clone())),
-                            ),
+                            Ty::fun(Ty::Var(a.clone()), Ty::fun(bytes_ty(), Ty::Var(a.clone()))),
                         ),
                     )
                 }
@@ -5894,57 +5994,42 @@ impl TyCtxt {
                     // any/all :: (Char -> Bool) -> ByteString -> Bool
                     Scheme::mono(Ty::fun(
                         Ty::fun(self.builtins.char_ty.clone(), self.builtins.bool_ty.clone()),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bool_ty.clone(),
-                        ),
+                        Ty::fun(bytes_ty(), self.builtins.bool_ty.clone()),
                     ))
                 }
                 "Data.ByteString.Char8.concatMap" | "Data.ByteString.Lazy.Char8.concatMap" => {
                     // concatMap :: (Char -> ByteString) -> ByteString -> ByteString
                     Scheme::mono(Ty::fun(
-                        Ty::fun(
-                            self.builtins.char_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
-                        Ty::fun(
-                            self.builtins.bytestring_ty.clone(),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        Ty::fun(self.builtins.char_ty.clone(), bytes_ty()),
+                        Ty::fun(bytes_ty(), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.intercalate" | "Data.ByteString.Lazy.Char8.intercalate" => {
                     // intercalate :: ByteString -> [ByteString] -> ByteString
                     Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        Ty::fun(
-                            Ty::List(Box::new(self.builtins.bytestring_ty.clone())),
-                            self.builtins.bytestring_ty.clone(),
-                        ),
+                        bytes_ty(),
+                        Ty::fun(Ty::List(Box::new(bytes_ty())), bytes_ty()),
                     ))
                 }
                 "Data.ByteString.Char8.uncons" | "Data.ByteString.Lazy.Char8.uncons" => {
                     // uncons :: ByteString -> Maybe (Char, ByteString)
-                    let pair = Ty::Tuple(vec![
-                        self.builtins.char_ty.clone(),
-                        self.builtins.bytestring_ty.clone(),
-                    ]);
+                    let pair = Ty::Tuple(vec![self.builtins.char_ty.clone(), bytes_ty()]);
                     let maybe_pair = Ty::App(
                         Box::new(Ty::Con(self.builtins.maybe_con.clone())),
                         Box::new(pair),
                     );
-                    Scheme::mono(Ty::fun(self.builtins.bytestring_ty.clone(), maybe_pair))
+                    Scheme::mono(Ty::fun(bytes_ty(), maybe_pair))
                 }
                 // uncons :: ByteString -> Maybe (Word8, ByteString), unsnoc
                 // :: ByteString -> Maybe (ByteString, Word8) (and at `Char`
-                // for `Data.ByteString.Char8.unsnoc`); a byte is an `Int`.
+                // for `Data.ByteString.Char8.unsnoc`).
                 "Data.ByteString.uncons"
                 | "Data.ByteString.unsnoc"
                 | "Data.ByteString.Char8.unsnoc" => {
                     let elem = if name == "Data.ByteString.Char8.unsnoc" {
                         self.builtins.char_ty.clone()
                     } else {
-                        self.builtins.int_ty.clone()
+                        self.builtins.word8_ty.clone()
                     };
                     let bytes = self.builtins.bytestring_ty.clone();
                     let pair = if name.ends_with("unsnoc") {
@@ -5956,13 +6041,13 @@ impl TyCtxt {
                 }
                 // Data.ByteString: [Int] -> ByteString
                 "Data.ByteString.pack" => Scheme::mono(Ty::fun(
-                    Ty::List(Box::new(self.builtins.int_ty.clone())),
+                    Ty::List(Box::new(self.builtins.word8_ty.clone())),
                     self.builtins.bytestring_ty.clone(),
                 )),
                 // Data.ByteString: ByteString -> [Int]
                 "Data.ByteString.unpack" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
-                    Ty::List(Box::new(self.builtins.int_ty.clone())),
+                    Ty::List(Box::new(self.builtins.word8_ty.clone())),
                 )),
                 // Data.ByteString: ByteString -> Bool
                 "Data.ByteString.null" => Scheme::mono(Ty::fun(
@@ -5970,12 +6055,15 @@ impl TyCtxt {
                     self.builtins.bool_ty.clone(),
                 )),
                 // Data.ByteString: ByteString -> Int
-                "Data.ByteString.length" | "Data.ByteString.head" | "Data.ByteString.last" => {
-                    Scheme::mono(Ty::fun(
-                        self.builtins.bytestring_ty.clone(),
-                        self.builtins.int_ty.clone(),
-                    ))
-                }
+                "Data.ByteString.length" => Scheme::mono(Ty::fun(
+                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.int_ty.clone(),
+                )),
+                // Data.ByteString: ByteString -> Word8
+                "Data.ByteString.head" | "Data.ByteString.last" => Scheme::mono(Ty::fun(
+                    self.builtins.bytestring_ty.clone(),
+                    self.builtins.word8_ty.clone(),
+                )),
                 // Data.ByteString: ByteString -> ByteString
                 "Data.ByteString.tail" | "Data.ByteString.init" | "Data.ByteString.reverse" => {
                     Scheme::mono(Ty::fun(
@@ -5994,7 +6082,11 @@ impl TyCtxt {
                 // Data.ByteString: Int -> ByteString -> ByteString
                 "Data.ByteString.cons" | "Data.ByteString.take" | "Data.ByteString.drop" => {
                     Scheme::mono(Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        if name == "Data.ByteString.cons" {
+                            self.builtins.word8_ty.clone()
+                        } else {
+                            self.builtins.int_ty.clone()
+                        },
                         Ty::fun(
                             self.builtins.bytestring_ty.clone(),
                             self.builtins.bytestring_ty.clone(),
@@ -6005,13 +6097,13 @@ impl TyCtxt {
                 "Data.ByteString.snoc" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
                     Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        self.builtins.word8_ty.clone(),
                         self.builtins.bytestring_ty.clone(),
                     ),
                 )),
                 // Data.ByteString: Int -> ByteString -> Bool
                 "Data.ByteString.elem" => Scheme::mono(Ty::fun(
-                    self.builtins.int_ty.clone(),
+                    self.builtins.word8_ty.clone(),
                     Ty::fun(
                         self.builtins.bytestring_ty.clone(),
                         self.builtins.bool_ty.clone(),
@@ -6020,7 +6112,7 @@ impl TyCtxt {
                 // Data.ByteString: ByteString -> Int -> Int
                 "Data.ByteString.index" => Scheme::mono(Ty::fun(
                     self.builtins.bytestring_ty.clone(),
-                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.int_ty.clone()),
+                    Ty::fun(self.builtins.int_ty.clone(), self.builtins.word8_ty.clone()),
                 )),
                 // Data.ByteString: ByteString -> ByteString -> Bool
                 "Data.ByteString.eq"
@@ -6126,7 +6218,7 @@ impl TyCtxt {
                 "Data.ByteString.replicate" => Scheme::mono(Ty::fun(
                     self.builtins.int_ty.clone(),
                     Ty::fun(
-                        self.builtins.int_ty.clone(),
+                        self.builtins.word8_ty.clone(),
                         self.builtins.bytestring_ty.clone(),
                     ),
                 )),
@@ -6484,7 +6576,43 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Map.union" | "Data.Map.intersection" | "Data.Map.difference" => {
+                // The second map's values are of any type:
+                // difference, intersection :: Ord k => Map k a -> Map k b -> Map k a
+                // intersectionWith :: Ord k => (a -> b -> c) -> Map k a -> Map k b -> Map k c
+                "Data.Map.intersection" | "Data.Map.difference" | "Data.Map.intersectionWith" => {
+                    let k = TyVar::new_star(0xFFFF_0003);
+                    let c = TyVar::new_star(0xFFFF_0002);
+                    let map_con = TyCon::new(
+                        Symbol::intern("Map"),
+                        Kind::Arrow(
+                            Box::new(Kind::Star),
+                            Box::new(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                        ),
+                    );
+                    let map_of = |v: &TyVar| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con(map_con.clone())),
+                                Box::new(Ty::Var(k.clone())),
+                            )),
+                            Box::new(Ty::Var(v.clone())),
+                        )
+                    };
+                    let maps =
+                        |result: &TyVar| Ty::fun(map_of(&a), Ty::fun(map_of(&b), map_of(result)));
+                    if name == "Data.Map.intersectionWith" {
+                        let merge = Ty::fun(
+                            Ty::Var(a.clone()),
+                            Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
+                        );
+                        let ty = Ty::fun(merge, maps(&c));
+                        Scheme::poly(vec![a.clone(), b.clone(), c, k], ty)
+                    } else {
+                        let ty = maps(&a);
+                        Scheme::poly(vec![a.clone(), b.clone(), k], ty)
+                    }
+                }
+                "Data.Map.union" => {
                     // union :: Ord k => Map k v -> Map k v -> Map k v
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -6859,6 +6987,8 @@ impl TyCtxt {
                 | "Data.Map.adjustWithKey"
                 | "Data.Map.updateLookupWithKey"
                 | "Data.Map.mapKeysWith"
+                | "Data.Map.mapKeys"
+                | "Data.Map.unionWithKey"
                 | "Data.Map.mapAccum"
                 | "Data.Map.mapAccumWithKey"
                 | "Data.Map.lookupIndex"
@@ -6951,6 +7081,14 @@ impl TyCtxt {
                             f(k.clone(), f(v.clone(), maybe(v.clone()))),
                             f(k.clone(), f(m.clone(), pair(maybe(v.clone()), m.clone()))),
                         ),
+                        "mapKeys" => f(
+                            f(k.clone(), w.clone()),
+                            f(m.clone(), map_of(w.clone(), v.clone())),
+                        ),
+                        "unionWithKey" => f(
+                            f(k.clone(), f(v.clone(), f(v.clone(), v.clone()))),
+                            f(m.clone(), f(m.clone(), m.clone())),
+                        ),
                         "mapKeysWith" => f(
                             f(v.clone(), f(v.clone(), v.clone())),
                             f(
@@ -7040,7 +7178,7 @@ impl TyCtxt {
                         ),
                     )
                 }
-                "Data.Map.unionWith" | "Data.Map.intersectionWith" => {
+                "Data.Map.unionWith" => {
                     // unionWith :: Ord k => (v -> v -> v) -> Map k v -> Map k v -> Map k v
                     let map_con = TyCon::new(
                         Symbol::intern("Map"),
@@ -7180,13 +7318,6 @@ impl TyCtxt {
                         ),
                     };
                     Scheme::poly(vec![v, r, k], body)
-                }
-                "Data.Map.unionWithKey" | "Data.Map.mapKeys" => {
-                    // Permissive fallback: a -> b
-                    Scheme::poly(
-                        vec![a.clone(), b.clone()],
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                    )
                 }
                 // The `Data.Set` functions hir-to-core writes over the element
                 // list (`list_library::lower_set_library_fn`).
@@ -7512,6 +7643,7 @@ impl TyCtxt {
                             only_a,
                             Ty::fun(int(), Ty::fun(im(va()), self.builtins.maybe_of(va()))),
                         ),
+                        "!" => Scheme::poly(only_a, Ty::fun(im(va()), Ty::fun(int(), va()))),
                         "findWithDefault" => Scheme::poly(
                             only_a,
                             Ty::fun(va(), Ty::fun(int(), Ty::fun(im(va()), va()))),
@@ -8530,21 +8662,7 @@ impl TyCtxt {
                         Ty::fun(Ty::Var(a.clone()), Ty::fun(list_a.clone(), list_a)),
                     )
                 }
-                "mapAccumL" | "mapAccumR" => {
-                    let pair_ab = Ty::Tuple(vec![Ty::Var(a.clone()), Ty::Var(b.clone())]);
-                    let pair_a_listb = Ty::Tuple(vec![
-                        Ty::Var(a.clone()),
-                        Ty::List(Box::new(Ty::Var(b.clone()))),
-                    ]);
-                    let list_c = Ty::List(Box::new(Ty::Var(c.clone())));
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), Ty::fun(Ty::Var(c.clone()), pair_ab)),
-                            Ty::fun(Ty::Var(a.clone()), Ty::fun(list_c, pair_a_listb)),
-                        ),
-                    )
-                }
+                "mapAccumL" | "mapAccumR" => crate::builtins::map_accum_scheme(&a, &b),
 
                 // Data.Text.IO operations
                 "Data.Text.IO.hPutStr" | "Data.Text.IO.hPutStrLn" => {
@@ -8829,38 +8947,33 @@ impl TyCtxt {
                 }
 
                 // Control.Category operations
-                "Control.Category.id" => {
-                    // cat a a (use a -> a as stub)
-                    Scheme::poly(
-                        vec![a.clone()],
-                        Ty::fun(Ty::Var(a.clone()), Ty::Var(a.clone())),
-                    )
-                }
-                "Control.Category.<<<" | "Control.Category.." => {
-                    // (b -> c) -> (a -> b) -> (a -> c) (function composition)
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
-                            Ty::fun(
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(c.clone())),
-                            ),
-                        ),
-                    )
-                }
-                "Control.Category.>>>" => {
-                    // (a -> b) -> (b -> c) -> (a -> c) (forward composition)
-                    Scheme::poly(
-                        vec![a.clone(), b.clone(), c.clone()],
-                        Ty::fun(
-                            Ty::fun(Ty::Var(a.clone()), Ty::Var(b.clone())),
-                            Ty::fun(
-                                Ty::fun(Ty::Var(b.clone()), Ty::Var(c.clone())),
-                                Ty::fun(Ty::Var(a.clone()), Ty::Var(c.clone())),
-                            ),
-                        ),
-                    )
+                // At any category, not only functions (pandoc's ODT reader:
+                // `F.foldr (>>>) Cat.id` over `cat a a`s).
+                "Control.Category.id"
+                | "Control.Category.<<<"
+                | "Control.Category.."
+                | "Control.Category.>>>" => {
+                    let cat = TyVar::new(
+                        BUILTIN_TYVAR_M,
+                        Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::star_to_star())),
+                    );
+                    let arrow = |x: &TyVar, y: &TyVar| {
+                        Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Var(cat.clone())),
+                                Box::new(Ty::Var(x.clone())),
+                            )),
+                            Box::new(Ty::Var(y.clone())),
+                        )
+                    };
+                    let ty = match name {
+                        "Control.Category.id" => arrow(&a, &a),
+                        "Control.Category.>>>" => {
+                            Ty::fun(arrow(&a, &b), Ty::fun(arrow(&b, &c), arrow(&a, &c)))
+                        }
+                        _ => Ty::fun(arrow(&b, &c), Ty::fun(arrow(&a, &b), arrow(&a, &c))),
+                    };
+                    Scheme::poly(vec![a.clone(), b.clone(), c.clone(), cat.clone()], ty)
                 }
 
                 // Text.HTML.TagSoup.Entity operations
@@ -9732,10 +9845,8 @@ impl TyCtxt {
                 // Unqualified `optional`: the builtin (DefKind::Value)
                 // otherwise keeps whatever scheme `register_primitive_ops`
                 // assigns its DefId (builtin-list drift once made it `[Char]
-                // -> Bool`). Control.Applicative's is `f a -> f (Maybe a)` but
-                // Text.Parsec's, which reaches here under the same name, is
-                // `f a -> f ()` (pandoc's readers): `f a -> f b` serves both
-                // and keeps the parser type on the result.
+                // -> Bool`). This is Control.Applicative's;
+                // parsec's `f a -> f ()` is compiled from its own source.
                 "optional" => {
                     let f = TyVar::new(
                         0xFFFF_0A10,
@@ -9743,8 +9854,14 @@ impl TyCtxt {
                     );
                     let f_of = |t: Ty| Ty::App(Box::new(Ty::Var(f.clone())), Box::new(t));
                     Scheme::poly(
-                        vec![f.clone(), a.clone(), b.clone()],
-                        Ty::fun(f_of(Ty::Var(a.clone())), f_of(Ty::Var(b.clone()))),
+                        vec![f.clone(), a.clone()],
+                        Ty::fun(
+                            f_of(Ty::Var(a.clone())),
+                            f_of(Ty::App(
+                                Box::new(Ty::Con(self.builtins.maybe_con.clone())),
+                                Box::new(Ty::Var(a.clone())),
+                            )),
+                        ),
                     )
                 }
                 "Text.Parsec.Combinator.choice" => {
@@ -10359,6 +10476,9 @@ impl TyCtxt {
                         // `fromException` is asked at never reached codegen,
                         // which then answered `Just` for every type.
                         | "fromException"
+                        // `import Data.Foldable (asum)`, `import Control.Monad`.
+                        | "asum"
+                        | "msum"
                         // `ap`, at any monad (dlist's `(<*>) = Monad.ap`).
                         | "ap"
                         // `import Control.Applicative`: typed fresh, `p <|> q`
@@ -10368,6 +10488,9 @@ impl TyCtxt {
                         | "many"
                         | "some"
                         | "optional"
+                        // Likewise `print (runP (item *> item) s)`.
+                        | "*>"
+                        | "<*"
                         // `import Data.IORef`: typed fresh, `writeIORef r "x"`
                         // on an `IORef Int` compiled (#97).
                         | "newIORef"
@@ -10396,6 +10519,8 @@ impl TyCtxt {
                         // was unknown and `print (foldM f z xs)` at `Maybe`
                         // printed an address.
                         | "foldM"
+                        | "foldM_"
+                        | "sequenceA_"
                         // `import Control.Monad`'s re-exports, any monad:
                         // typed fresh, `print (replicateM_ 2 [1, 2])` ran as
                         // IO and printed nothing.
@@ -10519,6 +10644,24 @@ impl TyCtxt {
                 ),
             ),
         );
+        // `import Data.Ratio`: typed fresh, the result of `(1 % 2) / (1 % 3)`
+        // was an unknown type, which defaulted to `Double`.
+        let ratio = Scheme::poly(
+            vec![elem_a.clone()],
+            Ty::fun(
+                Ty::Var(elem_a.clone()),
+                Ty::fun(
+                    Ty::Var(elem_a.clone()),
+                    Ty::App(
+                        Box::new(Ty::Con(TyCon::new(
+                            Symbol::intern("Ratio"),
+                            Kind::star_to_star(),
+                        ))),
+                        Box::new(Ty::Var(elem_a.clone())),
+                    ),
+                ),
+            ),
+        );
         for def_info in defs.values() {
             if !matches!(def_info.kind, DefKind::Value)
                 || def_info.type_scheme.is_some()
@@ -10527,6 +10670,7 @@ impl TyCtxt {
                 continue;
             }
             match def_info.name.as_str() {
+                "%" => self.env.insert_global(def_info.id, ratio.clone()),
                 "filterM" => self.env.insert_global(def_info.id, filter_m.clone()),
                 "zipWithM" => self.env.insert_global(def_info.id, zip_with_m.clone()),
                 _ => {}
@@ -10566,6 +10710,12 @@ impl TyCtxt {
                         // an address and a list of numbers: the result was
                         // never a `String`.
                         | "showParen"
+                        // `import Control.Monad`: typed fresh, `return mzero` at
+                        // `m (f a)` did not say the `mzero` is `f`'s.
+                        | "mzero"
+                        | "mplus"
+                        | ">=>"
+                        | "<=<"
                 )
             {
                 continue;
@@ -10648,8 +10798,12 @@ impl TyCtxt {
             }
             let scheme = if let Some(ref iface_scheme) = def_info.type_scheme {
                 if !iface_scheme.constraints.is_empty() {
+                    // A name a builtin shares is module-qualified here
+                    // (`Control.Arrow.first`); an instance defines the bare
+                    // one. Not found, its body was left without types, and a
+                    // recursive `first f'` inside got no dictionary.
                     self.imported_constrained_schemes
-                        .entry(def_info.name)
+                        .entry(without_module(def_info.name))
                         .or_default()
                         .push(iface_scheme.clone());
                 }
@@ -10719,7 +10873,11 @@ impl TyCtxt {
         for d in defs.values() {
             by_name.entry(d.name.as_str()).or_insert(d.id);
         }
-        for (stub, builtin) in [("Data.Foldable.fold", "fold")] {
+        for (stub, builtin) in [
+            ("Data.Foldable.fold", "fold"),
+            ("Data.Foldable.asum", "asum"),
+            ("Data.Foldable.msum", "msum"),
+        ] {
             let Some(scheme) = by_name
                 .get(builtin)
                 .and_then(|id| self.env.lookup_global(*id))
@@ -11190,7 +11348,13 @@ impl TyCtxt {
                     }
                 }
                 self.guide_instance_method_type(instance, method);
-            } else if let Some(scheme) = self.traversable_method_scheme(instance, method.name) {
+            } else if let Some(scheme) =
+                self.traversable_method_scheme(instance, method.name)
+                    .map(|sc| Scheme {
+                        ty: own.apply(&sc.ty),
+                        ..sc
+                    })
+            {
                 // A hand-written `Traversable` instance's `traverse`: checked
                 // with its own `Applicative f` given, so `pure`/`<*>` inside
                 // resolve at that applicative, not at the container (#66).
@@ -11291,6 +11455,17 @@ impl TyCtxt {
                 self.env.insert_global(method.id, scheme);
             }
         }
+        // What the copies became in the bodies stands for the head's variables
+        // too: `foldr f z (W x) = foldr f z x` folds `x :: f a` with the
+        // dictionary of `instance Foldable f => Foldable (W f)`.
+        for v in instance.types.iter().flat_map(Ty::free_vars) {
+            let image = own.get(&v).map(|copy| self.subst.apply_resolved(copy));
+            if let Some(Ty::Var(w)) = image {
+                if w.id != v.id {
+                    self.sig_var_origins.entry(w.id).or_insert(v.id);
+                }
+            }
+        }
         self.checking_instance_methods = outer;
         self.instance_num_context = outer_num_context;
         self.pop_scoped_type_vars(&head_scoped_ids);
@@ -11350,6 +11525,15 @@ impl TyCtxt {
             );
             let monoid = Constraint::new(Symbol::intern("Monoid"), mv, instance.span);
             return Some(Scheme::qualified(vec![m, a], vec![monoid], ty));
+        }
+        // `fold :: Monoid m => T m -> m` (dlist's `fold = mconcat . toList`).
+        if instance.class.as_str() == "Foldable" && method.as_str() == "fold" {
+            let m = self.fresh_ty_var_with_kind(Kind::Star);
+            let mv = Ty::Var(m.clone());
+            let container = Ty::App(Box::new(t), Box::new(mv.clone()));
+            let ty = Ty::Fun(Box::new(container), Box::new(mv.clone()));
+            let monoid = Constraint::new(Symbol::intern("Monoid"), mv, instance.span);
+            return Some(Scheme::qualified(vec![m], vec![monoid], ty));
         }
         if !crate::io_closure_mode()
             || instance.class.as_str() != "Traversable"
@@ -11440,17 +11624,18 @@ impl TyCtxt {
                 subst.insert(v, t.clone());
             }
         }
-        let vars: Vec<TyVar> = scheme
-            .vars
-            .iter()
-            .filter(|v| {
-                !class_c
-                    .args
-                    .iter()
-                    .any(|a| matches!(a, Ty::Var(p) if p.id == v.id))
-            })
-            .cloned()
-            .collect();
+        let mut vars: Vec<TyVar> = Vec::new();
+        for v in &scheme.vars {
+            let of_class = class_c
+                .args
+                .iter()
+                .any(|a| matches!(a, Ty::Var(p) if p.id == v.id));
+            if !of_class {
+                let named = bhc_types::method_var_in_instance(v, &instance.types);
+                subst.insert(v, Ty::Var(named.clone()));
+                vars.push(named);
+            }
+        }
         let constraints = scheme
             .constraints
             .iter()
@@ -11572,8 +11757,9 @@ impl TyCtxt {
     }
 
     /// The class's type for `method` at `instance`, with fresh copies of the
-    /// head's variables (returned too, by the head variable they copy) and
-    /// of the method's own. `None` when the class or method is unknown.
+    /// head's variables and of the method's own (returned too, by the
+    /// variable they copy; the method's as `method_var_in_instance` names
+    /// them). `None` when the class or method is unknown.
     fn instance_method_expected_type(
         &mut self,
         instance: &InstanceDef,
@@ -11606,6 +11792,8 @@ impl TyCtxt {
         for v in &method_scheme.vars {
             if !class.params.iter().any(|p| p.id == v.id) {
                 let fresh = self.fresh_ty();
+                let named = bhc_types::method_var_in_instance(v, &instance.types);
+                own.insert(&named, fresh.clone());
                 subst.insert(v, fresh);
             }
         }
@@ -11625,15 +11813,23 @@ impl TyCtxt {
         // this instance's copies of the head's: each copy's image stands for
         // the head variable, so lowering can tell two context dictionaries
         // of one class apart (`instance (G f, G h) => G (f :*: h)`).
-        for t in &instance.types {
-            for v in t.free_vars() {
-                if let Some(copy) = own.get(&v) {
-                    for image in [copy.clone(), self.subst.apply_resolved(copy)] {
-                        if let Ty::Var(w) = image {
-                            if w.id != v.id {
-                                self.sig_var_origins.insert(w.id, v.id);
-                            }
-                        }
+        // The method's own variables likewise (`two :: (Show a, Show b) =>
+        // f a -> b -> String`).
+        let method_vars = self
+            .env
+            .lookup_class(instance.class)
+            .and_then(|class| class.methods.get(&method.name))
+            .map(|scheme| scheme.vars.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| bhc_types::method_var_in_instance(&v, &instance.types));
+        let head_vars = instance.types.iter().flat_map(Ty::free_vars);
+        for v in head_vars.chain(method_vars).collect::<Vec<_>>() {
+            let Some(copy) = own.get(&v) else { continue };
+            for image in [copy.clone(), self.subst.apply_resolved(copy)] {
+                if let Ty::Var(w) = image {
+                    if w.id != v.id {
+                        self.sig_var_origins.insert(w.id, v.id);
                     }
                 }
             }
@@ -11813,7 +12009,11 @@ impl TyCtxt {
             if free.is_empty() {
                 Scheme::mono(con_ty)
             } else {
-                Scheme::poly(free, con_ty)
+                Scheme {
+                    vars: free,
+                    constraints: con.existential_context.clone(),
+                    ty: con_ty,
+                }
             }
         } else {
             // H98 constructor: standard scheme
@@ -12582,10 +12782,10 @@ impl TyCtxt {
                 Ty::fun(arg, acc)
             });
             for eq in equations {
-                let saved = self.subst.clone();
-                let eq_ty = self.infer_equation(eq);
-                self.unify(&outer, &eq_ty, span);
-                self.subst = saved;
+                self.in_gadt_branch(|ctx| {
+                    let eq_ty = ctx.infer_equation(eq);
+                    ctx.unify(&outer, &eq_ty, span);
+                });
             }
             return outer;
         }
@@ -12599,6 +12799,30 @@ impl TyCtxt {
         }
 
         first_ty
+    }
+
+    /// Check one branch of a match on a GADT, whose refinements of the type's
+    /// indices hold only there.
+    ///
+    /// The types its refinements settle are kept for lowering: in `sh (Eql a
+    /// b) = show (ev a == ev b)`, `show` is at `Bool`, which the substitution
+    /// dropped here alone says.
+    pub(crate) fn in_gadt_branch<R>(&mut self, check: impl FnOnce(&mut Self) -> R) -> R {
+        let saved_subst = self.subst.clone();
+        let outside = std::mem::take(&mut self.expr_types);
+        let result = check(self);
+        let inside = std::mem::replace(&mut self.expr_types, outside);
+        for (span, ty) in inside {
+            if !ty.free_vars().is_empty() {
+                let settled = self.subst.apply_resolved(&ty);
+                if settled.free_vars().is_empty() {
+                    self.branch_expr_types.entry(span).or_insert(settled);
+                }
+            }
+            self.expr_types.insert(span, ty);
+        }
+        self.subst = saved_subst;
+        result
     }
 
     /// Infer the type of a single equation.
@@ -12719,6 +12943,7 @@ impl TyCtxt {
             .expr_types
             .iter()
             .map(|(id, ty)| {
+                let ty = self.branch_expr_types.get(id).unwrap_or(ty);
                 let resolved = self.subst.apply_resolved(ty);
                 if families.is_empty() {
                     (*id, resolved)
@@ -13041,6 +13266,19 @@ impl TyCtxt {
     fn io_of(&self, t: Ty) -> Ty {
         Ty::App(Box::new(Ty::Con(self.builtins.io_con.clone())), Box::new(t))
     }
+}
+
+/// `first` for `Control.Arrow.first`, `.` for `Control.Category..`: a name
+/// without its module qualifier.
+fn without_module(name: Symbol) -> Symbol {
+    let mut rest = name.as_str();
+    while let Some((module, tail)) = rest.split_once('.') {
+        if tail.is_empty() || !module.starts_with(|c: char| c.is_uppercase()) {
+            break;
+        }
+        rest = tail;
+    }
+    Symbol::intern(rest)
 }
 
 /// `showsPrec :: Int -> T -> ShowS` or `showList :: [T] -> ShowS` of a

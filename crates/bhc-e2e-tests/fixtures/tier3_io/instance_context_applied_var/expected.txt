@@ -1,0 +1,12 @@
+Rv (Just 1)
+(Rv "ab",Rv [Just 'x'],Just (Rv (Left 3)))
+Rv (Rv (Just 2.5))
+Rv (N L 'c' L)
+P [1.5] (Just [2]) 3.0
+P (Right "x") Nothing "y"
+Cmp [Just 1,Nothing]
+Cmp Just (Rv "q")
+(True,False,LT)
+(True,True)
+Fix (Just (Fix (Just (Fix Nothing))))
+Rv (True,'c')

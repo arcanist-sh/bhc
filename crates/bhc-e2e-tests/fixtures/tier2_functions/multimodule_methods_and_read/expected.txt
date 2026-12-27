@@ -1,0 +1,9 @@
+Lit 1 :+: (Lit (-2) :+: Lit 3 `Beside` Lit 4)
+Lit 1 :+: Lit (-2) `Beside` Lit 3
+Tagged {tag = "t", (<+>) = Just 'x'}
+[Wrap {unWrap = Just 3},Wrap {unWrap = Nothing}]
+(Just 2,"b",[2])
+2:["x","y"]
+Just 'a' and Nothing
+(True,False)
+(Just 4,Lit 5)

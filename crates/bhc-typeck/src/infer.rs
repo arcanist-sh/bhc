@@ -47,6 +47,8 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             if let Some(s) = scheme {
                 let result = if ctx.local_num_abstracted.contains(&def_ref.def_id) {
                     instantiate_emitting_num(ctx, &s, def_ref.span)
+                } else if ctx.local_fractional_vars.contains_key(&def_ref.def_id) {
+                    instantiate_fractional_local(ctx, &s, def_ref)
                 } else {
                     ctx.instantiate(&s)
                 };
@@ -77,8 +79,12 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                         // `avg [1,2,3,4]` defaulted to `Integer` and printed
                         // `2`; `half x = x / 2` (`Num a`, from the literal)
                         // printed `half 5` as a Double's bits.
-                        if class == "Fractional" && bhc_types::numeric_class_dict_passed(class) {
-                            ctx.emit_constraint_multi(
+                        // The superclass for the other classes of fractional
+                        // numbers, which are not dictionary-passed.
+                        if matches!(class, "Fractional" | "Floating" | "RealFrac" | "RealFloat")
+                            && bhc_types::numeric_class_dict_passed("Fractional")
+                        {
+                            ctx.emit_fractional_constraint(
                                 Symbol::intern(class),
                                 vec![operand.as_ref().clone()],
                                 def_ref.span,
@@ -95,6 +101,8 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 if let Ty::Forall(vars, body) = resolved {
                     let inner = Scheme::poly(vars, *body);
                     ctx.instantiate(&inner)
+                } else if let Some(instantiated) = instantiate_result(ctx, &resolved) {
+                    instantiated
                 } else {
                     result
                 }
@@ -135,7 +143,7 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     // Higher-rank argument: use subsumption instead of plain unification.
                     // The argument must be at least as polymorphic as expected.
                     let arg_ty = infer_expr(ctx, arg);
-                    ctx.subsume(&arg_ty, expected_arg, *span);
+                    subsume_polymorphic_arg(ctx, &arg_ty, expected_arg, *span);
                     return expected_ret.as_ref().clone();
                 }
             }
@@ -314,6 +322,24 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
             };
 
             for group in &group_order {
+                // Local functions that call each other are used at their
+                // signatures, which may be at another type than the one
+                // being checked: parser-combinators' `runPermEff ::
+                // Permutation m a -> m a` and `runBranchEff :: Branch m a ->
+                // m a` recur at `b -> a`.
+                if group.len() > 1 {
+                    for &i in group {
+                        let (Some(sig), [(name, def_id)]) =
+                            (&bindings[i].sig, binding_types[i].0.as_slice())
+                        else {
+                            continue;
+                        };
+                        if !sig.vars.is_empty() {
+                            ctx.env.insert_local(*name, sig.clone());
+                            ctx.env.insert_global(*def_id, sig.clone());
+                        }
+                    }
+                }
                 // Step 2: Check each binding's RHS and unify with pre-registered type
                 for &i in group {
                     let binding = &bindings[i];
@@ -328,8 +354,32 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     // Unify with the pre-registered type
                     ctx.unify(&rhs_ty, expected_ty, binding.span);
 
-                    // Check pattern
+                    // Check pattern. It gives each variable its type anew, so
+                    // tie that to the one the group's recursive uses have
+                    // seen: `(c, d) = (True : d, 3 :: Int)` was accepted, and
+                    // `d` in `(n : take 2 d, c)` kept an unsolved type.
+                    let seen: Vec<(DefId, Ty)> = if binding.sig.is_some() {
+                        Vec::new()
+                    } else {
+                        binding_types[i]
+                            .0
+                            .iter()
+                            .filter_map(|(_, id)| {
+                                let scheme = ctx.env.lookup_def_id(*id)?;
+                                scheme.vars.is_empty().then(|| (*id, scheme.ty.clone()))
+                            })
+                            .collect()
+                    };
                     ctx.check_pattern(&binding.pat, &rhs_ty);
+                    for (id, seen_ty) in seen {
+                        if let Some(ty) = ctx.env.lookup_def_id(id).map(|s| s.ty.clone()) {
+                            // Resolved fully: unifying a variable that is
+                            // bound through another overwrites its type.
+                            let seen_ty = ctx.subst.apply_resolved(&seen_ty);
+                            let ty = ctx.subst.apply_resolved(&ty);
+                            ctx.unify(&seen_ty, &ty, binding.span);
+                        }
+                    }
                 }
 
                 // Step 3: Generalize binding types (update the environment)
@@ -480,7 +530,17 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                             // no dictionary: keep its monad and any variable
                             // a dictionary-passed class constrains, as a local
                             // function that does not escape keeps them.
-                            if all_references.iter().filter(|r| *r == def_id).count() <= 1 {
+                            // (Its own recursive calls are at its own type.)
+                            let total = all_references.iter().filter(|r| *r == def_id).count();
+                            let recursive = {
+                                let mut r = Vec::new();
+                                crate::binding_groups::collect_expr_references(
+                                    &binding.rhs,
+                                    &mut r,
+                                );
+                                r.iter().filter(|r| *r == def_id).count()
+                            };
+                            if total - recursive <= 1 {
                                 // Its monad too, as a local function that does
                                 // not escape keeps it (`fail` is typed with no
                                 // constraint, so only the applied head shows it).
@@ -523,6 +583,7 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                                 &binding.rhs,
                             );
                         }
+                        record_fractional_vars(ctx, &scheme, *def_id);
                         ctx.local_generalized_vars
                             .extend(scheme.vars.iter().cloned());
                         ctx.env.insert_local(*name, scheme.clone());
@@ -571,15 +632,10 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
 
             for alt in alts {
                 if is_gadt_case {
-                    // Save substitution before each GADT alternative
-                    let saved_subst = ctx.subst.clone();
-
-                    let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
-                    ctx.unify(&alt_ty, &result_ty, *span);
-
-                    // Restore substitution after each alternative
-                    // This keeps GADT type refinements local to each branch
-                    ctx.subst = saved_subst;
+                    ctx.in_gadt_branch(|ctx| {
+                        let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
+                        ctx.unify(&alt_ty, &result_ty, *span);
+                    });
                 } else {
                     let alt_ty = infer_case_alt(ctx, alt, &scrut_ty);
                     ctx.unify(&alt_ty, &result_ty, *span);
@@ -627,6 +683,9 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 .map(|i| i.scheme.clone());
             if let Some(s) = scheme {
                 let con_ty = ctx.instantiate(&s);
+                // As for a constructor applied to its fields: what the
+                // dictionaries of an existential one are for.
+                ctx.expr_types.insert(con_ref.span, con_ty.clone());
 
                 // Extract the result type from the constructor type
                 // Con type is: T1 -> T2 -> ... -> Tn -> Result
@@ -660,10 +719,8 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
 
                     // For each field in the record construction, look up by name
                     for field in fields {
-                        let field_val_ty = infer_expr(ctx, &field.value);
-                        if let Some(expected) = field_type_map.get(&field.name) {
-                            ctx.unify(&field_val_ty, expected, field.span);
-                        }
+                        let expected = field_type_map.get(&field.name);
+                        check_record_field(ctx, field, expected);
                         // If field name not found, that's an error but we continue
                     }
                 } else {
@@ -676,10 +733,7 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                     }
 
                     for (i, field) in fields.iter().enumerate() {
-                        let field_val_ty = infer_expr(ctx, &field.value);
-                        if let Some(expected) = expected_field_types.get(i) {
-                            ctx.unify(&field_val_ty, expected, field.span);
-                        }
+                        check_record_field(ctx, field, expected_field_types.get(i));
                     }
                 }
 
@@ -760,10 +814,8 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
 
                     // Type-check each updated field
                     for field in fields {
-                        let field_val_ty = infer_expr(ctx, &field.value);
-                        if let Some(expected) = all_field_types.get(&field.name) {
-                            ctx.unify(&field_val_ty, expected, field.span);
-                        }
+                        let expected = all_field_types.get(&field.name);
+                        let field_val_ty = check_record_field(ctx, field, expected);
                         // An imported record's constructor carries fresh field
                         // types; its declared ones type the new value
                         // (closure IO model).
@@ -816,6 +868,21 @@ fn infer_expr_compute(ctx: &mut TyCtxt, expr: &Expr) -> Ty {
                 base = inner2.as_ref();
             }
             type_args.reverse();
+            // With ScopedTypeVariables a variable in `@g` is the enclosing
+            // binding's, as in an annotation. Taken raw, the `g` of `seedSize
+            // @g` in an instance method was the variable every `g` of the
+            // module shares: unified with the instance's own copy, it bound
+            // them all, and `typeOf (Proxy @g)` elsewhere lost its `Typeable
+            // g` (random's `seedGenTypeName`).
+            let scoped_args: Vec<Ty> = if ctx.scoped_type_variables {
+                type_args
+                    .iter()
+                    .map(|t| ctx.resolve_scoped_type_vars(t))
+                    .collect()
+            } else {
+                type_args.iter().map(|t| (*t).clone()).collect()
+            };
+            let type_args: Vec<&Ty> = scoped_args.iter().collect();
 
             // Look up the scheme for the base expression
             let scheme = match base {
@@ -937,6 +1004,64 @@ fn record_class_method_use(
     let _ = ctx.take_diagnostics();
     ctx.restore_diagnostics(saved);
     ctx.class_method_uses.push((class, class_arg, def_ref.span));
+}
+
+/// Check an argument of type `actual` against the `forall` type `expected`
+/// of its parameter. The quantified variables are the argument's to work at
+/// any type, so none of them is defaulted afterwards: in `num (\x -> x * x +
+/// 1)` with `num :: (forall a. Num a => a -> a) -> …`, `x` became an `Int`
+/// and the lambda multiplied the bits of the `Double` it was given.
+fn subsume_polymorphic_arg(ctx: &mut TyCtxt, actual: &Ty, expected: &Ty, span: bhc_span::Span) {
+    let Ty::Forall(vars, body) = expected else {
+        ctx.subsume(actual, expected, span);
+        return;
+    };
+    let scheme = Scheme::poly(vars.clone(), body.as_ref().clone());
+    let (instantiated, fresh) = crate::instantiate::instantiate_scoped(ctx, &scheme);
+    ctx.subsume(actual, &instantiated, span);
+    for ty in fresh.values() {
+        if let Ty::Var(v) = ctx.subst.apply_resolved(ty) {
+            ctx.local_generalized_vars.insert(v);
+        }
+    }
+}
+
+/// Infer the value given for a record field and check it against the type
+/// the field is `expected` to have, which may be polymorphic. Returns the
+/// value's own type.
+fn check_record_field(ctx: &mut TyCtxt, field: &bhc_hir::FieldExpr, expected: Option<&Ty>) -> Ty {
+    if let (Some(expected), Expr::Lam(pats, _, _)) = (expected, &field.value) {
+        prebind_rank2_lambda_params(ctx, pats, expected);
+    }
+    let actual = infer_expr(ctx, &field.value);
+    if let Some(expected) = expected {
+        let expected = ctx.subst.apply_resolved(expected);
+        if matches!(expected, Ty::Forall(..)) {
+            subsume_polymorphic_arg(ctx, &actual, &expected, field.span);
+        } else {
+            ctx.unify(&actual, &expected, field.span);
+        }
+    }
+    actual
+}
+
+/// `ty` with a `forall` in its result instantiated, if it has one: the
+/// selector of a polymorphic field, `runSh :: Sh -> forall a. Show a => a ->
+/// String`, is used at one type per occurrence.
+fn instantiate_result(ctx: &mut TyCtxt, ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fun(from, to) => {
+            let to = match to.as_ref() {
+                Ty::Forall(vars, body) => {
+                    let inner = Scheme::poly(vars.clone(), body.as_ref().clone());
+                    ctx.instantiate(&inner)
+                }
+                other => instantiate_result(ctx, other)?,
+            };
+            Some(Ty::fun(from.as_ref().clone(), to))
+        }
+        _ => None,
+    }
 }
 
 /// Give each variable parameter of a lambda whose expected type (`expected`,
@@ -1138,7 +1263,7 @@ fn abstract_local_num_constraints(
     // The quantified variable a pending single-argument constraint is on.
     let on_var = |ctx: &TyCtxt, c: &Constraint| -> Option<u32> {
         match c.args.as_slice() {
-            [arg] => match ctx.apply_subst(arg) {
+            [arg] => match ctx.subst.apply_resolved(arg) {
                 Ty::Var(v) if quantified.contains(&v.id) => Some(v.id),
                 _ => None,
             },
@@ -1152,7 +1277,7 @@ fn abstract_local_num_constraints(
             // A constraint mentioning a quantified variable some other way
             // (`Num [t]`, two arguments): leave the variable alone.
             for arg in &c.args {
-                for v in ctx.apply_subst(arg).free_vars() {
+                for v in ctx.subst.apply_resolved(arg).free_vars() {
                     if quantified.contains(&v.id) {
                         other.push(v.id);
                     }
@@ -1300,6 +1425,53 @@ fn instantiate_emitting_num(ctx: &mut TyCtxt, scheme: &Scheme, span: bhc_span::S
         }
     }
     substitute(&scheme.ty, &subst)
+}
+
+/// Note which variables a local function is general over its body uses as
+/// fractional numbers (`let g x = sqrt x + 1`). Its scheme is `t -> t`:
+/// without the note `g 9` had only the literal's `Num`, ran at `Int` and
+/// printed the bits of a `Double`.
+fn record_fractional_vars(ctx: &mut TyCtxt, scheme: &Scheme, def_id: DefId) {
+    if !bhc_types::numeric_class_dict_passed("Fractional") || scheme.vars.is_empty() {
+        return;
+    }
+    let asked = ctx
+        .constraints
+        .iter()
+        .filter(|c| c.class.as_str() == "Fractional")
+        .filter_map(|c| c.args.first());
+    let mut fractional: Vec<u32> = Vec::new();
+    for ty in ctx.fractional_operands.iter().chain(asked) {
+        if let Ty::Var(v) = ctx.subst.apply_resolved(ty) {
+            if scheme.vars.iter().any(|s| s.id == v.id) && !fractional.contains(&v.id) {
+                fractional.push(v.id);
+            }
+        }
+    }
+    if !fractional.is_empty() {
+        ctx.local_fractional_vars.insert(def_id, fractional);
+    }
+}
+
+/// Instantiate the scheme of a local function noted by
+/// [`record_fractional_vars`], asking for `Fractional` at its variables.
+fn instantiate_fractional_local(
+    ctx: &mut TyCtxt,
+    scheme: &Scheme,
+    def_ref: &bhc_hir::DefRef,
+) -> Ty {
+    let (ty, fresh) = crate::instantiate::instantiate_scoped(ctx, scheme);
+    let fractional = ctx
+        .local_fractional_vars
+        .get(&def_ref.def_id)
+        .cloned()
+        .unwrap_or_default();
+    for var in fractional {
+        if let Some(at) = fresh.get(&var) {
+            ctx.emit_constraint(Symbol::intern("Fractional"), at.clone(), def_ref.span);
+        }
+    }
+    ty
 }
 
 fn constrained_local_vars(ctx: &TyCtxt, out: &mut Vec<bhc_types::TyVar>) {

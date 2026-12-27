@@ -1,0 +1,39 @@
+maybe: 4
+maybe2: 0
+either: 4
+fromMaybe: 3
+fromRight: 3
+fromLeft: 4
+bool: 'y'
+bool2: 'n'
+findWithDefault: 'a'
+ifindWithDefault: 'q'
+const: 'c'
+foldr: 'a'
+foldrM: 'a'
+any: True
+and: False
+or: True
+elem: True
+take: "a"
+takeWhile: "a"
+zip: []
+null: False
+length: 1
+fst: 'a'
+tuple: 'b'
+let: 'k'
+Just: True
+insertWith: 1
+lookup: Just 'a'
+seqsnd: 'b'
+flip: 'z'
+find: Just 2
+mapget: [1]
+on: 'q'
+zipWith3: "a"
+foldl: 'b'
+foldl': 'b'
+listToMaybe: Just 'a'
+head: 'a'
+catMaybes: "a"

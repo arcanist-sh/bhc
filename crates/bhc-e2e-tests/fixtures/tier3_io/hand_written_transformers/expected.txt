@@ -1,0 +1,9 @@
+[Just 3,Nothing]
+[Just 'a']
+[Just 10,Nothing,Just 20]
+Just (Just (3,3))
+[Right [1,2]]
+Just (Left "3")
+Left "no"
+Just ([5,6,7],8)
+[((0,1),2)]

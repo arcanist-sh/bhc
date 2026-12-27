@@ -300,7 +300,9 @@ pub fn collect_exports(
         .map(|exps| {
             exps.iter()
                 .filter_map(|exp| match exp {
-                    ast::Export::Var(ident, _) => Some(ident.name),
+                    ast::Export::Var(ident, _) | ast::Export::QualVar(_, ident, _) => {
+                        Some(ident.name)
+                    }
                     ast::Export::Type(ident, _, _) => Some(ident.name),
                     ast::Export::Pattern(ident, _) => Some(ident.name),
                     ast::Export::Module(_, _) => None, // Module re-exports handled separately
@@ -337,7 +339,7 @@ pub fn collect_exports(
     if let Some(export_list) = &module.exports {
         for exp in export_list {
             match exp {
-                ast::Export::Var(ident, span) => {
+                ast::Export::Var(ident, span) | ast::Export::QualVar(_, ident, span) => {
                     exports.values.entry(ident.name).or_insert_with(|| {
                         let def_id = ctx.fresh_def_id();
                         ctx.define(def_id, ident.name, DefKind::Value, *span);
@@ -904,7 +906,7 @@ pub fn load_module(
     let file_id = FileId::new(0);
     let (mut module, diagnostics) = bhc_parser::parse_module(&source, file_id);
     if let Some(m) = module.as_mut() {
-        crate::add_companion_imports(m);
+        crate::add_companion_imports(m, &source);
     }
 
     // Only fail if module couldn't be parsed at all (match driver behavior —
@@ -1272,17 +1274,27 @@ pub fn register_imported_names(
         // own; the builtin table's array names were stubs.
         || matches!(
             module_name.as_str(),
-            "Data.Ix" | "Data.Array" | "Data.Array.IArray" | "Data.Array.Unboxed"
+            "Data.Ix"
+                | "GHC.Ix"
+                | "Data.List.NonEmpty"
+                | "Data.Foldable1"
+                | "Data.Array"
+                | "Data.Array.IArray"
+                | "Data.Array.Unboxed"
+                | "Data.Array.Base"
+                | "GHC.Arr"
         )
         // GHC.Generics' representation types and classes (BHC-BRIEF-0010)
         // are its own; the builtin table's were placeholders.
         || module_name == "GHC.Generics"
+        // Functions the container and string tables lack or have as stubs.
+        || crate::library_companions::is_library_companion(&module_name)
         // Type.Reflection's `TypeRep` is its own type-indexed one; the
         // builtin `TypeRep` (Data.Typeable's) is another type.
         || module_name.starts_with("Type.Reflection")
         // Data.Void's `absurd` was a stub in the builtin table.
         || module_name == "Data.Void"
-        // liftM3.. and liftA3, stubs in the builtin tables.
+        // liftM2.., liftA3 and mfilter, stubs in the builtin tables.
         || module_name == "Control.Monad.Lift"
         // toIntegralSized, which the Data.Bits table lacks.
         || module_name == "Data.Bits.Sized"
@@ -1291,6 +1303,8 @@ pub fn register_imported_names(
         || module_name == "GHC.Read.Prec"
         // Data.Data's representations, Data.Proxy's `Proxy`.
         || module_name == "Data.Data.Rep"
+        // Data.Typeable's `TypeRep`, `typeOf` and `typeRep`.
+        || module_name == "Data.Typeable.Rep"
         // IsList, a stub class in the GHC.Exts table.
         || module_name == "GHC.IsList"
         // The foreign-pointer modules: stubs in the builtin tables.
@@ -1299,8 +1313,14 @@ pub fn register_imported_names(
         || module_name == "Data.Proxy"
         // The C types are newtypes with numeric instances there.
         || module_name == "Foreign.C.Types"
+        || module_name == "System.Posix.Types"
+        || module_name == "Data.ByteString.Internal.Create"
+        || module_name == "Control.Concurrent.Capabilities"
         || module_name == "Data.Tree"
-        || module_name == "Data.Functor.Classes";
+        || module_name == "Data.Functor.Classes"
+        // The classes; the builtin tables had names only.
+        || module_name == "Control.Category"
+        || module_name == "Control.Arrow";
     let is_builtin_def =
         |def: DefId| bhc_index::Idx::index(def) < crate::context::BUILTIN_DEF_LIMIT;
 
@@ -1346,12 +1366,18 @@ pub fn register_imported_names(
         // the module hides from the Prelude (os-string's `import Prelude
         // hiding (null)` with `null` from its short-string module) is the
         // import's.
-        let shadows_builtin =
-            ctx.lookup_value(name).is_some_and(|existing| {
-                bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
-            }) && ctx.defs.get(&def_id).is_some_and(|info| {
-                info.name != name && info.name.as_str().ends_with(name.as_str())
-            }) && !(crate::lower::is_prelude_export(name.as_str()) && ctx.prelude_in_scope(name));
+        let shadows_builtin = ctx.lookup_value(name).is_some_and(|existing| {
+            bhc_index::Idx::index(existing) < crate::context::BUILTIN_DEF_LIMIT
+        }) && ctx.defs.get(&def_id).is_some_and(|info| {
+            (info.name != name && info.name.as_str().ends_with(name.as_str()))
+                    // Nor does it lose to a builtin only typeck knows by name:
+                    // parsec's `optional` was typed as Control.Applicative's.
+                    || (bhc_types::io_closure_mode()
+                        && info.kind != DefKind::StubValue
+                        && info.type_scheme.is_some()
+                        && !is_builtin_def(def_id))
+        }) && !(crate::lower::is_prelude_export(name.as_str())
+            && ctx.prelude_in_scope(name));
         // A name the import lists explicitly is the import's, not a same-named
         // builtin's — unless it is a Prelude name, which would be ambiguous in
         // Haskell. `import Text.Pandoc.Class (PandocMonad, lookupEnv)` re-exports

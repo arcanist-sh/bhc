@@ -6,7 +6,268 @@ All notable changes to BHC are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `natVal` and `natVal'` from `GHC.TypeLits`/`GHC.TypeNats`, through
+  `KnownNat` dictionaries: at a literal (`Proxy :: Proxy 42`), a type family
+  that reduces to one, a `KnownNat n` constraint, and a `KnownNat`
+  superclass over an associated type (`class KnownNat (SeedSize g) =>
+  SeedGen g`), also across modules compiled separately. `random`'s
+  `System.Random.Seed` builds and runs with hx.
+- `typeOf`, `typeRep` and `Show TypeRep` from `Data.Typeable`, rendered as
+  GHC does (`Maybe [Bool]`, `(Int,[Char])`, `Int -> Int`, `Proxy * Int`),
+  with `typeRepArgs`, `typeRepTyCon`, `splitTyConApp` and `tyConName`
+  (closure IO model).
+- `Data.Functor.Reverse`, `Control.Applicative.Backwards`,
+  `System.Posix.Types`, `Data.Array.Base` and `GHC.Arr`; `create`,
+  `createAndTrim`, `mallocByteString` and `unsafeCreate` from
+  `Data.ByteString.Internal`; `getNumCapabilities` and relatives from
+  `Control.Concurrent`; `<&>`, `$>`, `<$!>` and `<**>`; `mapAndUnzipM`,
+  `foldrM` and `foldlM` (closure IO model).
+- `Control.Category` and `Control.Arrow` with their classes, so programs can
+  define their own categories and arrows; `Kleisli`, `ArrowChoice`,
+  `ArrowPlus`, `ArrowApply` and `ArrowLoop` (closure IO model). A knot tied
+  through `loop` at functions still fails with `<<loop>>`.
+
+- `GHC.Ix`, with `unsafeIndex` and `unsafeRangeSize`, also from `GHC.Arr`.
+- `NonEmpty` is a type of its own with base's instances, and
+  `Data.List.NonEmpty` has base's functions. It was another name for a list,
+  so `toList`, `show` and pattern matches mixed the two up (closure IO model).
+- `Data.Foldable1`.
+- The functions of `Data.Map`, `Data.IntMap`, `Data.Set`, `Data.IntSet`,
+  `Data.Sequence`, `Data.Text`, `Data.ByteString` and their `Strict`, `Lazy`
+  and `Char8` versions that were missing (over 600, counted per module), in
+  Haskell; and `bool` from `Data.Bool` (closure IO model).
+- Arrow notation (`proc p -> cmd`) with `-<`, `-<<`, `do`, `let`, `if`,
+  `case` and operators between commands, over any arrow. `rec` blocks, banana
+  brackets and commands applied to arguments are refused (closure IO model).
+- `forall` after an arrow without parentheses: `Int -> forall a. Show a => a
+  -> String`.
+- Record fields can be operators: `data V a = V { (<+>) :: a -> a -> a }`.
+- Type synonyms with a context, as lens libraries use them (`type Lens s a =
+  forall f. Functor f => (a -> f a) -> s -> f s`), in signatures, arguments,
+  fields and class methods, also from another module (closure IO model).
+
+### Changed
+
+- Interface files (`.bhi`) record operator fixities and the equations of
+  type families, what derived `Read` needs to know of a type, and the
+  `forall`s and contexts of arguments, fields and synonyms; their version is
+  9, so modules compiled by an earlier bhc are compiled again.
+
 ### Fixed
+
+- `succ` and `pred` at `Double` and `Float`, also inside a polymorphic
+  `Enum a` function, add or subtract one. Ranges written inside such a
+  function (`up a b = [a .. b]` at `0.5`) are still wrong at fractional types.
+- `atan2` follows GHC's definition: `atan2 1 2` differed in the last digit,
+  and the results at infinities and signed zeros differed.
+- `sqrt (2 :: Int)` and `truncate "x"` are reported as `No instance for
+  Floating Int` and `RealFrac [Char]` again, not as missing `Fractional`
+  instances.
+- `Data.Functor.Identity` shows and reads like base's
+  (`Identity 3`), and has `Foldable`, `Traversable`, `IsString` and the
+  numeric, `Enum`, `Semigroup` and `Monoid` instances of its
+  argument.
+- `newtype W a = W a deriving (Num, Fractional, Semigroup, …)`: the instance
+  of a newtype over its type parameter is written out, for `Semigroup`,
+  `Monoid`, `Num`, `Real`, `Integral`, `Fractional`, `Floating`, `RealFrac`
+  and `Enum`. `W "a" <> W "b"` did not compile and `W 1 / W 4` printed the
+  bits of a `Double` (closure IO model). `Ix` and `Bounded` there, and
+  enumerations at a fractional type inside such an instance, are still wrong.
+- A function with a `Floating`, `RealFrac` or `RealFloat` constraint, or a
+  local one that computes with fractional numbers, called with an integer
+  literal (`h :: Floating a => a -> a; h 9`) printed garbage.
+- `Rational` inside user functions, with literals, folds, powers, comparisons
+  and enumerations: it crashed or printed addresses, and `1.5 :: Rational`
+  printed `1.5`. Numerators and denominators still overflow beyond 64 bits.
+- A superclass with a kind annotation (`class Typeable (g :: Type) => Gen g`)
+  is found again: `typeOf (Proxy @g)` showed `Bool` for `Proxy * Bool`.
+- A recursive function at a newtype's `Functor`, `Applicative` or `Monad`
+  could return an unevaluated result as if it were the value: `fmap (+ 1)
+  (step (n - 1) x)` printed an address. So could a function that returns its
+  argument unchanged at a newtype.
+- Arguments and fields of a type like `forall a. Num a => a -> a` from
+  another module received no evidence for the constraint, and a numeric
+  lambda given for one computed at `Int` whatever the type; selectors, record
+  construction and updates of such fields did not work (closure IO model).
+- A name re-exported with `module M` could get the type of an unrelated name
+  in a program compiled from all its modules at once.
+- Functions with `Foldable t =>` took every container for a list: at a tree,
+  a `Map`, a pair, `Maybe` or a newtype they crashed or gave a wrong answer.
+  They now receive the container's own `Foldable` evidence (closure IO
+  model). So do functions and classes with `Traversable t =>` and `Functor t
+  =>` at those types.
+- `traverse` at a type that derives `Traversable` in another module did not
+  compile. Derived `Functor`, `Foldable` and `Traversable` of a type with a
+  container variable (`data Rose t a = Rose a (t (Rose t a))`) did not use
+  that container's instance: `sum` was 0.
+- In an instance with two `Functor` constraints (`instance (Functor f, Functor
+  g) => Functor (Product f g)`), `fmap` at either used the second, and
+  crashed; `Applicative` and `Monad` likewise.
+- `.` or `id` of the Prelude inside an instance of `Category` called the
+  instance's own method and never returned.
+- Constructors through an import alias (`Maybe.Just`, `Ord.LT`) were not in
+  scope.
+- In a program that imports `Data.List.NonEmpty`, `xor` from `Data.Bits`
+  called the `xor` of that module, and crashed.
+- A separately compiled module with a type named like one of the bundled
+  library, such as `Tree`, could use the library type's instances.
+- Operations on a `Map` or `Set` in a function that knows its key type only
+  by `Ord k =>` compared strings, tuples and other boxed keys by address:
+  `M.insert` made a second entry, `M.member` was `False`. `M.delete` there
+  was the list function `delete`, and crashed. `mapKeys` did not join the
+  keys it made equal.
+- `maybe`, `either`, `fromMaybe`, `fromLeft`, `fromRight`, `findWithDefault`,
+  `insertWith`, `foldr`, `foldl` and `flip` raised an `error` argument that
+  they did not use.
+- `==`, `<` and `compare` of lazy `Text`, and of strict and lazy
+  `ByteString`, compared addresses in places; `show` of them printed an
+  address, or `\65533` for bytes above 127. `import Data.Text.Lazy (Text)`
+  meant the strict `Text`.
+- `lookup`, `member` and `insert` on a `Map` with a lazy `Text` key written
+  in place (`M.lookup (L.pack "k") m`) read the key as a strict `Text`,
+  past the end of the object: a crash on Linux.
+- The bytes of a `ByteString` are `Word8`. They were typed `Int`, so
+  arithmetic on them did not wrap and some correct programs were rejected.
+- Constructors with built-in class contexts (`data Shown = forall a. Show a
+  => Shown a`, and GADTs) keep the evidence for their fields, and `==`,
+  `compare` and `show` find evidence through superclasses at any depth.
+  They printed or compared addresses.
+- `lookup` at a key type known only by `Eq k =>` always gave `Nothing`.
+- `show`, `==`, `compare` and their relatives at a known type, in a function
+  with a `Show b`, `Eq b` or `Ord b` constraint, used `b`'s instance:
+  `show (n :: Int) ++ show b` crashed or printed an address.
+- `read`, `readMaybe` and `reads` at a type variable (`Read a => String ->
+  a`) or at a type containing one (`Maybe [a]`) read everything as an `Int`.
+  A type with a hand-written `Read` instance is now read inside lists, tuples
+  and derived instances too, and derived `Read` respects precedence.
+- A class method's own constraints (`render :: Show a => t a -> String`) are
+  passed to its default and to instances for `Show`, `Eq`, `Ord`, `Read` and
+  `Typeable` as well. Results were wrong, or the program crashed.
+- A method of an imported class named like a builtin (`maximum`) was called
+  with its dictionaries in the wrong order.
+- `show` and `print` of a tuple, list or `Maybe` that a method of a class
+  variable returns printed an address.
+- Derived `Read` and `Show` of imported types know the constructors' fixities
+  and field names, also from interface files, and derived `Read` reads
+  constructors declared infix.
+- `sequence`, `sequence_`, `mapAccumL`, `mapAccumR` and `concatMap` work at
+  any container, and `traverse`, `mapM` and `for` at `Map` and `IntMap` in
+  any applicative.
+- `++`, `concat`, `concatMap`, `scanl`, `scanl1` and `tails` stop where their
+  input is not evaluated yet, so they work on infinite lists.
+- A list defined by a function that reads it (`primes = 2 : filter isPrime
+  [3 ..]`) overflowed the stack.
+- `foldMap` with two recursive calls crashed when the results were lists.
+- Bang patterns force their argument in function clauses, lambdas, `case`,
+  `do` and `let`, and lazy patterns do not; `let (a, b) = …` evaluates its
+  right-hand side only when a variable of it is used. A bang inside a pattern
+  binding (`let (a, !b) = …`) is still ignored.
+- Pattern bindings can be recursive: `let (xs, ys) = (1 : ys, 2 : xs)`.
+- The variables of a pattern binding without a signature have the types of its
+  right-hand side: `(c, d) = (True : d, 3 :: Int)` compiled and crashed.
+- `take`, `splitAt`, `takeWhile`, `span`, `break`, `dropWhile`, `zip`,
+  `zipWith`, `isPrefixOf`, `elem`, `find`, `lookup`, `any`, `all`, `and`, `or`
+  and others no longer evaluate the rest of a list once they have their
+  answer: `take 2 (1 : 2 : undefined)` is `[1,2]`.
+- Instances over `MonadPlus m =>` pass its dictionary.
+- `stimes` in an instance knows its count's type: it took an `Integer` for a
+  machine word, and `genericReplicate` in it did not compile. base's default
+  `stimes` takes a count of any integral type.
+- `type instance` of a type family that another module declares is used.
+- Standalone type families (`type family F a where …`, `type instance F Int =
+  Bool`) reduce in modules that import them from separately compiled ones.
+- A method of an imported class with the same name as a builtin (`first` of
+  `Control.Arrow`) could not call itself inside an instance.
+- A name imported from a module of the program keeps its own type when a
+  builtin has the same name (parsec's `optional`, which returns `()`), and a
+  name exported without a qualifier is never taken for one from an
+  `import qualified` (pandoc-types' `(<>)`).
+- `foldM`, `foldM_`, `filterM` and `ap` in a function over any monad
+  (`Monad m =>`) returned garbage or crashed at every monad but `IO`; so did
+  `void` under `Functor f =>`, and a point-free `filterM p`.
+- `foldM` and `foldM_` over a `Map`, a `Set` or a `Maybe` crashed.
+- Functions over any functor or monad work at `Either` and at functions, and
+  over any functor at pairs: there was no dictionary to pass, and the results
+  were garbage.
+- `<*>`, `<*`, `*>`, `>>=`, `=<<`, `<$`, `join` and `void` passed as values at
+  `Maybe`, lists or `Either` (`zipWith (<*>) fs xs`) ran `IO`'s version.
+- `pure = MaybeT . return . Just`, and `fmap = liftM` or `liftA` in an
+  instance, as hand-written transformers have them, crashed.
+- All operator sections, tuple sections and `\case` functions of a module
+  shared one argument type, so `(Just 'q' <*)` could be compiled for an `Int`
+  argument because of a `(+ 1)` elsewhere.
+- `flip`, `uncurry`, `foldl`, `on`, `zipWith` and others used as values with a
+  composed function (`map (flip (f . g))`) gave wrong results or crashed.
+- `<|>`, `empty`, `many`, `some` and `optional` work under `MonadPlus m =>`,
+  and `optional`, `some` and `many` at `Maybe` and lists.
+- `when` and `unless` at `Maybe`, `Either` and lists, and `sequenceA_` at any
+  applicative; results of `*>`, `<*`, `foldM_` and `optional` print correctly
+  when the name comes from an import.
+- `module M (C.choice) where import qualified N as C`: modules compiled
+  separately against `M` could not find the function.
+- A qualified `Data.List` name (`L.\\`, `L.insert`, `L.union`) is the list
+  function even when a container's function of that name is imported bare.
+- `Data.Map.difference`, `\\`, `intersection` and `intersectionWith` accept
+  maps whose values have different types.
+- Operators keep the fixity their module declares when another module uses
+  them, also from interface files and class bodies. An imported `infixr 4`
+  operator was read as `infixl 9`, and so were several of base's and
+  containers' own (`2 % 3 * 3 % 4`, Data.Map's `\\`).
+- A function constrained by `Functor f` alone got no dictionary, and its
+  `fmap` returned garbage at `Maybe` and at lists.
+- With two functors in one signature (`(Functor f, Monad m) =>`,
+  `(Monad m, MonadPlus f) =>`) a method could take the other one's
+  dictionary and crash.
+- A class default that is just a superclass method (`(>>-) = (>>=)`) and a
+  superclass reached through a user class at `Maybe` crashed.
+- A standalone type family in a class method's type is reduced when the
+  instances are checked; the instance was rejected before.
+- A local name that shadows a Prelude or library function (`try`, `lookup`)
+  is the local one; some uses ran the library function.
+- A top-level pattern binding sees its `where`.
+- A local function with several clauses was dropped and ran as a stub in the
+  `where` of a `case` alternative, and in a `where` inside a `do` block's
+  `let`. A clause with a `where`
+  whose guards all fail now falls through to the next clause.
+- `fromException`, `toException` and `cast` work from an `Exception e`
+  constraint, not only at a known type.
+- `genericTake`, `genericDrop`, `genericIndex`, `genericLength` and their
+  relatives work at any numeric type, `Integer` counts beyond 64 bits
+  included.
+- `asum`, `msum`, `mfilter`, `>=>`, `<=<` and `<|>` are typed over any
+  monad or `Alternative`, not one fixed container.
+- Arithmetic and conversions of a numeric newtype over another numeric
+  newtype wrap to the innermost type.
+- An instance context over an applied variable
+  (`Show (f a) => Show (Rv f a)`) gets its dictionary.
+- A copy of a function made at `Integer` called a helper at `Integer` too
+  where the source uses `Word64` (random's `uniformIntegralM`).
+- With Data.Ratio imported, `(1 % 2) / (1 % 3)` printed a meaningless
+  Double: `%` had no result type there.
+- `pure` and `return` passed as a value under `Alternative m`
+  (`maybe empty pure v`) returned garbage.
+- `>=>` and `<=<` can be passed as values.
+- Local functions with signatures that call each other at another type than
+  their own are accepted.
+- Parsing: bang, lazy and list patterns at the start of a
+  top-level definition or left of an infix one, pattern
+  bindings with an infix constructor, infix constructor declarations in
+  backticks, `module M (module M, …)`.
+
+- `f @g` inside an instance method, with ScopedTypeVariables, is the
+  instance's own `g`. It was the variable every signature of the module
+  writing `g` shares; unifying it bound them all, so another function's
+  `typeOf (Proxy @g)` lost its `Typeable g` and `natVal` at `Size g` did
+  not reduce (random's `seedGenTypeName`, compiled module by module).
+- A type-level number in a module's interface (`type SeedSize SMGen = 16`)
+  was written as an unknown type, so an importing module could not reduce
+  the family.
+- An ambiguous function applied to type arguments (`size @A` for `size ::
+  forall g. Gen g => Int`) gets its dictionaries from them.
+- `cast` compares full type representations, not hashes of them, which
+  could collide and take two different types as equal.
 
 - `fold` works over any `Foldable`: it was typed `[m] -> m`, so
   `fold (Just "abc")` and `fold` of a Map, Set, pair or user `Foldable`

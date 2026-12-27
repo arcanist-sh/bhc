@@ -21,10 +21,16 @@
 //!        | (l type) | (t type type …)           list, tuple
 //!        | (m type) | (e type type)             Maybe, Either
 //!        | @k                                   data type number k
+//!        | ?k                                   hole number k
 //! data ::= (D con …) | (N con)                  data, newtype
 //! con  ::= (C Name tag P type …)                positional fields
 //!        | (C Name tag R field type …)          record fields
+//!        | (C Name tag Iprec type type)         infix, `l :+: r`
 //! ```
+//!
+//! A hole is a type whose reader only the program has: a type variable, read
+//! through its `Read` dictionary, or a type with a hand-written instance. The
+//! caller passes the holes' `readsPrec` functions ([`bhc_reads_prec_generic`]).
 //!
 //! # Syntax accepted
 //!
@@ -35,7 +41,7 @@
 
 use std::ffi::{c_char, CStr, CString};
 
-use crate::ffi::{alloc_cons, alloc_nil, bhc_force, bhc_integer_from_str};
+use crate::ffi::{alloc_cons, alloc_nil, apply_closure_2, bhc_force, bhc_integer_from_str};
 
 /// A type to read at.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +62,7 @@ enum Shape {
     Maybe(Box<Shape>),
     Either(Box<Shape>, Box<Shape>),
     Data(usize),
+    Hole(usize),
 }
 
 /// One constructor of a described data type.
@@ -65,6 +72,8 @@ struct Con {
     tag: i64,
     /// Field names when the constructor was declared with record syntax.
     record: Option<Vec<String>>,
+    /// The precedence of a constructor declared infix.
+    infix: Option<u8>,
     fields: Vec<Shape>,
 }
 
@@ -137,7 +146,10 @@ fn shape_of(sexp: &Sexp) -> Option<Shape> {
             "b" => Shape::Bool,
             "o" => Shape::Ordering,
             "u" => Shape::Unit,
-            other => Shape::Data(other.strip_prefix('@')?.parse().ok()?),
+            other => match other.strip_prefix('?') {
+                Some(hole) => Shape::Hole(hole.parse().ok()?),
+                None => Shape::Data(other.strip_prefix('@')?.parse().ok()?),
+            },
         }),
         Sexp::List(items) => {
             let (Sexp::Atom(head), rest) = items.split_first()? else {
@@ -177,6 +189,7 @@ fn con_of(sexp: &Sexp) -> Option<Con> {
             name: name.clone(),
             tag,
             record: None,
+            infix: None,
             fields: rest.iter().map(shape_of).collect::<Option<_>>()?,
         }),
         "R" => {
@@ -193,9 +206,17 @@ fn con_of(sexp: &Sexp) -> Option<Con> {
                 name: name.clone(),
                 tag,
                 record: Some(names),
+                infix: None,
                 fields,
             })
         }
+        infix if rest.len() == 2 => Some(Con {
+            name: name.clone(),
+            tag,
+            record: None,
+            infix: Some(infix.strip_prefix('I')?.parse().ok()?),
+            fields: rest.iter().map(shape_of).collect::<Option<_>>()?,
+        }),
         _ => None,
     }
 }
@@ -265,11 +286,22 @@ enum Value {
     List(Vec<Value>),
     /// A constructor (also tuples, `()`, `Bool`, `Maybe`, …): tag and fields.
     Con(i64, Vec<Value>),
+    /// A value a hole's reader built already.
+    Built(*mut u8),
+}
+
+/// The readers of a description's holes, and the string being read as the
+/// cells they take.
+#[derive(Clone, Copy, Default)]
+struct Holes<'a> {
+    readers: &'a [*mut u8],
+    cells: &'a [*mut u8],
 }
 
 struct Reader<'a> {
     description: &'a Description,
     chars: &'a [char],
+    holes: Holes<'a>,
     pos: usize,
 }
 
@@ -589,9 +621,63 @@ impl Reader<'_> {
         Some(Value::Con(tag as i64, Vec::new()))
     }
 
+    /// An operator token, whole: `:+:` is not `:+`.
+    fn operator(&mut self, name: &str) -> Option<()> {
+        self.skip_space();
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| "!#$%&*+./<=>?@\\^|-~:".contains(c))
+        {
+            self.pos += 1;
+        }
+        let token = &self.chars[start..self.pos];
+        token.iter().copied().eq(name.chars()).then_some(())
+    }
+
+    /// A constructor's name before its arguments: `Con` or `(:+:)`.
+    fn prefix_name(&mut self, name: &str) -> Option<()> {
+        if !name.starts_with(':') {
+            return self.keyword(name);
+        }
+        self.symbol('(')?;
+        self.operator(name)?;
+        self.symbol(')')
+    }
+
+    /// A field's name before its `=`: `field` or `(<+>)`.
+    fn field_name(&mut self, name: &str) -> Option<()> {
+        if name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return self.keyword(name);
+        }
+        self.symbol('(')?;
+        self.operator(name)?;
+        self.symbol(')')
+    }
+
+    /// `l :+: r`, or ``l `Con` r``, of a constructor declared infix.
+    fn infix(&mut self, con: &Con, con_prec: u8, prec: u8) -> Option<Value> {
+        let [left, right] = con.fields.as_slice() else {
+            return None;
+        };
+        if prec > con_prec {
+            return None;
+        }
+        let left = self.value(left, con_prec + 1)?;
+        if con.name.starts_with(':') {
+            self.operator(&con.name)?;
+        } else {
+            self.symbol('`')?;
+            self.keyword(&con.name)?;
+            self.symbol('`')?;
+        }
+        let right = self.value(right, con_prec + 1)?;
+        Some(Value::Con(con.tag, vec![left, right]))
+    }
+
     /// A constructor applied to positional arguments.
     fn application(&mut self, name: &str, tag: i64, fields: &[Shape], prec: u8) -> Option<Value> {
-        self.keyword(name)?;
+        self.prefix_name(name)?;
         if !fields.is_empty() && prec > 10 {
             return None;
         }
@@ -600,7 +686,7 @@ impl Reader<'_> {
     }
 
     fn record(&mut self, con: &Con, names: &[String], prec: u8) -> Option<Value> {
-        self.keyword(&con.name)?;
+        self.prefix_name(&con.name)?;
         if prec > 11 {
             return None;
         }
@@ -610,7 +696,7 @@ impl Reader<'_> {
             if i > 0 {
                 self.symbol(',')?;
             }
-            self.keyword(name)?;
+            self.field_name(name)?;
             self.symbol('=')?;
             fields.push(self.value(shape, 0)?);
         }
@@ -621,10 +707,15 @@ impl Reader<'_> {
     fn data(&mut self, index: usize, prec: u8) -> Option<Value> {
         let description = self.description;
         let data = description.datas.get(index)?;
-        for con in &data.cons {
-            let parsed = self.attempt(|r| match &con.record {
-                Some(names) => r.record(con, names, prec),
-                None => r.application(&con.name, con.tag, &con.fields, prec),
+        // The infix constructors first: the left operand of `N 1 :+: N 2` is
+        // a value by itself.
+        let (infix, prefix): (Vec<&Con>, Vec<&Con>) =
+            data.cons.iter().partition(|c| c.infix.is_some());
+        for con in infix.into_iter().chain(prefix) {
+            let parsed = self.attempt(|r| match (&con.record, con.infix) {
+                (_, Some(con_prec)) => r.infix(con, con_prec, prec),
+                (Some(names), None) => r.record(con, names, prec),
+                (None, None) => r.application(&con.name, con.tag, &con.fields, prec),
             });
             if let Some(value) = parsed {
                 return Some(match value {
@@ -669,6 +760,31 @@ impl Reader<'_> {
                     self.attempt(|r| r.application("Right", 1, std::slice::from_ref(right), prec))
                 }),
             Shape::Data(index) => self.data(*index, prec),
+            Shape::Hole(index) => self.hole(*index, prec),
+        }
+    }
+
+    /// The first parse of hole `index`'s `readsPrec` at `prec`.
+    fn hole(&mut self, index: usize, prec: u8) -> Option<Value> {
+        let reader = *self.holes.readers.get(index)?;
+        // SAFETY: `bhc_reads_prec_generic`'s caller passes `readsPrec`
+        // functions and the cells of the string read, so the result is a list
+        // of (value, rest of the string).
+        unsafe {
+            let field = |p: *mut u8, i: usize| bhc_rts_alloc::object::field(p, i);
+            let rest = match self.holes.cells.get(self.pos) {
+                Some(cell) => *cell,
+                None => alloc_nil(),
+            };
+            let prec = bhc_rts_alloc::object::word_of_int(i64::from(prec));
+            let results = bhc_force(apply_closure_2(reader, prec, rest));
+            if bhc_rts_alloc::object::tag(results) == 0 {
+                return None;
+            }
+            let pair = bhc_force(field(results, 0));
+            let (_, left) = string_cells(field(pair, 1));
+            self.pos = self.chars.len().checked_sub(left.len())?;
+            Some(Value::Built(field(pair, 0)))
         }
     }
 
@@ -689,12 +805,23 @@ impl Reader<'_> {
 /// Parse a value of the described type from the start of `chars`: the value
 /// and how many characters it took.
 fn read_prefix(description: &Description, chars: &[char]) -> Option<(Value, usize)> {
+    read_prefix_at(description, chars, Holes::default(), 0)
+}
+
+/// [`read_prefix`] at a precedence, with the readers of the holes.
+fn read_prefix_at(
+    description: &Description,
+    chars: &[char],
+    holes: Holes<'_>,
+    prec: u8,
+) -> Option<(Value, usize)> {
     let mut reader = Reader {
         description,
         chars,
+        holes,
         pos: 0,
     };
-    let value = reader.value(&description.root, 0)?;
+    let value = reader.value(&description.root, prec)?;
     Some((value, reader.pos))
 }
 
@@ -737,6 +864,7 @@ unsafe fn build(value: &Value) -> *mut u8 {
                 Ok(text) => bhc_integer_from_str(text.as_ptr()),
                 Err(_) => std::ptr::null_mut(),
             },
+            Value::Built(object) => *object,
             Value::Str(text) => build_string(text),
             Value::List(items) => {
                 let mut list = alloc_nil();
@@ -821,6 +949,48 @@ pub unsafe extern "C" fn bhc_read_generic(
                     std::process::exit(1);
                 }
             },
+        }
+    }
+}
+
+/// `readsPrec prec` of `str_list` at the type `description` describes, whose
+/// hole `k` is read by the `k`th function of the list `holes`.
+///
+/// # Safety
+///
+/// As for [`bhc_read_generic`]; `holes` must be a BHC list of `readsPrec`
+/// functions, one for each hole.
+#[no_mangle]
+pub unsafe extern "C" fn bhc_reads_prec_generic(
+    description: *const c_char,
+    holes: *mut u8,
+    prec: i64,
+    str_list: *mut u8,
+) -> *mut u8 {
+    unsafe {
+        let text = CStr::from_ptr(description).to_str().unwrap_or("");
+        let Some(description) = parse_description(text) else {
+            crate::ffi::rts_abort(&format!("read: malformed type description `{text}`"));
+        };
+        let mut readers = Vec::new();
+        let mut list = bhc_force(holes);
+        while bhc_rts_alloc::object::tag(list) != 0 {
+            readers.push(bhc_rts_alloc::object::field(list, 0));
+            list = bhc_force(bhc_rts_alloc::object::field(list, 1));
+        }
+        let (cells, chars) = string_cells(str_list);
+        let holes = Holes {
+            readers: &readers,
+            cells: &cells,
+        };
+        let prec = u8::try_from(prec.clamp(0, 255)).unwrap_or(0);
+        match read_prefix_at(&description, &chars, holes, prec) {
+            Some((value, used)) => {
+                let rest = cells.get(used).copied().unwrap_or_else(|| alloc_nil());
+                let pair = alloc_con(0, &[build(&value), rest]);
+                alloc_cons(pair, alloc_nil())
+            }
+            None => alloc_nil(),
         }
     }
 }
@@ -1158,6 +1328,10 @@ mod tests {
             read(description, "Just P {age = 3}"),
             Some(con(1, vec![con(0, vec![Value::Int(3)])]))
         );
+        let operator = "@0 (D (C P 0 R <+> i))";
+        let expected = Some(con(0, vec![Value::Int(3)]));
+        assert_eq!(read(operator, "P {(<+>) = 3}"), expected);
+        assert_eq!(read(operator, "P {<+> = 3}"), None);
     }
 
     #[test]

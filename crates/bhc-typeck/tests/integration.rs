@@ -620,6 +620,7 @@ fn test_data_type_with_constructors() {
                 id: def_id(1),
                 name: Symbol::intern("MyNothing"),
                 fields: ConFields::Positional(Vec::new()),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -629,6 +630,7 @@ fn test_data_type_with_constructors() {
                 id: def_id(2),
                 name: Symbol::intern("MyJust"),
                 fields: ConFields::Positional(vec![Ty::Var(a)]),
+                infix: false,
                 gadt_return_ty: None,
                 existential_vars: vec![],
                 existential_context: vec![],
@@ -694,6 +696,7 @@ fn test_constructor_pattern_match() {
             id: def_id(1),
             name: Symbol::intern("MkPair"),
             fields: ConFields::Positional(vec![Ty::Var(a), Ty::Var(b)]),
+            infix: false,
             gadt_return_ty: None,
             existential_vars: vec![],
             existential_context: vec![],
@@ -1011,6 +1014,7 @@ fn test_class_declaration() {
         fundeps: vec![],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![MethodSig {
             name: Symbol::intern("=="),
             id: DefId::new(0),
@@ -1063,6 +1067,7 @@ fn test_class_with_multiple_methods() {
         fundeps: vec![],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![
             MethodSig {
                 name: Symbol::intern("compare"),
@@ -1115,6 +1120,7 @@ fn test_instance_declaration() {
         fundeps: vec![],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![MethodSig {
             name: Symbol::intern("myEq"),
             id: DefId::new(0),
@@ -1193,6 +1199,7 @@ fn test_instance_with_multiple_methods() {
         fundeps: vec![],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![
             MethodSig {
                 name: Symbol::intern("isZero"),
@@ -1291,6 +1298,7 @@ fn test_functional_dependency_type_inference() {
         }],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![MethodSig {
             name: Symbol::intern("convert"),
             id: DefId::new(0),
@@ -1376,6 +1384,7 @@ fn test_fundep_bidirectional() {
         ],
         supers: vec![],
         super_params: vec![],
+        super_args: vec![],
         methods: vec![
             MethodSig {
                 name: Symbol::intern("to"),

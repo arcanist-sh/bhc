@@ -57,6 +57,8 @@
 
 #![warn(missing_docs)]
 
+pub mod read_shape;
+
 use bhc_index::Idx;
 use bhc_intern::Symbol;
 use bhc_span::Span;
@@ -490,6 +492,8 @@ pub struct ConDef {
     pub name: Symbol,
     /// The field types.
     pub fields: ConFields,
+    /// Declared infix: ``a :+: b`` or ``a `C` b``.
+    pub infix: bool,
     /// For GADT constructors: the explicit return type (e.g., `Expr Int`).
     pub gadt_return_ty: Option<Ty>,
     /// Existentially quantified type variables (from `forall a.` in data constructor).
@@ -679,6 +683,10 @@ pub struct ClassDef {
     /// nothing. Empty when the mapping is unknown, which preserves the old
     /// first-type behaviour.
     pub super_params: Vec<Vec<usize>>,
+    /// For each entry in `supers`, its argument types, over this class's
+    /// `params`: `class KnownNat (Size g) => Gen g` records `[[Size g]]`.
+    #[serde(default)]
+    pub super_args: Vec<Vec<Ty>>,
     /// Method signatures.
     pub methods: Vec<MethodSig>,
     /// Default method implementations.
@@ -902,6 +910,8 @@ pub struct RankNContext {
     pub constraints: Vec<bhc_types::Constraint>,
     /// The type under the constraints.
     pub ty: Ty,
+    /// The field's name, when it has one, and its selector.
+    pub field: Option<(Symbol, DefId)>,
 }
 
 /// An export specification.
@@ -1001,7 +1011,7 @@ pub fn generic_rep(
                 ),
             };
             let record = matches!(c.fields, ConFields::Named(_));
-            let infix = c.name.as_str().starts_with(':');
+            let infix = c.infix;
             let leaves: Vec<Ty> = fields
                 .into_iter()
                 .zip(names)
@@ -1108,6 +1118,7 @@ mod tests {
             }],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![],
             defaults: vec![],
             assoc_types: vec![],
@@ -1148,6 +1159,7 @@ mod tests {
             ],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![],
             defaults: vec![],
             assoc_types: vec![],

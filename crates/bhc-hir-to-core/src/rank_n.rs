@@ -37,28 +37,20 @@ pub(crate) fn collect_binders(
         return out;
     }
     // Record fields by name, for record patterns.
-    let mut field_index: FxHashMap<(DefId, bhc_intern::Symbol), usize> = FxHashMap::default();
-    let mut add_con = |con: &hir::ConDef| {
-        if let hir::ConFields::Named(fields) = &con.fields {
-            for (i, f) in fields.iter().enumerate() {
-                field_index.insert((con.id, f.name), i);
-            }
-        }
-    };
-    for item in &module.items {
-        match item {
-            Item::Data(d) => d.cons.iter().for_each(&mut add_con),
-            Item::Newtype(n) => add_con(&n.con),
-            _ => {}
-        }
-    }
+    let field_index: FxHashMap<(DefId, bhc_intern::Symbol), usize> = contexts
+        .values()
+        .filter_map(|rc| Some(((rc.owner, rc.field?.0), rc.arg)))
+        .collect();
     let mut walker = Walker {
         contexts,
         field_index: &field_index,
         out: &mut out,
     };
+    let selectors = collect_selectors(contexts);
     for item in &module.items {
         match item {
+            // A selector hands on the field as it is; its uses apply it.
+            Item::Value(v) if selectors.contains_key(&v.id) => {}
             Item::Value(v) => walker.value_def(v),
             Item::Instance(i) => i.methods.iter().for_each(|m| walker.value_def(m)),
             Item::Class(c) => c.defaults.iter().for_each(|m| walker.value_def(m)),
@@ -220,8 +212,26 @@ pub(crate) fn lower_abstracted(
         .map(|c| ctx.fresh_var(&format!("$drank{}", c.class.as_str()), Ty::Error, span))
         .collect();
     ctx.push_dict_scope();
+    // At the type variables the argument was checked at: `+` at a variable is
+    // `Num`'s only when the dictionary is known to be for that variable, and
+    // in `num (\x -> x * x + 1)` it was the machine's addition at `Double`.
+    let mut binds = FxHashMap::default();
+    if let Some(checked) = ctx.resolved_expr_ty_opt(span) {
+        if !crate::match_pattern(&rc.ty, &checked, &mut binds) {
+            binds.clear();
+        }
+    }
     for (c, d) in rc.constraints.iter().zip(&dicts) {
-        ctx.register_dict(c.class, d.clone());
+        let args: Vec<Ty> = c
+            .args
+            .iter()
+            .map(|a| crate::substitute(a, &binds))
+            .collect();
+        if !binds.is_empty() && args.iter().all(|a| matches!(a, Ty::Var(_))) {
+            ctx.register_dict_at(c.class, args, d.clone());
+        } else {
+            ctx.register_dict(c.class, d.clone());
+        }
     }
     let body = crate::expr::lower_expr(ctx, x);
     ctx.pop_dict_scope();
@@ -230,6 +240,40 @@ pub(crate) fn lower_abstracted(
         body = core::Expr::Lam(d, Box::new(body), span);
     }
     Ok(body)
+}
+
+/// The selectors of recorded fields (`runSh` of `newtype Sh = Sh { runSh ::
+/// forall a. Show a => a -> String }`), by the selector's `DefId`.
+pub(crate) fn collect_selectors(
+    contexts: &FxHashMap<(DefId, usize), RankNContext>,
+) -> FxHashMap<DefId, RankNContext> {
+    contexts
+        .values()
+        .filter_map(|rc| Some((rc.field?.1, rc.clone())))
+        .collect()
+}
+
+/// A use of the selector of a recorded field, `\r -> runSh r $d1 … $dn`:
+/// what it selects takes the dictionaries of the field's constraints, at the
+/// types this occurrence is used at.
+pub(crate) fn apply_selected(
+    ctx: &mut LowerContext,
+    rc: &RankNContext,
+    selector: core::Expr,
+    span: Span,
+) -> core::Expr {
+    let selected_at = match ctx.resolved_expr_ty_opt(span) {
+        Some(Ty::Fun(_, field)) => Some(*field),
+        _ => None,
+    };
+    let record = ctx.fresh_var("$record", Ty::Error, span);
+    let field = core::Expr::App(
+        Box::new(selector),
+        Box::new(core::Expr::Var(record.clone(), span)),
+        span,
+    );
+    let applied = apply_dictionaries_at(ctx, rc, field, selected_at, span);
+    core::Expr::Lam(record, Box::new(applied), span)
 }
 
 /// A use of a variable bound from a recorded argument, applied to the
@@ -242,8 +286,20 @@ pub(crate) fn apply_dictionaries(
     var_expr: core::Expr,
     span: Span,
 ) -> core::Expr {
+    let used_at = ctx.resolved_expr_ty_opt(span);
+    apply_dictionaries_at(ctx, rc, var_expr, used_at, span)
+}
+
+/// [`apply_dictionaries`] for a value used at the type `used_at`.
+fn apply_dictionaries_at(
+    ctx: &mut LowerContext,
+    rc: &RankNContext,
+    var_expr: core::Expr,
+    used_at: Option<Ty>,
+    span: Span,
+) -> core::Expr {
     let mut binds = FxHashMap::default();
-    if let Some(occ) = ctx.resolved_expr_ty_opt(span) {
+    if let Some(occ) = used_at {
         if !crate::match_pattern(&rc.ty, &occ, &mut binds) {
             binds.clear();
         }

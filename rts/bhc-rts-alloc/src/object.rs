@@ -489,6 +489,44 @@ pub unsafe fn bytes_len(object: *const u8) -> usize {
     unsafe { object.cast::<usize>().add(3).read() }
 }
 
+/// The bytes of a `Text` or `ByteString`, strict or lazy.
+///
+/// A lazy one is a list of strict chunks (`Empty`, tag 0, or `Chunk strict
+/// rest`, tag 1), which the first word tells from a strict one: its bytes are
+/// copied together. `force` evaluates an object that may be a thunk.
+///
+/// # Safety
+///
+/// `object` must be null (no bytes) or point to a string of one of the four
+/// types, or to a thunk for one that `force` evaluates.
+#[must_use]
+pub unsafe fn string_bytes(
+    object: *const u8,
+    force: impl Fn(*const u8) -> *const u8,
+) -> std::borrow::Cow<'static, [u8]> {
+    use std::borrow::Cow;
+    // SAFETY: the caller guarantees the layouts read here.
+    unsafe {
+        let strict = |object: *const u8| {
+            let data = bytes_buffer(object).add(bytes_offset(object));
+            std::slice::from_raw_parts(data, bytes_len(object))
+        };
+        if object.is_null() {
+            return Cow::Borrowed(&[]);
+        }
+        let mut node = force(object);
+        if tag(node) == BYTES {
+            return Cow::Borrowed(strict(node));
+        }
+        let mut bytes = Vec::new();
+        while tag(node) == 1 {
+            bytes.extend_from_slice(strict(force(field(node, 0))));
+            node = force(field(node, 1));
+        }
+        Cow::Owned(bytes)
+    }
+}
+
 /// Word 0 of a boxed `Int` (or any of the sized integers).
 pub const BOXED_INT: i64 = -32;
 /// Word 0 of a boxed `Char`.

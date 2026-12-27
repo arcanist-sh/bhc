@@ -1,0 +1,8 @@
+'c'/Just "s"
+"qc"Just (Just "s")
+((True,True),(True,True))
+(Just 3,'z')
+(Nothing,Just 2)
+"b"/"a""a"(False,True)
+[Just 'x',Nothing]Just (Just 'y')Just 'y'(False,False)
+<Just 'a'>

@@ -18,10 +18,12 @@ mod builtin_dicts;
 mod context;
 pub mod deriving;
 pub mod dictionary;
+mod existential;
 mod expr;
 mod list_library;
 mod pattern;
 mod rank_n;
+mod rational;
 mod read_desc;
 mod text_library;
 
@@ -35,7 +37,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-pub use context::{ConstructorInfo, LowerContext};
+pub use context::{existential_constraint_is_stored, ConstructorInfo, LowerContext};
 
 /// Information about a definition from the lowering pass.
 /// This mirrors `bhc_lower::context::DefInfo`.
@@ -97,6 +99,8 @@ pub enum LowerError {
 pub type LowerResult<T> = Result<T, LowerError>;
 
 thread_local! {
+    static IMPORTED_SUPERCLASS_ARGS: std::cell::RefCell<ImportedSuperclassArgs> =
+        std::cell::RefCell::new(ImportedSuperclassArgs::default());
     static IMPORTED_CLASS_FUNDEPS: std::cell::RefCell<dictionary::ClassFunDeps> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
@@ -272,6 +276,32 @@ pub fn set_imported_default_core_names(
     IMPORTED_DEFAULT_CORE_NAMES.with(|m| *m.borrow_mut() = map);
 }
 
+/// The precedences of imported constructor operators, and the shapes of the
+/// imported types that derive `Read`.
+type ImportedConstructorFacts = (
+    rustc_hash::FxHashMap<bhc_intern::Symbol, u8>,
+    bhc_hir::read_shape::ReadShapes,
+);
+
+thread_local! {
+    static IMPORTED_CONSTRUCTOR_FACTS: std::cell::RefCell<ImportedConstructorFacts> =
+        std::cell::RefCell::new(ImportedConstructorFacts::default());
+}
+
+/// What the next module's imports say of their constructors: the fixities
+/// `showsPrec` parenthesizes by, and what `read` needs of the types that
+/// derive `Read`. Consumed by [`lower_module_with_imports`].
+pub fn set_imported_constructor_facts(
+    fixities: rustc_hash::FxHashMap<bhc_intern::Symbol, u8>,
+    read_shapes: bhc_hir::read_shape::ReadShapes,
+) {
+    IMPORTED_CONSTRUCTOR_FACTS.with(|f| *f.borrow_mut() = (fixities, read_shapes));
+}
+
+pub(crate) fn take_imported_constructor_facts() -> ImportedConstructorFacts {
+    IMPORTED_CONSTRUCTOR_FACTS.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
 thread_local! {
     static LOWERING_WARNINGS: std::cell::RefCell<Vec<bhc_diagnostics::Diagnostic>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -289,6 +319,30 @@ pub(crate) fn record_lowering_warnings(warnings: Vec<bhc_diagnostics::Diagnostic
 /// were printed here as plain text with no location (#146).
 pub fn take_lowering_warnings() -> Vec<bhc_diagnostics::Diagnostic> {
     LOWERING_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
+/// The superclass argument types of imported classes, each with the class's
+/// parameters (see [`set_imported_superclass_args`]).
+pub type ImportedSuperclassArgs =
+    rustc_hash::FxHashMap<bhc_intern::Symbol, (Vec<bhc_types::TyVar>, Vec<Vec<bhc_types::Ty>>)>;
+
+/// Record the superclass argument types of the classes the next module
+/// imports (from their interfaces): `class KnownNat (Size g) => Gen g`'s
+/// `Size g`, which an imported `Gen A` instance's superclass slot is filled
+/// at.
+pub fn set_imported_superclass_args(args: ImportedSuperclassArgs) {
+    IMPORTED_SUPERCLASS_ARGS.with(|f| *f.borrow_mut() = args);
+}
+
+/// [`set_imported_superclass_args`]' record for `class`, as
+/// [`dictionary::ClassInfo::superclass_args`] templates.
+pub(crate) fn imported_superclass_args(class: bhc_intern::Symbol) -> Vec<Vec<bhc_types::Ty>> {
+    IMPORTED_SUPERCLASS_ARGS.with(|f| {
+        f.borrow()
+            .get(&class)
+            .map(|(params, args)| dictionary::superclass_arg_templates_of(params, args))
+            .unwrap_or_default()
+    })
 }
 
 /// Record the functional dependencies of the classes the next module imports
@@ -600,6 +654,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myAdd"),
                 id: DefId::new(0),
@@ -708,6 +763,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![], // No superclasses
+            super_args: vec![],
             methods: vec![
                 bhc_hir::MethodSig {
                     name: Symbol::intern("myEq"),
@@ -945,6 +1001,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myAdd"),
                 id: DefId::new(0),
@@ -1086,6 +1143,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![bhc_hir::MethodSig {
                 name: Symbol::intern("myEq"),
                 id: DefId::new(0),
@@ -1400,6 +1458,7 @@ mod tests {
             fundeps: vec![],
             supers: vec![],
             super_params: vec![],
+            super_args: vec![],
             methods: vec![
                 bhc_hir::MethodSig {
                     name: Symbol::intern("myEq"),
